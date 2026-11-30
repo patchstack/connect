@@ -182,15 +182,22 @@ describe('an encoded body on the fetch path', () => {
   });
 
   it('is screened when fetch() has already decoded it, whatever the header says', async () => {
+    const compressed = gzipSync(payload);
     const url = await listen((_req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
-      res.end(gzipSync(payload));
+      res.writeHead(200, {
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+        'content-length': compressed.byteLength,
+      });
+      res.end(compressed);
     });
     const upstream = await fetch(url);
     expect(upstream.headers.get('content-encoding')).toBe('gzip'); // the premise of the case
 
     const { protection, skips } = await guard();
     const screened: Response = await protection.screenResponse(upstream);
+    expect(screened.headers.get('content-encoding')).toBeNull();
+    expect(screened.headers.get('content-length')).toBeNull();
     expect(await screened.text()).not.toContain(SECRET);
     expect(skips.filter((s) => s.reason === 'encoded-body')).toEqual([]);
   });

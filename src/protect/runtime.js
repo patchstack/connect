@@ -1031,9 +1031,13 @@ export async function createProtection(options = {}) {
       return hardenHeadersOnly(response, reqCtx);
     }
     const text = readJsonEscapes(read.text);
-    const r = screenText(text, { status: response.status, headers: headerObject(response.headers) }, reqCtx);
+    const headers = headerObject(response.headers);
+    const r = screenText(text, { status: response.status, headers }, reqCtx);
     if (r.verdict === 'block' || (r.verdict === 'redact' && outgrowsCharset(read.ascii, r.body))) return leakResponse();
-    if (r.verdict === 'redact') return rebuildResponse(response, withBom(read.bom, r.body), r.headers);
+    if (r.verdict === 'redact') {
+      if (r.body !== text) return rebuildResponse(response, r.headers, withBom(read.bom, r.body));
+      if (r.headers && headersChanged(headers, r.headers)) return rebuildResponse(response, r.headers);
+    }
     return response;
   };
 
@@ -1143,8 +1147,7 @@ export async function createProtection(options = {}) {
   /**
    * Apply the header mutations that need no body, and pass the body through untouched.
    *
-   * Separate from `rebuildResponse`, which replaces a body it has already rewritten: there is no rewritten
-   * body here, and reading one to rebuild it would defeat the cap that sent the response down this path.
+   * Reading the body would defeat the cap that sent the response down this path.
    */
   const hardenHeadersOnly = (response, reqCtx) => {
     try {
@@ -1155,12 +1158,10 @@ export async function createProtection(options = {}) {
 
       // A matched rule is not a changed header. `harden-cookie` on a response that sets no cookie,
       // `remove-header` for a header that is absent, and `ensure` where the header is already there all
-      // match and mutate nothing. Rebuilding for those replaces the object, drops `Content-Length`, and
-      // loses `url`, `redirected` and `type` — on the streamed and binary responses this path exists to
-      // hand on untouched.
+      // match and mutate nothing. Keep the original response's metadata when its headers did not change.
       if (!headersChanged(meta.headers, r.headers)) return response;
 
-      return rebuildResponse(response, response.body, r.headers);
+      return rebuildResponse(response, r.headers);
     } catch (err) {
       // Fail open, like every other path: an unhardened response is worse than none, and a thrown
       // error here would withhold a response the guard was only meant to add a header to.
@@ -3226,9 +3227,8 @@ function hardenCookie(cookie, { httpOnly = true, secure = true, sameSite = 'Lax'
   return out;
 }
 
-function rebuildResponse(response, body, redactedHeaders) {
+function rebuildResponse(response, redactedHeaders, rewrittenBody) {
   const headers = new Headers(response.headers);
-  headers.delete('content-length'); // body length changed after redaction
   if (redactedHeaders) {
     for (const [name, value] of Object.entries(redactedHeaders)) {
       if (value === null || value === undefined) {
@@ -3249,9 +3249,15 @@ function rebuildResponse(response, body, redactedHeaders) {
       }
     }
   }
+  if (rewrittenBody !== undefined) {
+    // A rewritten body is plain UTF-8. Its framing takes precedence over the original header map.
+    headers.delete('content-length');
+    headers.delete('content-encoding');
+  }
   // Null-body statuses (204/205/304/101) must not carry a body, or the Response constructor throws.
   const nullBody = response.status === 101 || response.status === 204 || response.status === 205 || response.status === 304;
-  return new Response(nullBody ? null : body, { status: response.status, statusText: response.statusText, headers });
+  const body = nullBody ? null : (rewrittenBody ?? response.body);
+  return new Response(body, { status: response.status, statusText: response.statusText, headers });
 }
 
 function leakResponse() {
