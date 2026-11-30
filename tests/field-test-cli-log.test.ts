@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -39,9 +39,10 @@ describe('field-test Connect command log', () => {
     expect(failed.status).toBe(3);
 
     // Two commands within one second must stay separate records, in the order they ran.
+    const cwd = realpathSync(dir);
     expect(readCliLog(log.logDir)).toEqual([
-      { args: ['--no-install', 'patchstack-connect', 'setup'], cwd: dir, status: 0, stdout: 'out: --no-install patchstack-connect setup\n', stderr: 'err: --no-install patchstack-connect setup\n' },
-      { args: ['@patchstack/connect', 'doctor'], cwd: dir, status: 3, stdout: 'out: @patchstack/connect doctor\n', stderr: 'err: @patchstack/connect doctor\n' },
+      { args: ['--no-install', 'patchstack-connect', 'setup'], cwd, status: 0, stdout: 'out: --no-install patchstack-connect setup\n', stderr: 'err: --no-install patchstack-connect setup\n' },
+      { args: ['@patchstack/connect', 'doctor'], cwd, status: 3, stdout: 'out: @patchstack/connect doctor\n', stderr: 'err: @patchstack/connect doctor\n' },
     ]);
     expect(readdirSync(log.logDir).filter((file) => file.endsWith('.args'))).toHaveLength(2);
   });
