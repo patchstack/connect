@@ -38,6 +38,7 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer tok');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Per-Rule-Dry-Run']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Request-Path']).toBe('1');
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Response-Body-Framing']).toBe('1');
   });
 
   it('fetches unauthenticated when no credential is configured', async () => {
@@ -52,6 +53,7 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Per-Rule-Dry-Run']).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Request-Path']).toBeUndefined();
+    expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Response-Body-Framing']).toBeUndefined();
   });
 
   it('still fetches rules when the credential exchange fails', async () => {
@@ -73,6 +75,7 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[1][1].headers.Authorization).toBeUndefined();
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Per-Rule-Dry-Run']).toBeUndefined();
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Request-Path']).toBeUndefined();
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Response-Body-Framing']).toBeUndefined();
   });
 
   it('fails open (success:false, empty rules) on a non-200', async () => {

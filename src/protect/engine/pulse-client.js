@@ -9,6 +9,7 @@ const BUILD_VERDICT_HEADER = 'X-Patchstack-Build-Match';
 const BUILD_IDENTITY_HEADER = 'X-Patchstack-Build-ID';
 const PER_RULE_DRY_RUN_HEADER = 'X-Patchstack-Per-Rule-Dry-Run';
 const REQUEST_PATH_HEADER = 'X-Patchstack-Request-Path';
+const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
@@ -112,6 +113,7 @@ export class PulseRuleClient {
       if (typeof auth.Authorization === 'string') {
         headers[PER_RULE_DRY_RUN_HEADER] = '1';
         headers[REQUEST_PATH_HEADER] = '1';
+        headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
       }
       if (this.#etag) headers['If-None-Match'] = this.#etag;
       const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(this.#timeoutMs) });

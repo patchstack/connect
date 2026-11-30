@@ -691,6 +691,17 @@ Authenticated rules requests advertise `X-Patchstack-Request-Path: 1`. The rules
 rules using this source from clients without that capability, and vary its response and ETag by the
 resulting bundle. Update the rules service before distributing rules that require the new source.
 
+### Rules that rewrite response bodies
+
+Rule contract 2.13 adds the response-only source `response.body_framing` with value `utf8`. Use it as a
+required positive condition on rules that depend on safely reframed UTF-8 output. When Connect replaces
+a Fetch response body, it removes the original `Content-Length` and `Content-Encoding` so the host can
+frame the replacement. Header-only changes keep the original body bytes and framing.
+
+Authenticated rules requests advertise `X-Patchstack-Response-Body-Framing: 1`. The rules service must
+withhold rules that name `response.body_framing` from clients without this capability and vary its
+response and ETag accordingly.
+
 ## What gets sent
 
 ```json

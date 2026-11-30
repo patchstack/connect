@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.",
-  "version": "2.12",
+  "version": "2.13",
   "sources": {
     "raw": {
       "keyed": false
@@ -68,7 +68,8 @@
       "keys": [
         "status",
         "body",
-        "headers"
+        "headers",
+        "body_framing"
       ],
       "key_prefixes": [
         "header."

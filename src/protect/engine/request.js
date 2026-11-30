@@ -171,6 +171,9 @@ export class RequestResolver {
     if (key === 'status') {
       return resp.status !== undefined ? [String(resp.status)] : [];
     }
+    if (key === 'body_framing') {
+      return ['utf8'];
+    }
     if (key === 'body') {
       return resp.body != null && resp.body !== '' ? [resp.body] : [];
     }
