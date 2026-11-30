@@ -198,7 +198,7 @@ createServer((req, res) => { res.writeHead(200); res.end('unguarded'); }).listen
     // end that group rather than leave the app running on the machine.
     const dir = scaffolded({
       'package.json': manifest,
-      'server.js': `import { writeFileSync } from 'node:fs';
+      'server.js': `import { renameSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { patchstackMiddleware } from './patchstack/guard.js';
 
@@ -206,8 +206,10 @@ const server = createServer((req, res) => {
   patchstackMiddleware(req, res, () => { res.writeHead(200); res.end('app'); });
 });
 server.listen(3000, () => {
-  // Its own process group id: the CLI put it in one, and it is what must be gone afterwards.
-  writeFileSync(new URL('./started', import.meta.url), String(process.pid));
+  const pending = new URL('./started.tmp', import.meta.url);
+  // Publish the process-group id only once the marker is complete.
+  writeFileSync(pending, String(process.pid));
+  renameSync(pending, new URL('./started', import.meta.url));
 });`,
     });
 
