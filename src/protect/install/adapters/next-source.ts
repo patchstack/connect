@@ -21,8 +21,10 @@ function exported(ts: Compiler, node: tsType.Node): boolean {
   return ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
 }
 
+/** Edits at one position land in the order they were pushed. */
 function apply(source: string, edits: Edit[]): string {
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
+  const ordered = edits.map((edit, index) => ({ edit, index })).sort((a, b) => b.edit.start - a.edit.start || b.index - a.index);
+  for (const { edit } of ordered) {
     source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
   }
   return source;
@@ -147,13 +149,33 @@ function importPosition(ts: Compiler, sf: tsType.SourceFile): number {
   return position;
 }
 
-function prelude(request: string, marker: string): string {
-  return `\n  ${marker}\n  const psProtection = await getPatchstackProtection();\n  const psBlocked = psProtection && await psProtection.fetchGuard()(${request});\n  if (psBlocked) return psBlocked;\n  // #endregion\n`;
+// Middleware screens every request. A route handler skips a request the middleware marked as screened.
+function guardCall(request: string, route: boolean): string {
+  return route ? `screenPatchstackRequest(${request}, psProtection)` : `psProtection.fetchGuard()(${request})`;
 }
 
-export function composeNextMiddleware(ts: Compiler, file: string, source: string, guardImport: string): string | null {
+function prelude(request: string, marker: string, route: boolean): string {
+  return `\n  ${marker}\n  const psProtection = await getPatchstackProtection();\n  const psBlocked = psProtection && await ${guardCall(request, route)};\n  if (psBlocked) return psBlocked;\n  // #endregion\n`;
+}
+
+function forward(expr: string, request: string): string {
+  return `forwardPatchstackScreened(${expr}, ${request}, psProtection)`;
+}
+
+/** Whether control can leave the statement other than by `return` or `throw`. */
+function fallsThrough(ts: Compiler, statement: tsType.Statement | undefined): boolean {
+  if (!statement) return true;
+  if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return false;
+  if (ts.isBlock(statement)) return fallsThrough(ts, statement.statements[statement.statements.length - 1]);
+  if (ts.isIfStatement(statement)) return !statement.elseStatement
+    || fallsThrough(ts, statement.thenStatement) || fallsThrough(ts, statement.elseStatement);
+  return true;
+}
+
+/** `marked`: the helper exports the screened-marker functions; a customised older helper may not. */
+export function composeNextMiddleware(ts: Compiler, file: string, source: string, guardImport: string, marked = true): string | null {
   const sf = parse(ts, file, source);
-  if (!sf || /\b(?:psProtection|psBlocked|psRequest|getPatchstackProtection)\b/.test(source)) return null;
+  if (!sf || /\b(?:psProtection|psBlocked|psRequest|getPatchstackProtection|forwardPatchstackScreened)\b/.test(source)) return null;
   const found = handlers(ts, sf, new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
   if (found.length !== 1 || sf.statements.some(s => ts.isExportAssignment(s) || ts.isExportDeclaration(s))) return null;
   const fn = found[0]!;
@@ -169,18 +191,30 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
     edits.push({ start, end: start, text: 'async ' });
   }
   const scopeCheck = scope.tests.length
-    ? `  if (!${JSON.stringify(scope.tests)}.some(pattern => new RegExp(pattern).test(new URL(${request}.url).pathname))) return;\n`
+    ? `  if (!${JSON.stringify(scope.tests)}.some(pattern => new RegExp(pattern).test(new URL(${request}.url).pathname))) return${marked ? ` ${forward('undefined', request)}` : ''};\n`
     : '';
-  edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, NEXT_MARKER) + scopeCheck });
+  edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, NEXT_MARKER, false) + scopeCheck });
+  // Every way out of the middleware passes on the screened marker, so the route handler does not screen again.
+  const visit = (node: tsType.Node) => {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isReturnStatement(node)) {
+      edits.push(node.expression
+        ? { start: node.expression.getStart(sf), end: node.expression.end, text: forward(`await (${node.expression.getText(sf)})`, request) }
+        : { start: node.getStart(sf) + 'return'.length, end: node.getStart(sf) + 'return'.length, text: ` ${forward('undefined', request)}` });
+    }
+    ts.forEachChild(node, visit);
+  };
+  if (marked) visit(fn.body);
+  if (marked && fallsThrough(ts, fn.body)) edits.push({ start: fn.body.end - 1, end: fn.body.end - 1, text: `  return ${forward('undefined', request)};\n` });
   const position = importPosition(ts, sf);
-  edits.push({ start: position, end: position, text: `\nimport { getPatchstackProtection } from ${JSON.stringify(guardImport)};\n` });
+  edits.push({ start: position, end: position, text: `\nimport { ${marked ? 'forwardPatchstackScreened, ' : ''}getPatchstackProtection } from ${JSON.stringify(guardImport)};\n` });
   return apply(source, edits);
 }
 
 /** Keep exported handlers and their input/sink expressions in place for source mapping. */
-export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string): string | null {
+export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true): string | null {
   const sf = parse(ts, file, source);
-  if (!sf || /\b(?:psProtection|psBlocked|psRequest|getPatchstackProtection|screenPatchstackResponse)\b/.test(source)) return null;
+  if (!sf || /\b(?:psProtection|psBlocked|psRequest|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse)\b/.test(source)) return null;
   const found = handlers(ts, sf, METHODS);
   if (!found.length || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return null;
   // Unrecognized method exports must remain visible as a coverage gap, not a partial success.
@@ -204,10 +238,10 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
         text: `screenPatchstackResponse((${expr.getText(sf)}), ${request}, psProtection)` });
     }
     edits.push(...requestParameter(fn, file));
-    edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, ROUTE_MARKER) });
+    edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, ROUTE_MARKER, marked) });
   }
   const position = importPosition(ts, sf);
-  edits.push({ start: position, end: position, text: `\nimport { getPatchstackProtection, screenPatchstackResponse } from ${JSON.stringify(guardImport)};\n` });
+  edits.push({ start: position, end: position, text: `\nimport { getPatchstackProtection, ${marked ? 'screenPatchstackRequest, ' : ''}screenPatchstackResponse } from ${JSON.stringify(guardImport)};\n` });
   return apply(source, edits);
 }
 
@@ -228,11 +262,12 @@ export function nextSourceWired(ts: Compiler, file: string, source: string, guar
   for (const fn of found) {
     const request = requestName(ts, fn);
     if (!request || !fn.body || !ts.isBlock(fn.body)) return false;
-    const head = fn.body.statements.slice(0, 3).map(s => s.getText(sf)).join('');
-    const expected = `const psProtection = await getPatchstackProtection();
-      const psBlocked = psProtection && await psProtection.fetchGuard()(${request});
-      if (psBlocked) return psBlocked;`;
-    if (compact(head) !== compact(expected)) return false;
+    const head = compact(fn.body.statements.slice(0, 3).map(s => s.getText(sf)).join(''));
+    // A route handler wired before the screened marker existed screens every request itself: still guarded.
+    const calls = route ? [guardCall(request, true), guardCall(request, false)] : [guardCall(request, false)];
+    if (!calls.some(call => head === compact(`const psProtection = await getPatchstackProtection();
+      const psBlocked = psProtection && await ${call};
+      if (psBlocked) return psBlocked;`))) return false;
     if (route) {
       let covered = true;
       const visit = (node: tsType.Node) => {

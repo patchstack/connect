@@ -35,8 +35,14 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
     'c4d1cf018db3d8c25d09b4b042c24059db97af5d0ea1847ddb75ab8f6baa8eae',
     'e2beb775a8bbbac1d5523018910d43b557c090f7f2c8e6bda782e9dedfd78b65',
   ],
-  'next-middleware.ts': '65c163cdb2ddda4fe53c1a3cd20aa6ab63ad7595a66985d9141d595374ecfab3',
-  'next-guard.ts': 'e37c4d67619df9d850a7d94b567bd76841b6ac8e774a5b442689482f5374c451',
+  'next-middleware.ts': [
+    '65c163cdb2ddda4fe53c1a3cd20aa6ab63ad7595a66985d9141d595374ecfab3',
+    'a1c0c91a8302fe471b9fa557d24ce43e7b37c0ee0eb958c95cefef4a8e2bb6cc',
+  ],
+  'next-guard.ts': [
+    'e37c4d67619df9d850a7d94b567bd76841b6ac8e774a5b442689482f5374c451',
+    'e2ce145198e1868eb8431b0ad79c70d70cae68fad7f35b03aeaaa968f1bf4199',
+  ],
 };
 const identity = /const PS_SITE_UUID = "([^"]*)";/;
 const normalized = (source: string) => source.replace(identity, 'const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";');

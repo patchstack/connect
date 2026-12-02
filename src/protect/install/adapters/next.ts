@@ -92,6 +92,10 @@ function sharedGuardPresent(file: string): boolean {
     && source.includes('import { createProtection } from "@patchstack/connect/protect"');
 }
 
+function hasScreenedMarker(source: string): boolean {
+  return /export (?:async )?function screenPatchstackRequest\b/.test(source) && /export function forwardPatchstackScreened\b/.test(source);
+}
+
 function wire(cwd: string, opts: WireOptions): WireResult {
   const problem = entryProblem(cwd);
   if (problem) {
@@ -122,10 +126,14 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     changed.push(mw.guard);
   };
 
+  // An unchanged older helper is upgraded first, so new wiring can use the screened marker. A customised
+  // one keeps its exports, and new wiring then screens in both middleware and route handlers, as before.
+  if (existsSync(guardPath) && !guardConflict && mw.guard.endsWith('.ts') && installTemplate(cwd, mw.guard, 'next-guard.ts')) changed.push(mw.guard);
+  const marked = !existsSync(guardPath) || hasScreenedMarker(read(guardPath));
   const existing = mw.exists ? read(join(cwd, mw.relFile)) : '';
   if (!mw.exists) {
     if (/proxy\.[jt]s$/.test(mw.relFile)) {
-      const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, 'export function proxy(request: Request) {}\nexport const config = { matcher: "/:path*" };\n', importFrom(mw.relFile, mw.guard));
+      const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, 'export function proxy(request: Request) {}\nexport const config = { matcher: "/:path*" };\n', importFrom(mw.relFile, mw.guard), marked);
       if (!composed) return {ok:false,changed};
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, mw.relFile), composed);
@@ -138,7 +146,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     log(`${mw.relFile} already has a Patchstack guard — left as-is`);
     if (ts && existing.includes(NEXT_MARKER)) ensureGuard();
   } else {
-    const composed = ts && !guardConflict && !customRouting(cwd, ts) && composeNextMiddleware(ts, mw.relFile, existing, importFrom(mw.relFile, mw.guard));
+    const composed = ts && !guardConflict && !customRouting(cwd, ts) && composeNextMiddleware(ts, mw.relFile, existing, importFrom(mw.relFile, mw.guard), marked);
     if (composed) {
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, mw.relFile), composed);
@@ -157,7 +165,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
       continue;
     }
     const composed = ts && !guardConflict && /\.(?:ts|js)$/.test(file)
-      && composeNextRoute(ts, file, source, importFrom(file, mw.guard));
+      && composeNextRoute(ts, file, source, importFrom(file, mw.guard), marked);
     if (composed) {
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, file), composed);

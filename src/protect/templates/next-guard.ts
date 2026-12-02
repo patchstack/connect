@@ -45,6 +45,47 @@ export async function getPatchstackProtection() {
   });
 }
 
+// Middleware and route handlers both run for one request. Middleware screens it and marks the request it
+// passes on, so a route handler skips screening it again and one request is reported once. Middleware
+// replaces any marker a client sent; the marker reaches a route only through middleware that screened.
+const SCREENED = "x-patchstack-screened";
+
+// Screen a request in a route handler, unless the middleware already did.
+export async function screenPatchstackRequest(request: Request, protection: Protection): Promise<Response | null> {
+  return request.headers.get(SCREENED) === "1" ? null : protection.fetchGuard()(request);
+}
+
+// What middleware returns, with the request it passes on marked as screened when `protection` screened it,
+// and with any client-sent marker removed either way. Uses the request-header override that Next's
+// `NextResponse.next({ request: { headers } })` sends. A response that does not continue to a route
+// (a redirect, a block, any other answer) is returned unchanged.
+export function forwardPatchstackScreened<T>(result: T, request: Request, protection: Protection | null): T | Response {
+  if (result !== undefined && result !== null) {
+    if (!(result instanceof Response)) return result;
+    if (!result.headers.has("x-middleware-next") && !result.headers.has("x-middleware-rewrite")) return result;
+  }
+  const response = result instanceof Response ? result : new Response(null, { headers: { "x-middleware-next": "1" } });
+  try {
+    const listed = response.headers.get("x-middleware-override-headers");
+    const names: string[] = [];
+    if (listed === null) {
+      request.headers.forEach((value, name) => {
+        if (name === SCREENED) return;
+        names.push(name);
+        response.headers.set(`x-middleware-request-${name}`, value);
+      });
+    } else names.push(...listed.split(",").map((name) => name.trim()).filter((name) => name && name !== SCREENED));
+    if (protection) {
+      names.push(SCREENED);
+      response.headers.set(`x-middleware-request-${SCREENED}`, "1");
+    } else response.headers.delete(`x-middleware-request-${SCREENED}`);
+    response.headers.set("x-middleware-override-headers", names.join(","));
+  } catch {
+    // Immutable headers: the response goes on as the application built it, without a marker of ours.
+  }
+  return response;
+}
+
 // The handler's expression is evaluated once; its rejection remains the application's error.
 export async function screenPatchstackResponse(
   response: Response | Promise<Response>,
