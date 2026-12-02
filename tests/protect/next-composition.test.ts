@@ -122,6 +122,21 @@ async function rewrite(request: Request) {
     expect((await api.middleware(new Request('https://app.example/api', { headers: { 'x-test-deny': '1' } }))).status).toBe(403);
   });
 
+  it('says once when it cannot mark a continuing response, and returns it unchanged', async () => {
+    const helpers = await load('export { forwardPatchstackScreened } from "./guard.mjs";', MARKER_HELPERS);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const locked = () => {
+      const response = new Response(null, { headers: { 'x-middleware-next': '1' } });
+      vi.spyOn(response.headers, 'set').mockImplementation(() => { throw new TypeError('immutable'); });
+      return response;
+    };
+    const first = locked();
+    expect(helpers.forwardPatchstackScreened(first, new Request('https://app.example/'), {})).toBe(first);
+    helpers.forwardPatchstackScreened(locked(), new Request('https://app.example/'), {});
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain('could not mark a request as screened');
+  });
+
   it('removes a client-sent marker without adding one when it could not screen', async () => {
     const composed = composeNextMiddleware(ts, 'middleware.ts', 'export function middleware(request: Request) {}', './guard.mjs')!;
     const api = await load(composed, GUARD_STUB.replace(/export async function getPatchstackProtection\(\) \{[\s\S]*?\n\}/, 'export async function getPatchstackProtection() { return null; }'));

@@ -49,6 +49,7 @@ export async function getPatchstackProtection() {
 // passes on, so a route handler skips screening it again and one request is reported once. Middleware
 // replaces any marker a client sent; the marker reaches a route only through middleware that screened.
 const SCREENED = "x-patchstack-screened";
+let warnedUnmarked = false;
 
 // Screen a request in a route handler, unless the middleware already did.
 export async function screenPatchstackRequest(request: Request, protection: Protection): Promise<Response | null> {
@@ -80,8 +81,16 @@ export function forwardPatchstackScreened<T>(result: T, request: Request, protec
       response.headers.set(`x-middleware-request-${SCREENED}`, "1");
     } else response.headers.delete(`x-middleware-request-${SCREENED}`);
     response.headers.set("x-middleware-override-headers", names.join(","));
-  } catch {
-    // Immutable headers: the response goes on as the application built it, without a marker of ours.
+  } catch (error) {
+    // The response goes on as the application built it, without a marker of ours: the route handler
+    // screens the request again unless a client sent the marker. Reported once per process.
+    if (!warnedUnmarked) {
+      warnedUnmarked = true;
+      console.warn(
+        "[patchstack] could not mark a request as screened, so it may be reported twice or, with a client-sent marker, not screened by the route handler. Reported once per process. Cause: " +
+          (error instanceof Error ? error.message : String(error)),
+      );
+    }
   }
   return response;
 }
