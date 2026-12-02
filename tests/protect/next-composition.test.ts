@@ -35,7 +35,14 @@ async function load(source: string, stub: string) {
   return import(pathToFileURL(join(dir, 'subject.mjs')).href);
 }
 
-const GUARD_STUB = `
+// The screened-marker helpers exactly as the shipped guard module defines them.
+const MARKER_HELPERS = transformSync(
+  readFileSync(new URL('../../src/protect/templates/next-guard.ts', import.meta.url), 'utf8')
+    .match(/const SCREENED[\s\S]*?(?=\/\/ The handler's expression)/)![0].replace(/Protection \| null/g, 'any').replace(/: Protection\b/g, ': any'),
+  { loader: 'ts', format: 'esm' },
+).code;
+
+const GUARD_STUB = MARKER_HELPERS + `
 export async function getPatchstackProtection() {
   return {
     fetchGuard: () => async request => request.headers.has('x-test-deny') ? new Response('blocked', { status: 403 }) : null,
@@ -76,11 +83,82 @@ export const config = { matcher: ['/members/:path*', '/account'] };
     }
     expect(event.waitUntil).toHaveBeenCalledTimes(5);
     for (const path of ['/api/contact', '/memberships', '/account/settings']) {
-      expect(await api.middleware(new Request(`https://app.example${path}`), event)).toBeUndefined();
+      const next = await api.middleware(new Request(`https://app.example${path}`), event);
+      expect(next.headers.get('x-middleware-next')).toBe('1');
+      expect(next.headers.get('x-middleware-request-x-patchstack-screened')).toBe('1');
     }
     expect(event.waitUntil).toHaveBeenCalledTimes(5);
     expect((await api.middleware(new Request('https://app.example/api/contact', { headers: { 'x-test-deny': '1' } }), event)).status).toBe(403);
     expect(event.waitUntil).toHaveBeenCalledTimes(5);
+  });
+
+  it('passes every continuing request on marked as screened, and replaces a marker the client sent', async () => {
+    const composed = composeNextMiddleware(ts, 'middleware.ts', `
+export async function middleware(request: Request) {
+  if (request.headers.has('x-rewrite')) return rewrite(request);
+  if (request.headers.has('x-bare')) return;
+  if (request.headers.has('x-own-headers')) {
+    return new Response(null, { headers: { 'x-middleware-next': '1', 'x-middleware-override-headers': 'x-app,x-patchstack-screened', 'x-middleware-request-x-app': 'set-by-app', 'x-middleware-request-x-patchstack-screened': 'forged' } });
+  }
+}
+async function rewrite(request: Request) {
+  return new Response(null, { headers: { 'x-middleware-rewrite': new URL('/other', request.url).href } });
+}
+`, './guard.mjs')!;
+    const api = await load(composed, GUARD_STUB);
+    const forged = { 'x-patchstack-screened': 'forged', 'x-client': 'kept' };
+    for (const extra of [{}, { 'x-bare': '1' }, { 'x-rewrite': '1' }]) {
+      const next = await api.middleware(new Request('https://app.example/api', { headers: { ...forged, ...extra } }));
+      const names = next.headers.get('x-middleware-override-headers').split(',');
+      expect(names.filter((n: string) => n === 'x-patchstack-screened')).toHaveLength(1);
+      expect(names).toContain('x-client');
+      expect(next.headers.get('x-middleware-request-x-client')).toBe('kept');
+      expect(next.headers.get('x-middleware-request-x-patchstack-screened')).toBe('1');
+    }
+    const own = await api.middleware(new Request('https://app.example/api', { headers: { ...forged, 'x-own-headers': '1' } }));
+    expect(own.headers.get('x-middleware-override-headers')).toBe('x-app,x-patchstack-screened');
+    expect(own.headers.get('x-middleware-request-x-app')).toBe('set-by-app');
+    expect(own.headers.get('x-middleware-request-x-patchstack-screened')).toBe('1');
+    expect((await api.middleware(new Request('https://app.example/api', { headers: { 'x-test-deny': '1' } }))).status).toBe(403);
+  });
+
+  it('says once when it cannot mark a continuing response, and returns it unchanged', async () => {
+    const helpers = await load('export { forwardPatchstackScreened } from "./guard.mjs";', MARKER_HELPERS);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const locked = () => {
+      const response = new Response(null, { headers: { 'x-middleware-next': '1' } });
+      vi.spyOn(response.headers, 'set').mockImplementation(() => { throw new TypeError('immutable'); });
+      return response;
+    };
+    const first = locked();
+    expect(helpers.forwardPatchstackScreened(first, new Request('https://app.example/'), {})).toBe(first);
+    helpers.forwardPatchstackScreened(locked(), new Request('https://app.example/'), {});
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain('could not mark a request as screened');
+  });
+
+  it('removes a client-sent marker without adding one when it could not screen', async () => {
+    const composed = composeNextMiddleware(ts, 'middleware.ts', 'export function middleware(request: Request) {}', './guard.mjs')!;
+    const api = await load(composed, GUARD_STUB.replace(/export async function getPatchstackProtection\(\) \{[\s\S]*?\n\}/, 'export async function getPatchstackProtection() { return null; }'));
+    const next = await api.middleware(new Request('https://app.example/api', { headers: { 'x-patchstack-screened': '1' } }));
+    expect(next.headers.get('x-middleware-override-headers')).toBe('');
+    expect(next.headers.has('x-middleware-request-x-patchstack-screened')).toBe(false);
+  });
+
+  it('adds no unreachable return after a middleware that always answers', () => {
+    const composed = composeNextMiddleware(ts, 'middleware.ts', `export function middleware(request: Request) {
+  if (request.url.endsWith('/a')) { return new Response('a'); } else { throw new Error('b'); }
+}`, './guard.mjs')!;
+    expect(composed.match(/return /g)).toHaveLength(2); // the guard's block and the app's own
+  });
+
+  it('keeps the earlier wiring when a customised helper lacks the marker functions', () => {
+    const composed = composeNextMiddleware(ts, 'middleware.ts', source, './guard.mjs', false)!;
+    expect(composed).not.toContain('forwardPatchstackScreened');
+    expect(nextSourceWired(ts, 'middleware.ts', composed, './guard.mjs')).toBe(true);
+    const route = composeNextRoute(ts, 'route.ts', 'export async function GET(request: Request) { return new Response("ok"); }', './guard.mjs', false)!;
+    expect(route).toContain('psProtection.fetchGuard()(request)');
+    expect(nextSourceWired(ts, 'route.ts', route, './guard.mjs', true)).toBe(true);
   });
 
   it('persists a shared helper, keeps user code, bakes only public identity, and is idempotent', () => {
@@ -90,7 +168,7 @@ export const config = { matcher: ['/members/:path*', '/account'] };
     put(dir, '.patchstackrc.local.json', JSON.stringify({ apiKey: 'synthetic-private-credential' }));
     runProtect(dir);
     const modified = read(dir, 'src/middleware.ts');
-    expect(modified).toContain("return Response.redirect(new URL('/sign-in', request.url))");
+    expect(modified).toContain("Response.redirect(new URL('/sign-in', request.url))");
     expect(read(dir, 'src/patchstack.next.ts')).toContain('22222222-2222-4222-8222-222222222222');
     expect(read(dir, 'src/patchstack.next.ts')).not.toContain('synthetic-private-credential');
     expect(runVerify(dir).wired).toBe(true);
@@ -228,6 +306,10 @@ export async function GET() { return new Response('private-value'); }
     await expect(api.POST(request({ fail: true }), context)).rejects.toThrow('application failed');
     expect((await api.POST(request({ fail: true }, { 'x-test-deny': '1' }), context)).status).toBe(403);
     expect(await (await api.GET(new Request('https://app.example/api/message'))).text()).toBe('[redacted]');
+    // Screened by middleware: the request check is skipped, the response is still filtered.
+    const marked = await api.POST(request({ message: 'private-value' }, { 'x-test-deny': '1', 'x-patchstack-screened': '1' }), context);
+    expect(marked.status).toBe(201);
+    expect(await marked.text()).toBe('entry:[redacted]');
   });
 
   it('does not swallow an application failure or repeat work when protection is unavailable', async () => {
@@ -319,6 +401,51 @@ export async function POST(request: Request) {
 });
 
 describe('composed routes with the real runtime guard', () => {
+  /** What Next does with a continuing middleware response: rebuild the route's request headers from it. */
+  function nextOverride(request: Request, middlewareResponse: Response): Request {
+    const listed = middlewareResponse.headers.get('x-middleware-override-headers');
+    if (listed === null) return request;
+    const headers = new Headers();
+    for (const name of listed.split(',').filter(Boolean)) {
+      const value = middlewareResponse.headers.get(`x-middleware-request-${name}`);
+      if (value !== null) headers.set(name, value);
+    }
+    return new Request(request.url, { method: request.method, headers });
+  }
+
+  it('reports a detect-only match once when middleware and the route handler both run', async () => {
+    const detections: unknown[] = [];
+    const protection = await createProtection({
+      mode: 'dry-run',
+      onDetect: (detection: unknown) => { detections.push(detection); },
+      rules: { firewall: [{ id: 'synthetic-traversal', rule_v2: [{ parameter: 'get.file', match: { type: 'contains', value: '../' } }] }], whitelists: [], whitelist_keys: {} },
+    });
+    const dir = fixture();
+    put(dir, 'guard.mjs', `let protection;
+export function setProtection(value) { protection = value; }
+export async function getPatchstackProtection() { return protection; }
+export async function screenPatchstackResponse(response, request, guard) { return guard ? guard.screenResponse(await response, request) : response; }
+` + MARKER_HELPERS);
+    const middleware = composeNextMiddleware(ts, 'middleware.ts', 'export function middleware(request: Request) {}', './guard.mjs')!;
+    const route = composeNextRoute(ts, 'route.ts', 'export async function GET(request: Request) { return new Response("ok"); }', './guard.mjs')!;
+    put(dir, 'middleware.mjs', transformSync(middleware, { loader: 'ts', format: 'esm' }).code + '\nexport { setProtection } from "./guard.mjs";');
+    put(dir, 'route.mjs', transformSync(route, { loader: 'ts', format: 'esm' }).code);
+    const mw = await import(pathToFileURL(join(dir, 'middleware.mjs')).href);
+    const handler = await import(pathToFileURL(join(dir, 'route.mjs')).href);
+    mw.setProtection(protection);
+
+    const attack = () => new Request('https://app.example/api/read?file=../../etc/passwd', { headers: { 'x-patchstack-screened': '1' } });
+    const first = attack();
+    const routed = nextOverride(first, await mw.middleware(first));
+    expect(await (await handler.GET(routed)).text()).toBe('ok');
+    expect(detections).toHaveLength(1);
+
+    // Without middleware in front, the route handler screens it, whatever marker the client sent.
+    const direct = new Request('https://app.example/api/read?file=../../etc/passwd');
+    await handler.GET(direct);
+    expect(detections).toHaveLength(2);
+  });
+
   async function guarded(source: string) {
     const protection = await createProtection({
       mode: 'block',
@@ -332,7 +459,7 @@ describe('composed routes with the real runtime guard', () => {
       export function setProtection(value) { protection = value; }
       export async function getPatchstackProtection() { return protection; }
       export async function screenPatchstackResponse(response, request, guard) { return guard.screenResponse(await response, request); }
-    `);
+    ` + MARKER_HELPERS);
     api.setProtection(protection);
     return { api, protection };
   }

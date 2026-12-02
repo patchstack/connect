@@ -210,7 +210,9 @@ describe('a seam that cannot get a protection', () => {
       });
 
       expect(ran, "the app's own work happened exactly once").toBe(1);
-      if (answer instanceof Response) expect(await answer.text()).toBe('the app answered');
+      // Next middleware steps aside by telling Next to continue to the route.
+      if (answer instanceof Response && answer.headers.get('x-middleware-next') === '1') expect(answer.body).toBeNull();
+      else if (answer instanceof Response) expect(await answer.text()).toBe('the app answered');
       else expect(answer ?? null).toBeNull();
 
       expect(warn.mock.calls.flat().join(' '), 'and it says traffic may go unscreened').toContain(

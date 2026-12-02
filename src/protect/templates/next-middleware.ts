@@ -63,13 +63,33 @@ function psStepAside(err: unknown) {
 
   return null;
 }
+// Route handlers wired by `protect` skip screening a request this middleware marks as screened, so one
+// request is reported once. Any marker a client sent is removed; the request is marked only when it was
+// screened here. Uses the request-header override that `NextResponse.next({ request: { headers } })` sends.
+const PS_SCREENED = "x-patchstack-screened";
+function psContinue(request: Request, screened: boolean) {
+  const headers = new Headers({ "x-middleware-next": "1" });
+  const names: string[] = [];
+  request.headers.forEach((value, name) => {
+    if (name === PS_SCREENED) return;
+    names.push(name);
+    headers.set(`x-middleware-request-${name}`, value);
+  });
+  if (screened) {
+    names.push(PS_SCREENED);
+    headers.set(`x-middleware-request-${PS_SCREENED}`, "1");
+  }
+  headers.set("x-middleware-override-headers", names.join(","));
+  return new Response(null, { headers });
+}
+
 // #region patchstack-next (managed by patchstack-connect protect — do not edit)
 export async function middleware(request: Request) {
   const protection = await getProtection().catch(psStepAside);
-  if (!protection) return; // Next continues to the route
+  if (!protection) return psContinue(request, false); // Next continues to the route, which screens it
   const blocked = await protection.fetchGuard()(request);
   if (blocked) return blocked; // 403 — blocked before it reaches your route
-  // otherwise fall through (Next continues to the route)
+  return psContinue(request, true); // Next continues to the route
 }
 
 export const config = { matcher: "/:path*" };
