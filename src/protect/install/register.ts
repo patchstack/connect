@@ -19,7 +19,7 @@ import {
 } from './source-scope.js';
 import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { writeProjectFileSync } from '../../safe-file.js';
-import { parsedSource, sourceCompiler, statementEndLine, statementPosition } from './syntax.js';
+import { parsedSource, sourceCompiler, statementEndLine, statementPosition, type Compiler } from './syntax.js';
 import { matchesGuardTemplate } from './template-match.js';
 
 /**
@@ -84,6 +84,11 @@ export interface RegisterSpec {
   callAfter?: (appVar: string) => RegExp;
   /** Scaffold but leave the app untouched when the preferred anchor is absent. */
   requireCallAfter?: boolean;
+  /**
+   * Rewrite the source so the anchor stands in a statement of its own, when it shares one with handlers
+   * the guard must come before. Returns null when there is nothing it can safely rewrite.
+   */
+  isolateAnchor?: (compiler: Compiler, file: string, source: string, appVar: string) => string | null;
   label: string; // human label for logs / verify checks, e.g. 'Express app'
   manualHint: string; // guidance when no app-instance site is found
 }
@@ -298,30 +303,35 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
     );
   }
 
-  const sourceLines = s.split('\n');
-  const sourceAppIdx = sourceLines.findIndex((line) => spec.appRe.test(line));
   const requiredAnchor = spec.callAfter?.(entry.appVar);
-  if (
-    spec.requireCallAfter &&
-    requiredAnchor &&
-    !sourceLines.some((_line, index) => index > sourceAppIdx && anchoredAt(sourceLines, index, requiredAnchor))
-  ) {
-    log(`${entry.relPath} body-parser anchor not found — scaffolded guard; ${spec.manualHint}`);
-    return { ok: true, changed };
+  const anchored = (text: string): boolean => {
+    const textLines = text.split('\n');
+    const appIdx = textLines.findIndex((line) => spec.appRe.test(line));
+    return !requiredAnchor || textLines.some((_line, index) => index > appIdx && anchoredAt(textLines, index, requiredAnchor));
+  };
+  // `source` is what gets patched: the file as written, or with the anchor moved into its own statement.
+  let source = s;
+  if (spec.requireCallAfter && !anchored(source)) {
+    const isolated = state.callInAppScope ? null : spec.isolateAnchor?.(compiler, entry.relPath, source, entry.appVar);
+    if (!isolated || !anchored(isolated) || !parsedSource(compiler, entry.relPath, isolated)) {
+      log(`${entry.relPath} body-parser anchor not found — scaffolded guard; ${spec.manualHint}`);
+      return { ok: true, changed };
+    }
+    source = isolated;
   }
 
   const importLine = target.importLine(
     spec.importName,
     importSpecifier(entry.relPath, `${dir}/${target.file}`, target.preserveExtension),
   );
-  const lines = s.split('\n');
+  const lines = source.split('\n');
 
   // The guard binding has to land at MODULE scope. A `require()` inside a helper reads the same as one at
   // the top of the file, and a binding placed after it exists only inside that helper — while the
   // registration statement below stays top level and refers to a name that is not there.
   if (!state.importAtTopLevel) {
-    const lastImport = lastTopLevelImportLine(s);
-    const importEnd = lastImport === -1 ? -1 : statementEndLine(compiler, entry.relPath, s, lastImport);
+    const lastImport = lastTopLevelImportLine(source);
+    const importEnd = lastImport === -1 ? -1 : statementEndLine(compiler, entry.relPath, source, lastImport);
     if (importEnd === null) return { ok: false, changed };
     const importIdx = lastImport === -1 ? firstStatementLine(lines) : importEnd + 1;
     lines.splice(importIdx, 0, importLine);

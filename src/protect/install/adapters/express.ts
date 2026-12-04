@@ -4,6 +4,7 @@
 import { hasDependency } from '../util.js';
 import { findAppInstance } from '../find-app.js';
 import { wireRegister, verifyRegister, type RegisterSpec } from '../register.js';
+import { splitParserFromHandlers } from '../use-call.js';
 import type { Adapter } from '../types.js';
 
 // Balanced parentheses up to three levels deep, so a parser's options (`verify: (req, res, buf) => ...`)
@@ -18,8 +19,9 @@ const CALL = `[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*\\(${BALANCED}\\)`;
 //
 // The parser may follow a mount path or other middleware in the same call, and the call may span lines.
 // Only call expressions (`cors()`) may follow it: a bare identifier or inline handler after the parser can
-// be a router the parser feeds, which the guard cannot be registered after. Matched from the start of the
-// text, so callers pass the source from the line being asked about onwards.
+// be a router the parser feeds, which the guard cannot be registered after — `isolateAnchor` splits such a
+// call first. Matched from the start of the text, so callers pass the source from the line being asked
+// about onwards.
 const bodyParserRe = (appVar: string) =>
   new RegExp(
     `^\\s*${appVar}\\.use\\(\\s*(?:${BALANCED},\\s*)?(?:[A-Za-z_$][\\w$]*\\.)?(?:json|urlencoded)\\(${BALANCED}\\)` +
@@ -35,6 +37,7 @@ const SPEC: RegisterSpec = {
   call: (v) => `${v}.use(patchstackMiddleware);`,
   callAfter: bodyParserRe,
   requireCallAfter: true,
+  isolateAnchor: splitParserFromHandlers,
   label: 'Express app',
   manualHint:
     'add `app.use(patchstackMiddleware)` after your body parser (express.json/urlencoded or body-parser) and before the routes; ' +
