@@ -423,6 +423,25 @@ jobs:
           node scripts/framework-consumers.mjs fastify-startup-esm packed/*.tgz
           node scripts/framework-consumers.mjs fastify-startup-cjs packed/*.tgz
 
+  # `setup` run from the tarball on real apps, each then started and attacked. The source suite checks the
+  # wiring functions on text; this is the only place the packed CLI edits a server that has to keep working.
+  setup-consumer:
+    name: Setup wires and protects real Express apps
+    needs: pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+      - uses: actions/download-artifact@v8
+        with:
+          name: packed-tarball
+          path: packed
+      - name: Run setup on each app shape, then start and attack it
+        run: node scripts/setup-consumers.mjs --tarball packed/*.tgz
+
   nuxt-consumer:
     name: Nuxt response and streaming integration
     needs: pack

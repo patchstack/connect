@@ -82,6 +82,13 @@ Use `--dry-run` to preview the payload without posting.
   is reachable. Nothing else can see those: they are decided by the tarball's metadata rather than by the
   code, so the source suite passes while a consumer cannot import the package at all. CI runs it across
   npm, pnpm, Yarn and Bun, plus a Windows smoke test.
+- `npm run test:setup` (after `npm run build`) if you touched what `setup` or `protect` writes into a
+  server. It packs the build, installs it into small Express apps, runs `setup` against a local stand-in for
+  the API, then starts each app and sends it ordinary and attack requests. A shape setup must wire has to
+  end wired, checked and blocking; a shape it must leave alone has to end untouched and still working. When
+  a real app turns up a shape setup handles wrongly, add it to the table in `scripts/setup-consumers.mjs`
+  first. `--only NAME` runs one shape and `--keep` leaves the projects on disk. CI runs it on the packed
+  artifact, and `Publish` runs it before anything reaches the registry.
 - `npm run test:bundled` if you touched the runtime guard, the build config or `exports`. It bundles an
   edge guard with esbuild through the `workerd` condition and then puts the real CVE-2017-5941 exploit
   through the bundled output. Most consumers of the guard are bundled and every bundler tree-shakes, and a
