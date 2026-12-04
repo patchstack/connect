@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, statSync, chmodSync, rmSync, mkdirSync, symlinkSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ensureVercelIgnored, persistApiKey, persistSiteUuid, secretFileIgnored, SECRET_CONFIG_FILENAME } from '../src/config.js';
+import { ensureVercelIgnored, persistApiKey, persistSiteUuid, secretFileIgnored, secretFileVercelIgnored, SECRET_CONFIG_FILENAME } from '../src/config.js';
 
 /**
  * Whether the credential file is really ignored, and whether we say so only when it is.
@@ -196,6 +196,35 @@ describe('keeping the credential out of a Vercel CLI upload', () => {
     const cwd = project({ '.gitignore': 'node_modules\n' });
     await ensureVercelIgnored(cwd);
     expect(readFileSync(join(cwd, '.gitignore'), 'utf8')).toBe('node_modules\n');
+  });
+
+  it('is done by the write of the credential, in a project that names no host', async () => {
+    const cwd = project();
+
+    const result = await persistApiKey(cwd, KEY);
+
+    expect(result.vercelIgnore).toEqual({ ignored: true });
+    expect(readFileSync(join(cwd, '.vercelignore'), 'utf8').split('\n')).toContain(SECRET_CONFIG_FILENAME);
+    expect(await secretFileVercelIgnored(cwd)).toEqual({ ignored: true });
+  });
+
+  it('reports its own failure apart from the git outcome, and still saves the credential', async () => {
+    const cwd = project();
+    mkdirSync(join(cwd, '.vercelignore'));
+
+    const result = await persistApiKey(cwd, KEY);
+
+    expect(readFileSync(result.path, 'utf8')).toContain(KEY);
+    expect(result.ignored).toBe(true);
+    expect(result.vercelIgnore.ignored).toBe(false);
+    expect(result.vercelIgnore.reason).toMatch(/^\.vercelignore could not be/);
+  });
+
+  it('says why a project is not covered when only checking', async () => {
+    expect(await secretFileVercelIgnored(project())).toEqual({
+      ignored: false,
+      reason: 'this project has no .vercelignore',
+    });
   });
 
   it('names .vercelignore when it cannot write it', async () => {
