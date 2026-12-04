@@ -232,6 +232,61 @@ describe('Express adapter', () => {
     });
   }
 
+  const passThrough: Array<{ label: string; declaration: string }> = [
+    {
+      label: 'a const arrow function that sets headers',
+      declaration: "const securityHeaders = (req, res, next) => {\n  res.set('X-Frame-Options', 'DENY');\n  res.locals.startedAt = Date.now();\n  next();\n};",
+    },
+    {
+      label: 'a function declaration that listens for the response to finish',
+      declaration: "function securityHeaders(req, res, next) {\n  res.on('finish', () => console.log(req.method));\n  res.setHeader('X-Content-Type-Options', 'nosniff');\n  next();\n}",
+    },
+  ];
+  for (const { label, declaration } of passThrough) {
+    it(`accepts middleware above the guard that only passes the request on: ${label}`, () => {
+      const dir = esmApp(
+        'ps-express-pass-through-',
+        `import express from 'express';\nconst app = express();\n${declaration}\napp.use(securityHeaders);\napp.use(express.json());\napp.get('/', (req, res) => res.end());\n`,
+      );
+      try {
+        runProtect(dir);
+        const verdict = runVerify(dir);
+        expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(true);
+        expect(verdict.wired).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  const mayAnswer: Array<{ label: string; declaration: string }> = [
+    { label: 'answers some requests itself', declaration: "const gate = (req, res, next) => {\n  if (!req.headers.authorization) return res.status(401).end();\n  next();\n};" },
+    { label: 'chains a send from a header call', declaration: "const gate = (req, res, next) => {\n  if (req.path === '/ping') res.set('X-Ping', '1').send('pong');\n  else next();\n};" },
+    { label: 'hands the response to other code', declaration: "const gate = (req, res, next) => {\n  serve(req, res);\n  next();\n};" },
+    { label: 'reaches the response through the request', declaration: "const gate = (req, res, next) => {\n  if (req.path === '/ping') req.res.send('pong');\n  else next();\n};" },
+    { label: 'never calls next', declaration: "const gate = (req, res, handler) => {\n  res.set('X-Gate', '1');\n};" },
+    { label: 'can be reassigned', declaration: "let gate = (req, res, next) => next();" },
+    { label: 'is reassigned after its declaration', declaration: "function gate(req, res, next) {\n  next();\n}\ngate = express.Router();" },
+    { label: 'shares its name with another binding', declaration: "const gate = (req, res, next) => next();\nfunction mount(gate) {\n  app.use(gate);\n}" },
+    { label: 'takes an error as a fourth parameter', declaration: "const gate = (err, req, res, next) => next(err);" },
+  ];
+  for (const { label, declaration } of mayAnswer) {
+    it(`still counts middleware above the guard as a route when it ${label}`, () => {
+      const dir = esmApp(
+        'ps-express-may-answer-',
+        `import express from 'express';\nconst app = express();\n${declaration}\napp.use(gate);\napp.use(express.json());\napp.get('/', (req, res) => res.end());\n`,
+      );
+      try {
+        runProtect(dir);
+        const verdict = runVerify(dir);
+        expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(false);
+        expect(verdict.wired).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   it('asks for the guard to go before middleware registered above it, not for the middleware to move only', () => {
     const dir = tmp('ps-express-early-middleware-');
     writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', dependencies: { express: '^4.21.2' } }));
