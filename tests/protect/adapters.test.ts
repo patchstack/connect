@@ -141,19 +141,96 @@ describe('Express adapter', () => {
     });
   }
 
-  it('leaves a parser that shares its call with a router unwired, since the router would run first', () => {
-    const dir = tmp('ps-express-parser-router-');
+  const esmApp = (prefix: string, server: string): string => {
+    const dir = tmp(prefix);
     writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module', dependencies: { express: '^4.21.2' } }));
-    const original = "import express from 'express';\nimport router from './routes.js';\nconst app = express();\napp.use('/api', express.json(), router);\n";
-    writeFileSync(path.join(dir, 'server.js'), original);
+    writeFileSync(path.join(dir, 'server.js'), server);
+    return dir;
+  };
+  const head = "import express from 'express';\nimport router from './routes.js';\nconst app = express();\n";
+  const region =
+    '// #region patchstack (managed by patchstack-connect protect — do not edit)\napp.use(patchstackMiddleware);\n// #endregion patchstack\n';
+
+  const sharedCalls: Array<{ label: string; call: string; parser: string; handlers: string }> = [
+    {
+      label: 'a mount path, the parser and a router',
+      call: "app.use('/api', express.json(), router);",
+      parser: "app.use('/api', express.json());",
+      handlers: "app.use('/api', router);",
+    },
+    {
+      label: 'the parser and a router with no mount path',
+      call: 'app.use(express.json(), router);',
+      parser: 'app.use(express.json());',
+      handlers: 'app.use(router);',
+    },
+    {
+      label: 'middleware between the mount path and the parser, and an inline handler after it',
+      call: "app.use('/api', cors(), express.json({ limit: '1mb' }), auth, (req, res) => res.json(req.body))",
+      parser: "app.use('/api', cors(), express.json({ limit: '1mb' }));",
+      handlers: "app.use('/api', auth, (req, res) => res.json(req.body))",
+    },
+    {
+      label: 'a call that spans several lines',
+      call: "app.use(\n  '/api',\n  express.json(),\n  router,\n);",
+      parser: "app.use(\n  '/api',\n  express.json());",
+      handlers: "app.use('/api', router);",
+    },
+  ];
+  for (const { label, call, parser, handlers } of sharedCalls) {
+    it(`gives the parser its own call and registers the guard before the handlers it shared one with: ${label}`, () => {
+      const dir = esmApp('ps-express-shared-call-', `${head}${call}\napp.listen(3000);\n`);
+      try {
+        runProtect(dir);
+        const server = read(dir, 'server.js');
+        expect(server).toContain(`${parser}\n${region}\n${handlers}\napp.listen(3000);\n`);
+        expect(runVerify(dir).wired).toBe(true);
+        execFileSync(process.execPath, ['--check', path.join(dir, 'server.js')]);
+
+        runProtect(dir);
+        expect(read(dir, 'server.js')).toBe(server);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('keeps the indentation of a shared call inside a bootstrap function', () => {
+    const dir = esmApp(
+      'ps-express-shared-call-nested-',
+      "import express from 'express';\nimport router from './routes.js';\nfunction start() {\n  const app = express();\n  app.use('/api', express.json(), router);\n  app.listen(3000);\n}\nstart();\n",
+    );
     try {
       runProtect(dir);
-      expect(read(dir, 'server.js')).toBe(original);
-      expect(runVerify(dir).wired).toBe(false);
+      const server = read(dir, 'server.js');
+      expect(server).toContain("  app.use('/api', express.json());\n");
+      expect(server).toContain("\n  app.use('/api', router);\n  app.listen(3000);\n");
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeLessThan(server.indexOf("app.use('/api', router)"));
+      expect(runVerify(dir).wired).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  const unsplittable: Array<{ label: string; calls: string }> = [
+    { label: 'the first argument is a name that may be a mount path', calls: "const API = '/api';\napp.use(API, express.json(), router);" },
+    { label: 'the first argument is a call that may return a mount path', calls: 'app.use(mount(), express.json(), router);' },
+    { label: 'two calls each share a parser with a router', calls: "app.use('/api', express.json(), router);\napp.use('/admin', express.json(), router);" },
+    { label: 'the handlers are spread into the call', calls: "app.use('/api', express.json(), ...handlers);" },
+  ];
+  for (const { label, calls } of unsplittable) {
+    it(`leaves a parser that shares its call with a router unwired when ${label}`, () => {
+      const original = `${head}${calls}\n`;
+      const dir = esmApp('ps-express-parser-router-', original);
+      try {
+        runProtect(dir);
+        expect(read(dir, 'server.js')).toBe(original);
+        expect(runVerify(dir).wired).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 
   it('asks for the guard to go before middleware registered above it, not for the middleware to move only', () => {
     const dir = tmp('ps-express-early-middleware-');
