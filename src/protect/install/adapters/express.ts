@@ -4,7 +4,7 @@
 import { hasDependency } from '../util.js';
 import { findAppInstance } from '../find-app.js';
 import { wireRegister, verifyRegister, type RegisterSpec } from '../register.js';
-import { splitParserFromHandlers } from '../use-call.js';
+import { passThroughMiddleware, splitParserFromHandlers } from '../use-call.js';
 import type { Adapter } from '../types.js';
 
 // Balanced parentheses up to three levels deep, so a parser's options (`verify: (req, res, buf) => ...`)
@@ -38,6 +38,7 @@ const SPEC: RegisterSpec = {
   callAfter: bodyParserRe,
   requireCallAfter: true,
   isolateAnchor: splitParserFromHandlers,
+  passThrough: passThroughMiddleware,
   label: 'Express app',
   manualHint:
     'add `app.use(patchstackMiddleware)` after your body parser (express.json/urlencoded or body-parser) and before the routes; ' +

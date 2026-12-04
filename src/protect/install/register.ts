@@ -42,17 +42,32 @@ const routeRegistration = (appVar: string) =>
  * Both prefixed and bare router mounts count. An identifier passed to `app.use` can be a router, so it
  * cannot safely be treated as a non-terminating middleware merely because the prefix is absent. A
  * statement that matches `anchor` (a path-scoped body parser, `app.use('/api', express.json())`) is not a
- * route: it registers no handler.
+ * route: it registers no handler. Neither is `app.use(name)` for a name in `passThrough`: a function known
+ * to hand every request on.
  */
-export function routesBefore(source: string, appVar: string, guardIndex: number, anchor?: RegExp): number[] {
+export function routesBefore(
+  source: string,
+  appVar: string,
+  guardIndex: number,
+  anchor?: RegExp,
+  passThrough?: ReadonlySet<string>,
+): number[] {
   if (guardIndex < 0) return [];
   const pattern = routeRegistration(appVar);
+  const bareUse = new RegExp(`^\\s*${appVar}\\.use\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)`);
   const lines = source.split('\n');
 
   return lines
     .map((line, index) => ({ line, index }))
     .filter(({ line, index }) => index < guardIndex && pattern.test(line) && !(anchor && anchoredAt(lines, index, anchor)))
+    .filter(({ line }) => !passThrough?.has(bareUse.exec(line)?.[1] ?? ''))
     .map(({ index }) => index + 1); // 1-based, for a message a person reads
+}
+
+/** The spec's pass-through middleware names for this file; none when no parser is available to prove any. */
+function passThroughIn(cwd: string, spec: RegisterSpec, fileRel: string, source: string): ReadonlySet<string> {
+  const compiler = spec.passThrough ? sourceCompiler(cwd) : null;
+  return compiler && spec.passThrough ? spec.passThrough(compiler, fileRel, source) : new Set();
 }
 
 /** How far below a statement's first line an anchor may still be matched: one `app.use(...)` call. */
@@ -89,6 +104,8 @@ export interface RegisterSpec {
    * the guard must come before. Returns null when there is nothing it can safely rewrite.
    */
   isolateAnchor?: (compiler: Compiler, file: string, source: string, appVar: string) => string | null;
+  /** Names declared in the file that hand every request on, so registering one above the guard is no route. */
+  passThrough?: (compiler: Compiler, file: string, source: string) => ReadonlySet<string>;
   label: string; // human label for logs / verify checks, e.g. 'Express app'
   manualHint: string; // guidance when no app-instance site is found
 }
@@ -375,7 +392,13 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   // the guard, only by moving the route.
   if (spec.callAfter) {
     const guardIndex = lines.findIndex((line) => line.includes(spec.call(entry.appVar)));
-    const early = routesBefore(patched, entry.appVar, guardIndex, spec.callAfter(entry.appVar));
+    const early = routesBefore(
+      patched,
+      entry.appVar,
+      guardIndex,
+      spec.callAfter(entry.appVar),
+      passThroughIn(cwd, spec, entry.relPath, patched),
+    );
     if (early.length > 0) {
       log(
         `${entry.relPath}: ${early.length} route or middleware registration${early.length === 1 ? '' : 's'} run before the guard ` +
@@ -433,7 +456,10 @@ function serverIsGuarded(
   const state = wiringState(source, spec, server.appVar, server.relPath, { cwd, guardDir });
   if (!state.importAtTopLevel || !state.callInAppScope || !state.ordered) return false;
 
-  return !spec.callAfter || routesBefore(source, server.appVar, state.callIndex, spec.callAfter(server.appVar)).length === 0;
+  if (!spec.callAfter) return true;
+  const passThrough = passThroughIn(cwd, spec, server.relPath, source);
+
+  return routesBefore(source, server.appVar, state.callIndex, spec.callAfter(server.appVar), passThrough).length === 0;
 }
 
 export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
@@ -451,7 +477,9 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
   // "After the parser" was the only ordering checked, and it is only half the question. A route registered
   // above the guard is served without it, so reporting the app fully wired would name protection that this
   // route does not have.
-  const early = spec.callAfter && entry ? routesBefore(entrySource, entry.appVar, state.callIndex, spec.callAfter(entry.appVar)) : [];
+  const early = spec.callAfter && entry
+    ? routesBefore(entrySource, entry.appVar, state.callIndex, spec.callAfter(entry.appVar), passThroughIn(cwd, spec, entry.relPath, entrySource))
+    : [];
   const noEarlyRoutes = early.length === 0;
 
   // A project can start more than one server, and a guard on one is not a guard on the other. Each is asked
