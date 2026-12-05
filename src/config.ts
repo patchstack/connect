@@ -286,6 +286,8 @@ export interface SecretFileResult {
   ignored: boolean;
   /** Why not, when it is not — for the caller to print instead of a false assurance. */
   reason?: string;
+  /** The same outcome for `.vercelignore`, which is what a Vercel CLI upload reads instead. */
+  vercelIgnore: { ignored: boolean; reason?: string };
 }
 
 /**
@@ -294,6 +296,10 @@ export interface SecretFileResult {
  * The ignore entry is added here rather than left to the user, because the failure it prevents is silent
  * and permanent. The file is created owner-only: it holds a credential, and the default mode on a shared
  * machine is readable by everybody.
+ *
+ * `.vercelignore` gets the entry in every project, not only one known to deploy to Vercel. A project
+ * needs no `vercel.json`, and `.vercel/` is created by the first `vercel` run, which is the upload this
+ * entry has to be in place for.
  */
 export async function writeSecretFile(cwd: string, secrets: SecretFile): Promise<SecretFileResult> {
   const target = path.join(cwd, SECRET_FILENAME);
@@ -307,8 +313,9 @@ export async function writeSecretFile(cwd: string, secrets: SecretFile): Promise
   }
 
   const ignore = await ensureIgnored(cwd, SECRET_FILENAME);
+  const vercelIgnore = await ensureVercelIgnored(cwd);
 
-  return { path: target, ...ignore };
+  return { path: target, ...ignore, vercelIgnore };
 }
 
 async function writeAtomicFile(target: string, content: string, mode: number): Promise<void> {
@@ -422,17 +429,26 @@ export async function ensureVercelIgnored(cwd: string): Promise<{ ignored: boole
  * write it themselves — the login flow rotates the credential several layers below the line that prints.
  */
 export async function secretFileIgnored(cwd: string): Promise<{ ignored: boolean; reason?: string }> {
+  return ignoreFileCovers(cwd, '.gitignore');
+}
+
+/** The same fresh read for `.vercelignore`, which is what a Vercel CLI upload reads instead. */
+export async function secretFileVercelIgnored(cwd: string): Promise<{ ignored: boolean; reason?: string }> {
+  return ignoreFileCovers(cwd, '.vercelignore');
+}
+
+async function ignoreFileCovers(cwd: string, file: string): Promise<{ ignored: boolean; reason?: string }> {
   try {
-    const contents = await readFile(path.join(cwd, '.gitignore'), 'utf8');
+    const contents = await readFile(path.join(cwd, file), 'utf8');
     if (ignoresEntry(contents, SECRET_FILENAME)) return { ignored: true };
 
-    return { ignored: false, reason: `.gitignore does not cover ${SECRET_FILENAME}` };
+    return { ignored: false, reason: `${file} does not cover ${SECRET_FILENAME}` };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
 
     return {
       ignored: false,
-      reason: code === 'ENOENT' ? 'this project has no .gitignore' : `.gitignore could not be read (${code ?? 'unknown error'})`,
+      reason: code === 'ENOENT' ? `this project has no ${file}` : `${file} could not be read (${code ?? 'unknown error'})`,
     };
   }
 }

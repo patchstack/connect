@@ -48,4 +48,4 @@ Run commands from the application's package directory. In a hosted workspace, se
 - Your preview shows the widget (refresh it once if it does not). Before the site is attached to your account it shows the "Connect this website" panel.
 - You have deployed since setup ran, so the live site carries the changes too.
 - `.patchstackrc.json`, `package.json`, the package manager's lockfile, and the generated guard/framework and widget source changes are saved in the platform's persisted project state and committed, so teammates and CI receive the same setup.
-- `.patchstackrc.local.json` is **not** committed. It holds the API key; setup adds it to `.gitignore`. Teammates and CI get the credential from `PATCHSTACK_API_KEY` instead.
+- `.patchstackrc.local.json` is **not** committed. It holds the API key; setup adds it to `.gitignore` and `.vercelignore`. Teammates and CI get the credential from `PATCHSTACK_API_KEY` instead.

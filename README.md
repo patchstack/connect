@@ -432,7 +432,7 @@ Two files, because one value is public and the other is not.
 }
 ```
 
-`.patchstackrc.local.json` — the credential. `scan` writes it owner-only and adds it to your `.gitignore`, and says so if it could not:
+`.patchstackrc.local.json` — the credential. `scan` writes it owner-only and adds it to your `.gitignore` and `.vercelignore` (the Vercel CLI uploads the project folder and does not read `.gitignore`), and says so if it could not:
 
 ```json
 {
