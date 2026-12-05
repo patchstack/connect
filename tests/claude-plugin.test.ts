@@ -19,7 +19,7 @@ describe('the Claude Code plugin', () => {
   });
 
   it('holds skills only, so it runs nothing of its own', () => {
-    expect(readdirSync(pluginDir).sort()).toEqual(['.claude-plugin', 'skills']);
+    expect(readdirSync(pluginDir).sort()).toEqual(['.claude-plugin', 'README.md', 'skills']);
     expect(skills.sort()).toEqual(['next', 'setup']);
   });
 
