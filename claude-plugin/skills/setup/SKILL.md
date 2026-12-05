@@ -16,7 +16,7 @@ Run from the project's root, `npx @patchstack/connect setup`:
 
 - sends the project's package names and versions to Patchstack to check for known vulnerabilities, and creates a site for the project;
 - adds `@patchstack/connect` as a dependency and a package check to the install and build scripts in `package.json`;
-- saves the site ID in `.patchstackrc.json` and an API key in `.patchstackrc.local.json`, which it adds to `.gitignore`;
+- saves the site ID in `.patchstackrc.json` and an API key in `.patchstackrc.local.json`, which it adds to `.gitignore` and `.vercelignore`;
 - when the project has a server, adds Patchstack's runtime protection to it (a `patchstack/` folder, and one line where requests enter the server), uploads a structural map of the server's routes and input names (never source code), and fetches protection rules;
 - adds the Patchstack widget to the page with `--widget`.
 

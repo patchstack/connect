@@ -549,6 +549,37 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       }
     });
 
+    it('lists the key file in .vercelignore when the scan saves the key, with nothing naming Vercel', async () => {
+      const server = await acceptingServer();
+      const dir = freshProject();
+      try {
+        const stdout = await scan(dir, server.endpoint, {}, ['--verbose']);
+
+        expect(readFileSync(path.join(dir, '.patchstackrc.local.json'), 'utf8')).toContain('apiKey');
+        expect(readFileSync(path.join(dir, '.vercelignore'), 'utf8').split('\n')).toContain('.patchstackrc.local.json');
+        expect(stdout).toContain('.vercelignore');
+        expect(stdout).not.toContain('could be uploaded');
+      } finally {
+        await server.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('says so when it could not add the key file to .vercelignore', async () => {
+      const server = await acceptingServer();
+      const dir = freshProject();
+      mkdirSync(path.join(dir, '.vercelignore'));
+      try {
+        const stdout = await scan(dir, server.endpoint);
+
+        expect(stdout).toContain('Your API key could be uploaded by a Vercel CLI deploy');
+        expect(stdout).toContain('Add .patchstackrc.local.json to .vercelignore before you run npx vercel.');
+      } finally {
+        await server.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it('reports a production scan without ticking the deploy the dashboard has not seen', async () => {
       const server = await acceptingServer();
       const dir = freshProject();

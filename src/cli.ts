@@ -46,6 +46,7 @@ import {
   credentialInCommittedConfig,
   persistApiKey,
   secretFileIgnored,
+  secretFileVercelIgnored,
   persistClaimState,
   persistSiteUuid,
   resolveConfig,
@@ -493,6 +494,27 @@ function gitignoreOutcomeLine(ignore: { ignored: boolean; reason?: string }): st
     : `    NOT ignored by git — ${ignore.reason ?? 'unknown reason'}. Add it to .gitignore yourself before committing.`;
 }
 
+/**
+ * What to say when `.vercelignore` does not cover the credential file; null when it does.
+ *
+ * Said in every project that is not covered, whatever its host: nothing in a project has to name Vercel
+ * before `vercel` is first run in it.
+ */
+function vercelIgnoreWarning(ignore: { ignored: boolean; reason?: string }): string | null {
+  if (ignore.ignored) return null;
+
+  return `Add ${SECRET_CONFIG_FILENAME} to .vercelignore before deploying with the Vercel CLI (${ignore.reason ?? 'unknown reason'}). It uploads the project folder and does not read .gitignore.`;
+}
+
+/** The lines that follow "saved a credential": the git outcome, and the Vercel one when it needs saying. */
+async function credentialIgnoreLines(cwd: string): Promise<string[]> {
+  const lines = [gitignoreOutcomeLine(await secretFileIgnored(cwd))];
+  const vercel = vercelIgnoreWarning(await secretFileVercelIgnored(cwd));
+  if (vercel !== null) lines.push(`    ${vercel}`);
+
+  return lines;
+}
+
 async function runInit(args: ParsedArgs): Promise<number> {
   const uuid = args.positional[0];
   if (!uuid) {
@@ -534,10 +556,10 @@ async function runClaim(args: ParsedArgs): Promise<number> {
     );
     console.log(`    ${result.dashboardUrl ?? buildClaimUrl(config.endpoint, siteUuid)}`);
     if (result.credentialSaved === true) {
-      const ignore = await secretFileIgnored(process.cwd());
+      const ignoreLines = await credentialIgnoreLines(process.cwd());
       // The value itself is never printed — only that it landed, and only that it is ignored when it is.
       console.log(`    Saved a new credential to ${SECRET_CONFIG_FILENAME}.`);
-      console.log(gitignoreOutcomeLine(ignore));
+      for (const line of ignoreLines) console.log(line);
     }
     console.log('');
     return 0;
@@ -639,10 +661,10 @@ async function runLogin(args: ParsedArgs): Promise<number> {
   // Checked here rather than carried up from the write: the rotation happens several layers down, and the
   // claim belongs to the line that prints it.
   const approved = async () => {
-    const ignore = await secretFileIgnored(process.cwd());
+    const ignoreLines = await credentialIgnoreLines(process.cwd());
     // The value itself is never printed — only that it landed, and only that it is ignored when it is.
     console.log(`\n  ✓ Credential restored and saved to ${SECRET_CONFIG_FILENAME}.`);
-    console.log(gitignoreOutcomeLine(ignore));
+    for (const line of ignoreLines) console.log(line);
     // Both variables are read before the file, so either one left set keeps the old key in use.
     for (const name of ['PATCHSTACK_API_KEY', 'PATCHSTACK_PULSE_AUTH']) {
       if ((process.env[name] ?? '').trim() !== '') {
@@ -989,6 +1011,7 @@ async function runScan(
     // a second copy under pulseAuth bought nothing except an obligation to keep
     // the two in step. Never printed — only the path it landed in.
     const hadCredentialInConfig = await credentialInCommittedConfig(process.cwd());
+    const vercelIgnoredBefore = (await secretFileVercelIgnored(process.cwd())).ignored;
     const saved = await persistApiKey(process.cwd(), response.api_key);
     // "Never commit" is said either way. Git-ignored only when the ignore file was read back and really
     // covers it: an assurance that turns out to be false is the reason somebody stops checking.
@@ -1006,6 +1029,20 @@ async function runScan(
         },
         detail: [`Saved to ${saved.path}. Not ignored: ${saved.reason ?? 'unknown reason'}.`],
       });
+    }
+    const vercelWarning = vercelIgnoreWarning(saved.vercelIgnore);
+    if (vercelWarning !== null) {
+      report.missing.push({
+        text: `${SECRET_CONFIG_FILENAME} holds your API key, and a Vercel CLI deploy would upload it`,
+        hint: [vercelWarning],
+        plain: {
+          text: 'Your API key could be uploaded by a Vercel CLI deploy',
+          hint: [`Add ${SECRET_CONFIG_FILENAME} to .vercelignore before you run npx vercel.`],
+        },
+      });
+    } else if (!vercelIgnoredBefore) {
+      recordChange(report, '.vercelignore', `lists ${SECRET_CONFIG_FILENAME}, so a Vercel CLI deploy does not upload your API key`);
+      say(`Listed ${SECRET_CONFIG_FILENAME} in .vercelignore, so a Vercel CLI deploy does not upload it.`);
     }
     if (hadCredentialInConfig) {
       // Moving the file does not undo a commit: if it was ever pushed, only a new credential ends that.
