@@ -9,11 +9,12 @@ import { randomUUID } from 'node:crypto';
  * - POST /monitor/pulse/manifest            → provision: { uuid, stored: true, ... }
  * - POST /monitor/pulse/manifest/<uuid>     → re-scan:   { uuid, stored: false, reason: 'duplicate' }
  * - POST /monitor/pulse/build/<uuid>        → keyless build report: { result: 'reported' }
+ * - GET  /monitor/pulse/rules/<uuid>        → the site's rules: `firewall`, empty unless given
  * - anything else                           → a placeholder claim page
  * Every request is appended to `requests` as { method, url, body }; `onManifest(url, body)` sees each
  * manifest and build-report post in full.
  */
-export function startMockApi({ port = 0, uuid = randomUUID(), onManifest = null } = {}) {
+export function startMockApi({ port = 0, uuid = randomUUID(), onManifest = null, firewall = [] } = {}) {
   const requests = [];
   let mappedBuild = null;
 
@@ -39,7 +40,7 @@ export function startMockApi({ port = 0, uuid = randomUUID(), onManifest = null 
         const matching = mappedBuild && req.headers['x-patchstack-build'] === mappedBuild;
         res.writeHead(200, { 'Content-Type': 'application/json',
           ...(matching ? { 'X-Patchstack-Build-Match': 'match', 'X-Patchstack-Build-ID': mappedBuild } : {}) });
-        res.end(JSON.stringify({ firewall: [], whitelists: [], whitelist_keys: {} }));
+        res.end(JSON.stringify({ firewall, whitelists: [], whitelist_keys: {} }));
         return;
       }
 

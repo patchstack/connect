@@ -89,6 +89,7 @@
     "test:next": "node scripts/next-consumer.mjs",
     "test:frameworks": "node scripts/framework-consumers.mjs",
     "test:tanstack": "node scripts/tanstack-consumer.mjs",
+    "test:setup": "node scripts/setup-consumers.mjs",
     "test:demos": "npm run build && node scripts/run-demos.mjs",
     "audit:side-effects": "npm run build && node scripts/side-effect-audit.mjs --selftest && node scripts/side-effect-audit.mjs",
     "test:manifest": "bun scripts/test-manifest.ts",

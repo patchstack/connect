@@ -79,6 +79,11 @@ jobs:
       - name: Verify package contents
         run: npm pack --dry-run
 
+      # Packs the build above and runs `setup` from that tarball on real apps, starting and attacking
+      # each. A release that would leave an ordinary server unwired stops here, before the registry.
+      - name: Setup wires and protects real apps from the packed build
+        run: npm run test:setup
+
       - name: Dry-run publish
         if: github.event_name == 'workflow_dispatch' && inputs.version == ''
         run: npm publish --access public --provenance --dry-run
