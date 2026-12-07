@@ -303,10 +303,13 @@ export interface InferredEnvironment {
  *                only after every platform discriminator has declined, so a builder-made project
  *                deployed through Netlify, Vercel or Cloudflare is still decided by that platform.
  *                A builder project is `production` only while a build lifecycle script is running.
+ * @param versions The runtime's `process.versions`. A WebContainer names itself there, not in the
+ *                 environment.
  */
 export function inferEnvironment(
   env: EnvLike = process.env,
   builder: string | null = null,
+  versions: Readonly<Record<string, string | undefined>> = process.versions,
 ): InferredEnvironment {
   for (const discriminator of DISCRIMINATORS) {
     const verdict = discriminator.read(env);
@@ -317,6 +320,17 @@ export function inferEnvironment(
         source: 'platform',
       };
     }
+  }
+
+  // A WebContainer runs Node inside the owner's browser tab: it is how Bolt and StackBlitz run a
+  // project's editor. Whatever runs there, a build included, is a preview nobody else can reach, and
+  // never the published site.
+  if (set(versions.webcontainer)) {
+    return {
+      environment: 'sandbox',
+      evidence: [`webcontainer: process.versions.webcontainer=${versions.webcontainer} (an editor preview in the browser)`],
+      source: 'platform',
+    };
   }
 
   // Only a build is the publish step. An install, a direct run or a dev script in the same project is

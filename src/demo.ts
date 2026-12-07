@@ -174,7 +174,7 @@ export function renderDemoGuide(state: DemoGuideState): string {
   if (!siteReady) {
     next = 'Click “Connect Patchstack” in Bolt, then run this guide again.';
   } else if (!envReady) {
-    next = 'Unset PATCHSTACK_ENVIRONMENT (a local run reports as local on its own), then run this guide again.';
+    next = 'Set PATCHSTACK_ENVIRONMENT=production for the demo, then run this guide again.';
   } else if (!state.dependency.ready) {
     next = install;
   } else {

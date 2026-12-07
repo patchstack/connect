@@ -139,7 +139,7 @@ describe('renderDemoGuide', () => {
   it('stops on a sandbox environment before suggesting the active demo', () => {
     const output = renderDemoGuide({ ...base, environment: 'sandbox' });
     expect(output).toContain('Blocked for now');
-    expect(output).toContain('Next: Unset PATCHSTACK_ENVIRONMENT');
+    expect(output).toContain('Next: Set PATCHSTACK_ENVIRONMENT=production for the demo');
   });
 
   it('shell-quotes a custom endpoint in the next command', () => {

@@ -265,6 +265,31 @@ describe('inferEnvironment', () => {
   });
 });
 
+describe('inferEnvironment in a WebContainer', () => {
+  const webcontainer = { node: '20.19.1', webcontainer: '0.1.0' };
+
+  it('reads a run inside a WebContainer, a build included, as sandbox', () => {
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, null, webcontainer)).toEqual({
+      environment: 'sandbox',
+      evidence: ['webcontainer: process.versions.webcontainer=0.1.0 (an editor preview in the browser)'],
+      source: 'platform',
+    });
+  });
+
+  it('lets the hosting platform decide first, so a build where it deploys is graded by that platform', () => {
+    expect(inferEnvironment({ NETLIFY: 'true', CONTEXT: 'production' }, null, webcontainer).environment).toBe('production');
+  });
+
+  it('reads a WebContainer as sandbox ahead of the builder rule, which would call a build a publish', () => {
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, 'lovable', webcontainer).environment).toBe('sandbox');
+  });
+
+  it('is unchanged for an ordinary Node runtime', () => {
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, null, { node: '20.19.1' }).environment).toBe('local');
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, null, { node: '20.19.1', webcontainer: '' }).environment).toBe('local');
+  });
+});
+
 describe('environmentFromBranch', () => {
   it('names the branches taken to go live, exactly and regardless of case', () => {
     for (const branch of ['main', 'master', 'production', 'prod', 'release', 'live', 'Main', 'MASTER']) {
