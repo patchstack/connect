@@ -6,7 +6,7 @@ import { ingestProblems } from './map/budget.js';
 import { isProvenFlow } from './map/coordinates.js';
 import { type Flags, getStringFlag } from './flags.js';
 import { applyBuildStamp } from './build-stamp.js';
-import { isPreBundleBuildHook } from './build-hook.js';
+import { isPreBundleBuildHook, keylessBuilderPublish } from './build-hook.js';
 import { inputMapBuildId, NonCanonicalInputMap } from './input-map-id.js';
 import { atomicWriteFileSync } from './safe-file.js';
 import type { Config } from './types.js';
@@ -198,6 +198,9 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
       log(`patchstack: uploaded the attack surface (revision ${outcome.revision}).`);
     } else if (outcome.result === 'unchanged') {
       log(`patchstack: attack surface unchanged since revision ${outcome.revision} — nothing to store.`);
+    } else if (outcome.result === 'skipped' && keylessBuilderPublish(config, cwd) !== null) {
+      // The workspace uploads the same map; `scan` has already said this publish holds no key.
+      detail(`patchstack: did not upload the attack surface — ${outcome.message}`);
     } else if (outcome.result === 'skipped') {
       log(`patchstack: did not upload the attack surface — ${outcome.message}`);
     } else {
