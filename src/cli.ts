@@ -103,6 +103,7 @@ import {
   SETUP_NOT_FINISHED,
   SUMMARY_INTRO,
   summaryClosingLine,
+  type MissingItem,
   type StatusReport,
 } from './report.js';
 import { login, readPendingLogin, redeemIfApproved, startLogin, waitForApproval } from './login.js';
@@ -133,6 +134,7 @@ import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
 import { buildWidgetTag, ensureSourceWidget, ensureWidgetInHtml, removeSourceWidget } from './widget.js';
+import { cspSourceLabel, findBlockingCsp, widgetCspHint, type BlockingCsp } from './csp.js';
 
 /** What `npx @patchstack/connect` shows with no command: where to start, and the few commands that follow. */
 function startScreen(color: boolean): string[] {
@@ -843,6 +845,11 @@ async function runScan(
      * link when a claim token connected it in this run.
      */
     onReported?: (outcome: Omit<Progress, 'installed'>, dashboardUrl: string | null) => void;
+    /**
+     * Read the app's Content-Security-Policy sources after placing the widget, to warn when they leave it
+     * out. Setup only: a plain `scan` and the build hooks read the lockfile, not the app's server code.
+     */
+    checkWidgetCsp?: boolean;
   } = {},
 ): Promise<number> {
   const dryRun = args.flags.get('dry-run') === true;
@@ -1070,7 +1077,7 @@ async function runScan(
   // this point, and --dry-run returned above.
   const effectiveUuid = config.siteUuid ?? response.uuid ?? null;
   if (config.widget && effectiveUuid !== null && effectiveUuid.length > 0) {
-    reportSourceWidget(effectiveUuid, shellFramework, report);
+    reportSourceWidget(effectiveUuid, shellFramework, report, options.checkWidgetCsp === true);
   }
 
   const { connected, findings } = await resolveConnected(config, effectiveUuid, tokenConnected);
@@ -1198,7 +1205,7 @@ async function printScanReport(
  * widget management is a convenience layered on top of a successful scan and
  * must not turn one into a failure.
  */
-function reportSourceWidget(siteUuid: string, framework: string | null, report: StatusReport): void {
+function reportSourceWidget(siteUuid: string, framework: string | null, report: StatusReport, checkCsp: boolean): void {
   const handAdd = (why: string): void => {
     report.missing.push({
       text: 'The Patchstack widget is not on your page yet',
@@ -1242,10 +1249,28 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
         handAdd('Add this to your main page layout, just before </body>:');
         break;
     }
+    if (checkCsp && result.action !== 'no-body' && result.action !== 'no-shell') {
+      const csp = findBlockingCsp(appDir, result.shell);
+      if (csp !== null) report.missing.push(widgetCspItem(csp, csp.helmet ? null : atRepo(csp.source)));
+    }
   } catch (err) {
     handAdd('Add this to your main page layout, just before </body>:');
     detail(`Widget: skipped (${(err as Error).message}).`);
   }
+}
+
+/** The report line for a Content-Security-Policy that does not list the widget's origins yet. */
+function widgetCspItem(csp: BlockingCsp, file: string | null): MissingItem {
+  const hint = [
+    'Browsers block the widget until the policy allows it. Add these sources, keeping the ones already there:',
+    ...widgetCspHint(csp),
+  ];
+  return {
+    key: 'widget-csp',
+    text: `${file ?? cspSourceLabel(csp)} sets a Content-Security-Policy that does not list the Patchstack widget`,
+    hint,
+    plain: { text: "Your app's Content-Security-Policy may block the Patchstack widget", hint },
+  };
 }
 
 /**
@@ -1667,6 +1692,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   let dashboardUrl: string | null = null;
   const scanCode = await runScan(args, {
     report,
+    checkWidgetCsp: true,
     onReported: (outcome, url) => {
       reported = outcome;
       dashboardUrl = url;
@@ -1971,7 +1997,8 @@ async function runWidget(args: ParsedArgs): Promise<number> {
     return 1;
   }
   await persistWidgetChoice(cwd, true);
-  const result = atRoot(ensureSourceWidget(appDir, state.siteUuid, jsxShell));
+  const placed = ensureSourceWidget(appDir, state.siteUuid, jsxShell);
+  const result = atRoot(placed);
   switch (result.action) {
     case 'added':
       done(`Added the Patchstack widget to ${result.shell}`);
@@ -1990,6 +2017,12 @@ async function runWidget(args: ParsedArgs): Promise<number> {
       console.log(` ${paint('yellow', '✘')} Add this to your main page layout, just before </body>:`);
       console.log(`   ${buildWidgetTag(state.siteUuid)}`);
       break;
+  }
+  const csp = placed.action === 'no-body' || placed.action === 'no-shell' ? null : findBlockingCsp(appDir, placed.shell);
+  if (csp !== null) {
+    const item = widgetCspItem(csp, csp.helmet ? null : atRoot({ shell: csp.source }).shell);
+    console.log(` ${paint('yellow', '✘')} ${item.text}`);
+    for (const line of item.hint ?? []) console.log(`   ${line}`);
   }
   console.log(`   ${paint('dim', 'Reload your app\'s preview page to see it in a bottom corner of the page. Your live site gets it with your next deploy.')}`);
   return 0;
