@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { restoresKeyWithLogin } from './client.js';
+import { hasSiteCredential, restoresKeyWithLogin } from './client.js';
 import { SECRET_CONFIG_FILENAME } from './config.js';
+import { detectHost, HOST_NAMES } from './go-live.js';
 import { reportTrigger } from './report-context.js';
+import type { EnvLike } from './stack.js';
 import type { Config, PatchstackError } from './types.js';
 
 /**
@@ -50,6 +52,27 @@ export function isPreBundleBuildHook(env: NodeJS.ProcessEnv = process.env, cwd =
 }
 
 /**
+ * The name of the hosted builder whose publish this copy is, when it holds no key because that is how
+ * the builder publishes, or null.
+ *
+ * Replit and Bolt publish without the git-ignored key file. Their workspace sends the package list, and the
+ * live app fetches protection rules with the read-only credential its build carries, so a key missing from
+ * a publish needs nothing done. The host is found the way `go-live` finds it, so the build log and `go-live`
+ * name the same host. Replit's workspace is the exception: it sets `REPL_ID` without `REPLIT_DEPLOYMENT`,
+ * and a key missing there has been lost.
+ */
+export function keylessBuilderPublish(config: Config, cwd: string, env: EnvLike = process.env): string | null {
+  if (hasSiteCredential(config)) return null;
+  const host = detectHost(cwd, env);
+  if (host === 'bolt') return HOST_NAMES.bolt;
+  if (host === 'replit') {
+    const workspace = (env.REPL_ID ?? '') !== '' && (env.REPLIT_DEPLOYMENT ?? '') === '';
+    return workspace ? null : HOST_NAMES.replit;
+  }
+  return null;
+}
+
+/**
  * What a hooked `scan` prints when it could not deliver its report.
  *
  * The error's own message names the remedy for a developer machine. A build environment needs a different
@@ -57,12 +80,27 @@ export function isPreBundleBuildHook(env: NodeJS.ProcessEnv = process.env, cwd =
  * environment. A hosted builder's project is the exception: its workspace holds the key and sends the
  * package list, so a key that is missing there is restored with `login`, never added as a secret (see
  * restoresKeyWithLogin). Said for the credential cases only; a network or server failure has nothing to set.
+ * A Replit or Bolt publish gets one line that asks for nothing: it holds no key by design, and a builder's
+ * assistant reading the deploy log acts on any remedy printed there (see keylessBuilderPublish).
  *
  * When no credential was found, the line names every source that was checked and where. Somebody who can
  * see the file on their own machine reads "none is configured" as "the file was not read", and the log is
  * the only place that can settle it.
  */
-export function undeliveredReportLines(err: PatchstackError, config: Config, cwd: string): string[] {
+export function undeliveredReportLines(
+  err: PatchstackError,
+  config: Config,
+  cwd: string,
+  env: EnvLike = process.env,
+): string[] {
+  const builder = err.code === 'UNAUTHORIZED' ? keylessBuilderPublish(config, cwd, env) : null;
+  if (builder !== null) {
+    return [
+      `patchstack: no API key in this publish, which is expected on ${builder}. There is nothing to add: ` +
+        'the workspace sends the package list, and the live app gets protection rules without the key.',
+    ];
+  }
+
   const lines = [`patchstack: could not send the package list to Patchstack — ${err.message}`];
 
   if (err.code === 'UNAUTHORIZED') {

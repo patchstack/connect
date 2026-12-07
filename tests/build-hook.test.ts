@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } from '../src/build-hook.js';
+import { isInstallOrBuildHook, isPreBundleBuildHook, keylessBuilderPublish, undeliveredReportLines } from '../src/build-hook.js';
 import { PatchstackError, type Config } from '../src/types.js';
 
 /**
@@ -113,6 +113,61 @@ describe('undeliveredReportLines', () => {
     }
     // Still names where it looked, so a missing file can be told from an unread one.
     expect(missing).toContain('/srv/app');
+  });
+
+  describe('in a Replit or Bolt publish with no key', () => {
+    const dirs: string[] = [];
+    afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+    const project = (marker: string): string => {
+      const dir = mkdtempSync(join(tmpdir(), 'ps-publish-'));
+      dirs.push(dir);
+      writeFileSync(join(dir, 'package.json'), '{"name":"app"}');
+      if (marker === '.bolt') mkdirSync(join(dir, '.bolt'));
+      else writeFileSync(join(dir, marker), '');
+      return dir;
+    };
+    const refusal = new PatchstackError("Patchstack needs this project's API key, and none is set here.", 'UNAUTHORIZED');
+
+    it('says in one line that nothing is needed, and names no key to set or command to run', () => {
+      // A builder's assistant reads the deploy log and acts on any remedy in it, so the publish, which
+      // holds no key by design, must not print one.
+      for (const [marker, env, name] of [
+        ['.bolt', {}, 'Bolt'],
+        ['.replit', { REPL_ID: 'r', REPLIT_DEPLOYMENT: '1' }, 'Replit'],
+        ['.replit', {}, 'Replit'],
+      ] as const) {
+        const lines = undeliveredReportLines(refusal, config(), project(marker), env);
+
+        expect(lines).toHaveLength(1);
+        expect(lines[0]).toContain(`expected on ${name}`);
+        expect(lines[0]).not.toContain('PATCHSTACK_API_KEY');
+        expect(lines[0]).not.toContain('login');
+        expect(lines[0]).not.toContain('Secrets');
+      }
+    });
+
+    it("keeps the full lines in Replit's workspace, where a missing key was lost", () => {
+      const lines = undeliveredReportLines(refusal, config(), project('.replit'), { REPL_ID: 'r' });
+
+      expect(lines.length).toBeGreaterThan(1);
+      expect(lines.join('\n')).toContain('.patchstackrc.local.json');
+    });
+
+    it('keeps the full lines when a key is held and refused, or the failure is not about the key', () => {
+      const dir = project('.bolt');
+      const held = config({ apiKey: 'a-secret', pulseAuth: 'a-secret' });
+
+      expect(undeliveredReportLines(new PatchstackError('rejected', 'UNAUTHORIZED'), held, dir, {}).join('\n')).toContain('rejected');
+      expect(undeliveredReportLines(new PatchstackError('offline', 'NETWORK_ERROR'), config(), dir, {})[0]).toContain('offline');
+    });
+
+    it('leaves other hosts as they were', () => {
+      const dir = project('.bolt');
+      writeFileSync(join(dir, 'netlify.toml'), '');
+
+      expect(keylessBuilderPublish(config(), dir, {})).toBeNull();
+      expect(undeliveredReportLines(refusal, config(), dir, {}).join('\n')).toContain('PATCHSTACK_API_KEY');
+    });
   });
 
   it('adds no credential advice to a failure that is not about credentials', () => {
