@@ -1025,6 +1025,27 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           }
         });
 
+        it("names the entries to add when the app's Content-Security-Policy leaves the widget out", async () => {
+          // helmet sends a policy by default, and under it the browser blocks the widget with nothing on the
+          // page to say so. Setup names the entries to add; a plain scan reads the lockfile, not the server.
+          const server = await acceptingServer();
+          const dir = freshProject();
+          try {
+            const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+            writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...pkg, dependencies: { ...pkg.dependencies, helmet: '^8.0.0' } }));
+            const setup = await run(dir, server.endpoint, ['setup', '--widget'], CONCISE);
+
+            expect(setup).toContain("Your app's Content-Security-Policy may block the Patchstack widget");
+            expect(setup).toContain("script-src 'self' https://cdn.patchstack.com");
+            expect(setup).toContain("connect-src 'self' https://api.patchstack.com");
+            expectPlain(setup);
+            expect(await scan(dir, server.endpoint)).not.toContain('Content-Security-Policy');
+          } finally {
+            await server.close();
+            rmSync(dir, { recursive: true, force: true });
+          }
+        });
+
         it('ends a setup the claim token connected on the dashboard link Patchstack sent', async () => {
           const dashboardUrl = 'https://app.example.com/site/123/monitoring';
           const server = await acceptingServer({ state: 'claimed', site_id: 123, dashboard_url: dashboardUrl });
