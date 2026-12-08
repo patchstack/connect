@@ -8,6 +8,7 @@ import { walkNodeModules } from './node_modules.js';
 import { parsePnpmLockfile } from './pnpm.js';
 import { parseYarnLockfile } from './yarn.js';
 import { newReport, unreadableWarning, type ParseReport } from './report.js';
+import { startRunsDevTooling } from './run-commands.js';
 
 type LockfileFilename =
   | 'package-lock.json'
@@ -75,7 +76,22 @@ export async function detectLockfile(cwd: string): Promise<DetectedLockfile> {
   );
 }
 
+/**
+ * Read the app's packages from its lockfile (or installed tree).
+ *
+ * When the command that serves the app runs a devDependency (`"start": "vite preview"`, a Replit
+ * `npm run dev`), devDependencies are part of the live app, so "reached only through devDependencies"
+ * no longer means "not in production". The scope is then withheld for every package, exactly as for a
+ * lockfile that never recorded it.
+ */
 export async function scanLockfile(cwd: string): Promise<Manifest> {
+  const manifest = await scanLockfileSources(cwd);
+  if (startRunsDevTooling(cwd) !== true) return manifest;
+
+  return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
+}
+
+async function scanLockfileSources(cwd: string): Promise<Manifest> {
   const candidates = await presentLockfiles(cwd);
   if (candidates.length === 0) {
     // Preserve the exact historical error for the no-lockfile case.

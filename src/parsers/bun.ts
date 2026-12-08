@@ -199,7 +199,12 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
     const descriptor = value[0];
     if (typeof descriptor === 'string') {
       const marker = descriptor.indexOf('@workspace:');
-      if (marker > 0) return groupsOf(byPath[descriptor.slice(marker + '@workspace:'.length)]);
+      if (marker > 0) {
+        // A workspace the lockfile does not list is unknown, not dependency-free: reading it as empty
+        // would let its production dependencies fall to the dev side.
+        const workspace = byPath[descriptor.slice(marker + '@workspace:'.length)];
+        return workspace === undefined ? null : groupsOf(workspace);
+      }
     }
     const info = value.slice(1).find((part) => typeof part === 'object' && part !== null && !Array.isArray(part));
     return info === undefined ? null : groupsOf(info);

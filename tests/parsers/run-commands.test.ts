@@ -1,0 +1,90 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { startRunsDevTooling } from '../../src/parsers/run-commands.js';
+
+const dirs: string[] = [];
+function app(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'run-commands-'));
+  dirs.push(dir);
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(join(dir, name, '..'), { recursive: true });
+    writeFileSync(join(dir, name), body);
+  }
+  return dir;
+}
+const pkg = (value: object) => JSON.stringify(value);
+const vite = { dependencies: { react: '^18' }, devDependencies: { vite: '^5', tsx: '^4' } };
+
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+describe('startRunsDevTooling', () => {
+  it('is null without a package.json', () => {
+    expect(startRunsDevTooling(app({}))).toBeNull();
+  });
+
+  it('is false for a static app with no run command', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ ...vite, scripts: { dev: 'vite', build: 'vite build' } }) }))).toBe(false);
+  });
+
+  it('is false when start runs node', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ ...vite, scripts: { start: 'NODE_ENV=production node server.js' } }) }))).toBe(false);
+  });
+
+  it('catches vite preview as the start command', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ ...vite, scripts: { start: 'vite preview --host' } }) }))).toBe(true);
+  });
+
+  it('follows npm run into another script', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ ...vite, scripts: { start: 'npm run build && npm run serve', build: 'vite build', serve: 'npx tsx server.ts' } }) }))).toBe(true);
+  });
+
+  it('reads a Replit run command', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ ...vite, scripts: { dev: 'vite' } }), '.replit': 'run = "npm run dev"\n' }))).toBe(true);
+  });
+
+  it('reads a Procfile web process', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ ...vite, scripts: { dev: 'vite' } }), Procfile: 'web: pnpm dev\n' }))).toBe(true);
+  });
+
+  it('resolves a binary whose name differs from its package', () => {
+    const dir = app({
+      'package.json': pkg({ devDependencies: { '@acme/serve-kit': '^1' }, scripts: { start: 'acme-serve dist' } }),
+      'node_modules/@acme/serve-kit/package.json': pkg({ name: '@acme/serve-kit', bin: { 'acme-serve': 'cli.js' } }),
+    });
+    expect(startRunsDevTooling(dir)).toBe(true);
+  });
+
+  it('ignores a binary that is also a production dependency', () => {
+    expect(startRunsDevTooling(app({ 'package.json': pkg({ dependencies: { vite: '^5' }, devDependencies: { vite: '^5' }, scripts: { start: 'vite preview' } }) }))).toBe(false);
+  });
+});
+
+describe('scanLockfile with a dev server as the live server', () => {
+  const lock = (start: string) => app({
+    'package.json': pkg({ name: 'x', version: '1.0.0', dependencies: { ms: '2.1.3' }, devDependencies: { vite: '5.0.0' }, scripts: { start } }),
+    'package-lock.json': pkg({
+      name: 'x', version: '1.0.0', lockfileVersion: 3, requires: true,
+      packages: {
+        '': { name: 'x', version: '1.0.0', dependencies: { ms: '2.1.3' }, devDependencies: { vite: '5.0.0' } },
+        'node_modules/ms': { version: '2.1.3' },
+        'node_modules/vite': { version: '5.0.0', dev: true },
+      },
+    }),
+  });
+
+  it('keeps dev scope when start runs node', async () => {
+    const { scanLockfile } = await import('../../src/parsers/index.js');
+    const manifest = await scanLockfile(lock('node server.js'));
+    expect(manifest.packages.find((p) => p.name === 'vite')?.dev).toBe(true);
+  });
+
+  it('withholds dev scope when start runs vite preview', async () => {
+    const { scanLockfile } = await import('../../src/parsers/index.js');
+    const manifest = await scanLockfile(lock('vite preview --port 3000'));
+    expect(manifest.packages.every((p) => p.dev === undefined)).toBe(true);
+    const { buildWirePayload } = await import('../../src/normalize.js');
+    expect(buildWirePayload(manifest).payload.devScope).toBe(false);
+  });
+});
