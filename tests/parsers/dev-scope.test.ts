@@ -157,7 +157,7 @@ packages:
     });
   });
 
-  it('withholds scope when any package lacks the flag', async () => {
+  it('reads a missing flag in v5-v8 as a package both scopes reach, so production', async () => {
     const cwd = project({
       'pnpm-lock.yaml': `lockfileVersion: '6.0'
 
@@ -167,8 +167,27 @@ packages:
     resolution: {integrity: sha512-a}
     dev: false
 
+  /eslint@9.0.0:
+    resolution: {integrity: sha512-b}
+    dev: true
+
   /picomatch@2.3.1:
     resolution: {integrity: sha512-c}
+`,
+    });
+
+    const entries = await parsePnpmLockfile(join(cwd, 'pnpm-lock.yaml'));
+    expect(byName(entries)).toEqual({ 'express@4.21.0': false, 'eslint@9.0.0': true, 'picomatch@2.3.1': false });
+    expect(buildWirePayload({ ecosystem: 'npm', packages: entries }).payload.devScope).toBe(true);
+  });
+
+  it('withholds scope when the lockfile version is missing', async () => {
+    const cwd = project({
+      'pnpm-lock.yaml': `packages:
+
+  /eslint@9.0.0:
+    resolution: {integrity: sha512-b}
+    dev: true
 `,
     });
 
@@ -250,6 +269,43 @@ describe('bun.lock', () => {
       'esbuild@0.24.0': true,
       '@esbuild/darwin-arm64@0.24.0': true,
     });
+  });
+
+  it('reads the dependencies of git, github and tarball entries, which sit one place earlier', async () => {
+    const lock = `{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "app",
+      "dependencies": { "mylib": "github:org/mylib", "tarlib": "https://example.test/tarlib.tgz" },
+      "devDependencies": { "devtool": "1.0.0" },
+    },
+  },
+  "packages": {
+    "mylib": ["mylib@github:org/mylib#abc", { "dependencies": { "lodash": "4.17.20" } }, "org-mylib-abc"],
+    "tarlib": ["tarlib@https://example.test/tarlib.tgz", { "dependencies": { "ms": "2.1.3" } }],
+    "devtool": ["devtool@1.0.0", "", { "dependencies": { "lodash": "4.17.20", "ms": "2.1.3" } }, "sha512-a"],
+    "lodash": ["lodash@4.17.20", "", {}, "sha512-b"],
+    "ms": ["ms@2.1.3", "", {}, "sha512-c"],
+  }
+}
+`;
+    const cwd = project({ 'bun.lock': lock });
+
+    expect(byName(await parseBunLockfile(join(cwd, 'bun.lock')))).toEqual({
+      // The github and tarball packages themselves are not reported (no registry version to look up).
+      'devtool@1.0.0': true,
+      // Reached by the github and tarball packages too: production.
+      'lodash@4.17.20': false,
+      'ms@2.1.3': false,
+    });
+  });
+
+  it('withholds scope when a production package has an entry shape it does not know', async () => {
+    const cwd = project({ 'bun.lock': BUN_LOCK.replace('"path-to-regexp": ["path-to-regexp@0.1.10", "", {}, "sha512-b"]', '"path-to-regexp": ["path-to-regexp@0.1.10"]') });
+
+    const entries = await parseBunLockfile(join(cwd, 'bun.lock'));
+    expect(entries.every((e) => e.dev === undefined)).toBe(true);
   });
 
   it('withholds scope when a production dependency cannot be resolved', async () => {

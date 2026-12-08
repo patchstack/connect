@@ -188,16 +188,21 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
     return null;
   };
 
-  // A package's own dependency groups: the third element of its entry, or for a workspace package the
-  // workspace block its `workspace:` descriptor points at.
-  const dependenciesOf = (key: string): Record<string, Record<string, unknown>> => {
+  // A package's own dependency groups. Where they sit depends on the kind of entry: npm-registry entries
+  // are [descriptor, registry, info, integrity], while git, github, tarball, file and link entries are
+  // [descriptor, info, ...]. Either way it is the first plain object after the descriptor. A workspace
+  // package uses the workspace block its `workspace:` descriptor points at. An entry with no such object
+  // is a shape this walk does not know, and makes the whole answer unknown.
+  const dependenciesOf = (key: string): Record<string, Record<string, unknown>> | null => {
     const value = packages[key];
-    const descriptor = Array.isArray(value) ? value[0] : undefined;
+    if (!Array.isArray(value)) return null;
+    const descriptor = value[0];
     if (typeof descriptor === 'string') {
       const marker = descriptor.indexOf('@workspace:');
       if (marker > 0) return groupsOf(byPath[descriptor.slice(marker + '@workspace:'.length)]);
     }
-    return groupsOf(Array.isArray(value) ? value[2] : undefined);
+    const info = value.slice(1).find((part) => typeof part === 'object' && part !== null && !Array.isArray(part));
+    return info === undefined ? null : groupsOf(info);
   };
 
   const walk = (roots: Array<{ chain: string[]; dep: string; required: boolean }>): Set<string> | null => {
@@ -213,6 +218,7 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
       if (seen.has(resolved.key)) continue;
       seen.add(resolved.key);
       const groups = dependenciesOf(resolved.key);
+      if (groups === null) return null;
       for (const group of PRODUCTION_GROUPS) {
         for (const dep of Object.keys(groups[group] ?? {})) {
           queue.push({ chain: resolved.chain, dep, required: group === 'dependencies' });

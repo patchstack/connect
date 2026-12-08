@@ -29,9 +29,11 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
   const directNames = collectDirectDepNames(lines);
   const packageKeys = collectPackagesBlockKeys(lines);
   const devFlags = collectPackagesDevFlags(lines);
-  // v5-v8 write `dev: true|false` on every package; v9 dropped it. Scope is reported only when every
-  // package carries the flag, so a partial or v9 file reads as unknown rather than as all-production.
-  const devKnown = packageKeys.length > 0 && packageKeys.every((key) => devFlags.has(key));
+  // v5-v8 mark a package `dev: true` when only devDependencies reach it, `dev: false` when only production
+  // does, and leave the flag off when both do: so there, a missing flag is production. v9 dropped the flag
+  // altogether, and an unknown version is not guessed at, so both read as unknown scope.
+  const major = lockfileMajor(lines);
+  const devKnown = major !== null && major >= 5 && major <= 8;
 
   if (packageKeys.length === 0) {
     throw new PatchstackError(
@@ -188,6 +190,15 @@ function collectPackagesBlockKeys(lines: string[]): string[] {
   }
 
   return keys;
+}
+
+/** The major of the top-level `lockfileVersion:` (`5.4`, `'6.0'`, `'9.0'`), or null when absent or unreadable. */
+function lockfileMajor(lines: string[]): number | null {
+  for (const line of lines) {
+    const match = /^lockfileVersion:\s*['"]?(\d+)(?:\.\d+)?['"]?\s*$/.exec(line);
+    if (match !== null) return Number(match[1]);
+  }
+  return null;
 }
 
 /**
