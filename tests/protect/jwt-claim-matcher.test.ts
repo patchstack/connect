@@ -89,6 +89,7 @@ describe('redact masks the span rather than withholding the response', () => {
       `<p>${Array.from({ length: count }, (_, i) => `${head}${b64({ role: 'service_role', n: i })}.${sig}`).join(' ')}</p>`;
     const fastest = async (count: number) => {
       const html = body(count);
+      await screen(html, 'text/html');
       let best = Infinity;
       for (let run = 0; run < 3; run++) {
         const started = performance.now();
@@ -98,9 +99,12 @@ describe('redact masks the span rather than withholding the response', () => {
       }
       return best;
     };
-    const half = await fastest(2000);
-    const full = await fastest(4000);
-    expect(full / half, `${half.toFixed(0)}ms then ${full.toFixed(0)}ms`).toBeLessThan(3);
+    const small = await fastest(500);
+    const large = await fastest(4000);
+
+    // Eight times the tokens: linear work takes about eight times as long, a pass per token about
+    // sixty-four. Twenty-four leaves wide room for a loaded runner either way.
+    expect(large / Math.max(small, 0.5), `${small.toFixed(0)}ms then ${large.toFixed(0)}ms`).toBeLessThan(24);
   });
 });
 
