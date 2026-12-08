@@ -25,6 +25,12 @@ export interface WirePackage {
    * an upload that widens it should be an explicit choice rather than a consequence of upgrading.
    */
   paths?: string[];
+  /**
+   * Present, and true, when the lockfile reaches this package only through `devDependencies`: build,
+   * lint and test tooling a production install leaves out. Absent otherwise. Only meaningful when the
+   * payload's `devScope` is true; without it, absence says nothing.
+   */
+  dev?: true;
 }
 
 export interface WirePayload {
@@ -43,6 +49,13 @@ export interface WirePayload {
    * rather than granting one.
    */
   installPathsComplete: boolean;
+  /**
+   * Whether `dev` was decided for every package. False when the scan source does not record dependency
+   * scope (a yarn.lock, a v9 pnpm lockfile, a node_modules walk), and then a package without `dev` may
+   * still be dev-only. Like `installPathsComplete`, false withholds a negative rather than granting one.
+   * Not part of the build checksum: the fingerprint stays the sorted name and version pairs.
+   */
+  devScope: boolean;
 }
 
 export interface NormalizeStats {
@@ -72,12 +85,17 @@ export function buildWirePayload(manifest: Manifest, options: WireOptions = {}):
   // were the only record of the OTHER install locations, so their paths are collected onto the entry that
   // survives instead of discarded with them.
   const byIdentity = new Map<string, WirePackage>();
+  // A name+version installed more than once is dev-only only when every copy is.
+  const devByIdentity = new Map<string, boolean>();
   let entriesWithoutPath = 0;
+  let entriesWithoutScope = 0;
 
   for (const entry of manifest.packages) {
     const identity = `${entry.name}@${entry.version}`;
     const location = withPaths && entry.path !== undefined && entry.path !== '' ? entry.path : undefined;
     if (location === undefined) entriesWithoutPath++;
+    if (typeof entry.dev !== 'boolean') entriesWithoutScope++;
+    devByIdentity.set(identity, (devByIdentity.get(identity) ?? true) && entry.dev === true);
 
     const existing = byIdentity.get(identity);
     if (existing) {
@@ -100,6 +118,13 @@ export function buildWirePayload(manifest: Manifest, options: WireOptions = {}):
   // Sorted so the payload is byte-stable across runs: the scan order follows a lockfile's key order or a
   // filesystem walk, and an unstable list looks to the server like a changed app on every rebuild.
   for (const wire of wirePackages) wire.paths?.sort();
+
+  const devScope = entriesWithoutScope === 0 && manifest.packages.length > 0;
+  if (devScope) {
+    for (const wire of wirePackages) {
+      if (devByIdentity.get(`${wire.name}@${wire.version}`) === true) wire.dev = true;
+    }
+  }
 
   wirePackages.sort((a, b) => {
     if (a.name === b.name) {
@@ -127,6 +152,7 @@ export function buildWirePayload(manifest: Manifest, options: WireOptions = {}):
       // one, so this is already false — which is the default, and the safe direction. An explicit
       // `withPaths &&` here was a guard no test could distinguish from its absence.
       installPathsComplete: entriesWithoutPath === 0 && manifest.packages.length > 0,
+      devScope,
     },
     stats: {
       uniqueNames: seen.size,

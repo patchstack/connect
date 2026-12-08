@@ -708,10 +708,12 @@ response and ETag accordingly.
 {
   "ecosystem": "npm",
   "installPathsComplete": false,
+  "devScope": true,
   "packages": [
     { "name": "axios",  "version": "1.6.0" },
     { "name": "lodash", "version": "4.17.15" },
-    { "name": "lodash", "version": "4.17.21" }
+    { "name": "lodash", "version": "4.17.21" },
+    { "name": "picomatch", "version": "2.3.1", "dev": true }
   ],
   "url": "https://your-app.example.com",
   "name": "ToDo Application",
@@ -720,6 +722,8 @@ response and ETag accordingly.
 ```
 
 That's the entire payload: the package names and versions from your lockfile, plus what your project says about the site itself — its public address and its name. No source code, no file paths, no secrets.
+
+`"dev": true` marks a package your lockfile reaches only through `devDependencies` — build, lint and test tools a production install leaves out — so the dashboard can keep them out of what your live app is exposed to. `devScope` says whether that was decided for every package: it is read from `package-lock.json` (npm's own `dev` flag), `bun.lock` (by walking the dependency graph) and pnpm lockfiles up to v8. For a yarn lockfile, a v9 pnpm lockfile or the `node_modules` fallback it is `false`, and no package is marked.
 
 `trigger` says what ran the report — `install` or `build` when it runs as one of those lifecycle scripts (read from `npm_lifecycle_event`), `other` otherwise — so Patchstack can tell which step changed the package list.
 

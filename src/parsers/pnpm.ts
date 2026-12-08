@@ -28,6 +28,10 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
   const lines = raw.split(/\r?\n/);
   const directNames = collectDirectDepNames(lines);
   const packageKeys = collectPackagesBlockKeys(lines);
+  const devFlags = collectPackagesDevFlags(lines);
+  // v5-v8 write `dev: true|false` on every package; v9 dropped it. Scope is reported only when every
+  // package carries the flag, so a partial or v9 file reads as unknown rather than as all-production.
+  const devKnown = packageKeys.length > 0 && packageKeys.every((key) => devFlags.has(key));
 
   if (packageKeys.length === 0) {
     throw new PatchstackError(
@@ -47,6 +51,7 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
       name: parsed.name,
       version: parsed.version,
       direct: directNames.has(parsed.name),
+      ...(devKnown ? { dev: devFlags.get(key) === true } : {}),
     });
   }
 
@@ -183,6 +188,55 @@ function collectPackagesBlockKeys(lines: string[]): string[] {
   }
 
   return keys;
+}
+
+/**
+ * The `dev:` flag of each entry in the top-level `packages:` block, keyed like collectPackagesBlockKeys.
+ * Only a literal `true` or `false` counts; anything else leaves the entry without a flag.
+ */
+function collectPackagesDevFlags(lines: string[]): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  let inBlock = false;
+  let childIndent: number | null = null;
+  let current: string | null = null;
+
+  for (const line of lines) {
+    if (isBlankOrComment(line)) {
+      continue;
+    }
+
+    const indent = indentOf(line);
+
+    if (!inBlock) {
+      if (indent === 0 && line.trim() === 'packages:') {
+        inBlock = true;
+      }
+      continue;
+    }
+
+    if (indent === 0) {
+      break;
+    }
+
+    childIndent ??= indent;
+
+    if (indent === childIndent) {
+      const content = line.slice(indent);
+      current = content.endsWith(':') ? content.slice(0, -1) : null;
+      continue;
+    }
+
+    if (current === null || indent <= childIndent) {
+      continue;
+    }
+
+    const match = /^dev:\s*(true|false)\s*$/.exec(line.trim());
+    if (match !== null) {
+      flags.set(current, match[1] === 'true');
+    }
+  }
+
+  return flags;
 }
 
 /**

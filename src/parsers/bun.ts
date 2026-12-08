@@ -49,6 +49,7 @@ export async function parseBunLockfile(lockfilePath: string, report?: ParseRepor
   }
 
   const direct = directDependencyNames(parsed);
+  const devOnly = devOnlyKeys(parsed, packages as Record<string, unknown>);
   const entries: PackageEntry[] = [];
   let skipped = 0;
 
@@ -78,6 +79,7 @@ export async function parseBunLockfile(lockfilePath: string, report?: ParseRepor
       version: split.version,
       ...(direct.has(split.name) ? { direct: true } : {}),
       ...(key === split.name ? {} : { path: key }),
+      ...(devOnly === null ? {} : { dev: devOnly.has(key) }),
     });
   }
 
@@ -147,6 +149,105 @@ function directDependencyNames(parsed: unknown): Set<string> {
   }
 
   return names;
+}
+
+const PRODUCTION_GROUPS = ['dependencies', 'optionalDependencies', 'peerDependencies'] as const;
+
+/**
+ * The package keys reachable only from a workspace's `devDependencies`, or null when the graph could not
+ * be walked with confidence.
+ *
+ * Bun keys a package by its install position: `debug` at the top, `debug/ms` for a copy nested under it.
+ * A dependency of the package at `a/b` resolves the way Node does, nearest first: `a/b/dep`, then `a/dep`,
+ * then `dep`. A production dependency that resolves to nothing makes the whole answer null, because a
+ * production package the walk missed would be reported as dev-only, and that is the direction that hides
+ * a finding.
+ */
+function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<string> | null {
+  const workspaces = (parsed as { workspaces?: unknown } | null)?.workspaces;
+  if (typeof workspaces !== 'object' || workspaces === null) return null;
+  const byPath = workspaces as Record<string, unknown>;
+
+  const groupsOf = (value: unknown): Record<string, Record<string, unknown>> => {
+    if (typeof value !== 'object' || value === null) return {};
+    const out: Record<string, Record<string, unknown>> = {};
+    for (const [group, deps] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof deps === 'object' && deps !== null && !Array.isArray(deps)) {
+        out[group] = deps as Record<string, unknown>;
+      }
+    }
+    return out;
+  };
+
+  const resolve = (chain: string[], dep: string): { key: string; chain: string[] } | null => {
+    for (let depth = chain.length; depth >= 0; depth--) {
+      const candidate = [...chain.slice(0, depth), dep];
+      const key = candidate.join('/');
+      if (Object.prototype.hasOwnProperty.call(packages, key)) return { key, chain: candidate };
+    }
+    return null;
+  };
+
+  // A package's own dependency groups: the third element of its entry, or for a workspace package the
+  // workspace block its `workspace:` descriptor points at.
+  const dependenciesOf = (key: string): Record<string, Record<string, unknown>> => {
+    const value = packages[key];
+    const descriptor = Array.isArray(value) ? value[0] : undefined;
+    if (typeof descriptor === 'string') {
+      const marker = descriptor.indexOf('@workspace:');
+      if (marker > 0) return groupsOf(byPath[descriptor.slice(marker + '@workspace:'.length)]);
+    }
+    return groupsOf(Array.isArray(value) ? value[2] : undefined);
+  };
+
+  const walk = (roots: Array<{ chain: string[]; dep: string; required: boolean }>): Set<string> | null => {
+    const seen = new Set<string>();
+    const queue = [...roots];
+    while (queue.length > 0) {
+      const next = queue.shift() as { chain: string[]; dep: string; required: boolean };
+      const resolved = resolve(next.chain, next.dep);
+      if (resolved === null) {
+        if (next.required) return null;
+        continue;
+      }
+      if (seen.has(resolved.key)) continue;
+      seen.add(resolved.key);
+      const groups = dependenciesOf(resolved.key);
+      for (const group of PRODUCTION_GROUPS) {
+        for (const dep of Object.keys(groups[group] ?? {})) {
+          queue.push({ chain: resolved.chain, dep, required: group === 'dependencies' });
+        }
+      }
+    }
+    return seen;
+  };
+
+  const productionRoots: Array<{ chain: string[]; dep: string; required: boolean }> = [];
+  const devRoots: Array<{ chain: string[]; dep: string; required: boolean }> = [];
+  for (const [workspacePath, workspace] of Object.entries(byPath)) {
+    const groups = groupsOf(workspace);
+    const name = (workspace as { name?: unknown } | null)?.name;
+    // The root workspace resolves from the top; another resolves from under its own name first.
+    const chain = workspacePath === '' || typeof name !== 'string' ? [] : [name];
+    for (const group of PRODUCTION_GROUPS) {
+      for (const dep of Object.keys(groups[group] ?? {})) {
+        productionRoots.push({ chain, dep, required: group === 'dependencies' });
+      }
+    }
+    for (const dep of Object.keys(groups.devDependencies ?? {})) {
+      devRoots.push({ chain, dep, required: false });
+    }
+  }
+
+  const production = walk(productionRoots);
+  if (production === null) return null;
+  const development = walk(devRoots) ?? new Set<string>();
+
+  const devOnly = new Set<string>();
+  for (const key of development) {
+    if (!production.has(key)) devOnly.add(key);
+  }
+  return devOnly;
 }
 
 /**

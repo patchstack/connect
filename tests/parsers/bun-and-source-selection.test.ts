@@ -74,8 +74,10 @@ describe('reading bun.lock', () => {
 
     expect(entries).toEqual(
       expect.arrayContaining([
-        { name: 'lodash', version: '4.17.21', direct: true },
-        { name: '@scope/pkg', version: '1.2.3' },
+        // Neither is reached through devDependencies: lodash is a production dependency, and
+        // @scope/pkg is reached by nothing, which is not evidence that only dev tooling uses it.
+        { name: 'lodash', version: '4.17.21', direct: true, dev: false },
+        { name: '@scope/pkg', version: '1.2.3', dev: false },
       ]),
     );
   });
