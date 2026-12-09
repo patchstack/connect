@@ -2,6 +2,7 @@ import type { TsModule } from './types.js';
 import type { Bindings } from './bindings.js';
 import { isFnLike } from './ast.js';
 import { declarationOf, isGlobal, isModuleLevelBinding } from './scope.js';
+import { ROUTE_REGISTER } from './routes.js';
 
 // --- router mount prefixes -----------------------------------------------------
 // `router.get('/preview', …)` in routes.js, mounted by `app.use('/api', router)` in server.js, serves
@@ -30,6 +31,8 @@ export interface MountChild {
   /** Or one imported from a relative module. */
   specifier?: string;
   exportName?: string;
+  /** The named function is called (`createAdmin()`): the child is the router it returns. */
+  call?: boolean;
 }
 
 /** What a mount's path argument says. */
@@ -58,20 +61,75 @@ export interface MountFacts {
   /** Route receivers imported from a relative module (`const app = require('./app')`), by local name. */
   importedReceivers: Map<string, ModuleRef>;
   mounts: Mount[];
+  /** Top-level functions that build and return a router (`function createAdmin() { …; return app }`): function → router. */
+  factories: Map<string, string>;
 }
 
-/** The identifier a member/call chain hangs off: `router` in `router.route('/x').get(h)`. */
-export function baseIdentifierNode(expr: any, ts: TsModule): any | undefined {
+// Registration calls that return the router they were called on, so a chain of them stays on one router.
+// Anything else in a chain (`.basePath('/api')`, a member such as `app.locals.router`) is another object.
+const SELF_RETURNING = new Set([...ROUTE_REGISTER, 'route']);
+
+function isSelfReturningCall(n: any, ts: TsModule): boolean {
+  return ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && SELF_RETURNING.has(n.expression.name.text);
+}
+
+// Every call in `app.get(…).get(…)…` asks for the same base: remember it per node so a long chain stays linear.
+const chainBases = new WeakMap<object, any>();
+const receiverNames = new WeakMap<object, string>();
+
+function chainBase(expr: any, ts: TsModule): any {
+  const walked: any[] = [];
   let cur = expr;
-  while (cur && (ts.isPropertyAccessExpression(cur) || ts.isCallExpression(cur))) cur = cur.expression;
-  return cur && ts.isIdentifier(cur) ? cur : undefined;
+  while (cur && isSelfReturningCall(cur, ts) && !chainBases.has(cur)) {
+    walked.push(cur);
+    cur = cur.expression.expression;
+  }
+  const base = cur && chainBases.has(cur) ? chainBases.get(cur) : cur;
+  for (const node of walked) chainBases.set(node, base);
+  return base;
+}
+
+/** The identifier a registration chain hangs off: `router` in `router.route('/x').get(h)`. */
+export function baseIdentifierNode(expr: any, ts: TsModule): any | undefined {
+  const base = chainBase(expr, ts);
+  return base && ts.isIdentifier(base) ? base : undefined;
+}
+
+/**
+ * The receiver a registration is made on, by name; `#unknown` when it cannot be traced. A chain off a
+ * constructor (`const app = new Hono().route('/api', api)`) is the router its declaration holds.
+ */
+export function chainReceiver(expr: any, ts: TsModule): string {
+  const base = chainBase(expr, ts);
+  if (!base) return '#unknown';
+  if (ts.isIdentifier(base)) return receiverName(base, ts);
+  let name = receiverNames.get(base);
+  if (name === undefined) receiverNames.set(base, name = chainDeclarationName(base, ts));
+  return name;
+}
+
+/** The variable a chain built off a call (`new Hono().get(…)`) is assigned to, or `#unknown`. */
+function chainDeclarationName(base: any, ts: TsModule): string {
+  let cur = base;
+  while (cur.parent && ts.isPropertyAccessExpression(cur.parent) && cur.parent.expression === cur
+    && cur.parent.parent && cur.parent.parent.expression === cur.parent && isSelfReturningCall(cur.parent.parent, ts)) {
+    cur = cur.parent.parent;
+  }
+  const decl = cur.parent;
+  return decl && ts.isVariableDeclaration(decl) && decl.initializer === cur && ts.isIdentifier(decl.name)
+    ? receiverName(decl.name, ts)
+    : '#unknown';
 }
 
 /**
  * Nested receivers use their declaration's position so independent scopes cannot share mount facts.
  */
 export function receiverName(id: any, ts: TsModule): string {
-  return isModuleLevelBinding(id, ts) ? id.text : `${id.text}#${declarationOf(id, ts)?.pos}`;
+  const known = receiverNames.get(id);
+  if (known !== undefined) return known;
+  const name: string = isModuleLevelBinding(id, ts) ? id.text : `${id.text}#${declarationOf(id, ts)?.pos}`;
+  receiverNames.set(id, name);
+  return name;
 }
 
 function prefixOption(options: any, ts: TsModule): string | null {
@@ -157,11 +215,24 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
   return undefined;
 }
 
-/** A relative module an identifier is imported from, and which export. */
+/** The module an identifier is imported from, and which export. */
 function importRef(name: string, bindings: Bindings): ModuleRef | undefined {
   const spec = bindings.resolve(name);
-  if (!spec?.startsWith('.')) return undefined;
+  // Bare specifiers too: a path alias (`@/routes`) is local source, and a package resolves to no file.
+  if (!spec) return undefined;
   return { specifier: spec, exportName: bindings.isPackageMember(name) ? (bindings.exportNameOf(name) ?? name) : 'default' };
+}
+
+/** The top-level function a `return` belongs to: a declaration, or a `const` holding a function. */
+function factoryName(node: any, ts: TsModule): string | undefined {
+  let cur = node.parent;
+  while (cur && !ts.isFunctionLike(cur)) cur = cur.parent;
+  if (!cur) return undefined;
+  if (ts.isFunctionDeclaration(cur) && cur.name && ts.isSourceFile(cur.parent)) return cur.name.text;
+  const decl = cur.parent;
+  if (decl && ts.isVariableDeclaration(decl) && decl.initializer === cur && ts.isIdentifier(decl.name)
+    && isModuleLevelBinding(decl.name, ts)) return decl.name.text;
+  return undefined;
 }
 
 /** The router a mount argument names: `router`, `api.router`, `require('./r')`, `router.routes()`. */
@@ -179,8 +250,21 @@ function mountChild(arg: any, ts: TsModule, bindings: Bindings, routers: Map<str
   // `routes.users` off an imported module object.
   if (ts.isPropertyAccessExpression(cur) && ts.isIdentifier(cur.expression)) {
     const spec = bindings.resolve(cur.expression.text);
-    if (spec?.startsWith('.') && !bindings.isPackageMember(cur.expression.text)) return { specifier: spec, exportName: cur.name.text };
+    if (spec && !bindings.isPackageMember(cur.expression.text)) return { specifier: spec, exportName: cur.name.text };
     return undefined;
+  }
+  // `createAdmin()`: a function that may build and return a router.
+  if (ts.isCallExpression(cur) && ts.isIdentifier(cur.expression) && cur.expression.text !== 'require') {
+    // A function of this module first: bindings can attribute a wrapper around `express()` to the package.
+    const decl = declarationOf(cur.expression, ts)?.parent;
+    const local = decl && (ts.isFunctionDeclaration(decl)
+      || (ts.isVariableDeclaration(decl) && decl.initializer && (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))));
+    if (local) {
+      const topLevel = ts.isFunctionDeclaration(decl) ? ts.isSourceFile(decl.parent) : isModuleLevelBinding(cur.expression, ts);
+      return topLevel ? { local: cur.expression.text, call: true } : undefined;
+    }
+    const ref = importRef(cur.expression.text, bindings);
+    return ref ? { ...ref, call: true } : undefined;
   }
   // `require('./routes')` inline.
   if (ts.isCallExpression(cur) && ts.isIdentifier(cur.expression) && cur.expression.text === 'require') {
@@ -228,7 +312,7 @@ function mountPrefix(arg: any, ts: TsModule, bindings: Bindings, routers: Map<st
   // `routes.prefix` off an imported module: a path constant or a router, decided once its module is read.
   if (ts.isPropertyAccessExpression(arg) && ts.isIdentifier(arg.expression)) {
     const spec = bindings.resolve(arg.expression.text);
-    if (spec?.startsWith('.') && !bindings.isPackageMember(arg.expression.text)) {
+    if (spec && !bindings.isPackageMember(arg.expression.text)) {
       return { kind: 'ref', ref: { specifier: spec, exportName: arg.name.text } };
     }
   }
@@ -242,6 +326,7 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
   const importedReceivers = new Map<string, ModuleRef>();
   const functions = new Set<string>();
   const mounts: Mount[] = [];
+  const factories = new Map<string, string>();
   const isExported = (n: any) => Boolean(n.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword));
 
   // Imported paths and middleware can only be resolved through module-level declarations.
@@ -306,7 +391,7 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
   const walk = (n: any) => {
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
       const method = n.expression.name.text;
-      const recvId = ts.isIdentifier(n.expression.expression) ? n.expression.expression : undefined;
+      const recvId = baseIdentifierNode(n.expression.expression, ts);
       if (recvId) {
         const ref = importRef(recvId.text, bindings);
         if (ref && receiverName(recvId, ts) === recvId.text) importedReceivers.set(recvId.text, ref);
@@ -325,9 +410,15 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
           });
         }
       }
-      if (recvId && ['use', 'route'].includes(method)) {
+      // Koa's `router.prefix('/api')` re-prefixes every route on the router, wherever it is called.
+      if (recvId && method === 'prefix' && routers.get(receiverName(recvId, ts))?.kind === 'koa') {
+        routers.set(receiverName(recvId, ts), { kind: 'koa', ownPrefix: null });
+      }
+      // A mount off a receiver that cannot be traced (`this.app`, `express()`) still mounts its children,
+      // under `#unknown`, which has no prefix: they must not pass for unmounted root apps.
+      if (['use', 'route'].includes(method)) {
         const args = [...n.arguments];
-        const receiver = receiverName(recvId, ts);
+        const receiver = chainReceiver(n.expression.expression, ts);
         // Only a first argument followed by more can be a path.
         let prefix: MountPrefix = args.length >= 2 ? mountPrefix(args[0], ts, bindings, routers) : { kind: 'none' };
         if (prefix.kind === 'paths' && !prefix.paths.every((p) => p === '' || p.startsWith('/'))) prefix = { kind: 'unknown' };
@@ -342,12 +433,17 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
         }
       }
     }
+    // A router built inside a top-level function and returned from it: mounted wherever the function is called.
+    if (ts.isReturnStatement(n) && n.expression && ts.isIdentifier(n.expression) && routers.has(receiverName(n.expression, ts))) {
+      const name = factoryName(n, ts);
+      if (name) factories.set(name, receiverName(n.expression, ts));
+    }
     ts.forEachChild(n, walk);
   };
   // Collect constructors before mounts so registration order within a file does not affect resolution.
   const collectRouters = (n: any) => {
     if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
-      const router = routerOf(n.initializer, ts, bindings);
+      const router = routerOf(chainBase(n.initializer, ts), ts, bindings);
       if (router) routers.set(receiverName(n.name, ts), router);
     }
     ts.forEachChild(n, collectRouters);
@@ -355,7 +451,7 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
   collectRouters(sf);
   walk(sf);
 
-  return { routers, exports, constants, functions, importedReceivers, mounts };
+  return { routers, exports, constants, functions, importedReceivers, mounts, factories };
 }
 
 export function joinPath(prefix: string, route: string): string {
@@ -393,9 +489,13 @@ export function createMountResolver(
     return file && local ? [file, local] : undefined;
   };
   const childKey = (from: string, child: MountChild): string | undefined => {
-    if (child.local) return key(from, child.local);
-    const t = child.specifier ? target(from, { specifier: child.specifier, exportName: child.exportName ?? 'default' }) : undefined;
-    return t ? key(...t) : undefined;
+    const t: [string, string] | undefined = child.local
+      ? [from, child.local]
+      : child.specifier ? target(from, { specifier: child.specifier, exportName: child.exportName ?? 'default' }) : undefined;
+    if (!t || !child.call) return t ? key(...t) : undefined;
+    // `createAdmin()`: the router that function returns.
+    const router = factsOf(t[0])?.factories.get(t[1]);
+    return router ? key(t[0], router) : undefined;
   };
 
   // child key → mounts into it, each with the paths it adds (null: unknown)

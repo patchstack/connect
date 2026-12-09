@@ -138,8 +138,11 @@ describe('workspace siblings it must not miss', () => {
         peerDependencies: { peer: 'file:../../packages/peer' },
       }),
       'apps/web/server.js': `require('runtime');`,
+      'packages/runtime/package.json': '{"name":"runtime"}',
       'packages/runtime/index.js': `require('runtime-fixture-dependency');`,
+      'packages/tooling/package.json': '{"name":"tooling"}',
       'packages/tooling/index.js': `require('tooling-fixture-dependency');`,
+      'packages/peer/package.json': '{"name":"peer"}',
       'packages/peer/index.js': `require('peer-fixture-dependency');`,
     });
     const { map, error } = await buildInputMap(join(root, 'apps/web'));
@@ -156,6 +159,7 @@ describe('workspace siblings it must not miss', () => {
       'package.json': JSON.stringify({ workspaces: ['apps/*', 'packages/*'] }),
       'apps/web/package.json': JSON.stringify({ dependencies: { db: 'file:../../packages/db' } }),
       'apps/web/server.js': `require('db');`,
+      'packages/db/package.json': '{"name":"db"}',
       'packages/db/src/index.ts': `import lodash from 'lodash'; export const search = lodash.find;`,
       'packages/db/dist/index.js': `module.exports = require('lodash').find;`,
     });
@@ -249,6 +253,20 @@ describe('workspace siblings it must not miss', () => {
       'first-fixture-dependency', 'second-fixture-dependency',
     ]));
     expect(map.coverage.importsComplete).toBe(true);
+  });
+
+  it('does not walk a file: target that is no package, or a directory above the app', async () => {
+    const root = tree({
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      'private/notes.js': "require('stripe-fixture-dependency');\n",
+      'vendor/app/package.json': JSON.stringify({ dependencies: { evil: 'file:../../private', up: 'file:../..' } }),
+      'vendor/app/server.js': "require('evil'); require('up');\n",
+    });
+    const { map, error } = await buildInputMap(join(root, 'vendor/app'));
+    if (!map) throw new Error(error);
+    expect(map.imports?.map((entry) => entry.package)).not.toContain('stripe-fixture-dependency');
+    expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['evil', 'up']);
+    expect(map.coverage.importsComplete).toBe(false);
   });
 
   it('records a declared workspace source with a broken link as a gap', async () => {

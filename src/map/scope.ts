@@ -33,7 +33,11 @@ export function isModuleLevelBinding(id: any, ts: TsModule): boolean {
   if (decl === undefined) return true;
   for (let cur = decl.parent; cur; cur = cur.parent) {
     if (ts.isSourceFile(cur)) return true;
-    if (ts.isBlock(cur) || ts.isFunctionLike(cur) || ts.isClassLike(cur)) return false;
+    if (ts.isBlock(cur) || ts.isFunctionLike(cur) || ts.isClassLike(cur) || ts.isCatchClause(cur)) return false;
+    // `for (const router of routers)` at the top level binds `router` to the loop, not the module.
+    if ((ts.isForStatement(cur) || ts.isForInStatement(cur) || ts.isForOfStatement(cur)) && cur.initializer
+      && ts.isVariableDeclarationList(cur.initializer) && (cur.initializer.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0
+      && decl.pos >= cur.initializer.pos && decl.end <= cur.initializer.end) return false;
   }
   return false;
 }

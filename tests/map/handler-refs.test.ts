@@ -200,6 +200,20 @@ describe('route handlers passed by reference', () => {
     expect(map.endpoints).toEqual([]);
     expect(map.coverage.notes.join(' ')).toContain('2 route(s) have a handler that could not be traced');
   });
+
+  it('reads the handler module.exports holds, not one set on the object it replaced', async () => {
+    const eps = await endpoints({
+      'server.js': `const express = require('express');\nconst a = require('./a');\nconst b = require('./b');\nconst app = express();\napp.get('/a', a.proxy);\napp.get('/b', b.proxy);`,
+      // `exports` still names the replaced object, before and after the reassignment.
+      'a.js': `const axios = require('axios');\nexports.proxy = ${PROXY};\nmodule.exports = { proxy: (req, res) => res.send('static') };\nexports.proxy = ${PROXY};`,
+      // `module.exports.x` after the reassignment is on the exported object.
+      'b.js': `const axios = require('axios');\nmodule.exports = { proxy: (req, res) => res.send('static') };\nmodule.exports.proxy = ${PROXY};`,
+    });
+    expect(eps).toEqual([
+      { route: '/a', method: 'GET', file: 'a.js', proven: false, sinks: [] },
+      { route: '/b', method: 'GET', file: 'b.js', proven: true, sinks: ['axios'] },
+    ]);
+  });
 });
 
 describe('a request namespace passed whole to a dependency', () => {

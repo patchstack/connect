@@ -75,6 +75,10 @@ export function localPackageSourcesOutside(cwd: string, boundary: string): { nam
         target = spec.startsWith('workspace:') || path === '' ? '' : realpathOr(resolve(realpathOr(cwd), path));
       }
 
+      // Walk only a package (a directory with a package.json), never the app or a directory above it: a
+      // `file:..` or a mistyped path would otherwise read source that is no package of the app's.
+      if (target !== null && target !== '' && !inside(root, target)
+        && (readManifest(target) === null || inside(target, realpathOr(cwd)))) target = '';
       if (target !== null && (target === '' || !inside(root, target))) outside.set(name, target === '' ? null : target);
     }
   }

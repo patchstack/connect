@@ -263,3 +263,125 @@ describe('router mount prefixes it must not guess', () => {
     expect(r).toEqual(['GET /x']);
   });
 });
+
+describe('router mount prefixes through chains and untraced receivers', () => {
+  const HONO = `(c) => c.text(c.req.query('q'))`;
+
+  it('withholds a Koa router re-prefixed with router.prefix()', async () => {
+    const { routes: r, notes } = await routes({
+      'server.js': `const Koa = require('koa');\nconst Router = require('@koa/router');\nconst app = new Koa();\nconst router = new Router();\nrouter.prefix('/api');\nrouter.get('/things', ${H});\napp.use(router.routes());`,
+    });
+    expect(r).toEqual(['GET <unresolved>']);
+    expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('does not take a sub-app mounted off an untraced receiver for the root', async () => {
+    const { routes: r, notes } = await routes({
+      'server.js': [
+        `const express = require('express');`,
+        `const a = express(); a.get('/a', ${H});`,
+        `const b = express(); b.get('/b', ${H});`,
+        `class Server { constructor() { this.app = express(); this.app.use('/admin', a); } }`,
+        `express().use('/other', b).listen(3000);`,
+      ].join('\n'),
+      'hono.ts': `import { Hono } from 'hono';\nconst sub = new Hono();\nsub.get('/c', ${HONO});\nconst holder = { app: new Hono() };\nholder.app.route('/api', sub);`,
+    });
+    expect(r).toEqual(Array(3).fill('GET <unresolved>'));
+    expect(notes).toContain('3 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('follows a mount chained off another registration', async () => {
+    const { routes: r } = await routes({
+      'server.js': `const express = require('express');\nconst admin = express();\nadmin.get('/x', ${H});\nconst app = express();\napp.use(express.json()).use('/admin', admin);`,
+    });
+    expect(r).toEqual(['GET /admin/x']);
+  });
+
+  it('does not lend an app\'s prefixes to a route chained through basePath() or a member', async () => {
+    const { routes: r, notes } = await routes({
+      'hono.ts': `import { Hono } from 'hono';\nconst app = new Hono();\napp.basePath('/api').get('/x', ${HONO});`,
+      'server.js': `const express = require('express');\nconst app = express();\napp.locals.router.get('/y', ${H});`,
+    });
+    expect(r).toEqual(['GET /x', 'GET /y']);
+    expect(notes).toContain('2 route(s) retain their registration path');
+  });
+
+  it('maps a Hono app built in one chain, and a sub-app imported through a path alias', async () => {
+    const chained = await routes({
+      'api.ts': `import { Hono } from 'hono';\nexport const api = new Hono().get('/x', ${HONO});`,
+      'index.ts': `import { Hono } from 'hono';\nimport { api } from './api';\nconst app = new Hono().route('/api', api);\nexport default app;`,
+    });
+    expect(chained.routes).toEqual(['GET /api/x']);
+    expect(chained.notes).not.toContain('retain their registration path');
+
+    const aliased = await routes({
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } } }),
+      'src/api.ts': `import { Hono } from 'hono';\nconst api = new Hono();\napi.get('/x', ${HONO});\nexport default api;`,
+      'src/index.ts': `import { Hono } from 'hono';\nimport api from '@/api';\nconst app = new Hono();\napp.route('/api', api);\nexport default app;`,
+    });
+    expect(aliased.routes).toEqual(['GET /api/x']);
+  });
+
+  it('does not lend a top-level router\'s prefix to a loop variable of the same name', async () => {
+    const { routes: r } = await routes({
+      'server.js': [
+        `const express = require('express');`,
+        `const app = express();`,
+        `const router = express.Router();`,
+        `app.use('/api', router);`,
+        `for (const router of [app]) { router.get('/y', ${H}); }`,
+      ].join('\n'),
+    });
+    expect(r).toEqual(['GET /y']);
+  });
+
+  it('withholds a relative or spread Fastify prefix and a relative imported mount path', async () => {
+    const { map, error } = await buildInputMap(tree({
+      'server.js': [
+        `const app = require('fastify')();`,
+        `const opts = { prefix: '/hidden' };`,
+        `app.register(async (f) => { f.get('/relative', ${H}); }, { prefix: 'api' });`,
+        `app.register(async (f) => { f.get('/spread', ${H}); }, { ...opts });`,
+      ].join('\n'),
+    }));
+    if (!map) throw new Error(error);
+    expect(map.endpoints.map((e: any) => [e.name, e.route])).toEqual([['/relative', undefined], ['/spread', undefined]]);
+
+    const imported = await routes({
+      'config.js': `module.exports.API = 'api';`,
+      'server.js': `const express = require('express');\nconst { API } = require('./config');\nconst app = express();\nconst r = express.Router(); r.get('/a', ${H});\napp.use(API, r);`,
+    });
+    expect(imported.routes).toEqual(['GET <unresolved>']);
+  });
+
+  it('prefixes a sub-app built and returned by a factory called in the mount', async () => {
+    const admin = (decl: string, exp: string) => [
+      `const express = require('express');`,
+      decl.replace('BODY', `const app = express(); app.get('/x', ${H}); return app;`),
+      exp,
+    ].join('\n');
+    const server = (imp: string) => `const express = require('express');\n${imp}\nconst app = express();\napp.get('/health', ${H});\napp.use('/admin', createAdmin());`;
+
+    for (const files of [
+      { 'admin.js': admin('function createAdmin() { BODY }', 'module.exports = { createAdmin };'), 'server.js': server(`const { createAdmin } = require('./admin');`) },
+      { 'admin.js': admin('const createAdmin = () => { BODY };', 'module.exports = createAdmin;'), 'server.js': server(`const createAdmin = require('./admin');`) },
+      { 'admin.mjs': admin('export function createAdmin() { BODY }', '').replace(`const express = require('express');`, `import express from 'express';`), 'server.mjs': server(`import { createAdmin } from './admin.mjs';`).replace(`const express = require('express');`, `import express from 'express';`) },
+      { 'server.js': server(`function createAdmin() { const app = express(); app.get('/x', ${H}); return app; }`) },
+    ]) {
+      expect((await routes(files)).routes, Object.keys(files).join()).toEqual([`GET /admin/x`, `GET /health`]);
+    }
+  });
+
+  it('keeps an app that mounts a middleware factory at the root', async () => {
+    const { routes: r } = await routes({
+      'server.js': [
+        `const express = require('express');`,
+        `function requireRole(role) { return (req, res, next) => next(); }`,
+        `function createApp() { const app = express(); const admin = express.Router(); admin.get('/x', ${H});`,
+        `  app.use('/admin', requireRole('admin'), admin); app.get('/health', ${H}); return app; }`,
+        `createApp().listen(3000);`,
+      ].join('\n'),
+    });
+    expect(r).toEqual(['GET /admin/x', 'GET /health']);
+  });
+});

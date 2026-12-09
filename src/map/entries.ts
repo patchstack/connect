@@ -9,7 +9,7 @@ import { sinksFrom, type LocalSinks, type SinkContext } from './sinks.js';
 import { linkedFlows } from './flows.js';
 import { collectInvocations } from './invocations.js';
 import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
-import { baseIdentifierNode, receiverName } from './mounts.js';
+import { chainReceiver } from './mounts.js';
 
 /**
  * The router or app each route registration was made on, by the identifier it hangs off (`router` in
@@ -44,10 +44,7 @@ export function extractFromFile(
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
   const pagesApi = isPagesApiFile(ctx.owner);
-  const routeReceiver = (expression: any) => {
-    const id = baseIdentifierNode(expression, ts);
-    return id ? receiverName(id, ts) : '#unknown';
-  };
+  const routeReceiver = (expression: any) => chainReceiver(expression, ts);
   const remember = (ep: Omit<Endpoint, 'file'>, receiver: string) => {
     endpointReceiver.set(ep, receiver);
     out.push(ep);

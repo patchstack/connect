@@ -233,10 +233,21 @@ function isModuleExports(node: any, ts: TsModule): boolean {
     && node.name.text === 'exports';
 }
 
+const exportsCache = new WeakMap<object, ModuleExports>();
+
+/** A module's exports, read once per parsed file: every route that references the module asks again. */
 function collectExports(sf: any, ts: TsModule): ModuleExports {
+  let ex = exportsCache.get(sf);
+  if (!ex) exportsCache.set(sf, ex = readExports(sf, ts));
+  return ex;
+}
+
+function readExports(sf: any, ts: TsModule): ModuleExports {
+  let declarations: Map<string, any> | undefined;
   const named = new Map<string, any>();
   const commonjs = new Map<string, any>();
   let defaultValue: any;
+  let exportsDetached = false;
   const isDefault = (n: any) => Boolean(n.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.DefaultKeyword));
   const isExported = (n: any) => Boolean(n.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword));
 
@@ -253,7 +264,8 @@ function collectExports(sf: any, ts: TsModule): ModuleExports {
     } else if (ts.isExportDeclaration(st) && !st.moduleSpecifier && st.exportClause && ts.isNamedExports(st.exportClause)) {
       for (const el of st.exportClause.elements) {
         const local = (el.propertyName ?? el.name).text;
-        const value = findLocalDeclaration(sf, local, ts);
+        declarations ??= localDeclarations(sf, ts);
+        const value = declarations.get(local);
         if (value === undefined) continue;
         if (el.name.text === 'default') defaultValue = value;
         else named.set(el.name.text, value);
@@ -263,9 +275,12 @@ function collectExports(sf: any, ts: TsModule): ModuleExports {
       const { left, right } = st.expression;
       if (isModuleExports(left, ts)) {
         defaultValue = right; // `module.exports = { a, b }` or `= router` or `= fn`
+        // Members set on the replaced object are not exported, and `exports` still names that object.
+        commonjs.clear();
+        exportsDetached = !(ts.isBinaryExpression(right) && ts.isIdentifier(right.left) && right.left.text === 'exports');
       } else if (ts.isPropertyAccessExpression(left)) {
         const target = left.expression;
-        const onExports = (ts.isIdentifier(target) && target.text === 'exports') || isModuleExports(target, ts);
+        const onExports = (ts.isIdentifier(target) && target.text === 'exports' && !exportsDetached) || isModuleExports(target, ts);
         if (onExports) commonjs.set(left.name.text, right);
       }
     }
@@ -273,16 +288,19 @@ function collectExports(sf: any, ts: TsModule): ModuleExports {
   return { named, commonjs, defaultValue };
 }
 
-function findLocalDeclaration(sf: any, name: string, ts: TsModule): any {
+/** Top-level functions, classes and variables by name; the first declaration of a name wins. */
+function localDeclarations(sf: any, ts: TsModule): Map<string, any> {
+  const out = new Map<string, any>();
+  const add = (name: string, value: any) => { if (!out.has(name)) out.set(name, value); };
   for (const st of sf.statements) {
-    if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name?.text === name) return st;
+    if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && st.name) add(st.name.text, st);
     if (ts.isVariableStatement(st)) {
       for (const d of st.declarationList.declarations) {
-        if (ts.isIdentifier(d.name) && d.name.text === name) return d.initializer;
+        if (ts.isIdentifier(d.name)) add(d.name.text, d.initializer);
       }
     }
   }
-  return undefined;
+  return out;
 }
 
 /** A value an export holds, as a handler or as something to read a member off. */
