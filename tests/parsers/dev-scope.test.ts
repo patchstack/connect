@@ -196,7 +196,122 @@ packages:
     expect(buildWirePayload({ ecosystem: 'npm', packages: entries }).payload.devScope).toBe(false);
   });
 
-  it('withholds scope for v9, which no longer writes the flag', async () => {
+  const V9 = (importers: string, packages: string[], snapshots: string) => `lockfileVersion: '9.0'
+
+importers:
+${importers}
+packages:
+
+${packages.map((p) => `  ${p}:\n    resolution: {integrity: sha512-x}\n`).join('\n')}
+snapshots:
+
+${snapshots}`;
+
+  it('computes v9 scope by walking snapshots from every importer’s production dependencies', async () => {
+    const cwd = project({
+      'pnpm-lock.yaml': V9(
+        `
+  .:
+    devDependencies:
+      eslint:
+        specifier: ^9.0.0
+        version: 9.0.0
+
+  apps/web:
+    dependencies:
+      '@acme/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      '@vitejs/plugin-react':
+        specifier: ^4
+        version: 4.2.0(vite@5.0.0)
+      string-width-cjs:
+        specifier: npm:string-width@^4
+        version: string-width@4.2.3
+    devDependencies:
+      vite:
+        specifier: ^5
+        version: 5.0.0
+
+  packages/shared:
+    dependencies:
+      lodash:
+        specifier: ^4
+        version: 4.17.21
+`,
+        ['eslint@9.0.0', 'picomatch@2.3.1', '@vitejs/plugin-react@4.2.0', 'vite@5.0.0', 'esbuild@0.19.0', "'@babel/core@7.0.0'", 'string-width@4.2.3', 'lodash@4.17.21'],
+        `  eslint@9.0.0:
+    dependencies:
+      picomatch: 2.3.1
+
+  picomatch@2.3.1: {}
+
+  '@vitejs/plugin-react@4.2.0(vite@5.0.0)':
+    dependencies:
+      '@babel/core': 7.0.0
+      vite: 5.0.0
+    transitivePeerDependencies:
+      - supports-color
+
+  vite@5.0.0:
+    dependencies:
+      esbuild: 0.19.0
+
+  esbuild@0.19.0: {}
+
+  '@babel/core@7.0.0': {}
+
+  string-width@4.2.3: {}
+
+  lodash@4.17.21: {}
+`,
+      ),
+    });
+
+    expect(byName(await parsePnpmLockfile(join(cwd, 'pnpm-lock.yaml')))).toEqual({
+      'eslint@9.0.0': true,
+      'picomatch@2.3.1': true,
+      '@vitejs/plugin-react@4.2.0': false,
+      // A production package's peer is installed for it: vite ships here, and so does what vite needs.
+      'vite@5.0.0': false,
+      'esbuild@0.19.0': false,
+      '@babel/core@7.0.0': false,
+      // Through an alias.
+      'string-width@4.2.3': false,
+      // A workspace package's own production dependency.
+      'lodash@4.17.21': false,
+    });
+  });
+
+  it('withholds v9 scope when an edge names a snapshot that is not there', async () => {
+    const cwd = project({
+      'pnpm-lock.yaml': V9(
+        `
+  .:
+    dependencies:
+      express:
+        specifier: ^4
+        version: 4.19.2
+    devDependencies:
+      eslint:
+        specifier: ^9
+        version: 9.0.0
+`,
+        ['express@4.19.2', 'eslint@9.0.0'],
+        `  express@4.19.2:
+    dependencies:
+      body-parser: 1.20.2
+
+  eslint@9.0.0: {}
+`,
+      ),
+    });
+
+    const entries = await parsePnpmLockfile(join(cwd, 'pnpm-lock.yaml'));
+    expect(entries.map((e) => e.dev)).toEqual([undefined, undefined]);
+  });
+
+  it('withholds v9 scope when there are no snapshots to walk', async () => {
     const cwd = project({
       'pnpm-lock.yaml': `lockfileVersion: '9.0'
 
@@ -211,10 +326,6 @@ packages:
 
   eslint@9.0.0:
     resolution: {integrity: sha512-b}
-
-snapshots:
-
-  eslint@9.0.0: {}
 `,
     });
 

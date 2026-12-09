@@ -33,7 +33,10 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
   // does, and leave the flag off when both do: so there, a missing flag is production. v9 dropped the flag
   // altogether, and an unknown version is not guessed at, so both read as unknown scope.
   const major = lockfileMajor(lines);
-  const devKnown = major !== null && major >= 5 && major <= 8;
+  // v9 has no flag, but the scope is still in the file: walk the resolved graph from every importer's
+  // production dependencies. Anything that walk does not reach is only there for devDependencies.
+  const v9Production = major === 9 ? v9ProductionKeys(lines) : null;
+  const devKnown = (major !== null && major >= 5 && major <= 8) || v9Production !== null;
 
   if (packageKeys.length === 0) {
     throw new PatchstackError(
@@ -53,7 +56,9 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
       name: parsed.name,
       version: parsed.version,
       direct: directNames.has(parsed.name),
-      ...(devKnown ? { dev: devFlags.get(key) === true } : {}),
+      ...(devKnown
+        ? { dev: v9Production !== null ? !v9Production.has(unquote(key)) : devFlags.get(key) === true }
+        : {}),
     });
   }
 
@@ -390,6 +395,132 @@ function collectFromTopLevelSection(
       out.add(name);
     }
   }
+}
+
+function unquote(s: string): string {
+  const t = s.trim();
+  return (t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"')) ? t.slice(1, -1) : t;
+}
+
+/** `name: value` on one line, both unquoted; null for a line that opens a nested block. */
+function keyValue(trimmed: string): [string, string] | null {
+  const m = /^('[^']+'|"[^"]+"|[^:\s]+):\s+(.+)$/.exec(trimmed);
+  return m ? [unquote(m[1] ?? ''), unquote(m[2] ?? '')] : null;
+}
+
+/** The snapshot key a dependency `name` at `version` resolves to; null for a workspace link. */
+function snapshotKey(name: string, version: string): string | null {
+  if (version.startsWith('link:')) return null;
+  // An alias resolves to another package: `string-width-cjs: string-width@4.2.3`.
+  if (/^@?[^@()]+@[^@]/.test(version) && !/^\d/.test(version)) return version;
+  return `${name}@${version}`;
+}
+
+/**
+ * pnpm 9: the package keys (peer suffix stripped) that some importer's `dependencies` or
+ * `optionalDependencies` reach through `snapshots:`. Null when the graph cannot be walked with certainty
+ * (no snapshots, or an edge naming a snapshot that is not there): scope is then unknown, never guessed.
+ */
+function v9ProductionKeys(lines: string[]): Set<string> | null {
+  const roots: string[] = [];
+  const graph = new Map<string, string[]>();
+
+  // importers > <path> > dependencies|optionalDependencies > <name>: > version: <v>
+  let section: 'importers' | 'snapshots' | null = null;
+  let prodSection = false;
+  let sectionIndent = -1;
+  let depName: string | null = null;
+  let depIndent = -1;
+  let snapshot: string | null = null;
+  let snapshotIndent = -1;
+
+  for (const line of lines) {
+    if (isBlankOrComment(line)) continue;
+    const indent = indentOf(line);
+    const trimmed = line.trim();
+    if (indent === 0) {
+      section = trimmed === 'importers:' ? 'importers' : trimmed === 'snapshots:' ? 'snapshots' : null;
+      prodSection = false;
+      snapshot = null;
+      depName = null;
+      continue;
+    }
+    if (section === 'importers') {
+      const key = stripTrailingColon(trimmed);
+      if (key !== null && DEP_SECTIONS.has(key)) {
+        prodSection = key !== 'devDependencies';
+        sectionIndent = indent;
+        depName = null;
+        continue;
+      }
+      if (indent <= sectionIndent) { prodSection = false; depName = null; }
+      if (!prodSection) continue;
+      if (key !== null && (depName === null || indent <= depIndent)) {
+        depName = unquote(key);
+        depIndent = indent;
+        continue;
+      }
+      const kv = keyValue(trimmed);
+      if (kv && kv[0] === 'version' && depName !== null && indent > depIndent) {
+        const target = snapshotKey(depName, kv[1]);
+        if (target !== null) roots.push(target);
+      } else if (kv && indent === sectionIndent + 2 && depName === null) {
+        // A short-form importer entry, `name: version`.
+        const target = snapshotKey(kv[0], kv[1]);
+        if (target !== null) roots.push(target);
+      }
+      continue;
+    }
+    if (section === 'snapshots') {
+      if (snapshot === null || indent <= snapshotIndent) {
+        const key = stripTrailingColon(trimmed);
+        if (key === null) {
+          // A snapshot with nothing to say: `'foo@1.0.0': {}`.
+          const kv = keyValue(trimmed);
+          if (kv && kv[1] === '{}') graph.set(kv[0], graph.get(kv[0]) ?? []);
+          snapshot = null;
+          continue;
+        }
+        snapshot = unquote(key);
+        snapshotIndent = indent;
+        graph.set(snapshot, graph.get(snapshot) ?? []);
+        prodSection = false;
+        continue;
+      }
+      const key = stripTrailingColon(trimmed);
+      if (key !== null) {
+        // `dependencies:` and `optionalDependencies:` ship; `transitivePeerDependencies:` is a list of names.
+        prodSection = key === 'dependencies' || key === 'optionalDependencies';
+        sectionIndent = indent;
+        continue;
+      }
+      if (indent <= sectionIndent) prodSection = false;
+      if (!prodSection) continue;
+      const kv = keyValue(trimmed);
+      if (kv) {
+        const target = snapshotKey(kv[0], kv[1]);
+        if (target !== null) graph.get(snapshot)!.push(target);
+      }
+    }
+  }
+
+  if (graph.size === 0) return null;
+  const seen = new Set<string>();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const key = queue.pop()!;
+    if (seen.has(key)) continue;
+    const edges = graph.get(key);
+    if (edges === undefined) return null; // an edge into nothing: the walk can't vouch for scope
+    seen.add(key);
+    queue.push(...edges);
+  }
+  const production = new Set<string>();
+  for (const key of seen) {
+    const paren = key.indexOf('(');
+    production.add(paren >= 0 ? key.slice(0, paren) : key);
+  }
+  return production;
 }
 
 function stripTrailingColon(s: string): string | null {
