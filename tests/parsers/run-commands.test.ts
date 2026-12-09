@@ -88,3 +88,72 @@ describe('scanLockfile with a dev server as the live server', () => {
     expect(buildWirePayload(manifest).payload.devScope).toBe(false);
   });
 });
+
+describe('startRunsDevTooling fails closed', () => {
+  const base = { dependencies: { express: '^4', next: '^14', serve: '^14' }, devDependencies: { vite: '^5', tsx: '^4', 'ts-node': '^10', 'dotenv-cli': '^7' } };
+  const start = (cmd: string, scripts: Record<string, string> = {}) =>
+    startRunsDevTooling(app({ 'package.json': pkg({ ...base, scripts: { ...scripts, start: cmd } }) }));
+
+  it.each([
+    'sh -c "vite preview"',
+    'node --import tsx server.ts',
+    'node --loader=tsx server.ts',
+    'node -r ts-node/register server.ts',
+    'node node_modules/vite/bin/vite.js preview',
+    'bun x vite',
+    'bun run vite',
+    'yarn vite',
+    'pnpm vite',
+    'npm exec vite',
+    'npm --prefix . run dev',
+    'dotenv -e .env -- node server.js',
+    'some-unknown-launcher',
+    'npm run missing',
+  ])('withholds for %s', (cmd) => {
+    expect(start(cmd, { dev: 'vite' })).toBe(true);
+  });
+
+  it.each([
+    'node server.js',
+    'NODE_ENV=production node dist/index.js',
+    'next start -p 3000',
+    'serve -s dist',
+    'npm run build && node server.js',
+    'cross-env NODE_ENV=production node server.js',
+    'bun server.ts',
+  ])('keeps scope for %s', (cmd) => {
+    expect(start(cmd, { build: 'echo built' })).toBe(false);
+  });
+
+  it('reads a multi-line .replit argv with sh -c', () => {
+    const dir = app({
+      'package.json': pkg({ ...base, scripts: { dev: 'vite' } }),
+      '.replit': 'run = [\n  "sh",\n  "-c",\n  "npm run dev"\n]\n',
+    });
+    expect(startRunsDevTooling(dir)).toBe(true);
+  });
+
+  it('withholds for a .replit run it cannot read', () => {
+    const dir = app({ 'package.json': pkg({ ...base }), '.replit': 'run = something.odd\n' });
+    expect(startRunsDevTooling(dir)).toBe(true);
+  });
+});
+
+describe('a stale lockfile', () => {
+  it('cannot call a package package.json lists as a dependency dev-only', async () => {
+    const dir = app({
+      'package.json': pkg({ name: 'x', version: '1.0.0', dependencies: { ms: '2.1.3', vite: '5.0.0' } }),
+      'package-lock.json': pkg({
+        name: 'x', version: '1.0.0', lockfileVersion: 3, requires: true,
+        packages: {
+          '': { name: 'x', version: '1.0.0', dependencies: { ms: '2.1.3', vite: '5.0.0' } },
+          'node_modules/ms': { version: '2.1.3' },
+          'node_modules/vite': { version: '5.0.0', dev: true },
+        },
+      }),
+    });
+    const { scanLockfile } = await import('../../src/parsers/index.js');
+    const manifest = await scanLockfile(dir);
+    expect(manifest.packages.find((p) => p.name === 'vite')?.dev).toBe(false);
+  });
+});

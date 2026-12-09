@@ -8,7 +8,7 @@ import { walkNodeModules } from './node_modules.js';
 import { parsePnpmLockfile } from './pnpm.js';
 import { parseYarnLockfile } from './yarn.js';
 import { newReport, unreadableWarning, type ParseReport } from './report.js';
-import { startRunsDevTooling } from './run-commands.js';
+import { productionDependencyNames, startRunsDevTooling } from './run-commands.js';
 
 type LockfileFilename =
   | 'package-lock.json'
@@ -86,9 +86,17 @@ export async function detectLockfile(cwd: string): Promise<DetectedLockfile> {
  */
 export async function scanLockfile(cwd: string): Promise<Manifest> {
   const manifest = await scanLockfileSources(cwd);
-  if (startRunsDevTooling(cwd) !== true) return manifest;
+  if (startRunsDevTooling(cwd) === true) {
+    return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
+  }
 
-  return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
+  // A lockfile not regenerated since a package moved into `dependencies` still calls it dev. package.json
+  // is the newer word on the app's own dependencies, so those names are production whatever it says.
+  const production = productionDependencyNames(cwd);
+  return {
+    ...manifest,
+    packages: manifest.packages.map((entry) => (entry.dev === true && production.has(entry.name) ? { ...entry, dev: false } : entry)),
+  };
 }
 
 async function scanLockfileSources(cwd: string): Promise<Manifest> {
