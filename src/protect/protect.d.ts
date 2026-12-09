@@ -552,8 +552,17 @@ export class JsonBodyError extends Error {
   readonly status: 400 | 413;
 }
 
+/** The default reader interface shared by Fetch bodies and Node's Readable.toWeb(). */
+export interface JsonBodyStream {
+  getReader(): {
+    read(): Promise<{ done: false; value: Uint8Array } | { done: true; value?: unknown }>;
+    cancel(): Promise<void>;
+    releaseLock(): void;
+  };
+}
+
 /** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
 export function readBoundedJsonBody(
-  body: ReadableStream<Uint8Array> | null,
+  body: JsonBodyStream | null,
   limits: JsonBodyLimits,
 ): Promise<string>;

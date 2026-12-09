@@ -357,7 +357,7 @@ async function readSeroval(request) {
 }
 ```
 
-Catch `JsonBodyError` at the route boundary and use its `status` for the response. Limit violations carry `413` and invalid UTF-8 carries `400`. The application decoder still validates JSON and its format. Use patched decoders and their own limits for work represented inside the body, such as reference graphs and decoded allocations.
+Catch `JsonBodyError` at the route boundary and use its `status` for the response. Limit violations carry `413` and invalid UTF-8 carries `400`. The application decoder still validates JSON and its format. Use patched decoders and enable any codec-specific limits they support for work represented inside the body, such as reference graphs and decoded allocations.
 
 Call the helper before any body parser or framework decoder reads the stream. On Node HTTP, adapt the untouched request with `Readable.toWeb(request)`. Give the helper the identity-encoded JSON stream. For compressed inputs, enforce a decompression budget upstream and hand it the bounded, decompressed stream. Routes opt in at the call site and the runtime inspection cap is a separate setting.
 
