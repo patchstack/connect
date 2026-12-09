@@ -153,7 +153,7 @@
       "_demo": {
         "desc": "The app tries to POST data to a blocklisted host",
         "exploit": { "url": "https://evil.example.com/steal?data=1" },
-        "benign": { "url": "https://api.github.com/repos" }
+        "benign": { "url": "https://203.0.113.10/repos" }
       }
     }
   ],

@@ -80,7 +80,8 @@ line(polluted(), '1. unprotected: exploit pollutes Object.prototype (VULNERABLE)
   try {
     let blocked = false;
     try { await globalThis.fetch('http://169.254.169.254/latest/meta-data/'); } catch { blocked = true; }
-    const ext = await globalThis.fetch('https://api.github.com/');
+    // The HTTP transport is stubbed. A documentation IP also keeps this check independent of DNS.
+    const ext = await globalThis.fetch('https://203.0.113.10/');
     line(blocked && ext.marker === 'stub', '6. egress: outbound to 169.254.169.254 blocked, external allowed');
   } finally {
     p.uninstallEgress?.();
