@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
 import { JsonBodyError, readBoundedJsonBody } from '../../src/protect/bounded-json-body.js';
@@ -42,6 +43,17 @@ describe('readBoundedJsonBody', () => {
     await expect(readBoundedJsonBody(body(text), { ...limits, maxDepth: 1, maxTokens: 9 })).resolves.toBe(text);
   });
 
+  it('ends a string at the quote after an escaped backslash', async () => {
+    // If `\\"` were read as an escaped quote, the nesting after it would hide inside the string.
+    const text = JSON.stringify(['\\', [[0]]]);
+    await expect(readBoundedJsonBody(body(text), { ...limits, maxDepth: 3 })).resolves.toBe(text);
+    await expect(readBoundedJsonBody(body(text), { ...limits, maxDepth: 2 })).rejects.toEqual(failure('depth'));
+  });
+
+  it('does not let unmatched closers buy back nesting depth', async () => {
+    await expect(readBoundedJsonBody(body(']]]]][[[0]]]'), { ...limits, maxDepth: 2 })).rejects.toEqual(failure('depth'));
+  });
+
   it('treats each numeric, boolean, or null scalar as one token', async () => {
     const text = '[-12.5e+2, true, null, false]';
     await expect(readBoundedJsonBody(body(text), { ...limits, maxTokens: 9 })).resolves.toBe(text);
@@ -58,6 +70,24 @@ describe('readBoundedJsonBody', () => {
   it('accepts Node Buffer and cross-realm Uint8Array chunks', async () => {
     const last = runInNewContext('new Uint8Array([125])');
     await expect(readBoundedJsonBody(chunks(Buffer.from('{'), last), limits)).resolves.toBe('{}');
+  });
+
+  it('counts only the bytes in view for a chunk that shares a larger buffer', async () => {
+    const backing = encoder.encode('xxxx[1]yyyy');
+    await expect(readBoundedJsonBody(chunks(backing.subarray(4, 7)), { ...limits, maxBytes: 3 })).resolves.toBe('[1]');
+  });
+
+  it('reads a native Node stream adapted with Readable.toWeb', async () => {
+    const source = Readable.from([Buffer.from('{"a":'), Buffer.from('[1]}')]);
+    await expect(readBoundedJsonBody(Readable.toWeb(source) as ReadableStream<Uint8Array>, limits)).resolves.toBe('{"a":[1]}');
+  });
+
+  it('rejects text chunks and cancels the stream', async () => {
+    const cancel = vi.fn();
+    const stream = new ReadableStream({ start(controller) { controller.enqueue('{}'); }, cancel });
+    await expect(readBoundedJsonBody(stream as ReadableStream<Uint8Array>, limits)).rejects.toThrow(/Uint8Array/);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(stream.locked).toBe(false);
   });
 
   it('rejects non-byte views', async () => {
@@ -80,6 +110,14 @@ describe('readBoundedJsonBody', () => {
   it('rejects truncated or invalid UTF-8', async () => {
     await expect(readBoundedJsonBody(chunks(Uint8Array.of(0xe2, 0x82)), limits)).rejects.toEqual(failure('invalid-utf8', 400));
     await expect(readBoundedJsonBody(chunks(Uint8Array.of(0xff)), limits)).rejects.toBeInstanceOf(JsonBodyError);
+  });
+
+  it('rejects overlong encodings and UTF-8 encoded surrogates', async () => {
+    // 0xC0 0xA2 is an overlong '"'; 0xED 0xA0 0x80 encodes the lone surrogate U+D800.
+    const overlong = chunks(encoder.encode('["'), Uint8Array.of(0xc0, 0xa2), encoder.encode(',[[[0]]]"]'));
+    await expect(readBoundedJsonBody(overlong, limits)).rejects.toEqual(failure('invalid-utf8', 400));
+    const surrogate = chunks(encoder.encode('"'), Uint8Array.of(0xed, 0xa0, 0x80), encoder.encode('"'));
+    await expect(readBoundedJsonBody(surrogate, limits)).rejects.toEqual(failure('invalid-utf8', 400));
   });
 
   it('rejects a body over its depth budget before a caller can decode it', async () => {
