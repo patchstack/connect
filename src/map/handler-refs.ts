@@ -1,7 +1,7 @@
 import type { TsModule } from './types.js';
 import { isFnLike } from './ast.js';
 import type { Bindings } from './bindings.js';
-import { declarationOf } from './scope.js';
+import { declarationOf, isModuleLevelBinding } from './scope.js';
 
 // --- route handlers passed by reference ---------------------------------------
 // `app.get('/users/:id', getUser)` and `router.post('/orders', ctrl.create)` are how most hand-written and
@@ -122,8 +122,9 @@ export function resolveHandlerArg(node: any, ts: TsModule, bindings: Bindings): 
     return spec !== undefined && spec.startsWith('.') ? spec : undefined;
   };
 
+  // A local of the same name (a parameter, a function's own `handler`) shadows the import.
   if (ts.isIdentifier(n)) {
-    const spec = imported(n.text);
+    const spec = isModuleLevelBinding(n, ts) ? imported(n.text) : undefined;
     if (spec !== undefined) {
       return { ref: bindings.isPackageMember(n.text)
         ? { specifier: spec, exportName: bindings.exportNameOf(n.text) ?? n.text }
@@ -135,7 +136,7 @@ export function resolveHandlerArg(node: any, ts: TsModule, bindings: Bindings): 
 
   if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
     const base = n.expression.text;
-    const spec = imported(base);
+    const spec = isModuleLevelBinding(n.expression, ts) ? imported(base) : undefined;
     if (spec !== undefined) {
       return { ref: bindings.isPackageMember(base)
         ? { specifier: spec, exportName: bindings.exportNameOf(base) ?? base, property: n.name.text }

@@ -1,15 +1,19 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 // Local packages the app depends on that live OUTSIDE the directory being mapped.
 //
 // A map run inside one package of a workspace (`apps/web`) walks only that package. Its sibling
 // `packages/db`, pulled in as `"@acme/db": "workspace:*"`, is the app's own code too, and whatever it
 // imports ships with the app. Without this, the inventory read complete while missing every import in
-// those siblings, and a package used only there came out "not imported". Each such dependency is counted
-// as a coverage gap, which makes `importsComplete` false: the map does not walk the sibling itself,
-// because the right fix is to run it at the workspace root, and the gap names the packages so a reader
-// knows that.
+// those siblings, and a package used only there came out "not imported". A sibling whose source is found
+// is walked for its imports and calls (extract.ts); one that cannot be found is a coverage gap, which makes
+// `importsComplete` false.
+//
+// The source is found through the link the package manager installed: in the member's own node_modules
+// (pnpm) or hoisted into an ancestor's (npm, yarn), the first one Node's resolution would reach. A package
+// listed with a plain range ("*", "^1.0.0") is a workspace sibling exactly when that link leaves every
+// node_modules folder.
 
 const LOCAL_SPEC = /^(workspace|file|link|portal):/;
 const GROUPS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
@@ -49,13 +53,11 @@ export function localPackageSourcesOutside(cwd: string, boundary: string): { nam
       let target: string | null = null;
 
       // Installed: a workspace or linked package is a symlink out of node_modules to its source.
-      try {
-        const link = join(cwd, 'node_modules', name);
-        if (lstatSync(link).isSymbolicLink()) {
-          const real = realpathSync(link);
-          if (!real.split(/[\\/]/).includes('node_modules')) target = real;
-        }
-      } catch { /* not installed */ }
+      const link = installedLink(cwd, name);
+      if (link !== undefined) {
+        if (link !== null && !link.split(/[\\/]/).includes('node_modules')) target = link;
+        else if (!LOCAL_SPEC.test(spec)) continue; // an ordinary installed package
+      }
 
       if (target === null && LOCAL_SPEC.test(spec)) {
         const path = spec.replace(LOCAL_SPEC, '');
@@ -68,6 +70,26 @@ export function localPackageSourcesOutside(cwd: string, boundary: string): { nam
   }
 
   return [...outside.keys()].sort().map((name) => ({ name, dir: outside.get(name) ?? null }));
+}
+
+/**
+ * Where `name` resolves from `cwd`, walking up through ancestor node_modules folders as Node does (bounded,
+ * and not past a repository root): the real path when it is a symlink, null when it is an ordinary
+ * directory, undefined when it is not installed anywhere on the way up.
+ */
+function installedLink(cwd: string, name: string): string | null | undefined {
+  let dir = realpathOr(cwd);
+  for (let i = 0; i < 8; i++) {
+    const candidate = join(dir, 'node_modules', name);
+    try {
+      return lstatSync(candidate).isSymbolicLink() ? realpathSync(candidate) : null;
+    } catch { /* not here */ }
+    if (existsSync(join(dir, '.git'))) return undefined;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+  return undefined;
 }
 
 function realpathOr(path: string): string {

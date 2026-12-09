@@ -130,3 +130,23 @@ describe('a request namespace passed whole to a dependency', () => {
     expect(field.dependencyInputFlows[0]).toMatchObject({ input: 'prefs', inputId: 'post:prefs' });
   });
 });
+
+describe('handler references and shadowing', () => {
+  it('reads a local handler that shadows an import of the same name', async () => {
+    const eps = await endpoints({
+      'a.js': `const _ = require('lodash');\nexports.handler = (req, res) => res.json(_.merge({}, req.body));`,
+      'server.js': [
+        `const express = require('express');`,
+        `const { exec } = require('child_process');`,
+        `const { handler } = require('./a');`,
+        `const app = express();`,
+        `function mount(app) {`,
+        `  const handler = (req, res) => exec(req.query.cmd);`,
+        `  app.get('/inner', handler);`,
+        `}`,
+        `mount(app);`,
+      ].join('\n'),
+    });
+    expect(eps).toEqual([expect.objectContaining({ route: '/inner', file: 'server.js' })]);
+  });
+});

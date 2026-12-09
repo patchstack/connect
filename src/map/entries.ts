@@ -9,7 +9,7 @@ import { sinksFrom, type LocalSinks, type SinkContext } from './sinks.js';
 import { linkedFlows } from './flows.js';
 import { collectInvocations } from './invocations.js';
 import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
-import { baseIdentifier } from './mounts.js';
+import { baseIdentifierNode, receiverName } from './mounts.js';
 
 /**
  * The router or app each route registration was made on, by the identifier it hangs off (`router` in
@@ -119,13 +119,16 @@ export function extractFromFile(
       if (ROUTE_REGISTER.has(mname)) {
         const args = node.arguments;
         const first = args[0];
-        const route = first && ts.isStringLiteralLike(first) ? first.text : routeFromChain(node.expression.expression, ts);
+        const fromChain = !(first && ts.isStringLiteralLike(first));
+        const route = fromChain ? routeFromChain(node.expression.expression, ts) : first.text;
         const handler = args[args.length - 1];
         // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
         const method = HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined;
-        const receiver = baseIdentifier(node.expression.expression, ts);
+        // Off something other than a plain identifier (`this.router`), the mount cannot be traced: unknown.
+        const recvId = baseIdentifierNode(node.expression.expression, ts);
+        const receiver = recvId ? receiverName(recvId, ts) : '#unknown';
         const remember = (ep: Omit<Endpoint, 'file'>) => {
-          if (receiver) endpointReceiver.set(ep, receiver);
+          endpointReceiver.set(ep, receiver);
           out.push(ep);
         };
         if (route !== undefined && isRoutePath(route) && handler && isFnLike(handler, ts)) {
@@ -134,7 +137,7 @@ export function extractFromFile(
             route,
             ...spanOf(node),
           }));
-        } else if (route !== undefined && isRoutePath(route) && handler && args.length >= 2 && mname !== 'use') {
+        } else if (route !== undefined && isRoutePath(route) && handler && (args.length >= 2 || (fromChain && args.length >= 1)) && mname !== 'use') {
           // `use` with a reference is a mount or a middleware, not a route handler: see mounts.ts.
           // Passed by reference: `app.get('/x', getUser)`, `router.post('/y', ctrl.create)`.
           const resolved = resolveHandlerArg(handler, ts, bindings);
@@ -145,7 +148,7 @@ export function extractFromFile(
               ...spanOf(node),
             }));
           } else if (resolved && pendingRefs) {
-            pendingRefs.push({ ...resolved.ref, method, route, ...(receiver ? { receiver } : {}) });
+            pendingRefs.push({ ...resolved.ref, method, route, receiver });
           }
         }
       }

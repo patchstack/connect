@@ -113,3 +113,43 @@ describe('the map', () => {
     expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['@acme/plugins']);
   });
 });
+
+describe('workspace siblings it must not miss', () => {
+  it('finds an npm workspace sibling hoisted into the root node_modules', async () => {
+    const root = tree({
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      'package.json': JSON.stringify({ workspaces: ['apps/*', 'packages/*'] }),
+      'packages/db/package.json': '{"name":"@acme/db"}',
+      'packages/db/index.js': "const { Pool } = require('pg');\nmodule.exports = new Pool();\n",
+      'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/db': '*', express: '^4' } }),
+      'apps/web/server.js': "const express = require('express');\nconst db = require('@acme/db');\nconst app = express();\napp.get('/u', async (req, res) => res.json(await db.query('select 1')));\n",
+      'node_modules/express/package.json': '{"name":"express"}',
+    });
+    mkdirSync(join(root, 'node_modules/@acme'), { recursive: true });
+    symlinkSync(join(root, 'packages/db'), join(root, 'node_modules/@acme/db'));
+    const { map }: any = await buildInputMap(join(root, 'apps/web'));
+    expect(map.imports.map((i: any) => i.package)).toContain('pg');
+    expect(map.coverage.importsComplete).toBe(true);
+  });
+
+  it('records a sibling past the walk bound as a gap', async () => {
+    const files: Record<string, string> = {
+      'apps/web/package.json': JSON.stringify({ dependencies: { p0: 'workspace:*', express: '^4' } }),
+      'apps/web/server.js': "const express = require('express');\nrequire('p0');\nconst app = express();\napp.get('/x', (req, res) => res.send('ok'));\n",
+    };
+    for (let i = 0; i <= 4; i++) {
+      const deps = i < 4 ? { [`p${i + 1}`]: 'workspace:*' } : { 'node-serialize': '^0.0.4' };
+      files[`packages/p${i}/package.json`] = JSON.stringify({ name: `p${i}`, dependencies: deps });
+      files[`packages/p${i}/index.js`] = i < 4 ? `require('p${i + 1}');\n` : "require('node-serialize');\n";
+    }
+    const root = tree(files);
+    for (let i = 0; i <= 4; i++) {
+      const from = i === 0 ? 'apps/web' : `packages/p${i - 1}`;
+      mkdirSync(join(root, from, 'node_modules'), { recursive: true });
+      symlinkSync(join(root, `packages/p${i}`), join(root, from, 'node_modules', `p${i}`));
+    }
+    const { map }: any = await buildInputMap(join(root, 'apps/web'));
+    expect(map.coverage.importsComplete).toBe(false);
+    expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['p4']);
+  });
+});

@@ -1,40 +1,75 @@
 import type { TsModule } from './types.js';
 import type { Bindings } from './bindings.js';
-import { declarationOf } from './scope.js';
+import { declarationOf, isModuleLevelBinding } from './scope.js';
 
 // --- router mount prefixes -----------------------------------------------------
 // `router.get('/preview', …)` in routes.js, mounted by `app.use('/api', router)` in server.js, serves
 // `/api/preview`. Mapping it as `/preview` is worse than leaving the route out: a rule scoped to that path
 // never matches live traffic. Mounts are resolved statically, in the same file or across a relative
-// import, for Express routers (`express.Router()`), Koa routers (`new Router({ prefix })`, mounted with
-// `router.routes()`) and Hono sub-apps (`app.route('/api', sub)`, `.basePath('/api')`).
+// import, for Express routers and sub-apps (`express.Router()`, `express()`), Koa routers
+// (`new Router({ prefix })`, mounted with `router.routes()`) and Hono sub-apps (`app.route('/api', sub)`,
+// `.basePath('/api')`).
 //
-// A route on an Express or Koa router that is never seen being mounted has an UNKNOWN prefix: its route is
-// left as written and counted, so a reader knows it may be missing a prefix.
+// A prefix is applied only when every step back to an app is understood. A route whose receiver is not a
+// recognised app or router, is declared inside a function (a parameter, a factory's local), or hangs off
+// a mount whose path is computed, has an UNKNOWN prefix: its route is left as written and counted, so a
+// reader knows it may be missing one.
 
-export type RouterKind = 'express' | 'koa' | 'hono';
+export type RouterKind = 'express' | 'koa' | 'hono' | 'app';
+
+export interface ModuleRef {
+  specifier: string;
+  /** The export holding it: `default` for the module object. */
+  exportName: string;
+}
 
 export interface MountChild {
-  /** A router declared in the mounting file. */
+  /** A router declared at the top level of the mounting file. */
   local?: string;
-  /** Or one imported from a relative module: the export holding it (`default` for the module object). */
+  /** Or one imported from a relative module. */
   specifier?: string;
   exportName?: string;
+}
+
+/** What a mount's path argument says. */
+export type MountPrefix =
+  | { kind: 'none' } // no path argument: mounted at the receiver's root
+  | { kind: 'paths'; paths: string[] }
+  | { kind: 'unknown' } // computed at runtime, a RegExp, a parameter
+  | { kind: 'ref'; ref: ModuleRef }; // imported: a path constant, or the first router/middleware
+
+export interface Mount {
+  receiver: string;
+  prefix: MountPrefix;
+  children: MountChild[];
+  /** With a `ref` prefix: the first argument as a router, in case it is not a path. */
+  first?: MountChild;
 }
 
 export interface MountFacts {
   routers: Map<string, { kind: RouterKind; ownPrefix: string }>;
   /** export name (`default` included) → local name */
   exports: Map<string, string>;
-  /** `prefix` is null when the mount path is computed at runtime: the routes under it have an unknown prefix. */
-  mounts: { receiver: string; prefix: string | null; child: MountChild }[];
+  /** Top-level constants holding a path or a list of paths, by local name. */
+  constants: Map<string, string[]>;
+  /** Route receivers imported from a relative module (`const app = require('./app')`), by local name. */
+  importedReceivers: Map<string, ModuleRef>;
+  mounts: Mount[];
 }
 
 /** The identifier a member/call chain hangs off: `router` in `router.route('/x').get(h)`. */
-export function baseIdentifier(expr: any, ts: TsModule): string | undefined {
+export function baseIdentifierNode(expr: any, ts: TsModule): any | undefined {
   let cur = expr;
   while (cur && (ts.isPropertyAccessExpression(cur) || ts.isCallExpression(cur))) cur = cur.expression;
-  return cur && ts.isIdentifier(cur) ? cur.text : undefined;
+  return cur && ts.isIdentifier(cur) ? cur : undefined;
+}
+
+/**
+ * The name a receiver is known by in its file's facts: its own name when it is declared at the top level or
+ * imported, otherwise a name no fact carries, so its prefix comes out unknown.
+ */
+export function receiverName(id: any, ts: TsModule): string {
+  return isModuleLevelBinding(id, ts) ? id.text : `${id.text}#nested`;
 }
 
 function stringProp(obj: any, name: string, ts: TsModule): string | undefined {
@@ -47,7 +82,16 @@ function stringProp(obj: any, name: string, ts: TsModule): string | undefined {
   return undefined;
 }
 
-/** What a router-creating initializer makes, if it makes one. */
+function stringList(node: any, ts: TsModule): string[] | undefined {
+  if (!node) return undefined;
+  if (ts.isStringLiteralLike(node)) return [node.text];
+  if (ts.isArrayLiteralExpression(node) && node.elements.length > 0 && node.elements.every((e: any) => ts.isStringLiteralLike(e))) {
+    return node.elements.map((e: any) => e.text);
+  }
+  return undefined;
+}
+
+/** What a router- or app-creating initializer makes, if it makes one. */
 function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKind; ownPrefix: string } | undefined {
   if (!init) return undefined;
   // `.basePath('/api')` on a Hono app.
@@ -60,21 +104,33 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
   const callee = ts.isCallExpression(init) || ts.isNewExpression(init) ? init.expression : undefined;
   if (!callee) return undefined;
   const from = (name: string) => bindings.resolve(name);
-  // express.Router() / Router() from express.
   if (ts.isCallExpression(init)) {
+    // express.Router() / Router() from express.
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Router' && ts.isIdentifier(callee.expression) && from(callee.expression.text) === 'express') {
       return { kind: 'express', ownPrefix: '' };
     }
     if (ts.isIdentifier(callee) && callee.text === 'Router' && from('Router') === 'express') return { kind: 'express', ownPrefix: '' };
+    // express() and Fastify(): an app, the root when nothing mounts it.
+    if (ts.isIdentifier(callee) && !bindings.isPackageMember(callee.text) && ['express', 'fastify'].includes(from(callee.text) ?? '')) {
+      return { kind: 'app', ownPrefix: '' };
+    }
     return undefined;
   }
-  // new Router({ prefix }) from @koa/router or koa-router; new Hono().
+  // new Router({ prefix }) from @koa/router or koa-router; new Koa(); new Hono().
   if (ts.isIdentifier(callee)) {
     const spec = from(callee.text);
     if (spec === '@koa/router' || spec === 'koa-router') return { kind: 'koa', ownPrefix: stringProp(init.arguments?.[0], 'prefix', ts) ?? '' };
+    if (spec === 'koa') return { kind: 'app', ownPrefix: '' };
     if (spec === 'hono' && callee.text === 'Hono') return { kind: 'hono', ownPrefix: '' };
   }
   return undefined;
+}
+
+/** A relative module an identifier is imported from, and which export. */
+function importRef(name: string, bindings: Bindings): ModuleRef | undefined {
+  const spec = bindings.resolve(name);
+  if (!spec?.startsWith('.')) return undefined;
+  return { specifier: spec, exportName: bindings.isPackageMember(name) ? (bindings.exportNameOf(name) ?? name) : 'default' };
 }
 
 /** The router a mount argument names: `router`, `api.router`, `require('./r')`, `router.routes()`. */
@@ -85,12 +141,9 @@ function mountChild(arg: any, ts: TsModule, bindings: Bindings, routers: Map<str
     cur = cur.expression.expression;
   }
   if (ts.isIdentifier(cur)) {
-    if (routers.has(cur.text)) return { local: cur.text };
-    const spec = bindings.resolve(cur.text);
-    if (spec?.startsWith('.')) {
-      return { specifier: spec, exportName: bindings.isPackageMember(cur.text) ? (bindings.exportNameOf(cur.text) ?? cur.text) : 'default' };
-    }
-    return undefined;
+    const name = receiverName(cur, ts);
+    if (routers.has(name)) return { local: name };
+    return importRef(cur.text, bindings);
   }
   // `routes.users` off an imported module object.
   if (ts.isPropertyAccessExpression(cur) && ts.isIdentifier(cur.expression)) {
@@ -106,91 +159,146 @@ function mountChild(arg: any, ts: TsModule, bindings: Bindings, routers: Map<str
   return undefined;
 }
 
+/**
+ * What a mount's first argument says about its path, when more arguments follow it. A middleware or a
+ * router is `none`; anything this cannot read is `unknown`, never `none`, so it can't pass for a root mount.
+ */
+function mountPrefix(arg: any, ts: TsModule, bindings: Bindings, routers: Map<string, unknown>): MountPrefix {
+  const paths = stringList(arg, ts);
+  if (paths) return { kind: 'paths', paths };
+  if (ts.isFunctionExpression(arg) || ts.isArrowFunction(arg)) return { kind: 'none' };
+
+  if (ts.isIdentifier(arg)) {
+    if (routers.has(receiverName(arg, ts))) return { kind: 'none' };
+    const ref = importRef(arg.text, bindings);
+    if (ref) return { kind: 'ref', ref };
+    if (bindings.resolve(arg.text) !== undefined) return { kind: 'none' }; // a package's middleware: `helmet`
+    const decl = declarationOf(arg, ts);
+    const owner = decl?.parent;
+    if (owner && ts.isFunctionDeclaration(owner)) return { kind: 'none' };
+    if (owner && ts.isVariableDeclaration(owner) && owner.name === decl) {
+      const init = owner.initializer;
+      const constant = stringList(init, ts);
+      if (constant) return { kind: 'paths', paths: constant };
+      // `rateLimit({…})`, `(req, res, next) => …`: middleware. A require of a module is handled above.
+      if (init && (ts.isCallExpression(init) || ts.isFunctionExpression(init) || ts.isArrowFunction(init))) return { kind: 'none' };
+    }
+    return { kind: 'unknown' }; // `process.env.BASE || '/x'`, a parameter, an undeclared global
+  }
+
+  if (ts.isCallExpression(arg)) {
+    if (ts.isIdentifier(arg.expression) && arg.expression.text === 'require') {
+      const a = arg.arguments[0];
+      if (a && ts.isStringLiteralLike(a) && a.text.startsWith('.')) return { kind: 'ref', ref: { specifier: a.text, exportName: 'default' } };
+    }
+    return { kind: 'none' }; // `cors()`, `router.routes()`
+  }
+
+  // `routes.prefix` off an imported module: a path constant or a router, decided once its module is read.
+  if (ts.isPropertyAccessExpression(arg) && ts.isIdentifier(arg.expression)) {
+    const spec = bindings.resolve(arg.expression.text);
+    if (spec?.startsWith('.') && !bindings.isPackageMember(arg.expression.text)) {
+      return { kind: 'ref', ref: { specifier: spec, exportName: arg.name.text } };
+    }
+  }
+  return { kind: 'unknown' }; // a template, a concatenation, `config.prefix`, a RegExp
+}
+
 export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): MountFacts {
   const routers = new Map<string, { kind: RouterKind; ownPrefix: string }>();
   const exports = new Map<string, string>();
-  const mounts: MountFacts['mounts'] = [];
+  const constants = new Map<string, string[]>();
+  const importedReceivers = new Map<string, ModuleRef>();
+  const mounts: Mount[] = [];
   const isExported = (n: any) => Boolean(n.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword));
 
-  // Routers first (top level or nested), so mounts below can tell a local router from anything else.
-  const findRouters = (n: any) => {
-    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
-      const r = routerOf(n.initializer, ts, bindings);
-      if (r) routers.set(n.name.text, r);
+  // Top-level routers and path constants only: one declared in a function is that call's own, and two
+  // functions can each declare a `router`. Those are found under a name no fact carries (receiverName).
+  for (const st of sf.statements) {
+    if (!ts.isVariableStatement(st)) continue;
+    for (const d of st.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name) || !d.initializer) continue;
+      const r = routerOf(d.initializer, ts, bindings);
+      if (r) routers.set(d.name.text, r);
+      const constant = stringList(d.initializer, ts);
+      if (constant && (st.declarationList.flags & ts.NodeFlags.Const) !== 0) constants.set(d.name.text, constant);
     }
-    ts.forEachChild(n, findRouters);
-  };
-  findRouters(sf);
+  }
 
   for (const st of sf.statements) {
     if (ts.isVariableStatement(st) && isExported(st)) {
       for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) exports.set(d.name.text, d.name.text);
+    } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st)) && isExported(st) && st.name) {
+      const isDefault = st.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.DefaultKeyword);
+      exports.set(isDefault ? 'default' : st.name.text, st.name.text);
     } else if (ts.isExportAssignment(st) && !st.isExportEquals && ts.isIdentifier(st.expression)) {
       exports.set('default', st.expression.text);
     } else if (ts.isExportDeclaration(st) && !st.moduleSpecifier && st.exportClause && ts.isNamedExports(st.exportClause)) {
       for (const el of st.exportClause.elements) exports.set(el.name.text, (el.propertyName ?? el.name).text);
     } else if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       const { left, right } = st.expression;
-      if (!ts.isIdentifier(right) || !ts.isPropertyAccessExpression(left)) continue;
+      if (!ts.isPropertyAccessExpression(left)) continue;
       const target = left.expression;
-      if (ts.isIdentifier(target) && target.text === 'module' && left.name.text === 'exports') exports.set('default', right.text);
-      else if ((ts.isIdentifier(target) && target.text === 'exports')
-        || (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'module' && target.name.text === 'exports')) {
-        exports.set(left.name.text, right.text);
+      const isModuleExports = ts.isIdentifier(target) && target.text === 'module' && left.name.text === 'exports';
+      const isNamedExport = (ts.isIdentifier(target) && target.text === 'exports')
+        || (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'module' && target.name.text === 'exports');
+      const name = isModuleExports ? 'default' : isNamedExport ? left.name.text : undefined;
+      if (name === undefined) continue;
+      if (ts.isIdentifier(right)) exports.set(name, right.text);
+      else if (isModuleExports && ts.isObjectLiteralExpression(right)) {
+        // `module.exports = { app, api: router }`: each member is a named export, as a bundler or
+        // `const { api } = require(…)` sees it.
+        for (const p of right.properties) {
+          if (ts.isShorthandPropertyAssignment(p)) exports.set(p.name.text, p.name.text);
+          else if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && ts.isIdentifier(p.initializer)) exports.set(p.name.text, p.initializer.text);
+          else if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) {
+            const constant = stringList(p.initializer, ts);
+            if (constant) {
+              exports.set(p.name.text, `#export:${p.name.text}`);
+              constants.set(`#export:${p.name.text}`, constant);
+            }
+          }
+        }
+      } else {
+        // An export with no name of its own: a function (middleware) or a literal path.
+        const local = `#export:${name}`;
+        exports.set(name, local);
+        const constant = stringList(right, ts);
+        if (constant) constants.set(local, constant);
       }
     }
   }
 
-  const findMounts = (n: any) => {
-    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && ['use', 'route'].includes(n.expression.name.text)) {
-      const receiver = ts.isIdentifier(n.expression.expression) ? n.expression.expression.text : undefined;
-      const args = n.arguments;
-      const first = args[0];
-      // Only a first argument followed by more can be a path, and not when it is itself a router.
-      let path = args.length >= 2 ? mountPath(first, ts) : undefined;
-      if (path === null && mountChild(first, ts, bindings, routers)) path = undefined;
-      const prefixed = path !== undefined;
-      const prefix: string | null = path === undefined ? '' : path;
-      // `.route('/x', sub)` is a Hono mount only with a second argument; Express's one-argument
-      // `.route('/x')` starts a chain and is handled where the routes are read.
-      const isMount = n.expression.name.text === 'use' || (prefixed && args.length >= 2);
-      if (receiver && isMount && (prefix === null || prefix === '' || prefix.startsWith('/'))) {
-        for (const arg of args.slice(prefixed ? 1 : 0)) {
-          const child = mountChild(arg, ts, bindings, routers);
-          if (child) mounts.push({ receiver, prefix, child });
+  const walk = (n: any) => {
+    if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
+      const method = n.expression.name.text;
+      const recvId = ts.isIdentifier(n.expression.expression) ? n.expression.expression : undefined;
+      if (recvId) {
+        const ref = importRef(recvId.text, bindings);
+        if (ref && receiverName(recvId, ts) === recvId.text) importedReceivers.set(recvId.text, ref);
+      }
+      if (recvId && ['use', 'route'].includes(method)) {
+        const args = [...n.arguments];
+        const receiver = receiverName(recvId, ts);
+        // Only a first argument followed by more can be a path.
+        let prefix: MountPrefix = args.length >= 2 ? mountPrefix(args[0], ts, bindings, routers) : { kind: 'none' };
+        if (prefix.kind === 'paths' && !prefix.paths.every((p) => p === '' || p.startsWith('/'))) prefix = { kind: 'unknown' };
+        // `.route('/x', sub)` is a Hono mount only with a second argument; Express's one-argument
+        // `.route('/x')` starts a chain and is handled where the routes are read.
+        const isMount = method === 'use' || prefix.kind !== 'none';
+        if (isMount) {
+          const rest = prefix.kind === 'none' ? args : args.slice(1);
+          const children = rest.map((a) => mountChild(a, ts, bindings, routers)).filter((c): c is MountChild => c !== undefined);
+          const first = prefix.kind === 'ref' ? mountChild(args[0], ts, bindings, routers) : undefined;
+          if (children.length > 0 || first) mounts.push({ receiver, prefix, children, ...(first ? { first } : {}) });
         }
       }
     }
-    ts.forEachChild(n, findMounts);
+    ts.forEachChild(n, walk);
   };
-  findMounts(sf);
+  walk(sf);
 
-  return { routers, exports, mounts };
-}
-
-/**
- * The path a mount's first argument gives: a string, a const holding one, null for one computed at
- * runtime (a template, a concatenation, `process.env.BASE`, `config.prefix`), undefined when the first
- * argument is not a path at all (a middleware or the router itself).
- */
-function mountPath(arg: any, ts: TsModule): string | null | undefined {
-  if (!arg) return undefined;
-  if (ts.isStringLiteralLike(arg)) return arg.text;
-  if (ts.isTemplateExpression(arg) || (ts.isBinaryExpression(arg) && arg.operatorToken.kind === ts.SyntaxKind.PlusToken)) return null;
-  if (ts.isPropertyAccessExpression(arg) || ts.isElementAccessExpression(arg)) {
-    // `api.router` off an imported module is a router, decided by the caller; a read off anything else
-    // (`process.env.BASE`, `config.prefix`) is a computed path.
-    return null;
-  }
-  if (ts.isIdentifier(arg)) {
-    const decl = declarationOf(arg, ts);
-    const owner = decl && ts.isVariableDeclaration(decl) ? decl : decl?.parent;
-    if (owner && ts.isVariableDeclaration(owner) && owner.initializer) {
-      if (ts.isStringLiteralLike(owner.initializer)) return owner.initializer.text;
-      if (ts.isTemplateExpression(owner.initializer) || ts.isPropertyAccessExpression(owner.initializer)) return null;
-    }
-  }
-  return undefined;
+  return { routers, exports, constants, importedReceivers, mounts };
 }
 
 export function joinPath(prefix: string, route: string): string {
@@ -200,55 +308,96 @@ export function joinPath(prefix: string, route: string): string {
 }
 
 /**
- * Every prefix a router's routes are served under, outermost first. `['']` for a root app; null when the
- * router's mount point could not be established.
+ * Every prefix a router's routes are served under. `['']` for a root app; null when the router's mount
+ * point could not be established.
  */
 export function createMountResolver(
   facts: Map<string, MountFacts>,
   resolveLocal: (fromFile: string, specifier: string) => string | undefined,
+  /** Facts for a module the walk did not parse (no route or mount in it): a path constant, an exported router. */
+  load: (file: string) => MountFacts | undefined = () => undefined,
 ): (file: string, receiver: string) => string[] | null {
-  // child key → mounts into it
-  const incoming = new Map<string, { parent: string; prefix: string | null }[]>();
-  const key = (file: string, local: string) => `${file}#${local}`;
+  const loaded = new Map<string, MountFacts | undefined>();
+  const factsOf = (file: string): MountFacts | undefined => {
+    const known = facts.get(file);
+    if (known) return known;
+    if (!loaded.has(file)) loaded.set(file, load(file));
+    return loaded.get(file);
+  };
+  const key = (file: string, local: string) => `${file}\u0000${local}`;
+  const split = (k: string): [string, string] => {
+    const i = k.indexOf('\u0000');
+    return [k.slice(0, i), k.slice(i + 1)];
+  };
+  /** The file and local name a module ref lands on, when that module was read and exports it. */
+  const target = (from: string, ref: ModuleRef): [string, string] | undefined => {
+    const file = resolveLocal(from, ref.specifier);
+    const local = file ? factsOf(file)?.exports.get(ref.exportName) : undefined;
+    return file && local ? [file, local] : undefined;
+  };
+  const childKey = (from: string, child: MountChild): string | undefined => {
+    if (child.local) return key(from, child.local);
+    const t = child.specifier ? target(from, { specifier: child.specifier, exportName: child.exportName ?? 'default' }) : undefined;
+    return t ? key(...t) : undefined;
+  };
+
+  // child key → mounts into it, each with the paths it adds (null: unknown)
+  const incoming = new Map<string, { parent: string; paths: string[] | null }[]>();
+  const edge = (child: string | undefined, parent: string, paths: string[] | null) => {
+    if (!child) return;
+    const list = incoming.get(child) ?? [];
+    list.push({ parent, paths });
+    incoming.set(child, list);
+  };
   for (const [file, f] of facts) {
     for (const m of f.mounts) {
-      let childKey: string | undefined;
-      if (m.child.local) childKey = key(file, m.child.local);
-      else if (m.child.specifier) {
-        const target = resolveLocal(file, m.child.specifier);
-        const local = target ? facts.get(target)?.exports.get(m.child.exportName ?? 'default') : undefined;
-        if (target && local) childKey = key(target, local);
+      const parent = key(file, m.receiver);
+      let paths: string[] | null;
+      let firstIsChild = false;
+      switch (m.prefix.kind) {
+        case 'none': paths = ['']; break;
+        case 'paths': paths = m.prefix.paths; break;
+        case 'unknown': paths = null; break;
+        case 'ref': {
+          const t = target(file, m.prefix.ref);
+          const constant = t ? factsOf(t[0])?.constants.get(t[1]) : undefined;
+          if (constant) paths = constant;
+          else if (t) {
+            // The module exports it, and not as a path: the first argument is a router or a middleware.
+            paths = [''];
+            firstIsChild = true;
+          } else paths = null;
+        }
       }
-      if (!childKey) continue;
-      const list = incoming.get(childKey) ?? [];
-      list.push({ parent: key(file, m.receiver), prefix: m.prefix });
-      incoming.set(childKey, list);
+      for (const child of m.children) edge(childKey(file, child), parent, paths);
+      if (m.first) edge(childKey(file, m.first), parent, firstIsChild ? [''] : null);
     }
   }
 
-  const routerOfKey = (k: string) => {
-    const i = k.lastIndexOf('#');
-    return facts.get(k.slice(0, i))?.routers.get(k.slice(i + 1));
-  };
-
   const prefixes = (k: string, depth: number): string[] | null => {
     if (depth > 8) return null;
-    const own = routerOfKey(k)?.ownPrefix ?? '';
+    const [file, local] = split(k);
+    const f = factsOf(file);
+    const router = f?.routers.get(local);
     const edges = incoming.get(k) ?? [];
+
+    if (router === undefined && edges.length === 0) {
+      // An app or router imported from another module: its prefixes are that one's.
+      const ref = f?.importedReceivers.get(local);
+      const t = ref ? target(file, ref) : undefined;
+      return t ? prefixes(key(...t), depth + 1) : null;
+    }
+    const own = router?.ownPrefix ?? '';
     if (edges.length === 0) {
-      const kind = routerOfKey(k)?.kind;
-      // An Express or Koa router only serves anything once mounted; not seeing the mount means not knowing.
-      // Koa's mount carries no prefix (`app.use(router.routes())`), so its own `prefix` is the whole story
-      // only when the mount was seen; an unmounted Hono app is the root app.
-      if (kind === 'express' || kind === 'koa') return null;
-      return [own];
+      // An Express or Koa router serves nothing until mounted; an app, or a Hono app, unmounted is the root.
+      return router!.kind === 'express' || router!.kind === 'koa' ? null : [own];
     }
     const out: string[] = [];
-    for (const edge of edges) {
-      if (edge.prefix === null) return null;
-      const parents = prefixes(edge.parent, depth + 1);
+    for (const e of edges) {
+      if (e.paths === null) return null;
+      const parents = prefixes(e.parent, depth + 1);
       if (parents === null) return null;
-      for (const p of parents) out.push(joinPath(joinPath(p, edge.prefix), own === '' ? '/' : own));
+      for (const p of parents) for (const path of e.paths) out.push(joinPath(joinPath(p, path), own === '' ? '/' : own));
     }
     return [...new Set(out.map((p) => (p === '/' ? '' : p)))];
   };

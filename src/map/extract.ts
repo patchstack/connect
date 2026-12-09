@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { relative } from 'node:path';
+import { relative, resolve } from 'node:path';
 import type { SiteInputMap, Endpoint, TsModule } from './types.js';
 import { guessScriptKind } from './ast.js';
 import { buildModuleBindings } from './bindings.js';
@@ -131,11 +131,12 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       const refs: PendingHandlerRef[] = [];
       const found = extractFromFile(sf, ts, localSinks, bindings, ctx, refs);
       for (const ref of refs) pendingRefs.push({ ref, from: file });
-      mountFacts.set(file, collectMountFacts(sf, ts, bindings));
+      // Keyed by absolute path: graph.resolveLocal answers absolute, and `--dir` may be relative.
+      mountFacts.set(resolve(file), collectMountFacts(sf, ts, bindings));
       for (const ep of found) {
         const added = addEndpoint(ep, relFile, fingerprint);
         const receiver = endpointReceiver.get(ep);
-        if (receiver) registered.push({ ep: added, file, receiver });
+        if (receiver) registered.push({ ep: added, file: resolve(file), receiver });
       }
     } catch (e) {
       // The fail-open below is right for production but hides bugs during development: a crash in the
@@ -180,7 +181,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       const ep = referencedHandlerEntry(ref, fn, ts, parsedTarget.localSinks, parsedTarget.bindings, parsedTarget.ctx);
       const added = addEndpoint(ep, relative(cwd, target), parsedTarget.fingerprint);
       // The prefix belongs to where the route was REGISTERED, not where its handler is written.
-      if (ref.receiver) registered.push({ ep: added, file: from, receiver: ref.receiver });
+      if (ref.receiver) registered.push({ ep: added, file: resolve(from), receiver: ref.receiver });
       referencedHandlers++;
     } catch (e) {
       if (typeof process !== 'undefined' && process.env?.PS_MAP_DEBUG) console.error('[patchstack] map handler error', target, e);
@@ -226,7 +227,21 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // Applied after every route is known, since a router and its mount usually live in different files.
   let unknownMountRoutes = 0;
   {
-    const prefixesOf = createMountResolver(mountFacts, (fromFile, spec) => graph.resolveLocal(fromFile, spec));
+    const prefixesOf = createMountResolver(
+      mountFacts,
+      (fromFile, spec) => {
+        const target = graph.resolveLocal(fromFile, spec);
+        return target === undefined ? undefined : resolve(target);
+      },
+      (file) => {
+        try {
+          const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true, guessScriptKind(ts, file));
+          return collectMountFacts(sf, ts, buildModuleBindings(sf, ts));
+        } catch {
+          return undefined;
+        }
+      },
+    );
     for (const { ep, file, receiver } of registered) {
       if (ep.route === undefined) continue;
       const prefixes = prefixesOf(file, receiver);
@@ -339,8 +354,10 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       continue;
     }
     walkedSiblings.push(sibling.name);
-    if (sibling.depth < 3) {
-      for (const next of localPackageSourcesOutside(sibling.dir, boundary)) siblingQueue.push({ ...next, depth: sibling.depth + 1 });
+    for (const next of localPackageSourcesOutside(sibling.dir, boundary)) {
+      // Past the bound a package is not walked, and so is a gap, never silently left out.
+      if (sibling.depth < 3) siblingQueue.push({ ...next, depth: sibling.depth + 1 });
+      else if (!siblingSeen.has(next.name) && !outsidePackages.includes(next.name)) outsidePackages.push(next.name);
     }
   }
   outsidePackages.sort();

@@ -1,6 +1,6 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildInputMap } from '../../src/map/index.js';
 
@@ -77,5 +77,102 @@ describe('router mount prefixes', () => {
       'books.ts': `import { Hono } from 'hono';\nexport const books = new Hono();\nbooks.post('/:id', ${H});`,
     });
     expect(hono.routes).toEqual(['GET /v2', 'POST /v2/books/:id']);
+  });
+});
+
+describe('router mount prefixes it must not guess', () => {
+  it('serves a router mounted at a list of paths under each', async () => {
+    const { routes: r } = await routes({
+      'server.js': `const express = require('express');\nconst app = express();\nconst r = express.Router();\nr.get('/m', ${H});\napp.use(['/api', '/v2'], r);`,
+    });
+    expect(r).toEqual(['GET /api/m', 'GET /v2/m']);
+  });
+
+  it('calls a computed, RegExp or unreadable mount path unknown, never the root', async () => {
+    const { routes: r, notes } = await routes({
+      'server.js': [
+        `const express = require('express');`,
+        `const app = express();`,
+        `const BASE = process.env.BASE || '/base';`,
+        `const a = express.Router(); a.get('/x', ${H}); app.use(BASE, a);`,
+        `const b = express.Router(); b.get('/y', ${H}); app.use(/\\/re/, b);`,
+        `const c = express.Router(); c.get('/z', ${H}); app.use(\`/\${BASE}\`, c);`,
+      ].join('\n'),
+    });
+    expect(r).toEqual(['GET /x', 'GET /y', 'GET /z']);
+    expect(notes).toContain('3 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('reads a path constant imported from another module, and a middleware as no path', async () => {
+    const { routes: r, notes } = await routes({
+      'config.js': `module.exports.API = '/api';`,
+      'auth.js': `module.exports = (req, res, next) => next();`,
+      'server.js': [
+        `const express = require('express');`,
+        `const { API } = require('./config');`,
+        `const auth = require('./auth');`,
+        `const app = express();`,
+        `const r = express.Router(); r.get('/a', ${H});`,
+        `const s = express.Router(); s.get('/b', ${H});`,
+        `app.use(API, r);`,
+        `app.use(auth, s);`,
+      ].join('\n'),
+    });
+    expect(r).toEqual(['GET /api/a', 'GET /b']);
+    expect(notes).not.toContain('mount point could not be found');
+  });
+
+  it('prefixes an Express sub-app, and calls a router passed into a function unknown', async () => {
+    const { routes: r, notes } = await routes({
+      'server.js': [
+        `const express = require('express');`,
+        `const fill = require('./fill');`,
+        `const app = express();`,
+        `const admin = express(); admin.post('/cfg', ${H}); app.use('/admin', admin);`,
+        `const shared = express.Router(); fill(shared); app.use('/shared', shared);`,
+      ].join('\n'),
+      'fill.js': `module.exports = (router) => { router.post('/filled', ${H}); };`,
+    });
+    expect(r).toEqual(['POST /admin/cfg', 'POST /filled']);
+    expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('follows an app imported from another module', async () => {
+    const { routes: r, notes } = await routes({
+      'app.js': `const express = require('express');\nconst app = express();\nconst api = express.Router();\napp.use('/api', api);\nmodule.exports = { app, api };`,
+      'routes.js': `const { api } = require('./app');\napi.get('/items', ${H});`,
+    });
+    expect(r).toEqual(['GET /api/items']);
+    expect(notes).not.toContain('mount point could not be found');
+  });
+
+  it('does not lend a top-level router\'s prefix to a same-named router inside a function', async () => {
+    const { routes: r, notes } = await routes({
+      'server.js': [
+        `const express = require('express');`,
+        `const app = express();`,
+        `const router = express.Router(); router.get('/pub', ${H}); app.use('/api', router);`,
+        `function makeAdmin() { const router = express.Router(); router.get('/secret', ${H}); return router; }`,
+      ].join('\n'),
+    });
+    expect(r).toEqual(['GET /api/pub', 'GET /secret']);
+    expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('maps cross-file mounts when the directory is given as a relative path', async () => {
+    const dir = tree({
+      'server.js': `const express = require('express');\nconst app = express();\napp.use('/api', require('./r'));`,
+      'r.js': `const express = require('express');\nconst r = express.Router();\nr.get('/rel', ${H});\nmodule.exports = r;`,
+    });
+    const { map }: any = await buildInputMap(relative(process.cwd(), dir));
+    expect(map.endpoints.map((e: any) => e.route)).toEqual(['/api/rel']);
+  });
+
+  it('maps a chained route whose handler is a reference', async () => {
+    const { routes: r } = await routes({
+      'server.js': `const express = require('express');\nconst ctrl = require('./ctrl');\nconst app = express();\napp.route('/x').get(ctrl.x);`,
+      'ctrl.js': `exports.x = ${H};`,
+    });
+    expect(r).toEqual(['GET /x']);
   });
 });
