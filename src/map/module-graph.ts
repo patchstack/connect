@@ -4,6 +4,7 @@ import type { Sink, TsModule } from './types.js';
 import { guessScriptKind, isFnLike, localCalls } from './ast.js';
 import { buildModuleBindings, npmPackageOf, type Bindings } from './bindings.js';
 import { isInside } from './sources.js';
+import { resolvePathAlias, type PathAlias } from './imports.js';
 import { collectLocalSinks, type ModuleGraph } from './sinks.js';
 
 // --- cross-file (imported) helper tracing -----------------------------------
@@ -13,7 +14,7 @@ import { collectLocalSinks, type ModuleGraph } from './sinks.js';
 // inside the target), which covers the common shape while keeping the walk bounded and cheap.
 const RESOLVE_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
 
-export function createModuleGraph(ts: TsModule, opts: { cwd: string; boundary: string; followOutside?: boolean }): ModuleGraph {
+export function createModuleGraph(ts: TsModule, opts: { cwd: string; boundary: string; followOutside?: boolean; pathAliases?: PathAlias[] }): ModuleGraph {
   // file → { fnSinks, calleesOf, bindings } | null (unreadable/unparseable)
   type Entry = { fnSinks: Map<string, Sink[]>; calleesOf: Map<string, string[]>; bindings: Bindings };
   const cache = new Map<string, Entry | null>();
@@ -34,9 +35,12 @@ export function createModuleGraph(ts: TsModule, opts: { cwd: string; boundary: s
     return entry;
   };
 
-  /** Shared guard: resolve a relative specifier, and refuse to leave the project. */
+  /** Shared guard for relative imports and explicit path aliases. */
   const resolveInProject = (fromFile: string, specifier: string): string | undefined => {
-    const target = resolveRelativeModule(fromFile, specifier);
+    const base = specifier.startsWith('.') ? resolvePath(dirname(fromFile), specifier)
+      : resolvePathAlias(specifier, opts.pathAliases ?? []);
+    if (!base) return undefined;
+    const target = resolveModuleFile(base);
     if (!target) return undefined;
     // Stay inside the project: `../../other-repo/db` (or a symlink) would otherwise pull an unrelated
     // codebase into this app's attack surface. The primary walker enforces this; so must the resolver.
@@ -93,13 +97,8 @@ export function createModuleGraph(ts: TsModule, opts: { cwd: string; boundary: s
   };
 }
 
-// Resolve a RELATIVE specifier to a real file (extension + /index, and the TS-ESM `./db.js` → db.ts
-// convention). Bare package specifiers are intentionally NOT followed — that's node_modules, and a
-// dependency's internals are not this app's attack surface.
-function resolveRelativeModule(fromFile: string, spec: string): string | undefined {
-  if (!spec.startsWith('.')) return undefined;
-  const dir = dirname(fromFile);
-  const base = resolvePath(dir, spec);
+// Resolve a local source path (extension + /index, and the TS-ESM `./db.js` → db.ts convention).
+function resolveModuleFile(base: string): string | undefined {
   const candidates: string[] = [];
   const jsLike = /\.(js|jsx|mjs|cjs)$/.exec(base);
   if (jsLike) {

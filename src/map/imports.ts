@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { ImportedPackage, ImportSite, TsModule } from './types.js';
 import { npmPackageOf } from './bindings.js';
 import { recognizedSinkKinds } from './sinks.js';
@@ -24,6 +24,12 @@ import { recognizedSinkKinds } from './sinks.js';
 export interface PathAlias {
   prefix: string;
   wildcard: boolean;
+  inventoryOnly?: boolean;
+  resolution?: { base: string; target: string };
+}
+
+function matchesAlias(specifier: string, alias: PathAlias): boolean {
+  return alias.wildcard ? specifier.startsWith(alias.prefix) : specifier === alias.prefix;
 }
 
 /** One import edge as found in a single file. */
@@ -58,25 +64,49 @@ function isNpmPackageName(pkg: string): boolean {
  */
 export function readPathAliases(cwd: string): PathAlias[] {
   const aliases: PathAlias[] = [];
+  let primary = true;
   for (const name of ['tsconfig.json', 'jsconfig.json']) {
-    let paths: Record<string, unknown> | undefined;
+    let config: { extends?: unknown; compilerOptions?: { baseUrl?: unknown; paths?: Record<string, unknown> } };
     try {
       const raw = readFileSync(join(cwd, name), 'utf8');
-      const parsed = JSON.parse(stripJsonComments(raw)) as { compilerOptions?: { paths?: Record<string, unknown> } };
-      paths = parsed.compilerOptions?.paths;
+      config = JSON.parse(stripJsonComments(raw));
     } catch {
       continue; // absent or unparseable: fall back to the name check
     }
-    for (const key of Object.keys(paths ?? {})) {
+    const baseUrl = config?.compilerOptions?.baseUrl;
+    const base = typeof baseUrl === 'string' ? resolve(cwd, baseUrl)
+      : baseUrl === undefined && config?.extends === undefined ? resolve(cwd) : undefined;
+    for (const [key, paths] of Object.entries(config?.compilerOptions?.paths ?? {})) {
       if (key.startsWith('.')) continue; // a relative alias is already excluded as a non-package
       // The wildcard has to be carried, not flattened into a prefix: an alias `"foo"` covers the
       // specifier `foo` and nothing else, so prefix-matching it would also swallow the real npm
       // package `foobar`. Only `"foo/*"` is a prefix.
-      if (key.endsWith('*')) aliases.push({ prefix: key.slice(0, -1), wildcard: true });
-      else aliases.push({ prefix: key, wildcard: false });
+      const wildcard = key.endsWith('*');
+      const prefix = wildcard ? key.slice(0, -1) : key;
+      const alias: PathAlias = { prefix, wildcard, ...(!primary ? { inventoryOnly: true } : {}) };
+      // A single explicit substitution is sufficient evidence to follow a handler into local source.
+      if (primary && base && !prefix.includes('*') && Array.isArray(paths) && paths.length === 1
+        && typeof paths[0] === 'string' && paths[0] !== '' && paths[0].split('*').length <= (wildcard ? 2 : 1)) {
+        alias.resolution = { base, target: paths[0] };
+      }
+      aliases.push(alias);
     }
+    primary = false;
   }
   return aliases;
+}
+
+export function resolvePathAlias(specifier: string, aliases: PathAlias[]): string | undefined {
+  let best: PathAlias | undefined;
+  for (const alias of aliases) {
+    if (alias.inventoryOnly || !matchesAlias(specifier, alias)) continue;
+    if (!alias.wildcard) { best = alias; break; }
+    if (!best || alias.prefix.length > best.prefix.length) best = alias;
+  }
+  if (!best?.resolution) return undefined;
+  const { base, target } = best.resolution;
+  const suffix = specifier.slice(best.prefix.length);
+  return resolve(base, target.replace('*', () => suffix));
 }
 
 function stripJsonComments(text: string): string {
@@ -360,7 +390,7 @@ export function createImportInventory(aliases: PathAlias[] = []) {
     /** @param parsed whether these edges came from a full parse (names are trustworthy) or the scan. */
     add(relFile: string, edges: RawImport[], parsed: boolean): void {
       for (const edge of edges) {
-        const aliased = aliases.some((a) => (a.wildcard ? edge.specifier.startsWith(a.prefix) : edge.specifier === a.prefix));
+        const aliased = aliases.some((alias) => matchesAlias(edge.specifier, alias));
         if (aliased) continue;
         const pkg = npmPackageOf(edge.specifier);
         if (!pkg) continue; // relative/absolute path: app code, not a dependency

@@ -47,6 +47,7 @@ beforeAll(async () => {
     function run(cmd) { exec("legacy " + cmd); }
     const r = express.Router();
     r.route("/chained").get((req, res) => { fs.readFile(req.query.f, () => res.end()); });
+    app.use(r);
   `);
 
   // Fastify object-form registration with a method array.
