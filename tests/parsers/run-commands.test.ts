@@ -90,13 +90,22 @@ describe('scanLockfile with a dev server as the live server', () => {
 });
 
 describe('startRunsDevTooling fails closed', () => {
-  const base = { dependencies: { express: '^4', next: '^14', serve: '^14' }, devDependencies: { vite: '^5', tsx: '^4', 'ts-node': '^10', 'dotenv-cli': '^7' } };
+  const base = { dependencies: { express: '^4', next: '^14', serve: '^14', 'cross-env': '^7' }, devDependencies: { vite: '^5', tsx: '^4', 'ts-node': '^10', 'dotenv-cli': '^7' } };
   const start = (cmd: string, scripts: Record<string, string> = {}) =>
     startRunsDevTooling(app({ 'package.json': pkg({ ...base, scripts: { ...scripts, start: cmd } }) }));
 
   it.each([
     'sh -c "vite preview"',
     'node --import tsx server.ts',
+    "NODE_OPTIONS='--import tsx' node server.ts",
+    "env NODE_OPTIONS='--import tsx' node server.ts",
+    'export NODE_OPTIONS=--require=ts-node/register; node server.ts',
+    'node --require ./node_modules/ts-node/register server.ts',
+    'node --require=/app/node_modules/ts-node/register server.ts',
+    'node --env-file=.env server.js',
+    'npm --prefix ./worker run build',
+    'npx --package=vite node server.js',
+    'node node_modules/sibling/node_modules/unknown-tool/bin.js',
     'node --loader=tsx server.ts',
     'node -r ts-node/register server.ts',
     'node node_modules/vite/bin/vite.js preview',
@@ -116,6 +125,8 @@ describe('startRunsDevTooling fails closed', () => {
   it.each([
     'node server.js',
     'NODE_ENV=production node dist/index.js',
+    'node --enable-source-maps --max-old-space-size=512 server.js',
+    'npx --yes node server.js',
     'next start -p 3000',
     'serve -s dist',
     'npm run build && node server.js',
@@ -123,6 +134,12 @@ describe('startRunsDevTooling fails closed', () => {
     'bun server.ts',
   ])('keeps scope for %s', (cmd) => {
     expect(start(cmd, { build: 'echo built' })).toBe(false);
+  });
+
+  it('includes npm lifecycle hooks for the configured start and nested scripts', () => {
+    expect(start('node server.js', { prestart: 'tsx prepare.ts' })).toBe(true);
+    expect(start('npm run serve', { serve: 'node server.js', postserve: 'tsx after.ts' })).toBe(true);
+    expect(start('npm run serve', { serve: 'node server.js', preserver: 'tsx other.ts' })).toBe(false);
   });
 
   it('reads a multi-line .replit argv with sh -c', () => {
@@ -140,7 +157,7 @@ describe('startRunsDevTooling fails closed', () => {
 });
 
 describe('a stale lockfile', () => {
-  it('cannot call a package package.json lists as a dependency dev-only', async () => {
+  it('withholds stale scope for descendants of a newly promoted dev dependency', async () => {
     const dir = app({
       'package.json': pkg({ name: 'x', version: '1.0.0', dependencies: { ms: '2.1.3', vite: '5.0.0' } }),
       'package-lock.json': pkg({
@@ -148,13 +165,15 @@ describe('a stale lockfile', () => {
         packages: {
           '': { name: 'x', version: '1.0.0', dependencies: { ms: '2.1.3', vite: '5.0.0' } },
           'node_modules/ms': { version: '2.1.3' },
-          'node_modules/vite': { version: '5.0.0', dev: true },
+          'node_modules/vite': { version: '5.0.0', dev: true, dependencies: { esbuild: '0.21.0' } },
+          'node_modules/esbuild': { version: '0.21.0', dev: true },
         },
       }),
     });
     const { scanLockfile } = await import('../../src/parsers/index.js');
     const manifest = await scanLockfile(dir);
-    expect(manifest.packages.find((p) => p.name === 'vite')?.dev).toBe(false);
+    expect(manifest.packages.find((p) => p.name === 'esbuild')).toBeDefined();
+    expect(manifest.packages.every((p) => p.dev === undefined)).toBe(true);
   });
 });
 
@@ -165,6 +184,7 @@ describe('run commands declared by hosting', () => {
   it.each([
     ['Dockerfile', 'FROM node:20\nCMD ["npm", "run", "dev"]\n'],
     ['Dockerfile', 'FROM node:20\nCMD npm run dev\n'],
+    ['Dockerfile', 'FROM node:20\nENV NODE_OPTIONS=--import=tsx\nCMD ["node", "server.js"]\n'],
     ['Containerfile', 'FROM node:20\nENTRYPOINT ["npx", "vite", "--host"]\n'],
     ['railway.json', JSON.stringify({ deploy: { startCommand: 'npm run dev' } })],
     ['railway.toml', '[deploy]\nstartCommand = "npm run dev"\n'],
@@ -196,7 +216,8 @@ describe('a workspace member with no lockfile of its own', () => {
           'apps/web': { name: 'web', dependencies: { ms: '2.1.3' }, devDependencies: { vite: '5.0.0' } },
           'node_modules/web': { resolved: 'apps/web', link: true },
           'node_modules/ms': { version: '2.1.3' },
-          'node_modules/vite': { version: '5.0.0', dev: true },
+          'node_modules/vite': { version: '5.0.0', dev: true, dependencies: { esbuild: '0.21.0' } },
+          'node_modules/esbuild': { version: '0.21.0', dev: true },
         },
       }),
       'apps/web/package.json': pkg({ name: 'web', dependencies: { ms: '2.1.3' }, devDependencies: { vite: '5.0.0' } }),

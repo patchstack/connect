@@ -35,6 +35,9 @@ const BUILTINS = new Set([
 const WRAPPERS = new Set(['env', 'exec', 'nohup', 'time', 'cross-env', 'cross-env-shell']);
 /** `node` options whose value names a module it loads before the app. */
 const NODE_LOADERS = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader']);
+const SAFE_NODE_FLAGS = new Set(['--enable-source-maps', '--no-warnings', '--experimental-strip-types', '--no-experimental-strip-types']);
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const EXECUTION_ENV = /^(?:NODE_OPTIONS|NODE_PATH|PATH|ENV|BASH_ENV|npm_config_.+|BUN_OPTIONS)=./i;
 const MAX_DEPTH = 6;
 
 function readJson(path: string): unknown {
@@ -120,27 +123,33 @@ function packageOf(specifier: string): string {
 
 class Reader {
   private readonly dev: Set<string>;
+  private readonly production: Set<string>;
   private readonly owners: Map<string, string>;
 
   constructor(cwd: string, private readonly manifest: Manifest) {
-    const production = new Set([
+    this.production = new Set([
       ...Object.keys(manifest.dependencies ?? {}),
       ...Object.keys(manifest.optionalDependencies ?? {}),
       ...Object.keys(manifest.peerDependencies ?? {}),
     ]);
-    this.dev = new Set(Object.keys(manifest.devDependencies ?? {}).filter((name) => !production.has(name)));
+    this.dev = new Set(Object.keys(manifest.devDependencies ?? {}).filter((name) => !this.production.has(name)));
     this.owners = binaryOwners(cwd, manifest);
   }
 
   /** True unless every command in the line is understood and runs nothing from devDependencies. */
   unsafe(line: string, depth = 0): boolean {
-    if (depth > MAX_DEPTH) return true;
+    if (depth > MAX_DEPTH || /\$\(|`/.test(line)) return true;
     return commands(line).some((words) => this.unsafeCommand(words, depth));
   }
 
-  private script(name: string, depth: number): boolean {
-    const body = this.manifest.scripts?.[name];
-    return body === undefined ? true : this.unsafe(body, depth + 1);
+  script(name: string, depth: number): boolean {
+    const scripts = this.manifest.scripts;
+    const body = scripts?.[name];
+    if (typeof body !== 'string' || body.trim() === '') return true;
+    return [`pre${name}`, name, `post${name}`].some((part) => {
+      const command = scripts?.[part];
+      return command !== undefined && (typeof command !== 'string' || this.unsafe(command, depth + 1));
+    });
   }
 
   private binary(name: string): boolean {
@@ -149,20 +158,20 @@ class Reader {
   }
 
   private unsafeCommand(input: string[], depth: number): boolean {
-    let words = [...input];
+    if (depth > MAX_DEPTH) return true;
+    const words = [...input];
     // Leading VAR=value assignments, and wrappers that run their arguments.
     for (;;) {
-      if (words[0] !== undefined && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) { words.shift(); continue; }
-      if (words[0] !== undefined && WRAPPERS.has(words[0])) {
+      if (words[0] !== undefined && ASSIGNMENT.test(words[0])) {
+        if (EXECUTION_ENV.test(words[0])) return true;
         words.shift();
-        while (words[0] !== undefined && (words[0].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]))) words.shift();
         continue;
       }
-      if (words[0] === 'dotenv' || words[0] === 'dotenvx') {
-        const separator = words.indexOf('--');
-        if (separator < 0) return true;
-        if (this.binary(words[0])) return true;
-        words = words.slice(separator + 1);
+      if (words[0] !== undefined && WRAPPERS.has(words[0])) {
+        if (words[0].startsWith('cross-env') && this.binary(words[0])) return true;
+        words.shift();
+        if (words[0] === '--') words.shift();
+        else if (words[0]?.startsWith('-')) return true;
         continue;
       }
       break;
@@ -170,23 +179,31 @@ class Reader {
 
     const [first, second, third] = words;
     if (first === undefined) return false;
+    if (first === 'export') return words.slice(1).some((word) => EXECUTION_ENV.test(word));
     if (BUILTINS.has(first)) return false;
 
     // sh -c "…" runs the quoted line.
     if ((first === 'sh' || first === 'bash') && second === '-c') return third === undefined || this.unsafe(third, depth + 1);
 
     if (first === 'node') return this.unsafeNode(words.slice(1));
+    if (first === 'dotenv' || first === 'dotenvx') return true;
 
     // Package managers: a script by name, or a binary through exec/dlx/x.
     if (first === 'npm') {
-      const rest = words.slice(1).filter((w, i, all) => !(w.startsWith('--prefix') || all[i - 1] === '--prefix'));
+      const rest = words.slice(1);
+      if (rest[0] === '--prefix' || rest[0]?.startsWith('--prefix=')) {
+        const directory = rest[0] === '--prefix' ? (rest.splice(0, 2)[1]) : rest.shift()!.slice('--prefix='.length);
+        if (directory !== '.' && directory !== './') return true;
+      }
+      if (rest.some((word) => word === '--prefix' || word.startsWith('--prefix='))) return true;
       if (rest[0] === 'run' || rest[0] === 'run-script') return rest[1] === undefined || this.script(rest[1], depth);
       if (rest[0] === 'start' || rest[0] === 'test') return this.script(rest[0], depth);
       if (rest[0] === 'exec' || rest[0] === 'x') return rest[1] === undefined || this.unsafeCommand(rest.slice(1).filter((w) => w !== '--'), depth + 1);
       return true;
     }
     if (first === 'npx' || first === 'bunx') {
-      const rest = words.slice(1).filter((w) => !w.startsWith('-'));
+      const rest = words.slice(1);
+      while (rest[0] === '--yes' || rest[0] === '-y' || rest[0] === '--no-install' || rest[0] === '--') rest.shift();
       return rest[0] === undefined || this.unsafeCommand(rest, depth + 1);
     }
     if (first === 'pnpm' || first === 'yarn' || first === 'bun') {
@@ -211,12 +228,23 @@ class Reader {
       if (NODE_LOADERS.has(flag)) {
         const value = inline ?? args[++i];
         if (value === undefined) return true;
-        if (!value.startsWith('.') && !value.startsWith('/') && this.dev.has(packageOf(value))) return true;
+        if (value.startsWith('node:')) continue;
+        const dependencyPath = value.replaceAll('\\', '/');
+        const at = dependencyPath.lastIndexOf('node_modules/');
+        if (at === -1 && (dependencyPath.startsWith('.') || dependencyPath.startsWith('/') || dependencyPath.includes(':'))) return true;
+        const specifier = at === -1 ? dependencyPath : dependencyPath.slice(at);
+        const name = packageOf(specifier);
+        if (this.dev.has(name) || !this.production.has(name)) return true;
         continue;
       }
-      if (arg.startsWith('-')) continue;
+      if (arg.startsWith('-')) {
+        if (!SAFE_NODE_FLAGS.has(flag) && !/^--max-old-space-size=\d+$/.test(arg)) return true;
+        continue;
+      }
       // The script: a file inside a dev package is that package running.
-      return /(^|\/)node_modules\//.test(arg) && this.dev.has(packageOf(arg.slice(arg.indexOf('node_modules/'))));
+      const script = arg.replaceAll('\\', '/');
+      const at = script.lastIndexOf('node_modules/');
+      return at !== -1 && !this.production.has(packageOf(script.slice(at)));
     }
 
     return false; // `node` alone, or only flags
@@ -264,6 +292,7 @@ function declaredRunCommands(cwd: string): Array<string | null> {
       continue;
     }
     for (const line of lines) {
+      if (/^\s*ENV\s+(?:.*\s)?(?:NODE_OPTIONS|NODE_PATH|BASH_ENV|BUN_OPTIONS)(?:[=\s])/i.test(line)) found.push(null);
       const match = /^\s*(?:CMD|ENTRYPOINT)\s+(.+)$/i.exec(line);
       if (!match) continue;
       const value = match[1]!.trim();
@@ -440,9 +469,8 @@ export function startRunsDevTooling(cwd: string): boolean | null {
   if (typeof parsed !== 'object' || parsed === null) return null;
   const manifest = parsed as Manifest;
   const reader = new Reader(cwd, manifest);
-  const declared = [...(manifest.scripts?.start !== undefined ? [manifest.scripts.start] : []), ...declaredRunCommands(cwd)];
-
-  return declared.some((command) => command === null || command.trim() === '' || reader.unsafe(command));
+  if (['prestart', 'start', 'poststart'].some((name) => manifest.scripts?.[name] !== undefined) && reader.script('start', 0)) return true;
+  return declaredRunCommands(cwd).some((command) => command === null || command.trim() === '' || reader.unsafe(command));
 }
 
 /** Names package.json lists for production, whatever a (possibly stale) lockfile says about them. */

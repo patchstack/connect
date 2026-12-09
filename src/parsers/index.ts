@@ -105,17 +105,13 @@ export async function scanLockfile(cwd: string): Promise<Manifest> {
       ],
     };
   }
-  if (startRunsDevTooling(cwd) === true) {
+  const production = productionDependencyNames(cwd);
+  // If a production dependency outgrew the lockfile's scope, its children can have outgrown it too.
+  const staleScope = manifest.packages.some((entry) => entry.dev === true && production.has(entry.name));
+  if (startRunsDevTooling(cwd) === true || staleScope) {
     return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
   }
-
-  // A lockfile not regenerated since a package moved into `dependencies` still calls it dev. package.json
-  // is the newer word on the app's own dependencies, so those names are production whatever it says.
-  const production = productionDependencyNames(cwd);
-  return {
-    ...manifest,
-    packages: manifest.packages.map((entry) => (entry.dev === true && production.has(entry.name) ? { ...entry, dev: false } : entry)),
-  };
+  return manifest;
 }
 
 async function scanLockfileSources(cwd: string): Promise<Manifest> {
