@@ -535,3 +535,25 @@ export function createSupabaseGuard(opts: {
 export function createServerFnGuard(opts: {
   protection: Protection;
 }): (data: unknown) => Promise<{ rule?: string; message: string } | null>;
+
+/** Wire limits for an explicitly selected JSON decoding boundary. */
+export interface JsonBodyLimits {
+  /** Maximum UTF-8 bytes read across all chunks. */
+  maxBytes: number;
+  /** Maximum nesting of objects and arrays. */
+  maxDepth: number;
+  /** Maximum strings, scalar runs, and JSON punctuation tokens. */
+  maxTokens: number;
+}
+
+export class JsonBodyError extends Error {
+  constructor(reason: 'bytes' | 'depth' | 'tokens' | 'invalid-utf8');
+  readonly reason: 'bytes' | 'depth' | 'tokens' | 'invalid-utf8';
+  readonly status: 400 | 413;
+}
+
+/** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
+export function readBoundedJsonBody(
+  body: ReadableStream<Uint8Array> | null,
+  limits: JsonBodyLimits,
+): Promise<string>;
