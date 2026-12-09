@@ -171,7 +171,11 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
   const groupsOf = (value: unknown): Record<string, Record<string, unknown>> => {
     if (typeof value !== 'object' || value === null) return {};
     const out: Record<string, Record<string, unknown>> = {};
-    for (const [group, deps] of Object.entries(value as Record<string, unknown>)) {
+    // Only the groups read here, each an own property: a `__proto__` key in the lockfile must not become
+    // this object's prototype.
+    for (const group of [...PRODUCTION_GROUPS, 'devDependencies']) {
+      if (!Object.hasOwn(value, group)) continue;
+      const deps = (value as Record<string, unknown>)[group];
       if (typeof deps === 'object' && deps !== null && !Array.isArray(deps)) {
         out[group] = deps as Record<string, unknown>;
       }
@@ -202,8 +206,9 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
       if (marker > 0) {
         // A workspace the lockfile does not list is unknown, not dependency-free: reading it as empty
         // would let its production dependencies fall to the dev side.
-        const workspace = byPath[descriptor.slice(marker + '@workspace:'.length)];
-        return workspace === undefined ? null : groupsOf(workspace);
+        const workspacePath = descriptor.slice(marker + '@workspace:'.length);
+        // An own property only: `x@workspace:constructor` must not read Object.prototype's as an empty workspace.
+        return Object.hasOwn(byPath, workspacePath) ? groupsOf(byPath[workspacePath]) : null;
       }
     }
     const info = value.slice(1).find((part) => typeof part === 'object' && part !== null && !Array.isArray(part));
@@ -213,8 +218,9 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
   const walk = (roots: Array<{ chain: string[]; dep: string; required: boolean }>): Set<string> | null => {
     const seen = new Set<string>();
     const queue = [...roots];
-    while (queue.length > 0) {
-      const next = queue.shift() as { chain: string[]; dep: string; required: boolean };
+    // Read by index: `shift()` moves every remaining entry, which makes a large lockfile's walk quadratic.
+    for (let head = 0; head < queue.length; head++) {
+      const next = queue[head]!;
       const resolved = resolve(next.chain, next.dep);
       if (resolved === null) {
         if (next.required) return null;

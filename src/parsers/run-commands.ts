@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 // Does the command that serves this app run something from devDependencies?
@@ -39,18 +39,75 @@ const SAFE_NODE_FLAGS = new Set(['--enable-source-maps', '--no-warnings', '--exp
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const EXECUTION_ENV = /^(?:NODE_OPTIONS|NODE_PATH|PATH|ENV|BASH_ENV|npm_config_.+|BUN_OPTIONS)=./i;
 const MAX_DEPTH = 6;
+/** Environment a config can set for the live process that makes `node` or the shell load other code. */
+const NODE_ENV_VARS = /\b(?:NODE_OPTIONS|NODE_PATH|BUN_OPTIONS|BASH_ENV)\b/;
+/**
+ * Binaries that start commands of their own (`concurrently "vite" "node server.js"`, a pm2 ecosystem
+ * file): what they run is not read here, so they are unsafe whichever group installs them.
+ */
+const RUNNERS = new Set([
+  'concurrently', 'npm-run-all', 'run-p', 'run-s', 'pm2', 'pm2-runtime', 'forever', 'nodemon', 'ts-node-dev',
+  'start-server-and-test', 'webpack-dev-server',
+]);
+/**
+ * Framework subcommands that serve through the dev pipeline, which loads the build config and its plugins
+ * (postcss, the TypeScript compiler, bundler plugins) live, whichever group installs the framework. `''` is
+ * the binary with no subcommand: bare `next` is `next dev`.
+ */
+const DEV_SUBCOMMANDS = new Map<string, string[]>(Object.entries({
+  next: ['', 'dev'], nuxt: ['dev'], nuxi: ['dev'], astro: ['dev'], remix: ['dev'], 'react-router': ['dev'],
+  'svelte-kit': ['dev'], gatsby: ['develop'], webpack: ['serve', 's', 'server'], ng: ['serve', 's'],
+  'react-scripts': ['start'], 'vue-cli-service': ['serve'],
+}));
 
-function readJson(path: string): unknown {
+/** A dev server, watcher or command runner, by binary (or package) name and its arguments. */
+function devServer(words: string[]): boolean {
+  const binary = words[0]!.replace(/^(?:\.\/)?node_modules\/\.bin\//, '');
+  const subcommand = words[1] === undefined || words[1].startsWith('-') ? '' : words[1];
+  // Every vite command but a one-off build serves through the config's plugins, `vite preview` included.
+  if (binary === 'vite') return subcommand !== 'build';
+  // A Map, not an object: a command named `toString` or `__proto__` must not reach Object.prototype.
+  return RUNNERS.has(binary) || (DEV_SUBCOMMANDS.get(binary)?.includes(subcommand) ?? false);
+}
+
+/** Larger than any real config or manifest; a bigger file is not read. */
+const MAX_FILE_BYTES = 1024 * 1024;
+
+/**
+ * A file's text: `undefined` when there is no such file, `null` when there is one but it is not read (not a
+ * regular file, larger than MAX_FILE_BYTES, or failing to open). A committed `Procfile -> /dev/zero` or a
+ * FIFO must neither hang the scan nor read as absent, because for a run-command config absence means safe.
+ */
+export function readText(path: string): string | null | undefined {
+  let stats;
   try {
-    return JSON.parse(readFileSync(path, 'utf8'));
+    stats = statSync(path);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? undefined : null;
+  }
+  if (!stats.isFile() || stats.size > MAX_FILE_BYTES) return null;
+  let fd: number | undefined;
+  try {
+    // Non-blocking, and checked again once open, so a path swapped for a FIFO in between cannot block.
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size > MAX_FILE_BYTES) return null;
+    const text = readFileSync(fd, 'utf8');
+    return text.length > MAX_FILE_BYTES ? null : text;
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
-function readText(path: string): string | null {
+/** Parsed JSON, or null when the file is absent, unreadable or not JSON. */
+function readJson(path: string): unknown {
+  const text = readText(path);
+  if (typeof text !== 'string') return null;
   try {
-    return readFileSync(path, 'utf8');
+    return JSON.parse(text);
   } catch {
     return null;
   }
@@ -98,16 +155,45 @@ function commands(line: string): string[][] {
   return out;
 }
 
-/** Package names whose binaries this project can run, by binary name. */
-function binaryOwners(cwd: string, manifest: Manifest): Map<string, string> {
-  const owners = new Map<string, string>();
+interface BinaryOwners {
+  /** Every package whose installed package.json declares the binary. */
+  claimed: Map<string, Set<string>>;
+  /** Every package whose name, scope stripped, is the binary's: the fallback when nothing installed claims it. */
+  guessed: Map<string, Set<string>>;
+  /** Packages whose installed package.json exists but cannot be read: their binaries are unknown. */
+  unreadable: Set<string>;
+}
+
+/**
+ * The packages that can install each binary name. Every owner is kept, not the last group read: with
+ * `@remix-run/serve` in dependencies and `serve` in devDependencies, `serve` must still resolve to the dev
+ * package.
+ */
+function binaryOwners(cwd: string, manifest: Manifest): BinaryOwners {
+  const owners: BinaryOwners = { claimed: new Map(), guessed: new Map(), unreadable: new Set() };
+  const add = (map: Map<string, Set<string>>, binary: string, name: string) => {
+    const set = map.get(binary);
+    if (set === undefined) map.set(binary, new Set([name]));
+    else set.add(name);
+  };
   const groups = [manifest.devDependencies, manifest.dependencies, manifest.optionalDependencies];
   for (const group of groups) {
     for (const name of Object.keys(group ?? {})) {
-      owners.set(name.includes('/') ? name.slice(name.indexOf('/') + 1) : name, name);
-      const pkg = readJson(join(cwd, 'node_modules', name, 'package.json'));
-      const bin = typeof pkg === 'object' && pkg !== null ? (pkg as { bin?: unknown }).bin : undefined;
-      if (typeof bin === 'object' && bin !== null) for (const key of Object.keys(bin)) owners.set(key, name);
+      const unscoped = name.includes('/') ? name.slice(name.indexOf('/') + 1) : name;
+      add(owners.guessed, unscoped, name);
+      const text = readText(join(cwd, 'node_modules', name, 'package.json'));
+      if (text === undefined) continue;
+      let pkg: unknown = null;
+      try {
+        if (text !== null) pkg = JSON.parse(text);
+      } catch { /* unreadable below */ }
+      if (typeof pkg !== 'object' || pkg === null) {
+        owners.unreadable.add(name);
+        continue;
+      }
+      const bin = (pkg as { bin?: unknown }).bin;
+      if (typeof bin === 'string') add(owners.claimed, unscoped, name);
+      else if (typeof bin === 'object' && bin !== null) for (const key of Object.keys(bin)) add(owners.claimed, key, name);
     }
   }
 
@@ -124,7 +210,11 @@ function packageOf(specifier: string): string {
 class Reader {
   private readonly dev: Set<string>;
   private readonly production: Set<string>;
-  private readonly owners: Map<string, string>;
+  private readonly owners: BinaryOwners;
+  /** Each script's answer, once known: a script fanned out to many times is still read once. */
+  private readonly scripts = new Map<string, boolean>();
+  /** Scripts being read now; meeting one again is a cycle. */
+  private readonly reading = new Set<string>();
 
   constructor(cwd: string, private readonly manifest: Manifest) {
     this.production = new Set([
@@ -139,22 +229,50 @@ class Reader {
   /** True unless every command in the line is understood and runs nothing from devDependencies. */
   unsafe(line: string, depth = 0): boolean {
     if (depth > MAX_DEPTH || /\$\(|`/.test(line)) return true;
-    return commands(line).some((words) => this.unsafeCommand(words, depth));
-  }
-
-  script(name: string, depth: number): boolean {
-    const scripts = this.manifest.scripts;
-    const body = scripts?.[name];
-    if (typeof body !== 'string' || body.trim() === '') return true;
-    return [`pre${name}`, name, `post${name}`].some((part) => {
-      const command = scripts?.[part];
-      return command !== undefined && (typeof command !== 'string' || this.unsafe(command, depth + 1));
+    // After `cd` elsewhere, a script name or a binary resolves against another package.json and
+    // node_modules than the ones read here. Only `node` running a file, and builtins, still read the same.
+    let moved = false;
+    return commands(line).some((words) => {
+      const head = words.find((word) => !ASSIGNMENT.test(word));
+      if (moved && head !== undefined && head !== 'node' && !BUILTINS.has(head)) return true;
+      if (words[0] === 'cd' && !['.', './'].includes(words[1] ?? '')) moved = true;
+      return this.unsafeCommand(words, depth);
     });
   }
 
+  /** The script body package.json declares under this name, only as an own property. */
+  scriptBody(name: string): unknown {
+    const scripts = this.manifest.scripts;
+    return typeof scripts === 'object' && scripts !== null && Object.hasOwn(scripts, name) ? scripts[name] : undefined;
+  }
+
+  script(name: string, depth: number): boolean {
+    // A script's answer does not depend on where it is run from, and any `true` makes the whole answer
+    // `true`, so one read per script is exact. A script already being read is a cycle: unsafe.
+    const known = this.scripts.get(name);
+    if (known !== undefined) return known;
+    if (this.reading.has(name)) return true;
+    this.reading.add(name);
+    let result: boolean;
+    try {
+      const body = this.scriptBody(name);
+      result = typeof body !== 'string' || body.trim() === '' || [`pre${name}`, name, `post${name}`].some((part) => {
+        const command = this.scriptBody(part);
+        return command !== undefined && (typeof command !== 'string' || this.unsafe(command, depth + 1));
+      });
+    } finally {
+      this.reading.delete(name);
+    }
+    this.scripts.set(name, result);
+    return result;
+  }
+
   private binary(name: string): boolean {
-    const owner = this.owners.get(name.replace(/^(?:\.\/)?node_modules\/\.bin\//, ''));
-    return owner === undefined || this.dev.has(owner);
+    // A dev package whose installed manifest cannot be read could install any binary.
+    if ([...this.owners.unreadable].some((owner) => this.dev.has(owner))) return true;
+    const binary = name.replace(/^(?:\.\/)?node_modules\/\.bin\//, '');
+    const owners = this.owners.claimed.get(binary) ?? this.owners.guessed.get(binary);
+    return owners === undefined || [...owners].some((owner) => this.dev.has(owner));
   }
 
   private unsafeCommand(input: string[], depth: number): boolean {
@@ -196,6 +314,10 @@ class Reader {
         if (directory !== '.' && directory !== './') return true;
       }
       if (rest.some((word) => word === '--prefix' || word.startsWith('--prefix='))) return true;
+      // Flags before `--` are npm's own, and `-w`/`--workspace` runs another package's script of that name.
+      const separator = rest.indexOf('--');
+      const own = separator === -1 ? rest : rest.slice(0, separator);
+      if (own.slice(1).some((word) => word.startsWith('-') && !['--silent', '-s', '--if-present'].includes(word))) return true;
       if (rest[0] === 'run' || rest[0] === 'run-script') return rest[1] === undefined || this.script(rest[1], depth);
       if (rest[0] === 'start' || rest[0] === 'test') return this.script(rest[0], depth);
       if (rest[0] === 'exec' || rest[0] === 'x') return rest[1] === undefined || this.unsafeCommand(rest.slice(1).filter((w) => w !== '--'), depth + 1);
@@ -213,17 +335,19 @@ class Reader {
       if (rest[0] === undefined) return true;
       // A script of that name wins; otherwise the manager runs the binary (`yarn vite`, `bun run vite`), or,
       // for bun, a file (`bun server.ts`).
-      if (this.manifest.scripts?.[rest[0]] !== undefined) return this.script(rest[0], depth);
+      if (this.scriptBody(rest[0]) !== undefined) return this.script(rest[0], depth);
       if (first === 'bun' && /\.[cm]?[jt]sx?$/.test(rest[0])) return false;
-      return this.binary(rest[0]);
+      return devServer(rest) || this.binary(rest[0]);
     }
 
-    return this.binary(first);
+    return devServer(words) || this.binary(first);
   }
 
   private unsafeNode(args: string[]): boolean {
     for (let i = 0; i < args.length; i++) {
       const arg = args[i]!;
+      // `node $FLAGS server.js`: an expansion can be any option, a loader included.
+      if (arg.includes('$')) return true;
       const [flag, inline] = arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, undefined];
       if (NODE_LOADERS.has(flag)) {
         const value = inline ?? args[++i];
@@ -244,7 +368,9 @@ class Reader {
       // The script: a file inside a dev package is that package running.
       const script = arg.replaceAll('\\', '/');
       const at = script.lastIndexOf('node_modules/');
-      return at !== -1 && !this.production.has(packageOf(script.slice(at)));
+      if (at === -1) return false;
+      const name = packageOf(script.slice(at));
+      return !this.production.has(name) || devServer([name, ...args.slice(i + 1)]);
     }
 
     return false; // `node` alone, or only flags
@@ -254,13 +380,23 @@ class Reader {
 /** Run commands declared outside package.json. Unparseable declarations come back as `null`. */
 function declaredRunCommands(cwd: string): Array<string | null> {
   const found: Array<string | null> = [];
+  // Pushed one by one: spreading the list a 1 MiB config can yield into push() overflows the call stack.
+  const add = (values: Iterable<string | null>) => {
+    for (const value of values) found.push(value);
+  };
+  // A config that exists but is not read (a special file, oversized) is unread, not absent: null.
+  const config = (path: string): string | null => {
+    const text = readText(path);
+    if (text === null) found.push(null);
+    return text ?? null;
+  };
 
-  const replit = readText(join(cwd, '.replit'));
+  const replit = config(join(cwd, '.replit'));
   if (replit !== null) {
     // `run = "npm run dev"` or `run = ["sh", "-c", "npm run start"]`, possibly across lines, top level or
     // under [deployment].
-    for (const match of replit.matchAll(/^\s*run\s*=\s*(\[[\s\S]*?\]|"(?:[^"\\]|\\.)*"|'[^']*')/gm)) {
-      const value = match[1]!;
+    const before = found.length;
+    for (const value of replitRunValues(replit)) {
       if (value.startsWith('[')) {
         const parts = [...value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => m[1] ?? m[2] ?? '');
         // An argv array: quote each part so `sh -c "…"` survives as one argument.
@@ -269,10 +405,15 @@ function declaredRunCommands(cwd: string): Array<string | null> {
         found.push(value.slice(1, -1));
       }
     }
-    if (/^\s*run\s*=/m.test(replit) && found.length === 0) found.push(null);
+    if (/^[ \t]*run\s*=/m.test(replit) && found.length === before) found.push(null);
+    if (NODE_ENV_VARS.test(replit)) found.push(null);
   }
 
-  const procfile = readText(join(cwd, 'Procfile'));
+  // npm hands `node-options` to every script it runs, as NODE_OPTIONS.
+  const npmrc = config(join(cwd, '.npmrc'));
+  if (npmrc !== null && /^[ \t]*node[-_]options\s*=/im.test(npmrc)) found.push(null);
+
+  const procfile = config(join(cwd, 'Procfile'));
   if (procfile !== null) {
     // Every process type runs in production, not only `web`.
     for (const line of procfile.split(/\r?\n/)) {
@@ -284,7 +425,7 @@ function declaredRunCommands(cwd: string): Array<string | null> {
 
   // Container images: every CMD and ENTRYPOINT of every Dockerfile at the root or under docker/.
   for (const file of dockerfiles(cwd)) {
-    const text = readText(file);
+    const text = config(file);
     if (text === null) continue;
     const lines = dockerLines(text);
     if (lines === null) {
@@ -292,43 +433,45 @@ function declaredRunCommands(cwd: string): Array<string | null> {
       continue;
     }
     for (const line of lines) {
-      if (/^\s*ENV\s+(?:.*\s)?(?:NODE_OPTIONS|NODE_PATH|BASH_ENV|BUN_OPTIONS)(?:[=\s])/i.test(line)) found.push(null);
-      const match = /^\s*(?:CMD|ENTRYPOINT)\s+(.+)$/i.exec(line);
+      if (/^\s*ENV\s(?:.*\s)?(?:NODE_OPTIONS|NODE_PATH|BASH_ENV|BUN_OPTIONS)(?:[=\s])/i.test(line)) found.push(null);
+      const match = /^\s*(?:CMD|ENTRYPOINT)\s([\s\S]*)$/i.exec(line);
       if (!match) continue;
       const value = match[1]!.trim();
+      if (value === '') continue;
       found.push(value.startsWith('[') ? argv(value) : value);
     }
   }
 
   // Compose files override an image's command.
   for (const name of ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml']) {
-    const text = readText(join(cwd, name));
-    if (text !== null) found.push(...yamlKeyed(text, ['command', 'entrypoint']));
+    const text = config(join(cwd, name));
+    if (text !== null) add([...yamlKeyed(text, ['command', 'entrypoint']), ...nodeOptionsIn(text)]);
   }
 
   // Hosting configs that name a start command: Railway, Nixpacks, Render, Fly. A line that mentions a start
   // key but cannot be read exactly counts as unreadable, so syntax this does not model fails closed rather
   // than being skipped.
-  const railwayToml = readText(join(cwd, 'railway.toml'));
-  if (railwayToml !== null) found.push(...tomlKeyed(railwayToml, (path) => path.at(-1) === 'startCommand', /startCommand/));
-  const nixpacksToml = readText(join(cwd, 'nixpacks.toml'));
-  if (nixpacksToml !== null) found.push(...tomlKeyed(nixpacksToml, (path) => path.at(-1) === 'cmd', /\bcmd\b/));
-  const flyToml = readText(join(cwd, 'fly.toml'));
+  const railwayToml = config(join(cwd, 'railway.toml'));
+  if (railwayToml !== null) add([...tomlKeyed(railwayToml, (path) => path.at(-1) === 'startCommand', /startCommand/), ...nodeOptionsIn(railwayToml)]);
+  const nixpacksToml = config(join(cwd, 'nixpacks.toml'));
+  if (nixpacksToml !== null) add([...tomlKeyed(nixpacksToml, (path) => path.at(-1) === 'cmd', /\bcmd\b/), ...nodeOptionsIn(nixpacksToml)]);
+  const flyToml = config(join(cwd, 'fly.toml'));
   if (flyToml !== null) {
-    found.push(...tomlKeyed(
+    add([...tomlKeyed(
       flyToml,
       // Every process group, whatever it is called, and an explicit `cmd`/`entrypoint`. Not `app`: the app's name.
       (path) => (path[0] === 'processes' && path.length === 2) || ['cmd', 'entrypoint'].includes(path.at(-1)!),
       /\bprocesses\b|\bcmd\b|\bentrypoint\b/,
-    ));
+    ), ...nodeOptionsIn(flyToml)]);
   }
   for (const name of ['render.yaml', 'render.yml']) {
-    const text = readText(join(cwd, name));
-    if (text !== null) found.push(...yamlKeyed(text, ['startCommand', 'dockerCommand']));
+    const text = config(join(cwd, name));
+    if (text !== null) add([...yamlKeyed(text, ['startCommand', 'dockerCommand']), ...nodeOptionsIn(text)]);
   }
   for (const [name, key] of [['railway.json', 'startCommand'], ['nixpacks.json', 'cmd']] as const) {
-    const text = readText(join(cwd, name));
+    const text = config(join(cwd, name));
     if (text === null) continue;
+    add(nodeOptionsIn(text));
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -337,10 +480,52 @@ function declaredRunCommands(cwd: string): Array<string | null> {
       continue;
     }
     // Every occurrence, so `environments.production.deploy.startCommand` is read alongside `deploy`.
-    found.push(...jsonValuesOf(parsed, key).map((v) => (typeof v === 'string' && v.trim() !== '' ? v : null)));
+    add(jsonValuesOf(parsed, key).map((v) => (typeof v === 'string' && v.trim() !== '' ? v : null)));
   }
 
   return found;
+}
+
+/**
+ * The raw values of `.replit`'s `run = …` keys: a quoted string or a `[…]` array, as written. Scanned by
+ * hand rather than with one regex: a lazy `[\s\S]*?\]` rescans the rest of the file from every unclosed
+ * `run = [`, which is quadratic in a crafted file.
+ */
+function replitRunValues(text: string): string[] {
+  const out: string[] = [];
+  const key = /^[ \t]*run\s*=\s*/gm;
+  const double = /"(?:[^"\\]|\\.)*"/y;
+  let noClosingBracket = false;
+  let noClosingQuote = false;
+  for (let match = key.exec(text); match !== null; match = key.exec(text)) {
+    const at = key.lastIndex;
+    let end = -1;
+    if (text[at] === '[' && !noClosingBracket) {
+      const close = text.indexOf(']', at);
+      if (close === -1) noClosingBracket = true;
+      else end = close + 1;
+    } else if (text[at] === "'" && !noClosingQuote) {
+      const close = text.indexOf("'", at + 1);
+      if (close === -1) noClosingQuote = true;
+      else end = close + 1;
+    } else if (text[at] === '"') {
+      double.lastIndex = at;
+      if (double.test(text)) end = double.lastIndex;
+    }
+    if (end === -1) {
+      // As a global regex would: try again from the next character, which may start another line's key.
+      key.lastIndex = match.index + 1;
+      continue;
+    }
+    out.push(text.slice(at, end));
+    key.lastIndex = end;
+  }
+  return out;
+}
+
+/** An unreadable entry when a config sets the live process's node options (an `[env]`, `environment:`, `envVars`). */
+function nodeOptionsIn(text: string): Array<null> {
+  return NODE_ENV_VARS.test(text) ? [null] : [];
 }
 
 function dockerfiles(cwd: string): string[] {
@@ -381,10 +566,24 @@ function dockerLines(text: string): string[] | null {
   return out;
 }
 
-function jsonValuesOf(node: unknown, key: string): unknown[] {
-  if (Array.isArray(node)) return node.flatMap((n) => jsonValuesOf(n, key));
-  if (typeof node !== 'object' || node === null) return [];
-  return Object.entries(node).flatMap(([k, v]) => (k === key ? [v] : []).concat(jsonValuesOf(v, key)));
+/** Every value under `key`, at any depth. Walked with a stack: thousands of nested arrays must not overflow. */
+function jsonValuesOf(root: unknown, key: string): unknown[] {
+  const out: unknown[] = [];
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (Array.isArray(node)) {
+      for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+    } else if (typeof node === 'object' && node !== null) {
+      const entries = Object.entries(node);
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const [k, v] = entries[i]!;
+        stack.push(v);
+        if (k === key) out.push(v);
+      }
+    }
+  }
+  return out;
 }
 
 const unquoteKey = (k: string): string => k.trim().replace(/^"(.*)"$|^'(.*)'$/, '$1$2');
@@ -399,9 +598,11 @@ function tomlKeyed(text: string, wanted: (path: string[]) => boolean, mention: R
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/^\s+/, '');
     if (line === '' || line.startsWith('#')) continue;
-    const header = /^\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/.exec(line);
+    // One class for the name, trimmed after: `\s*([^\]]+?)\s*` lets both sides claim the same spaces,
+    // which backtracks quadratically on `[a` followed by a long run of spaces.
+    const header = /^\[\[?([^\]]+)\]\]?\s*(#.*)?$/.exec(line);
     if (header) {
-      section = header[1]!.split('.').map(unquoteKey);
+      section = header[1]!.trim().split('.').map(unquoteKey);
       continue;
     }
     const kv = /^((?:"[^"]*"|'[^']*'|[\w-]+)(?:\s*\.\s*(?:"[^"]*"|'[^']*'|[\w-]+))*)\s*=\s*(.*)$/.exec(line);
@@ -456,8 +657,21 @@ function scalar(value: string): string | null {
     return text.trim() === '' ? null : text;
   }
   if (/^["'{]/.test(value)) return null;
-  const bare = value.replace(/\s+#.*$/, '').trim();
+  const bare = withoutComment(value).trim();
   return bare === '' || /^[|>]/.test(bare) ? null : bare;
+}
+
+/**
+ * `value` up to a `#` that follows whitespace, as `value.replace(/\s+#.*$/, '')` would cut it, without that
+ * regex retrying its `\s+` from every space of a long run.
+ */
+function withoutComment(value: string): string {
+  // `.*$` cannot cross a line terminator, so only a `#` after the last one can start the comment.
+  const lastBreak = Math.max(...['\n', '\r', '\u2028', '\u2029'].map((c) => value.lastIndexOf(c)));
+  for (let at = value.indexOf('#', lastBreak + 1); at > 0; at = value.indexOf('#', at + 1)) {
+    if (/\s/.test(value[at - 1]!)) return value.slice(0, at);
+  }
+  return value;
 }
 
 /**
@@ -469,7 +683,7 @@ export function startRunsDevTooling(cwd: string): boolean | null {
   if (typeof parsed !== 'object' || parsed === null) return null;
   const manifest = parsed as Manifest;
   const reader = new Reader(cwd, manifest);
-  if (['prestart', 'start', 'poststart'].some((name) => manifest.scripts?.[name] !== undefined) && reader.script('start', 0)) return true;
+  if (['prestart', 'start', 'poststart'].some((name) => reader.scriptBody(name) !== undefined) && reader.script('start', 0)) return true;
   return declaredRunCommands(cwd).some((command) => command === null || command.trim() === '' || reader.unsafe(command));
 }
 

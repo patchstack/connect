@@ -339,3 +339,44 @@ describe('bun.lock', () => {
     });
   });
 });
+
+describe('bun.lock walk, against crafted lockfiles', () => {
+  it('walks a 20,000-package graph in linear time', async () => {
+    // `queue.shift()` made this quadratic: 20 s for this graph before the walk read its queue by index.
+    const count = 20_000;
+    const packages: Record<string, unknown> = {};
+    for (let i = 0; i < count; i++) {
+      const dependencies: Record<string, string> = {};
+      for (let j = 1; j <= 10; j++) dependencies[`p${(i * 7 + j * 131) % count}`] = '1.0.0';
+      packages[`p${i}`] = [`p${i}@1.0.0`, '', { dependencies }, 'sha512-x'];
+    }
+    const roots: Record<string, string> = {};
+    for (let i = 0; i < count; i += 10) roots[`p${i}`] = '1.0.0';
+    const cwd = project({ 'bun.lock': JSON.stringify({ lockfileVersion: 1, workspaces: { '': { name: 'app', dependencies: roots } }, packages }) });
+
+    const started = performance.now();
+    const entries = await parseBunLockfile(join(cwd, 'bun.lock'));
+    expect(performance.now() - started).toBeLessThan(5000);
+    expect(entries).toHaveLength(count);
+  });
+
+  it('withholds scope for a workspace descriptor naming an Object.prototype key', async () => {
+    // `byPath['constructor']` used to find Object.prototype.constructor and read it as a workspace with no
+    // dependencies, so `pg` (a production dependency of the real workspace) came out dev-only.
+    const lock = `{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": { "name": "root", "dependencies": { "api": "workspace:*" }, "devDependencies": { "pg": "^8.0.0" } },
+    "packages/api": { "name": "api", "dependencies": { "pg": "^8.0.0" } },
+  },
+  "packages": {
+    "api": ["api@workspace:constructor"],
+    "pg": ["pg@8.13.0", "", {}, "sha512-a"],
+  }
+}
+`;
+    const cwd = project({ 'bun.lock': lock });
+    const entries = await parseBunLockfile(join(cwd, 'bun.lock'));
+    expect(entries.every((e) => e.dev === undefined)).toBe(true);
+  });
+});
