@@ -1,7 +1,7 @@
 import type { TsModule } from './types.js';
 import { isFnLike } from './ast.js';
 import type { Bindings } from './bindings.js';
-import { declarationOf, isModuleLevelBinding } from './scope.js';
+import { declarationOf, isGlobal, isModuleLevelBinding } from './scope.js';
 
 // --- route handlers passed by reference ---------------------------------------
 // `app.get('/users/:id', getUser)` and `router.post('/orders', ctrl.create)` are how most hand-written and
@@ -9,14 +9,14 @@ import { declarationOf, isModuleLevelBinding } from './scope.js';
 // controllers module. Recognizing only inline handlers mapped those apps to zero endpoints, so no request
 // input could ever be traced to a dependency and every finding stopped short of `reachable`.
 //
-// Resolution is static and bounded to the handler's own file or one relative import. Only wrappers
+// Resolution is static and bounded to the handler's own file or one local import. Only wrappers
 // that forward the same arguments, and bindings that only change the receiver, preserve handler input
 // coordinates.
 
 /** A function-shaped node with parameters and a body: arrow, function expression/declaration, method. */
-export type HandlerFn = { parameters: any; body?: any };
+export type HandlerFn = { parameters: any; body?: any; modifiers?: readonly any[]; asteriskToken?: unknown };
 
-/** A handler the registering file imports from a relative module. */
+/** A handler or wrapper the registering file imports. */
 export interface HandlerImport {
   specifier: string;
   /** The export holding the handler, or `*` for the module object (`require('./c')`, `import * as c`). */
@@ -43,16 +43,11 @@ function returnedExpression(fn: HandlerFn, ts: TsModule): any {
   return body;
 }
 
-/** A local immutable factory whose returned function invokes the callback with the request arguments. */
-function forwardsHandler(callee: any, ts: TsModule): boolean {
-  if (!ts.isIdentifier(callee)) return false;
-  const declaration = declarationOf(callee, ts)?.parent;
-  if (!declaration || !ts.isVariableDeclaration(declaration)
-    || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return false;
-  const factory = declaration.initializer;
-  if (!factory || !isFnLike(factory, ts) || factory.parameters.length !== 1
+/** A factory whose returned function invokes the callback with the request arguments. */
+function forwardsHandler(factory: HandlerFn, ts: TsModule): boolean {
+  if (factory.parameters.length !== 1
     || factory.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
-    || (ts.isFunctionExpression(factory) && factory.asteriskToken)) return false;
+    || factory.asteriskToken) return false;
   const callback = factory.parameters[0];
   if (!callback || !ts.isIdentifier(callback.name) || callback.dotDotDotToken || callback.initializer) return false;
   const wrapper = returnedExpression(factory, ts);
@@ -62,6 +57,11 @@ function forwardsHandler(callee: any, ts: TsModule): boolean {
   // A chained catch reads the callback's result after the forwarded invocation.
   if (ts.isPropertyAccessExpression(forward.expression) && forward.expression.name.text === 'catch') {
     forward = forward.expression.expression;
+  }
+  if (ts.isCallExpression(forward) && ts.isPropertyAccessExpression(forward.expression)
+    && forward.expression.name.text === 'resolve' && isGlobal(forward.expression.expression, 'Promise', ts)
+    && forward.arguments.length === 1) {
+    forward = forward.arguments[0];
   }
   if (!ts.isCallExpression(forward) || declarationOf(forward.expression, ts) !== callback.name) return false;
   if (forward.arguments.length === 0 || forward.arguments.length > wrapper.parameters.length) return false;
@@ -75,7 +75,15 @@ function forwardsHandler(callee: any, ts: TsModule): boolean {
   });
 }
 
-function unwrap(node: any, ts: TsModule): any {
+function localWrapper(callee: any, ts: TsModule): HandlerFn | undefined {
+  if (!ts.isIdentifier(callee)) return undefined;
+  const declaration = declarationOf(callee, ts)?.parent;
+  if (declaration && ts.isVariableDeclaration(declaration) && (declaration.parent.flags & ts.NodeFlags.Const) !== 0
+    && declaration.initializer && isFnLike(declaration.initializer, ts)) return declaration.initializer;
+  return undefined;
+}
+
+function unwrap(node: any, ts: TsModule, importedWrapper?: (callee: any) => boolean): any {
   let cur = node;
   for (let i = 0; i < MAX_UNWRAP && cur && ts.isCallExpression(cur); i++) {
     const callee = cur.expression;
@@ -85,8 +93,11 @@ function unwrap(node: any, ts: TsModule): any {
       cur = callee.expression;
       continue;
     }
-    if (cur.arguments.length !== 1 || !forwardsHandler(callee, ts)) return undefined;
-    cur = cur.arguments[0];
+    const handler = cur.arguments[0];
+    if (cur.arguments.length !== 1 || !handler || ts.isSpreadElement(handler)) return undefined;
+    const factory = localWrapper(callee, ts);
+    if (factory ? !forwardsHandler(factory, ts) : !importedWrapper?.(callee)) return undefined;
+    cur = handler;
   }
   return cur;
 }
@@ -151,44 +162,62 @@ function localValue(node: any, ts: TsModule, depth = 0): HandlerFn | undefined {
   return undefined;
 }
 
-/**
- * The handler a route registration names, when it is not written inline: a function in the same file, or
- * a pointer into a relative module this file imports. Undefined when neither can be established.
- */
-export function resolveHandlerArg(node: any, ts: TsModule, bindings: Bindings): { fn: HandlerFn } | { ref: HandlerImport } | undefined {
-  const n = unwrap(node, ts);
+/** Recover the module and export named by a direct import binding. */
+function handlerImport(node: any, ts: TsModule, bindings: Bindings): HandlerImport | undefined {
+  const imported = (id: any): string | undefined => {
+    if (!isModuleLevelBinding(id, ts)) return undefined;
+    const name = id.text;
+    const spec = bindings.resolve(name);
+    return bindings.originOf(name) === 'direct' ? spec : undefined;
+  };
+  if (ts.isIdentifier(node)) {
+    const specifier = imported(node);
+    if (specifier === undefined) return undefined;
+    return { specifier, exportName: bindings.isPackageMember(node.text) ? (bindings.exportNameOf(node.text) ?? node.text) : 'default' };
+  }
+  if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)) {
+    const base = node.expression.text;
+    const specifier = imported(node.expression);
+    if (specifier === undefined) return undefined;
+    return { specifier, exportName: bindings.isPackageMember(base) ? (bindings.exportNameOf(base) ?? base) : '*', property: node.name.text };
+  }
+  return undefined;
+}
+
+function isExpressAsyncHandler(node: any, ts: TsModule): boolean {
+  const declaration = declarationOf(node, ts)?.parent;
+  if (!declaration) return false;
+  if (ts.isImportClause(declaration)) return declaration.name?.text === node.text
+    && ts.isStringLiteralLike(declaration.parent.moduleSpecifier)
+    && declaration.parent.moduleSpecifier.text === 'express-async-handler';
+  if (!ts.isVariableDeclaration(declaration) || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return false;
+  const call = declaration.initializer;
+  if (!call || !ts.isCallExpression(call) || !isGlobal(call.expression, 'require', ts)) return false;
+  const specifier = call.arguments[0];
+  return call.arguments.length === 1 && !!specifier && ts.isStringLiteralLike(specifier) && specifier.text === 'express-async-handler';
+}
+
+/** Resolve a non-inline route handler in the current file or return its import for later resolution. */
+export function resolveHandlerArg(
+  node: any,
+  ts: TsModule,
+  bindings: Bindings,
+  loadWrapper?: (ref: HandlerImport) => HandlerFn | undefined,
+): { fn: HandlerFn } | { ref: HandlerImport } | undefined {
+  const n = unwrap(node, ts, (callee) => {
+    const ref = handlerImport(callee, ts, bindings);
+    if (!ref) return false;
+    if (ref.specifier === 'express-async-handler' && isExpressAsyncHandler(callee, ts)) return true;
+    const factory = loadWrapper?.(ref);
+    return factory !== undefined && forwardsHandler(factory, ts);
+  });
   if (!n || isFnLike(node, ts)) return undefined; // inline handlers are the caller's existing path
   if (isFnLike(n, ts)) return { fn: n };
 
-  const imported = (name: string): string | undefined => {
-    const spec = bindings.resolve(name);
-    return spec !== undefined && spec.startsWith('.') ? spec : undefined;
-  };
-
-  // A local of the same name (a parameter, a function's own `handler`) shadows the import.
-  if (ts.isIdentifier(n)) {
-    const spec = isModuleLevelBinding(n, ts) ? imported(n.text) : undefined;
-    if (spec !== undefined) {
-      return { ref: bindings.isPackageMember(n.text)
-        ? { specifier: spec, exportName: bindings.exportNameOf(n.text) ?? n.text }
-        : { specifier: spec, exportName: 'default' } };
-    }
-    const fn = localValue(n, ts);
-    return fn ? { fn } : undefined;
-  }
-
-  if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
-    const base = n.expression.text;
-    const spec = isModuleLevelBinding(n.expression, ts) ? imported(base) : undefined;
-    if (spec !== undefined) {
-      return { ref: bindings.isPackageMember(base)
-        ? { specifier: spec, exportName: bindings.exportNameOf(base) ?? base, property: n.name.text }
-        : { specifier: spec, exportName: '*', property: n.name.text } };
-    }
-    const fn = localValue(n, ts);
-    return fn ? { fn } : undefined;
-  }
-  return undefined;
+  const ref = handlerImport(n, ts, bindings);
+  if (ref) return { ref };
+  const fn = localValue(n, ts);
+  return fn ? { fn } : undefined;
 }
 
 // --- the other side: finding the export in the target module --------------------

@@ -129,6 +129,44 @@ describe('the map', () => {
 });
 
 describe('workspace siblings it must not miss', () => {
+  it('collects runtime siblings without attributing development or peer-only siblings to the app', async () => {
+    const root = tree({
+      'package.json': JSON.stringify({ workspaces: ['apps/*', 'packages/*'] }),
+      'apps/web/package.json': JSON.stringify({
+        optionalDependencies: { runtime: 'file:../../packages/runtime' },
+        devDependencies: { tooling: 'file:../../packages/tooling' },
+        peerDependencies: { peer: 'file:../../packages/peer' },
+      }),
+      'apps/web/server.js': `require('runtime');`,
+      'packages/runtime/index.js': `require('runtime-fixture-dependency');`,
+      'packages/tooling/index.js': `require('tooling-fixture-dependency');`,
+      'packages/peer/index.js': `require('peer-fixture-dependency');`,
+    });
+    const { map, error } = await buildInputMap(join(root, 'apps/web'));
+    if (!map) throw new Error(error);
+    const imported = map.imports?.map((entry) => entry.package);
+    expect(imported).toContain('runtime-fixture-dependency');
+    expect(imported).not.toContain('tooling-fixture-dependency');
+    expect(imported).not.toContain('peer-fixture-dependency');
+    expect(map.coverage.importsComplete).toBe(true);
+  });
+
+  it('keeps readable source evidence from a sibling with skipped build output', async () => {
+    const root = tree({
+      'package.json': JSON.stringify({ workspaces: ['apps/*', 'packages/*'] }),
+      'apps/web/package.json': JSON.stringify({ dependencies: { db: 'file:../../packages/db' } }),
+      'apps/web/server.js': `require('db');`,
+      'packages/db/src/index.ts': `import lodash from 'lodash'; export const search = lodash.find;`,
+      'packages/db/dist/index.js': `module.exports = require('lodash').find;`,
+    });
+    const { map, error } = await buildInputMap(join(root, 'apps/web'));
+    if (!map) throw new Error(error);
+    const lodash = map.imports?.find((entry) => entry.package === 'lodash');
+    expect(lodash?.sites).toEqual([expect.objectContaining({ file: '../../packages/db/src/index.ts' })]);
+    expect(map.coverage.importsComplete).toBe(false);
+    expect(map.coverage.importCoverageGaps?.localPackagesOutside).toEqual(['db']);
+  });
+
   it('finds an npm workspace sibling hoisted into the root node_modules', async () => {
     const root = tree({
       '.git/HEAD': 'ref: refs/heads/main\n',

@@ -24,6 +24,12 @@ export interface PendingHandlerRef extends HandlerImport {
   receiver?: string;
 }
 
+export interface HandlerDiscovery {
+  pending: PendingHandlerRef[];
+  unresolved: number;
+  loadWrapper(ref: HandlerImport): HandlerFn | undefined;
+}
+
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
 // --- entry-point recognizers -----------------------------------------------
@@ -33,11 +39,19 @@ export function extractFromFile(
   localSinks: LocalSinks,
   bindings: Bindings,
   ctx: SinkContext,
-  pendingRefs?: PendingHandlerRef[],
+  handlerDiscovery: HandlerDiscovery,
 ): Omit<Endpoint, 'file'>[] {
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
   const pagesApi = isPagesApiFile(ctx.owner);
+  const routeReceiver = (expression: any) => {
+    const id = baseIdentifierNode(expression, ts);
+    return id ? receiverName(id, ts) : '#unknown';
+  };
+  const remember = (ep: Omit<Endpoint, 'file'>, receiver: string) => {
+    endpointReceiver.set(ep, receiver);
+    out.push(ep);
+  };
 
   const visit = (node: any) => {
     if (ts.isVariableStatement(node) && hasExport(node, ts)) {
@@ -124,32 +138,25 @@ export function extractFromFile(
         const handler = args[args.length - 1];
         // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
         const method = HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined;
-        // Off something other than a plain identifier (`this.router`), the mount cannot be traced: unknown.
-        const recvId = baseIdentifierNode(node.expression.expression, ts);
-        const receiver = recvId ? receiverName(recvId, ts) : '#unknown';
-        const remember = (ep: Omit<Endpoint, 'file'>) => {
-          endpointReceiver.set(ep, receiver);
-          out.push(ep);
-        };
         if (route !== undefined && isRoutePath(route) && handler && isFnLike(handler, ts)) {
           remember(handlerEntry(route, 'route-registration', handler.parameters, handler.body, ts, localSinks, bindings, ctx, {
             method,
             route,
             ...spanOf(node),
-          }));
+          }), routeReceiver(node.expression.expression));
         } else if (route !== undefined && isRoutePath(route) && handler && (args.length >= 2 || (fromChain && args.length >= 1)) && mname !== 'use') {
           // `use` with a reference is a mount or a middleware, not a route handler: see mounts.ts.
           // Passed by reference: `app.get('/x', getUser)`, `router.post('/y', ctrl.create)`.
-          const resolved = resolveHandlerArg(handler, ts, bindings);
+          const resolved = resolveHandlerArg(handler, ts, bindings, handlerDiscovery.loadWrapper);
           if (resolved && 'fn' in resolved) {
             remember(handlerEntry(route, 'route-registration', resolved.fn.parameters, resolved.fn.body, ts, localSinks, bindings, ctx, {
               method,
               route,
               ...spanOf(node),
-            }));
-          } else if (resolved && pendingRefs) {
-            pendingRefs.push({ ...resolved.ref, method, route, receiver });
-          }
+            }), routeReceiver(node.expression.expression));
+          } else if (resolved) {
+            handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver: routeReceiver(node.expression.expression) });
+          } else handlerDiscovery.unresolved++;
         }
       }
       // (3b) Fastify object form: `app.route({ method, url, handler })` — one endpoint per method.
@@ -158,8 +165,9 @@ export function extractFromFile(
         if (arg && ts.isObjectLiteralExpression(arg)) {
           const reg = routeObject(arg, ts);
           if (reg.url && isRoutePath(reg.url) && reg.handler) {
+            const receiver = routeReceiver(node.expression.expression);
             for (const m of reg.methods.length ? reg.methods : [undefined]) {
-              out.push(handlerEntry(reg.url, 'route-registration', reg.handler.parameters, reg.handler.body, ts, localSinks, bindings, ctx, { method: m, route: reg.url, ...spanOf(node) }));
+              remember(handlerEntry(reg.url, 'route-registration', reg.handler.parameters, reg.handler.body, ts, localSinks, bindings, ctx, { method: m, route: reg.url, ...spanOf(node) }), receiver);
             }
           }
         }

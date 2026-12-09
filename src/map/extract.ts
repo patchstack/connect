@@ -12,7 +12,7 @@ import { boundUnprovenFlows } from './flows.js';
 import { budgetDocument } from './budget.js';
 import { createModuleGraph } from './module-graph.js';
 import { isProvenFlow } from './coordinates.js';
-import { endpointReceiver, extractFromFile, referencedHandlerEntry, type PendingHandlerRef } from './entries.js';
+import { endpointReceiver, extractFromFile, referencedHandlerEntry, type HandlerDiscovery, type PendingHandlerRef } from './entries.js';
 import { collectMountFacts, createMountResolver, joinPath, MAX_MOUNT_PREFIXES, type MountFacts } from './mounts.js';
 import { findImportedHandler } from './handler-refs.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
@@ -48,10 +48,11 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   let boundary = cwd;
   try { boundary = realpathSync(cwd); } catch { /* use cwd as-is */ }
 
-  const graph = createModuleGraph(ts, { cwd, boundary, followOutside: options.followSymlinks }); // shared cache
+  const pathAliases = readPathAliases(cwd);
+  const graph = createModuleGraph(ts, { cwd, boundary, followOutside: options.followSymlinks, pathAliases });
   const stats: WalkStats = { discovered: 0, unwalked: 0, skippedWithSource: [], skippedUnknown: 0 };
   const files = collectSources(cwd, boundary, { followOutside: options.followSymlinks }, [], new Set(), stats);
-  const imports = createImportInventory(readPathAliases(cwd));
+  const imports = createImportInventory(pathAliases);
   const invocations = createInvocationInventory();
   let dependencyInputFlowCount = 0;
   let unprovenFlowCount = 0;
@@ -68,6 +69,8 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   const hopTargets = new Set<string>();
   // Route registrations whose handler is imported from another module, resolved after the walk.
   const pendingRefs: { ref: PendingHandlerRef; from: string }[] = [];
+  let unresolvedHandlerRefs = 0;
+  const parsedTargets = new Map<string, ReturnType<typeof parseHandlerModule>>();
   // Per parsed file: its routers, their exports and mounts; and every route registration's receiver.
   const mountFacts = new Map<string, MountFacts>();
   const registered: { ep: Endpoint; file: string; receiver: string }[] = [];
@@ -128,9 +131,18 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       calls.local += called.counts.local;
       calls.ambiguous += called.counts.ambiguous;
       const localSinks = collectLocalSinks(sf, ts, bindings, ctx);
-      const refs: PendingHandlerRef[] = [];
-      const found = extractFromFile(sf, ts, localSinks, bindings, ctx, refs);
-      for (const ref of refs) pendingRefs.push({ ref, from: file });
+      const discovery: HandlerDiscovery = {
+        pending: [],
+        unresolved: 0,
+        loadWrapper(ref) {
+          const target = graph.resolveLocal(file, ref.specifier);
+          const parsedTarget = target ? handlerModule(target) : null;
+          return parsedTarget ? findImportedHandler(parsedTarget.sf, ts, ref) : undefined;
+        },
+      };
+      const found = extractFromFile(sf, ts, localSinks, bindings, ctx, discovery);
+      for (const ref of discovery.pending) pendingRefs.push({ ref, from: file });
+      unresolvedHandlerRefs += discovery.unresolved;
       // Keyed by absolute path: graph.resolveLocal answers absolute, and `--dir` may be relative.
       mountFacts.set(resolve(file), collectMountFacts(sf, ts, bindings));
       for (const ep of found) {
@@ -150,31 +162,12 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // --- handlers registered by reference ---------------------------------------
   // `router.get('/users/:id', ctrl.getUser)`: the route is declared in the file above, the handler lives in
   // a module it imports. Read the handler where it is written, with that module's imports, so its inputs,
-  // sinks and flows are the handler's own. One hop, relative imports only, inside the project.
+  // sinks and flows are the handler's own. Follow one local import in the project.
   let referencedHandlers = 0;
-  let unresolvedHandlerRefs = 0;
-  const parsedTargets = new Map<string, { sf: any; bindings: any; localSinks: any; ctx: any; fingerprint: string } | null>();
   for (const { ref, from } of pendingRefs) {
     const target = graph.resolveLocal(from, ref.specifier);
     if (target === undefined) { unresolvedHandlerRefs++; continue; }
-    let parsedTarget = parsedTargets.get(target);
-    if (parsedTarget === undefined) {
-      try {
-        const text = readFileSync(target, 'utf8');
-        const sf = ts.createSourceFile(target, text, ts.ScriptTarget.Latest, true, guessScriptKind(ts, target));
-        const bindings = buildModuleBindings(sf, ts);
-        const ctx = { file: target, owner: relative(cwd, target), graph };
-        parsedTarget = {
-          sf, bindings, ctx,
-          localSinks: collectLocalSinks(sf, ts, bindings, ctx),
-          fingerprint: createHash('sha256').update(text).digest('hex').slice(0, 16),
-        };
-      } catch (e) {
-        if (typeof process !== 'undefined' && process.env?.PS_MAP_DEBUG) console.error('[patchstack] map handler error', target, e);
-        parsedTarget = null;
-      }
-      parsedTargets.set(target, parsedTarget);
-    }
+    const parsedTarget = handlerModule(target);
     const fn = parsedTarget ? findImportedHandler(parsedTarget.sf, ts, ref) : undefined;
     if (!parsedTarget || !fn) { unresolvedHandlerRefs++; continue; }
     try {
@@ -186,6 +179,28 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     } catch (e) {
       if (typeof process !== 'undefined' && process.env?.PS_MAP_DEBUG) console.error('[patchstack] map handler error', target, e);
       unresolvedHandlerRefs++;
+    }
+  }
+
+  function handlerModule(target: string) {
+    if (!parsedTargets.has(target)) parsedTargets.set(target, parseHandlerModule(target));
+    return parsedTargets.get(target) ?? null;
+  }
+
+  function parseHandlerModule(target: string) {
+    try {
+      const text = readFileSync(target, 'utf8');
+      const sf = ts.createSourceFile(target, text, ts.ScriptTarget.Latest, true, guessScriptKind(ts, target));
+      const bindings = buildModuleBindings(sf, ts);
+      const ctx = { file: target, owner: relative(cwd, target), graph };
+      return {
+        sf, bindings, ctx,
+        localSinks: collectLocalSinks(sf, ts, bindings, ctx),
+        fingerprint: createHash('sha256').update(text).digest('hex').slice(0, 16),
+      };
+    } catch (e) {
+      if (typeof process !== 'undefined' && process.env?.PS_MAP_DEBUG) console.error('[patchstack] map handler error', target, e);
+      return null;
     }
   }
 
@@ -225,6 +240,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
 
   // --- router mount prefixes ----------------------------------------------------
   // Applied after every route is known, since a router and its mount usually live in different files.
+  let untracedReceivers = 0;
   let unknownMountRoutes = 0;
   let truncatedMountRoutes = 0;
   {
@@ -246,6 +262,10 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     for (const { ep, file, receiver } of registered) {
       if (ep.route === undefined) continue;
       const prefixes = prefixesOf(file, receiver);
+      if (prefixes === undefined) {
+        untracedReceivers++;
+        continue;
+      }
       if (prefixes === null) {
         unknownMountRoutes++;
         delete ep.route;
@@ -314,11 +334,14 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   if (unknownMountRoutes > 0) {
     notes.push(`${unknownMountRoutes} route(s) are registered on a router whose mount point could not be found statically (a dynamic prefix, or a mount in code the map did not read). Their registration names remain in the inventory without resolved route coordinates.`);
   }
+  if (untracedReceivers > 0) {
+    notes.push(`${untracedReceivers} route(s) retain their registration path because the map could not trace the receiver to an app or router. Verify the deployed path before using these coordinates.`);
+  }
   if (truncatedMountRoutes > 0) {
     notes.push(`${truncatedMountRoutes} route(s) have more than ${MAX_MOUNT_PREFIXES} mount paths. The map records the first ${MAX_MOUNT_PREFIXES} paths per route.`);
   }
   if (unresolvedHandlerRefs > 0) {
-    notes.push(`${unresolvedHandlerRefs} route(s) name a handler imported from another module that could not be found statically (a computed export, a factory, or a module outside the project). Those routes are not in \`endpoints\`; their request inputs are unknown, not absent.`);
+    notes.push(`${unresolvedHandlerRefs} route(s) have a handler that could not be traced statically, including unresolved references or wrappers. Their request inputs are unknown.`);
   }
   notes.push('`inputs` and `sinks` are INVENTORIES (both present in the handler). Only `flows` asserts that an input reaches a sink: require confidence "exact-local" or "transformed-local" before pinning a rule, and identify the input by `inputId` — a field NAME can occur in more than one request namespace.');
   if (dependencyInputFlowCount > 0) {
@@ -379,7 +402,6 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     const complete = walkSibling(sibling.dir);
     siblingResults.set(sibling.dir, complete);
     (complete ? walkedSiblings : unwalkedSiblings).add(sibling.name);
-    if (!complete) continue;
     for (const next of localPackageSourcesOutside(sibling.dir, boundary)) siblingQueue.push({ ...next, depth: sibling.depth + 1 });
   }
   const outsidePackages = [...unwalkedSiblings].sort();
@@ -392,8 +414,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     try { real = realpathSync(dir); } catch { return false; }
     const siblingStats: WalkStats = { discovered: 0, unwalked: 0, skippedWithSource: [], skippedUnknown: 0 };
     const siblingFiles = collectSources(real, real, { followOutside: false }, [], new Set(), siblingStats);
-    if (siblingStats.unwalked > 0 || siblingStats.skippedWithSource.length > 0 || siblingStats.skippedUnknown > 0) return false;
-    let complete = true;
+    let complete = siblingStats.unwalked === 0 && siblingStats.skippedWithSource.length === 0 && siblingStats.skippedUnknown === 0;
     for (const file of siblingFiles) {
       try {
         const text = readFileSync(file, 'utf8');

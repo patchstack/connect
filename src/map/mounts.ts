@@ -1,6 +1,7 @@
 import type { TsModule } from './types.js';
 import type { Bindings } from './bindings.js';
-import { declarationOf, isModuleLevelBinding } from './scope.js';
+import { isFnLike } from './ast.js';
+import { declarationOf, isGlobal, isModuleLevelBinding } from './scope.js';
 
 // --- router mount prefixes -----------------------------------------------------
 // `router.get('/preview', …)` in routes.js, mounted by `app.use('/api', router)` in server.js, serves
@@ -10,13 +11,12 @@ import { declarationOf, isModuleLevelBinding } from './scope.js';
 // (`new Router({ prefix })`, mounted with `router.routes()`) and Hono sub-apps (`app.route('/api', sub)`,
 // `.basePath('/api')`).
 //
-// A prefix is applied only when every step back to an app is understood. A route whose receiver is not a
-// recognised app or router, is declared inside a function (a parameter, a factory's local), or hangs off
-// a mount whose path is computed, has an unknown prefix: it has no resolved route coordinate.
+// A prefix is applied only when every step back to an app is understood. A tracked router whose mount
+// path is unknown has no resolved route coordinate. Other receivers retain their registration path.
 
 export const MAX_MOUNT_PREFIXES = 5;
 
-export type RouterKind = 'express' | 'koa' | 'hono' | 'app';
+export type RouterKind = 'express' | 'koa' | 'hono' | 'fastify' | 'app';
 
 export interface ModuleRef {
   specifier: string;
@@ -68,14 +68,13 @@ export function baseIdentifierNode(expr: any, ts: TsModule): any | undefined {
 }
 
 /**
- * The name a receiver is known by in its file's facts: its own name when it is declared at the top level or
- * imported, otherwise a name no fact carries, so its prefix comes out unknown.
+ * Nested receivers use their declaration's position so independent scopes cannot share mount facts.
  */
 export function receiverName(id: any, ts: TsModule): string {
-  return isModuleLevelBinding(id, ts) ? id.text : `${id.text}#nested`;
+  return isModuleLevelBinding(id, ts) ? id.text : `${id.text}#${declarationOf(id, ts)?.pos}`;
 }
 
-function koaPrefix(options: any, ts: TsModule): string | null {
+function prefixOption(options: any, ts: TsModule): string | null {
   if (!options) return '';
   if (!ts.isObjectLiteralExpression(options)) return null;
   let prefix: string | null = '';
@@ -89,6 +88,16 @@ function koaPrefix(options: any, ts: TsModule): string | null {
     }
   }
   return prefix;
+}
+
+function fastifyPluginInstance(plugin: any, ts: TsModule): any {
+  if (plugin && ts.isIdentifier(plugin)) {
+    const declaration = declarationOf(plugin, ts)?.parent;
+    if (declaration && ts.isFunctionDeclaration(declaration)) return declaration.parameters[0]?.name;
+    plugin = declaration && ts.isVariableDeclaration(declaration) && (declaration.parent.flags & ts.NodeFlags.Const) !== 0
+      ? declaration.initializer : undefined;
+  }
+  return plugin && isFnLike(plugin, ts) ? plugin.parameters[0]?.name : undefined;
 }
 
 function stringList(node: any, ts: TsModule): string[] | undefined {
@@ -123,15 +132,25 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
     }
     if (ts.isIdentifier(callee) && callee.text === 'Router' && from('Router') === 'express') return { kind: 'express', ownPrefix: '' };
     // express() and Fastify(): an app, the root when nothing mounts it.
-    if (ts.isIdentifier(callee) && !bindings.isPackageMember(callee.text) && ['express', 'fastify'].includes(from(callee.text) ?? '')) {
-      return { kind: 'app', ownPrefix: '' };
+    if (ts.isIdentifier(callee) && isModuleLevelBinding(callee, ts)) {
+      const spec = from(callee.text);
+      const member = bindings.isPackageMember(callee.text);
+      if ((spec === 'express' && !member) || (spec === 'fastify' && (!member || (bindings.exportNameOf(callee.text) ?? callee.text) === 'fastify'))) {
+        return { kind: spec === 'fastify' ? 'fastify' : 'app', ownPrefix: '' };
+      }
+    }
+    if (ts.isCallExpression(callee) && isGlobal(callee.expression, 'require', ts) && callee.arguments.length === 1) {
+      const specifier = callee.arguments[0];
+      if (specifier && ts.isStringLiteralLike(specifier) && ['express', 'fastify'].includes(specifier.text)) {
+        return { kind: specifier.text === 'fastify' ? 'fastify' : 'app', ownPrefix: '' };
+      }
     }
     return undefined;
   }
   // new Router({ prefix }) from @koa/router or koa-router; new Koa(); new Hono().
   if (ts.isIdentifier(callee)) {
     const spec = from(callee.text);
-    if (spec === '@koa/router' || spec === 'koa-router') return { kind: 'koa', ownPrefix: koaPrefix(init.arguments?.[0], ts) };
+    if (spec === '@koa/router' || spec === 'koa-router') return { kind: 'koa', ownPrefix: prefixOption(init.arguments?.[0], ts) };
     if (spec === 'koa') return { kind: 'app', ownPrefix: '' };
     if (spec === 'hono' && callee.text === 'Hono') return { kind: 'hono', ownPrefix: '' };
   }
@@ -225,16 +244,13 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
   const mounts: Mount[] = [];
   const isExported = (n: any) => Boolean(n.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword));
 
-  // Top-level routers and path constants only: one declared in a function is that call's own, and two
-  // functions can each declare a `router`. Those are found under a name no fact carries (receiverName).
+  // Imported paths and middleware can only be resolved through module-level declarations.
   for (const st of sf.statements) {
     if (ts.isFunctionDeclaration(st) && st.name && st.body) functions.add(st.name.text);
     if (!ts.isVariableStatement(st)) continue;
     const immutable = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
     for (const d of st.declarationList.declarations) {
       if (!ts.isIdentifier(d.name) || !d.initializer) continue;
-      const r = routerOf(d.initializer, ts, bindings);
-      if (r) routers.set(d.name.text, r);
       if (!immutable) continue;
       const constant = stringList(d.initializer, ts);
       if (constant) constants.set(d.name.text, constant);
@@ -295,6 +311,20 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
         const ref = importRef(recvId.text, bindings);
         if (ref && receiverName(recvId, ts) === recvId.text) importedReceivers.set(recvId.text, ref);
       }
+      if (recvId && method === 'register' && routers.get(receiverName(recvId, ts))?.kind === 'fastify') {
+        const [plugin, options] = n.arguments;
+        const instance = fastifyPluginInstance(plugin, ts);
+        if (instance && ts.isIdentifier(instance)) {
+          const child = receiverName(instance, ts);
+          const path = prefixOption(options, ts);
+          routers.set(child, { kind: 'fastify', ownPrefix: '' });
+          mounts.push({
+            receiver: receiverName(recvId, ts),
+            prefix: path !== null && (path === '' || path.startsWith('/')) ? { kind: 'paths', paths: [path] } : { kind: 'unknown' },
+            children: [{ local: child }],
+          });
+        }
+      }
       if (recvId && ['use', 'route'].includes(method)) {
         const args = [...n.arguments];
         const receiver = receiverName(recvId, ts);
@@ -314,6 +344,15 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
     }
     ts.forEachChild(n, walk);
   };
+  // Collect constructors before mounts so registration order within a file does not affect resolution.
+  const collectRouters = (n: any) => {
+    if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) {
+      const router = routerOf(n.initializer, ts, bindings);
+      if (router) routers.set(receiverName(n.name, ts), router);
+    }
+    ts.forEachChild(n, collectRouters);
+  };
+  collectRouters(sf);
   walk(sf);
 
   return { routers, exports, constants, functions, importedReceivers, mounts };
@@ -327,14 +366,14 @@ export function joinPath(prefix: string, route: string): string {
 
 /**
  * Every prefix a router's routes are served under. `['']` for a root app; null when the router's mount
- * point could not be established.
+ * point could not be established; undefined for receivers with no mount facts.
  */
 export function createMountResolver(
   facts: Map<string, MountFacts>,
   resolveLocal: (fromFile: string, specifier: string) => string | undefined,
   /** Facts for a module the walk did not parse (no route or mount in it): a path constant, an exported router. */
   load: (file: string) => MountFacts | undefined = () => undefined,
-): (file: string, receiver: string) => string[] | null {
+): (file: string, receiver: string) => string[] | null | undefined {
   const loaded = new Map<string, MountFacts | undefined>();
   const factsOf = (file: string): MountFacts | undefined => {
     const known = facts.get(file);
@@ -392,8 +431,8 @@ export function createMountResolver(
     }
   }
 
-  const memo = new Map<string, string[] | null>();
-  const resolvePrefixes = (k: string, depth: number): string[] | null => {
+  const memo = new Map<string, string[] | null | undefined>();
+  const resolvePrefixes = (k: string, depth: number): string[] | null | undefined => {
     if (depth > 8) return null;
     const [file, local] = split(k);
     const f = factsOf(file);
@@ -404,7 +443,7 @@ export function createMountResolver(
       // An app or router imported from another module: its prefixes are that one's.
       const ref = f?.importedReceivers.get(local);
       const t = ref ? target(file, ref) : undefined;
-      return t ? prefixes(key(...t), depth + 1) : null;
+      return t ? prefixes(key(...t), depth + 1) : undefined;
     }
     if (router?.ownPrefix === null) return null;
     const own = router?.ownPrefix ?? '';
@@ -416,7 +455,7 @@ export function createMountResolver(
     for (const e of edges) {
       if (e.paths === null) return null;
       const parents = prefixes(e.parent, depth + 1);
-      if (parents === null) return null;
+      if (!parents) return null;
       for (const p of parents) {
         for (const path of e.paths) {
           // Keep one extra prefix so the caller can report truncated route inventory.
@@ -428,10 +467,10 @@ export function createMountResolver(
     }
     return [...out];
   };
-  const prefixes = (k: string, depth: number): string[] | null => {
+  const prefixes = (k: string, depth: number): string[] | null | undefined => {
     const cacheKey = `${depth}:${k}`;
     if (!memo.has(cacheKey)) memo.set(cacheKey, resolvePrefixes(k, depth));
-    return memo.get(cacheKey) ?? null;
+    return memo.get(cacheKey);
   };
 
   return (file, receiver) => prefixes(key(file, receiver), 0);

@@ -16,7 +16,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 // node_modules folder.
 
 const LOCAL_SPEC = /^(workspace|file|link|portal):/;
-const GROUPS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'] as const;
+const GROUPS = ['dependencies', 'optionalDependencies'] as const;
 
 function inside(root: string, path: string): boolean {
   const rel = relative(root, path);
@@ -46,7 +46,7 @@ export function localPackagesOutside(cwd: string, boundary: string): string[] {
 
 /**
  * The same packages, with where their source is: the real directory a workspace link points at, or null when
- * the package is declared local but its location is unknown (`workspace:*` and not installed).
+ * the package is declared as a local runtime dependency but its location is unknown.
  */
 export function localPackageSourcesOutside(cwd: string, boundary: string): { name: string; dir: string | null }[] {
   const manifest = readManifest(cwd);

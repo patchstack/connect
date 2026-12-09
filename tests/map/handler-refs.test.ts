@@ -103,6 +103,63 @@ describe('route handlers passed by reference', () => {
     expect(map.endpoints.map((e: any) => [e.route, e.inputs.map((i: any) => i.name)])).toEqual([
       ['/label', ['label']],
     ]);
+    expect(map.coverage.notes.join(' ')).toContain('2 route(s) have a handler that could not be traced');
+  });
+
+  it('follows canonical async wrappers and verified local imported wrappers', async () => {
+    const factory = `(fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next)`;
+    const eps = await endpoints({
+      'app.ts': [
+        `import express from 'express';`,
+        `import { proxy } from './ctrl';`,
+        `import { wrap } from './async';`,
+        `import wrapPackage from 'express-async-handler';`,
+        `const wrapCommonJs = require('express-async-handler');`,
+        `const local = ${factory};`,
+        `const app = express();`,
+        `app.get('/local', local(proxy));`,
+        `app.get('/imported', wrap(proxy));`,
+        `app.get('/package-esm', wrapPackage(proxy));`,
+        `app.get('/package-cjs', wrapCommonJs(proxy));`,
+      ].join('\n'),
+      'async.ts': `export const wrap = ${factory};`,
+      'ctrl.ts': `import axios from 'axios'; export const proxy = ${PROXY};`,
+    });
+    expect(eps.map((e) => [e.route, e.file, e.proven])).toEqual([
+      ['/local', 'ctrl.ts', true], ['/imported', 'ctrl.ts', true], ['/package-esm', 'ctrl.ts', true], ['/package-cjs', 'ctrl.ts', true],
+    ]);
+  });
+
+  it('resolves a controller alias, and accounts for aliases with no proven target', async () => {
+    const { map, error } = await buildInputMap(tree({
+      'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: 'src', paths: { '@/*': ['*'], '@missing': ['missing'] } } }),
+      'app.ts': [
+        `import express from 'express';`,
+        `import { proxy } from '@/ctrl';`,
+        `import missing from '@missing';`,
+        `const app = express();`,
+        `app.get('/proxy', proxy);`,
+        `app.get('/missing', missing);`,
+      ].join('\n'),
+      'src/ctrl.ts': `import axios from 'axios'; export const proxy = ${PROXY};`,
+    }));
+    if (!map) throw new Error(error);
+    expect(map.endpoints).toEqual([expect.objectContaining({
+      route: '/proxy', file: 'src/ctrl.ts', flows: expect.arrayContaining([expect.objectContaining({ ruleGeneratable: true })]),
+    })]);
+    expect(map.coverage.notes.join(' ')).toContain('1 route(s) have a handler that could not be traced');
+  });
+
+  it('withholds handler aliases that resolve outside the project', async () => {
+    const outside = tree({ 'ctrl.ts': `import axios from 'axios'; export const proxy = ${PROXY};` });
+    const root = tree({
+      'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@ctrl': [join(outside, 'ctrl.ts')] } } }),
+      'app.ts': `import express from 'express'; import { proxy } from '@ctrl'; const app = express(); app.get('/proxy', proxy);`,
+    });
+    const { map, error } = await buildInputMap(root);
+    if (!map) throw new Error(error);
+    expect(map.endpoints).toEqual([]);
+    expect(map.coverage.notes.join(' ')).toContain('1 route(s) have a handler that could not be traced');
   });
 
   it('does not treat a bound positional argument as a live request', async () => {
@@ -141,7 +198,7 @@ describe('route handlers passed by reference', () => {
     });
     const { map }: any = await buildInputMap(root);
     expect(map.endpoints).toEqual([]);
-    expect(map.coverage.notes.join(' ')).toContain('1 route(s) name a handler imported from another module');
+    expect(map.coverage.notes.join(' ')).toContain('2 route(s) have a handler that could not be traced');
   });
 });
 
@@ -183,6 +240,6 @@ describe('handler references and shadowing', () => {
         `mount(app);`,
       ].join('\n'),
     });
-    expect(eps).toEqual([expect.objectContaining({ route: undefined, file: 'server.js', proven: false })]);
+    expect(eps).toEqual([expect.objectContaining({ route: '/inner', file: 'server.js', proven: true })]);
   });
 });

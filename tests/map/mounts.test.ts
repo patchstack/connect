@@ -174,7 +174,7 @@ describe('router mount prefixes it must not guess', () => {
     expect(notes).not.toContain('mount point could not be found');
   });
 
-  it('prefixes an Express sub-app, and calls a router passed into a function unknown', async () => {
+  it('prefixes an Express sub-app and reports the registration path for an untraced parameter', async () => {
     const { routes: r, notes } = await routes({
       'server.js': [
         `const express = require('express');`,
@@ -185,8 +185,43 @@ describe('router mount prefixes it must not guess', () => {
       ].join('\n'),
       'fill.js': `module.exports = (router) => { router.post('/filled', ${H}); };`,
     });
-    expect(r).toEqual(['POST /admin/cfg', 'POST <unresolved>']);
-    expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
+    expect(r).toEqual(['POST /admin/cfg', 'POST /filled']);
+    expect(notes).toContain('1 route(s) retain their registration path');
+  });
+
+  it.each([
+    `export function registerRoutes(app) { app.get('/run', HANDLER); }`,
+    `const express = require('express'); function createApp() { const app = express(); app.get('/run', HANDLER); return app; }`,
+    `const app = require('fastify')({ logger: true }); app.get('/run', HANDLER);`,
+    `export default async function plugin(fastify) { fastify.get('/run', HANDLER); }`,
+    `import { fastify as createApp } from 'fastify'; const app = createApp(); app.get('/run', HANDLER);`,
+  ])('retains ordinary route coordinates and rule eligibility for %s', async (registration) => {
+    const { map, error } = await buildInputMap(tree({
+      'server.js': `const axios = require('axios');\n${registration.replace('HANDLER', '(req, res) => res.send(axios.get(req.query.url))')}`,
+    }));
+    if (!map) throw new Error(error);
+    expect(map.endpoints).toEqual([expect.objectContaining({
+      route: '/run', method: 'GET',
+      flows: expect.arrayContaining([expect.objectContaining({ confidence: 'exact-local', ruleGeneratable: true })]),
+    })]);
+  });
+
+  it('resolves local Fastify plugin prefixes and withholds computed ones', async () => {
+    const { map, error } = await buildInputMap(tree({
+      'server.js': [
+        `const app = require('fastify')();`,
+        `const axios = require('axios');`,
+        `app.register(async (instance) => { instance.get('/plugin', ${H}); }, { prefix: '/api' });`,
+        `async function register(instance) { instance.route({ method: 'POST', url: '/dynamic', handler: (req, res) => res.send(axios.get(req.query.url)) }); }`,
+        `app.register(register, { prefix: process.env.BASE });`,
+      ].join('\n'),
+    }));
+    if (!map) throw new Error(error);
+    const [known, unknown] = map.endpoints;
+    expect(known?.route).toBe('/api/plugin');
+    expect(unknown?.name).toBe('/dynamic');
+    expect(unknown?.route).toBeUndefined();
+    expect(unknown?.flows).toEqual(expect.arrayContaining([expect.objectContaining({ ruleGeneratable: false })]));
   });
 
   it('follows an app imported from another module', async () => {
