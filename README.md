@@ -335,6 +335,32 @@ the local credential file. Never expose it as a `NEXT_PUBLIC_*` variable. A pass
 proof of live protection: the running guard's `ruleSource`, `mode`, and coverage determine what it
 actually received and screened.
 
+### Bound JSON before calling a decoder
+
+On a handler that reads JSON itself, opt in to `readBoundedJsonBody` before calling your decoder. The helper consumes the original UTF-8 byte stream and enforces the configured byte, nesting, and token limits. Set those limits from valid traffic for the route. Every JSON string, scalar, bracket, brace, comma, and colon counts as one token.
+
+```js
+import { readBoundedJsonBody } from '@patchstack/connect/protect';
+import { parse as parseFlatted } from 'flatted';
+import { fromJSON } from 'seroval';
+
+const limits = { maxBytes: 64 * 1024, maxDepth: 32, maxTokens: 8_192 };
+
+// In the handler that owns the flatted request body:
+async function readFlatted(request) {
+  return parseFlatted(await readBoundedJsonBody(request.body, limits));
+}
+
+// In the handler that accepts Seroval toJSON output:
+async function readSeroval(request) {
+  return fromJSON(JSON.parse(await readBoundedJsonBody(request.body, limits)));
+}
+```
+
+Catch `JsonBodyError` at the route boundary and use its `status` for the response. Limit violations carry `413` and invalid UTF-8 carries `400`. The application decoder still validates JSON and its format. Use patched decoders and enable any codec-specific limits they support for work represented inside the body, such as reference graphs and decoded allocations.
+
+Call the helper before any body parser or framework decoder reads the stream. On Node HTTP, adapt the untouched request with `Readable.toWeb(request)`. Adapt the request itself, not a `Readable` you built from it: on Node 20, cancelling a `Readable.toWeb` stream made with `Readable.from` or a hand-written `Readable` throws an uncaught error when the helper stops early. Give the helper the identity-encoded JSON stream. For compressed inputs, enforce a decompression budget upstream and hand it the bounded, decompressed stream. Routes opt in at the call site and the runtime inspection cap is a separate setting. Size `maxBytes` for memory too: while reading, a request can hold up to about three times `maxBytes` (the byte buffer as it grows, then the decoded text).
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a

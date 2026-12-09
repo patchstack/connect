@@ -535,3 +535,34 @@ export function createSupabaseGuard(opts: {
 export function createServerFnGuard(opts: {
   protection: Protection;
 }): (data: unknown) => Promise<{ rule?: string; message: string } | null>;
+
+/** Wire limits for an explicitly selected JSON decoding boundary. */
+export interface JsonBodyLimits {
+  /** Maximum UTF-8 bytes read across all chunks. */
+  maxBytes: number;
+  /** Maximum nesting of objects and arrays. */
+  maxDepth: number;
+  /** Maximum strings, scalar runs, and JSON punctuation tokens. */
+  maxTokens: number;
+}
+
+export class JsonBodyError extends Error {
+  constructor(reason: 'bytes' | 'depth' | 'tokens' | 'invalid-utf8');
+  readonly reason: 'bytes' | 'depth' | 'tokens' | 'invalid-utf8';
+  readonly status: 400 | 413;
+}
+
+/** The default reader interface shared by Fetch bodies and Node's Readable.toWeb(). */
+export interface JsonBodyStream {
+  getReader(): {
+    read(): Promise<{ done: false; value: Uint8Array } | { done: true; value?: unknown }>;
+    cancel(): Promise<void>;
+    releaseLock(): void;
+  };
+}
+
+/** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
+export function readBoundedJsonBody(
+  body: JsonBodyStream | null,
+  limits: JsonBodyLimits,
+): Promise<string>;

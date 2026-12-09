@@ -738,6 +738,10 @@ set **`trustLocalRuleScope: true`** to take responsibility for the match.
 Running `setup` authorizes this workflow, including its prebuild map uploads. Standalone mapping sends nothing without `--upload`. The identifier is a one-way
 digest of the map — never a message, an author, a diff, a branch name, source text, or environment value.
 
+## Opt-in JSON body limits
+
+The `/protect` entry point exports `readBoundedJsonBody` for route handlers that own their JSON decoder. It enforces host-configured byte, nesting, and token limits before decoding. Wire it on the original body stream before a parser consumes it. The host chooses the routes and limits and handles the error status. The helper processes the body locally.
+
 ## Runtime guard reporting
 
 The runtime guard (`protect`) can report the rules that matched, so the dashboard can show what a rule
