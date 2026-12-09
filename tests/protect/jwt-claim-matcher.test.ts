@@ -98,9 +98,11 @@ describe('redact masks the span rather than withholding the response', () => {
       }
       return best;
     };
-    const half = await fastest(2000);
-    const full = await fastest(4000);
-    expect(full / half, `${half.toFixed(0)}ms then ${full.toFixed(0)}ms`).toBeLessThan(3);
+    // Four times the tokens: linear work is ~4x, quadratic ~16x. The wide gap keeps a slow or noisy
+    // runner (GC, a shared CPU) from failing a linear matcher.
+    const small = await fastest(1000);
+    const large = await fastest(4000);
+    expect(large / small, `${small.toFixed(0)}ms then ${large.toFixed(0)}ms`).toBeLessThan(8);
   });
 });
 
