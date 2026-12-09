@@ -9,10 +9,9 @@ import { declarationOf, isModuleLevelBinding } from './scope.js';
 // controllers module. Recognizing only inline handlers mapped those apps to zero endpoints, so no request
 // input could ever be traced to a dependency and every finding stopped short of `reachable`.
 //
-// Resolution is static and bounded: the handler's own file, or ONE relative module it imports. A wrapper
-// call with one handler argument (`asyncHandler(fn)`, `catchAsync(ctrl.list)`) and `.bind(x)` are looked
-// through. Anything else (a handler from a package, a computed member, a factory that returns a handler)
-// resolves to nothing, which is what it resolved to before.
+// Resolution is static and bounded to the handler's own file or one relative import. Only wrappers
+// that forward the same arguments, and bindings that only change the receiver, preserve handler input
+// coordinates.
 
 /** A function-shaped node with parameters and a body: arrow, function expression/declaration, method. */
 export type HandlerFn = { parameters: any; body?: any };
@@ -32,18 +31,61 @@ function isFunctionNode(n: any, ts: TsModule): n is HandlerFn {
   return Boolean(n) && (isFnLike(n, ts) || ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && Boolean(n.body)));
 }
 
-/** Looks through `wrap(fn)` (one function-ish argument) and `fn.bind(x)`. */
+function returnedExpression(fn: HandlerFn, ts: TsModule): any {
+  let body = fn.body;
+  if (!body) return undefined;
+  if (ts.isBlock(body)) {
+    const statement = body.statements[0];
+    if (!statement || body.statements.length !== 1 || !ts.isReturnStatement(statement)) return undefined;
+    body = statement.expression;
+  }
+  while (body && (ts.isParenthesizedExpression(body) || ts.isAwaitExpression(body))) body = body.expression;
+  return body;
+}
+
+/** A local immutable factory whose returned function invokes the callback with the request arguments. */
+function forwardsHandler(callee: any, ts: TsModule): boolean {
+  if (!ts.isIdentifier(callee)) return false;
+  const declaration = declarationOf(callee, ts)?.parent;
+  if (!declaration || !ts.isVariableDeclaration(declaration)
+    || (declaration.parent.flags & ts.NodeFlags.Const) === 0) return false;
+  const factory = declaration.initializer;
+  if (!factory || !isFnLike(factory, ts) || factory.parameters.length !== 1
+    || factory.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)
+    || (ts.isFunctionExpression(factory) && factory.asteriskToken)) return false;
+  const callback = factory.parameters[0];
+  if (!callback || !ts.isIdentifier(callback.name) || callback.dotDotDotToken || callback.initializer) return false;
+  const wrapper = returnedExpression(factory, ts);
+  if (!wrapper || !isFnLike(wrapper, ts) || (ts.isFunctionExpression(wrapper) && wrapper.asteriskToken)) return false;
+  let forward = returnedExpression(wrapper, ts);
+  if (!forward || !ts.isCallExpression(forward)) return false;
+  // A chained catch reads the callback's result after the forwarded invocation.
+  if (ts.isPropertyAccessExpression(forward.expression) && forward.expression.name.text === 'catch') {
+    forward = forward.expression.expression;
+  }
+  if (!ts.isCallExpression(forward) || declarationOf(forward.expression, ts) !== callback.name) return false;
+  if (forward.arguments.length === 0 || forward.arguments.length > wrapper.parameters.length) return false;
+  return forward.arguments.every((argument: any, index: number) => {
+    const parameter = wrapper.parameters[index];
+    if (!parameter || !ts.isIdentifier(parameter.name) || parameter.initializer) return false;
+    if (parameter.dotDotDotToken) {
+      return ts.isSpreadElement(argument) && declarationOf(argument.expression, ts) === parameter.name;
+    }
+    return declarationOf(argument, ts) === parameter.name;
+  });
+}
+
 function unwrap(node: any, ts: TsModule): any {
   let cur = node;
   for (let i = 0; i < MAX_UNWRAP && cur && ts.isCallExpression(cur); i++) {
     const callee = cur.expression;
     if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'bind') {
+      // A pre-bound positional argument shifts the request out of its original slot.
+      if (cur.arguments.length > 1 || cur.arguments.some((arg: any) => ts.isSpreadElement(arg))) return undefined;
       cur = callee.expression;
       continue;
     }
-    // A wrapper takes the handler as its one argument. Two or more arguments is a factory with options
-    // (`rateLimit({...})`, `validate(schema, fn)`), where which argument runs per request is not knowable.
-    if (cur.arguments.length !== 1) return undefined;
+    if (cur.arguments.length !== 1 || !forwardsHandler(callee, ts)) return undefined;
     cur = cur.arguments[0];
   }
   return cur;
@@ -115,7 +157,8 @@ function localValue(node: any, ts: TsModule, depth = 0): HandlerFn | undefined {
  */
 export function resolveHandlerArg(node: any, ts: TsModule, bindings: Bindings): { fn: HandlerFn } | { ref: HandlerImport } | undefined {
   const n = unwrap(node, ts);
-  if (!n || isFnLike(n, ts)) return undefined; // inline handlers are the caller's existing path
+  if (!n || isFnLike(node, ts)) return undefined; // inline handlers are the caller's existing path
+  if (isFnLike(n, ts)) return { fn: n };
 
   const imported = (name: string): string | undefined => {
     const spec = bindings.resolve(name);

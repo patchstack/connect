@@ -23,6 +23,22 @@ function inside(root: string, path: string): boolean {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
 }
 
+/** Nearest repository or workspace boundary that can contain sibling package sources. */
+export function localPackageBoundary(cwd: string): string {
+  const app = realpathOr(cwd);
+  let dir = app;
+  for (let depth = 0; depth < 8; depth++) {
+    if (existsSync(join(dir, '.git')) || existsSync(join(dir, 'pnpm-workspace.yaml'))) return dir;
+    const workspaces = readManifest(dir)?.workspaces;
+    if (Array.isArray(workspaces) || (workspaces && typeof workspaces === 'object'
+        && Array.isArray((workspaces as { packages?: unknown }).packages))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return app;
+}
+
 /** Names of local dependencies whose source is outside `boundary` (or cannot be located). */
 export function localPackagesOutside(cwd: string, boundary: string): string[] {
   return localPackageSourcesOutside(cwd, boundary).map((p) => p.name);
@@ -33,14 +49,8 @@ export function localPackagesOutside(cwd: string, boundary: string): string[] {
  * the package is declared local but its location is unknown (`workspace:*` and not installed).
  */
 export function localPackageSourcesOutside(cwd: string, boundary: string): { name: string; dir: string | null }[] {
-  let manifest: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
-    if (typeof parsed !== 'object' || parsed === null) return [];
-    manifest = parsed as Record<string, unknown>;
-  } catch {
-    return [];
-  }
+  const manifest = readManifest(cwd);
+  if (manifest === null) return [];
 
   let root = boundary;
   try { root = realpathSync(boundary); } catch { /* compare as given */ }
@@ -62,7 +72,7 @@ export function localPackageSourcesOutside(cwd: string, boundary: string): { nam
       if (target === null && LOCAL_SPEC.test(spec)) {
         const path = spec.replace(LOCAL_SPEC, '');
         // `file:`/`link:` name a path; `workspace:` names a version range, so its location is unknown.
-        target = spec.startsWith('workspace:') || path === '' ? '' : resolve(realpathOr(cwd), path);
+        target = spec.startsWith('workspace:') || path === '' ? '' : realpathOr(resolve(realpathOr(cwd), path));
       }
 
       if (target !== null && (target === '' || !inside(root, target))) outside.set(name, target === '' ? null : target);
@@ -70,6 +80,15 @@ export function localPackageSourcesOutside(cwd: string, boundary: string): { nam
   }
 
   return [...outside.keys()].sort().map((name) => ({ name, dir: outside.get(name) ?? null }));
+}
+
+function readManifest(cwd: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
+    return value !== null && typeof value === 'object' ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

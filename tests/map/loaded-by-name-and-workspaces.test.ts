@@ -32,6 +32,18 @@ describe('loadedByName', () => {
     expect(specifiers(`const apollo = { client: 'pg' }`)).toEqual([]);
   });
 
+  it('ignores unknown driver names while retaining nearby recognized drivers', () => {
+    expect(loadedByName([
+      `knex({ client: 'constructor' });`,
+      `pino({ transport: { target: 'pino-pretty' } });`,
+      `new Sequelize(url, { dialect: '__proto__' });`,
+      `typeorm({ type: 'postgres' });`,
+    ].join('\n'))).toEqual([
+      { specifier: 'pino-pretty', names: [], line: 2 },
+      { specifier: 'pg', names: [], line: 4 },
+    ]);
+  });
+
   it('reads a pino transport target, not a relative one', () => {
     expect(specifiers(`pino({ transport: { target: 'pino-pretty' } })`)).toEqual(['pino-pretty']);
     expect(specifiers(`pino({ transport: { target: './log.js' } })`)).toEqual([]);
@@ -84,6 +96,7 @@ describe('the map', () => {
 
   it('reads an installed workspace sibling and its calls, and stays complete', async () => {
     const root = tree({
+      'pnpm-workspace.yaml': 'packages:\n  - apps/*\n  - packages/*\n',
       'packages/shared/package.json': '{"name":"@acme/shared"}',
       'packages/shared/index.js': "const _ = require('lodash');\nexports.merge = (a, b) => _.merge(a, b);\n",
       'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/shared': 'workspace:*', express: '^4', lodash: '^4' } }),
@@ -101,6 +114,7 @@ describe('the map', () => {
 
   it('keeps a sibling it cannot fully read as a gap', async () => {
     const root = tree({
+      'pnpm-workspace.yaml': 'packages:\n  - apps/*\n  - packages/*\n',
       'packages/plugins/package.json': '{"name":"@acme/plugins"}',
       'packages/plugins/index.js': "module.exports = (name) => require(name);\n",
       'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/plugins': 'workspace:*' } }),
@@ -134,6 +148,7 @@ describe('workspace siblings it must not miss', () => {
 
   it('records a sibling past the walk bound as a gap', async () => {
     const files: Record<string, string> = {
+      'package.json': JSON.stringify({ workspaces: ['apps/*', 'packages/*'] }),
       'apps/web/package.json': JSON.stringify({ dependencies: { p0: 'workspace:*', express: '^4' } }),
       'apps/web/server.js': "const express = require('express');\nrequire('p0');\nconst app = express();\napp.get('/x', (req, res) => res.send('ok'));\n",
     };
@@ -151,5 +166,64 @@ describe('workspace siblings it must not miss', () => {
     const { map }: any = await buildInputMap(join(root, 'apps/web'));
     expect(map.coverage.importsComplete).toBe(false);
     expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['p4']);
+  });
+
+  it('requires opt-in for local packages outside the enclosing repository', async () => {
+    const external = tree({
+      'package.json': '{"name":"external"}',
+      'index.js': "module.exports = require('external-fixture-dependency');\n",
+    });
+    const root = tree({
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      'apps/web/package.json': JSON.stringify({ dependencies: { external: `file:${external}` } }),
+      'apps/web/server.js': "require('external');\n",
+    });
+    const app = join(root, 'apps/web');
+    const safe = await buildInputMap(app);
+    if (!safe.map) throw new Error(safe.error);
+    expect(safe.map.imports?.map((entry) => entry.package)).not.toContain('external-fixture-dependency');
+    expect(safe.map.coverage.importsComplete).toBe(false);
+    expect(safe.map.coverage.importCoverageGaps?.localPackagesOutside).toEqual(['external']);
+
+    const optedIn = await buildInputMap(app, { followSymlinks: true });
+    if (!optedIn.map) throw new Error(optedIn.error);
+    expect(optedIn.map.imports?.map((entry) => entry.package)).toContain('external-fixture-dependency');
+    expect(optedIn.map.coverage.importsComplete).toBe(true);
+  });
+
+  it('walks both local sources when the same name resolves differently across siblings', async () => {
+    const root = tree({
+      'package.json': JSON.stringify({ workspaces: ['apps/*', 'packages/*'] }),
+      'apps/web/package.json': JSON.stringify({ dependencies: { a: 'file:../../packages/a', b: 'file:../../packages/b' } }),
+      'apps/web/server.js': "require('a'); require('b');\n",
+      'packages/a/package.json': JSON.stringify({ dependencies: { shared: 'file:../one' } }),
+      'packages/a/index.js': "require('shared');\n",
+      'packages/b/package.json': JSON.stringify({ dependencies: { shared: 'file:../two' } }),
+      'packages/b/index.js': "require('shared');\n",
+      'packages/one/package.json': '{"name":"shared"}',
+      'packages/one/index.js': "require('first-fixture-dependency');\n",
+      'packages/two/package.json': '{"name":"shared"}',
+      'packages/two/index.js': "require('second-fixture-dependency');\n",
+    });
+    const { map, error } = await buildInputMap(join(root, 'apps/web'));
+    if (!map) throw new Error(error);
+    expect(map.imports?.map((entry) => entry.package)).toEqual(expect.arrayContaining([
+      'first-fixture-dependency', 'second-fixture-dependency',
+    ]));
+    expect(map.coverage.importsComplete).toBe(true);
+  });
+
+  it('records a declared workspace source with a broken link as a gap', async () => {
+    const root = tree({
+      'pnpm-workspace.yaml': 'packages:\n  - apps/*\n  - packages/*\n',
+      'apps/web/package.json': JSON.stringify({ dependencies: { unavailable: 'file:../../packages/unavailable' } }),
+      'apps/web/server.js': "require('unavailable');\n",
+    });
+    mkdirSync(join(root, 'packages'), { recursive: true });
+    symlinkSync(join(root, 'packages/missing'), join(root, 'packages/unavailable'));
+    const { map, error } = await buildInputMap(join(root, 'apps/web'));
+    if (!map) throw new Error(error);
+    expect(map.coverage.importsComplete).toBe(false);
+    expect(map.coverage.importCoverageGaps?.localPackagesOutside).toEqual(['unavailable']);
   });
 });

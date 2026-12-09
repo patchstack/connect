@@ -332,6 +332,36 @@ packages:
     const entries = await parsePnpmLockfile(join(cwd, 'pnpm-lock.yaml'));
     expect(entries.map((e) => e.dev)).toEqual([undefined]);
   });
+
+  it.each(['inline importer', 'inline snapshot dependencies', 'inline snapshot', 'no importer', 'unresolved importer entry'])(
+    'withholds v9 scope when production edges are not fully read (%s)',
+    async (shape) => {
+      const importers = shape === 'inline importer'
+        ? '  .:\n    dependencies: {root: {specifier: ^1, version: 1.0.0}}\n'
+        : `  .:\n    dependencies:\n      root:\n        specifier: ^1\n${shape === 'unresolved importer entry' ? '' : '        version: 1.0.0\n'}`;
+      const snapshot = shape === 'inline snapshot' ? '  root@1.0.0: {dependencies: {leaf: 1.0.0}}\n'
+        : shape === 'inline snapshot dependencies' ? '  root@1.0.0:\n    dependencies: {leaf: 1.0.0}\n'
+          : '  root@1.0.0:\n    dependencies:\n      leaf: 1.0.0\n';
+      let lock = V9(importers, ['root@1.0.0', 'leaf@1.0.0'], snapshot + '  leaf@1.0.0: {}\n');
+      if (shape === 'no importer') lock = lock.replace(`importers:\n${importers}`, '');
+      const cwd = project({ 'pnpm-lock.yaml': lock });
+      const entries = await parsePnpmLockfile(join(cwd, 'pnpm-lock.yaml'));
+      expect(entries.map((e) => e.dev)).toEqual([undefined, undefined]);
+    },
+  );
+
+  it('withholds v9 scope for a production link outside the recorded importers', async () => {
+    const cwd = project({
+      'pnpm-lock.yaml': V9(
+        '  .:\n    dependencies:\n      local:\n        specifier: link:../outside\n        version: link:../outside\n',
+        ['leaf@1.0.0'],
+        '  leaf@1.0.0: {}\n',
+      ),
+    });
+
+    const entries = await parsePnpmLockfile(join(cwd, 'pnpm-lock.yaml'));
+    expect(entries.map((e) => e.dev)).toEqual([undefined]);
+  });
 });
 
 /** A bun.lock: a production server, a dev build tool, and a package both of them use. */

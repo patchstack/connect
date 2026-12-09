@@ -19,7 +19,11 @@ afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: tru
 
 async function routes(files: Record<string, string>) {
   const { map }: any = await buildInputMap(tree(files));
-  return { routes: map.endpoints.map((e: any) => `${e.method ?? '*'} ${e.route}`).sort(), notes: map.coverage.notes.join(' ') };
+  return {
+    routes: map.endpoints.map((e: any) => `${e.method ?? '*'} ${e.route ?? '<unresolved>'}`).sort(),
+    names: map.endpoints.map((e: any) => e.name),
+    notes: map.coverage.notes.join(' '),
+  };
 }
 
 const H = `(req, res) => res.send(req.query.q)`;
@@ -57,12 +61,13 @@ describe('router mount prefixes', () => {
     expect(r).toEqual(['POST /latest/items', 'POST /v1/items']);
   });
 
-  it('leaves a router it never sees mounted as written, and says so', async () => {
-    const { routes: r, notes } = await routes({
+  it('keeps a registration name when it cannot resolve the mounted path', async () => {
+    const { routes: r, names, notes } = await routes({
       'routes.js': `const express = require('express');\nconst router = express.Router();\nrouter.get('/x', ${H});\nmodule.exports = router;`,
       'server.js': `const express = require('express');\nconst app = express();\napp.use(process.env.BASE, require('./routes'));`,
     });
-    expect(r).toEqual(['GET /x']);
+    expect(r).toEqual(['GET <unresolved>']);
+    expect(names).toEqual(['/x']);
     expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
   });
 
@@ -99,8 +104,55 @@ describe('router mount prefixes it must not guess', () => {
         `const c = express.Router(); c.get('/z', ${H}); app.use(\`/\${BASE}\`, c);`,
       ].join('\n'),
     });
-    expect(r).toEqual(['GET /x', 'GET /y', 'GET /z']);
+    expect(r).toEqual(Array(3).fill('GET <unresolved>'));
     expect(notes).toContain('3 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('withholds paths returned by local calls and by unproven imported values', async () => {
+    const { routes: r, names, notes } = await routes({
+      'config.js': `exports.PREFIX = process.env.APP_PREFIX;`,
+      'server.js': [
+        `const express = require('express');`,
+        `const { PREFIX } = require('./config');`,
+        `const app = express();`,
+        `const a = express.Router(); a.get('/from-call', ${H});`,
+        `const b = express.Router(); b.get('/from-import', ${H});`,
+        `function getPrefix() { return '/app'; }`,
+        `app.use(getPrefix(), a);`,
+        `app.use(PREFIX, b);`,
+      ].join('\n'),
+    });
+    expect(r).toEqual(Array(2).fill('GET <unresolved>'));
+    expect(names.sort()).toEqual(['/from-call', '/from-import']);
+    expect(notes).toContain('2 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('does not assume a root path for dynamic Koa and Hono prefixes', async () => {
+    const { routes: r, notes } = await routes({
+      'server.js': [
+        `const Koa = require('koa');`,
+        `const Router = require('@koa/router');`,
+        `const app = new Koa();`,
+        `const router = new Router({ prefix: process.env.BASE });`,
+        `app.use(router.routes()); router.get('/from-koa', ${H});`,
+      ].join('\n'),
+      'index.ts': `import { Hono } from 'hono'; const app = new Hono().basePath(process.env.BASE); app.get('/from-hono', ${H});`,
+    });
+    expect(r).toEqual(Array(2).fill('GET <unresolved>'));
+    expect(notes).toContain('2 route(s) are registered on a router whose mount point could not be found');
+  });
+
+  it('reports truncated mount paths and still withholds a route with a later unknown mount', async () => {
+    const prefix = `const express = require('express'); const app = express(); const router = express.Router();`;
+    const mounted = `router.get('/items', ${H}); app.use(['/a', '/b', '/c'], router); app.use(['/d', '/e', '/f'], router);`;
+    const known = await routes({ 'server.js': [prefix, mounted].join('\n') });
+    expect(known.routes).toEqual(['GET /a/items', 'GET /b/items', 'GET /c/items', 'GET /d/items', 'GET /e/items']);
+    expect(known.notes).toContain('1 route(s) have more than 5 mount paths');
+    const uncertain = await routes({
+      'server.js': [prefix, mounted, `app.use(process.env.BASE, router);`].join('\n'),
+    });
+    expect(uncertain.routes).toEqual(['GET <unresolved>']);
+    expect(uncertain.notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
   });
 
   it('reads a path constant imported from another module, and a middleware as no path', async () => {
@@ -133,7 +185,7 @@ describe('router mount prefixes it must not guess', () => {
       ].join('\n'),
       'fill.js': `module.exports = (router) => { router.post('/filled', ${H}); };`,
     });
-    expect(r).toEqual(['POST /admin/cfg', 'POST /filled']);
+    expect(r).toEqual(['POST /admin/cfg', 'POST <unresolved>']);
     expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
   });
 
@@ -155,7 +207,7 @@ describe('router mount prefixes it must not guess', () => {
         `function makeAdmin() { const router = express.Router(); router.get('/secret', ${H}); return router; }`,
       ].join('\n'),
     });
-    expect(r).toEqual(['GET /api/pub', 'GET /secret']);
+    expect(r).toEqual(['GET /api/pub', 'GET <unresolved>']);
     expect(notes).toContain('1 route(s) are registered on a router whose mount point could not be found');
   });
 

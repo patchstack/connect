@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { posix } from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
 
@@ -424,21 +425,38 @@ function snapshotKey(name: string, version: string): string | null {
 function v9ProductionKeys(lines: string[]): Set<string> | null {
   const roots: string[] = [];
   const graph = new Map<string, string[]>();
+  const importers = new Set<string>();
+  const productionLinks: (string | null)[] = [];
+  const unresolvedSnapshots = new Set<string>();
 
   // importers > <path> > dependencies|optionalDependencies > <name>: > version: <v>
   let section: 'importers' | 'snapshots' | null = null;
+  let importerIndent = -1;
+  let importerFieldIndent = -1;
+  let importer = '';
   let prodSection = false;
-  let sectionIndent = -1;
+  let depEntryIndent = -1;
   let depName: string | null = null;
-  let depIndent = -1;
   let snapshot: string | null = null;
   let snapshotIndent = -1;
+  let snapshotFieldIndent = -1;
+
+  const recordRoot = (name: string, version: string) => {
+    const target = snapshotKey(name, version);
+    if (target !== null) roots.push(target);
+    else {
+      const link = version.slice('link:'.length).replaceAll('\\', '/');
+      productionLinks.push(link === '' || posix.isAbsolute(link) || /^[a-z]:/i.test(link)
+        ? null : posix.normalize(posix.join(importer, link)));
+    }
+  };
 
   for (const line of lines) {
     if (isBlankOrComment(line)) continue;
     const indent = indentOf(line);
     const trimmed = line.trim();
     if (indent === 0) {
+      if (depName !== null) return null;
       section = trimmed === 'importers:' ? 'importers' : trimmed === 'snapshots:' ? 'snapshots' : null;
       prodSection = false;
       snapshot = null;
@@ -447,27 +465,36 @@ function v9ProductionKeys(lines: string[]): Set<string> | null {
     }
     if (section === 'importers') {
       const key = stripTrailingColon(trimmed);
-      if (key !== null && DEP_SECTIONS.has(key)) {
-        prodSection = key !== 'devDependencies';
-        sectionIndent = indent;
-        depName = null;
-        continue;
-      }
-      if (indent <= sectionIndent) { prodSection = false; depName = null; }
-      if (!prodSection) continue;
-      if (key !== null && (depName === null || indent <= depIndent)) {
-        depName = unquote(key);
-        depIndent = indent;
-        continue;
-      }
       const kv = keyValue(trimmed);
-      if (kv && kv[0] === 'version' && depName !== null && indent > depIndent) {
-        const target = snapshotKey(depName, kv[1]);
-        if (target !== null) roots.push(target);
-      } else if (kv && indent === sectionIndent + 2 && depName === null) {
-        // A short-form importer entry, `name: version`.
-        const target = snapshotKey(kv[0], kv[1]);
-        if (target !== null) roots.push(target);
+      if (importerIndent < 0) importerIndent = indent;
+      if (indent === importerIndent) {
+        if (depName !== null || (key === null && kv?.[1] !== '{}')) return null;
+        importer = posix.normalize(unquote(key ?? kv![0]));
+        importers.add(importer);
+        importerFieldIndent = -1;
+        prodSection = false;
+        continue;
+      }
+      if (importerFieldIndent < 0) importerFieldIndent = indent;
+      if (indent === importerFieldIndent) {
+        if (depName !== null) return null;
+        const field = key ?? kv?.[0];
+        prodSection = field === 'dependencies' || field === 'optionalDependencies';
+        // A flow mapping is valid YAML, but its edges are outside this line reader's vocabulary.
+        if (prodSection && key === null && kv?.[1] !== '{}') return null;
+        depEntryIndent = -1;
+        continue;
+      }
+      if (!prodSection) continue;
+      if (depEntryIndent < 0) depEntryIndent = indent;
+      if (indent === depEntryIndent) {
+        if (depName !== null) return null;
+        if (key !== null) depName = unquote(key);
+        else if (kv) recordRoot(kv[0], kv[1]);
+        else return null;
+      } else if (kv?.[0] === 'version' && depName !== null) {
+        recordRoot(depName, kv[1]);
+        depName = null;
       }
       continue;
     }
@@ -483,35 +510,38 @@ function v9ProductionKeys(lines: string[]): Set<string> | null {
         }
         snapshot = unquote(key);
         snapshotIndent = indent;
+        snapshotFieldIndent = -1;
         graph.set(snapshot, graph.get(snapshot) ?? []);
         prodSection = false;
         continue;
       }
       const key = stripTrailingColon(trimmed);
-      if (key !== null) {
+      const kv = keyValue(trimmed);
+      if (snapshotFieldIndent < 0) snapshotFieldIndent = indent;
+      if (indent === snapshotFieldIndent) {
         // `dependencies:` and `optionalDependencies:` ship; `transitivePeerDependencies:` is a list of names.
-        prodSection = key === 'dependencies' || key === 'optionalDependencies';
-        sectionIndent = indent;
+        const field = key ?? kv?.[0];
+        prodSection = field === 'dependencies' || field === 'optionalDependencies';
+        if (prodSection && key === null && kv?.[1] !== '{}') return null;
         continue;
       }
-      if (indent <= sectionIndent) prodSection = false;
       if (!prodSection) continue;
-      const kv = keyValue(trimmed);
-      if (kv) {
-        const target = snapshotKey(kv[0], kv[1]);
-        if (target !== null) graph.get(snapshot)!.push(target);
-      }
+      if (kv === null) return null;
+      const target = snapshotKey(kv[0], kv[1]);
+      if (target !== null) graph.get(snapshot)!.push(target);
+      else unresolvedSnapshots.add(snapshot); // no importer path to resolve a snapshot-relative link
     }
   }
 
-  if (graph.size === 0) return null;
+  if (importers.size === 0 || depName !== null || graph.size === 0
+      || productionLinks.some((link) => link === null || !importers.has(link))) return null;
   const seen = new Set<string>();
   const queue = [...roots];
   while (queue.length > 0) {
     const key = queue.pop()!;
     if (seen.has(key)) continue;
     const edges = graph.get(key);
-    if (edges === undefined) return null; // an edge into nothing: the walk can't vouch for scope
+    if (edges === undefined || unresolvedSnapshots.has(key)) return null;
     seen.add(key);
     queue.push(...edges);
   }

@@ -27,21 +27,18 @@ const SEQUELIZE_DIALECTS: Record<string, string[]> = {
   mssql: ['tedious'], oracle: ['oracledb'], db2: ['ibm_db'], snowflake: ['snowflake-sdk'],
 };
 
-function lineOf(text: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index; i++) if (text.charCodeAt(i) === 10) line++;
-  return line;
-}
-
 function isPackage(name: string): boolean {
   return !name.startsWith('.') && !name.startsWith('/') && !name.includes('://');
 }
 
 export function loadedByName(text: string): RawImport[] {
-  const found: RawImport[] = [];
+  const found: Array<{ specifier: string; index: number }> = [];
   const add = (packages: string[], index: number) => {
-    const line = lineOf(text, index);
-    for (const specifier of packages) found.push({ specifier, names: [], line });
+    for (const specifier of packages) found.push({ specifier, index });
+  };
+  const addDriver = (table: Record<string, string[]>, name: string, index: number) => {
+    const key = name.toLowerCase();
+    if (Object.hasOwn(table, key)) add(table[key]!, index);
   };
 
   // Express: app.set('view engine', 'ejs') requires the package named after the engine.
@@ -51,22 +48,19 @@ export function loadedByName(text: string): RawImport[] {
 
   if (/\bknex\b/.test(text)) {
     for (const m of text.matchAll(/\bclient\s*:\s*['"`]([\w-]+)['"`]/g)) {
-      const drivers = SQL_CLIENTS[m[1]!.toLowerCase()];
-      if (drivers) add(drivers, m.index ?? 0);
+      addDriver(SQL_CLIENTS, m[1]!, m.index ?? 0);
     }
   }
 
   if (/\bsequelize\b/i.test(text)) {
     for (const m of text.matchAll(/\bdialect\s*:\s*['"`]([\w-]+)['"`]/g)) {
-      const drivers = SEQUELIZE_DIALECTS[m[1]!.toLowerCase()];
-      if (drivers) add(drivers, m.index ?? 0);
+      addDriver(SEQUELIZE_DIALECTS, m[1]!, m.index ?? 0);
     }
   }
 
   if (/\btypeorm\b/.test(text)) {
     for (const m of text.matchAll(/\btype\s*:\s*['"`]([\w-]+)['"`]/g)) {
-      const drivers = SQL_CLIENTS[m[1]!.toLowerCase()];
-      if (drivers) add(drivers, m.index ?? 0);
+      addDriver(SQL_CLIENTS, m[1]!, m.index ?? 0);
     }
   }
 
@@ -77,5 +71,12 @@ export function loadedByName(text: string): RawImport[] {
     }
   }
 
-  return found;
+  let line = 1;
+  let offset = 0;
+  return found.sort((a, b) => a.index - b.index).map(({ specifier, index }) => {
+    while (offset < index) {
+      if (text.charCodeAt(offset++) === 10) line++;
+    }
+    return { specifier, names: [], line };
+  });
 }

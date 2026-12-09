@@ -4,7 +4,7 @@ import { relative, resolve } from 'node:path';
 import type { SiteInputMap, Endpoint, TsModule } from './types.js';
 import { guessScriptKind } from './ast.js';
 import { buildModuleBindings } from './bindings.js';
-import { collectSources, componentScript, detectDeploymentShapes, detectFramework, hasEntrySignal, isComponentFile, type WalkStats } from './sources.js';
+import { collectSources, componentScript, detectDeploymentShapes, detectFramework, hasEntrySignal, isComponentFile, isInside, type WalkStats } from './sources.js';
 import { classifyServerSurface, surfaceNote } from './surface.js';
 import { functionNameFromPath, isPagesApiFile, routeFromFilePath } from './routes.js';
 import { collectLocalSinks } from './sinks.js';
@@ -13,12 +13,12 @@ import { budgetDocument } from './budget.js';
 import { createModuleGraph } from './module-graph.js';
 import { isProvenFlow } from './coordinates.js';
 import { endpointReceiver, extractFromFile, referencedHandlerEntry, type PendingHandlerRef } from './entries.js';
-import { collectMountFacts, createMountResolver, joinPath, type MountFacts } from './mounts.js';
+import { collectMountFacts, createMountResolver, joinPath, MAX_MOUNT_PREFIXES, type MountFacts } from './mounts.js';
 import { findImportedHandler } from './handler-refs.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
 import { collectInvocations, createInvocationInventory } from './invocations.js';
 import { loadedByName } from './loaded-by-name.js';
-import { localPackageSourcesOutside } from './local-packages.js';
+import { localPackageBoundary, localPackageSourcesOutside } from './local-packages.js';
 
 const MAX_DEPENDENCY_INPUT_FLOWS_PER_MAP = 500;
 // Unproven flows across the whole map; see `boundUnprovenFlows`.
@@ -226,6 +226,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // --- router mount prefixes ----------------------------------------------------
   // Applied after every route is known, since a router and its mount usually live in different files.
   let unknownMountRoutes = 0;
+  let truncatedMountRoutes = 0;
   {
     const prefixesOf = createMountResolver(
       mountFacts,
@@ -245,11 +246,21 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     for (const { ep, file, receiver } of registered) {
       if (ep.route === undefined) continue;
       const prefixes = prefixesOf(file, receiver);
-      if (prefixes === null) { unknownMountRoutes++; continue; }
+      if (prefixes === null) {
+        unknownMountRoutes++;
+        delete ep.route;
+        delete ep.routeDynamic;
+        for (const flow of ep.flows) {
+          flow.ruleGeneratable = false;
+          flow.ruleGeneratableReasons = [...(flow.ruleGeneratableReasons ?? []), 'router mount path is unknown'];
+        }
+        continue;
+      }
+      if (prefixes.length > MAX_MOUNT_PREFIXES) truncatedMountRoutes++;
       const nonEmpty = prefixes.filter((p) => p !== '');
       if (nonEmpty.length === 0) continue;
       const original = ep.route;
-      const [first, ...rest] = prefixes.slice(0, 5);
+      const [first, ...rest] = prefixes.slice(0, MAX_MOUNT_PREFIXES);
       const place = (target: Endpoint, prefix: string) => {
         target.route = joinPath(prefix, original);
         if (target.name === original) target.name = target.route;
@@ -301,7 +312,10 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
 
   notes.push('Static analysis is best-effort — this is the DETECTED surface, not a proof of completeness.');
   if (unknownMountRoutes > 0) {
-    notes.push(`${unknownMountRoutes} route(s) are registered on a router whose mount point could not be found statically (a dynamic prefix, or a mount in code the map did not read). Their \`route\` is as written and may be missing a prefix, so do not scope a rule by it without checking.`);
+    notes.push(`${unknownMountRoutes} route(s) are registered on a router whose mount point could not be found statically (a dynamic prefix, or a mount in code the map did not read). Their registration names remain in the inventory without resolved route coordinates.`);
+  }
+  if (truncatedMountRoutes > 0) {
+    notes.push(`${truncatedMountRoutes} route(s) have more than ${MAX_MOUNT_PREFIXES} mount paths. The map records the first ${MAX_MOUNT_PREFIXES} paths per route.`);
   }
   if (unresolvedHandlerRefs > 0) {
     notes.push(`${unresolvedHandlerRefs} route(s) name a handler imported from another module that could not be found statically (a computed export, a factory, or a module outside the project). Those routes are not in \`endpoints\`; their request inputs are unknown, not absent.`);
@@ -341,28 +355,36 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // A sibling whose source is on disk is walked like the app's own code, for its imports and its dependency
   // calls (no endpoints: a library package registers no routes of its own). One that can't be located, or
   // whose walk hits a gap, stays a gap. Siblings' own workspace dependencies are followed too, bounded.
-  const outsidePackages: string[] = [];
-  const walkedSiblings: string[] = [];
+  const unwalkedSiblings = new Set<string>();
+  const walkedSiblings = new Set<string>();
   const siblingQueue = localPackageSourcesOutside(cwd, boundary).map((p) => ({ ...p, depth: 0 }));
-  const siblingSeen = new Set<string>();
+  const packageBoundary = siblingQueue.length > 0 ? localPackageBoundary(boundary) : boundary;
+  const siblingResults = new Map<string, boolean>();
   while (siblingQueue.length > 0) {
     const sibling = siblingQueue.shift()!;
-    if (siblingSeen.has(sibling.name)) continue;
-    siblingSeen.add(sibling.name);
-    if (sibling.dir === null || !walkSibling(sibling.dir)) {
-      outsidePackages.push(sibling.name);
+    if (sibling.dir === null || (!options.followSymlinks && !isInside(sibling.dir, packageBoundary))) {
+      unwalkedSiblings.add(sibling.name);
       continue;
     }
-    walkedSiblings.push(sibling.name);
-    for (const next of localPackageSourcesOutside(sibling.dir, boundary)) {
-      // Past the bound a package is not walked, and so is a gap, never silently left out.
-      if (sibling.depth < 3) siblingQueue.push({ ...next, depth: sibling.depth + 1 });
-      else if (!siblingSeen.has(next.name) && !outsidePackages.includes(next.name)) outsidePackages.push(next.name);
+    // The same dependency name can resolve to distinct source trees in different packages.
+    const existing = siblingResults.get(sibling.dir);
+    if (existing !== undefined) {
+      (existing ? walkedSiblings : unwalkedSiblings).add(sibling.name);
+      continue;
     }
+    if (sibling.depth > 3) {
+      unwalkedSiblings.add(sibling.name);
+      continue;
+    }
+    const complete = walkSibling(sibling.dir);
+    siblingResults.set(sibling.dir, complete);
+    (complete ? walkedSiblings : unwalkedSiblings).add(sibling.name);
+    if (!complete) continue;
+    for (const next of localPackageSourcesOutside(sibling.dir, boundary)) siblingQueue.push({ ...next, depth: sibling.depth + 1 });
   }
-  outsidePackages.sort();
-  if (walkedSiblings.length > 0) {
-    notes.push(`Workspace package(s) outside the mapped directory were read for their imports and dependency calls: ${walkedSiblings.sort().join(', ')}. Their files appear in import sites with paths relative to the mapped directory.`);
+  const outsidePackages = [...unwalkedSiblings].sort();
+  if (walkedSiblings.size > 0) {
+    notes.push(`Workspace package(s) outside the mapped directory were read for their imports and dependency calls: ${[...walkedSiblings].sort().join(', ')}. Their files appear in import sites with paths relative to the mapped directory.`);
   }
 
   function walkSibling(dir: string): boolean {
@@ -375,7 +397,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     for (const file of siblingFiles) {
       try {
         const text = readFileSync(file, 'utf8');
-        const relFile = relative(boundary, file) // both real paths: the walk resolved the link;
+        const relFile = relative(boundary, file); // Both paths are resolved by the walk.
         if (isComponentFile(file)) {
           const script = componentScript(text, file);
           const scanned = script === null ? null : scanFileImports(script, ts);
@@ -447,7 +469,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     notes.push(`${stats.skippedUnknown} skipped director(ies) could not be settled either way — the probe for source hit its budget or the directory could not be read. Counted against completeness deliberately: "we stopped looking" is not the same answer as "nothing there".`);
   }
   if (outsidePackages.length > 0) {
-    notes.push(`The app depends on ${outsidePackages.length} local package(s) outside the mapped directory (${outsidePackages.slice(0, 10).join(', ')}): workspace siblings whose code ships with the app but was NOT walked, so their imports are missing from \`imports\`. Run the map at the workspace root for a complete inventory.`);
+    notes.push(`The map could not fully inventory ${outsidePackages.length} declared local package(s) (${outsidePackages.slice(0, 10).join(', ')}). Run the map from the workspace root to include in-workspace sources.`);
   }
   if (unresolvableImports > 0) {
     notes.push(`The import inventory is INCOMPLETE for a reason no re-run can fix: ${unresolvableImports} import(s) do not name a resolvable module — either the specifier is computed at runtime (\`require(REGISTRY[kind])\`) or the loader itself was aliased (\`const r = require\`), so which package is loaded is not knowable from the source. Those imports appear NOWHERE in \`imports\` — not as an unresolved entry, simply absent — so a package's absence is not evidence of it being unused. This is a property of the application's code, not a scan failure. Reported conservatively: an aliased loader counts even if every call through it uses a literal.`);

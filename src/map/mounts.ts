@@ -12,8 +12,9 @@ import { declarationOf, isModuleLevelBinding } from './scope.js';
 //
 // A prefix is applied only when every step back to an app is understood. A route whose receiver is not a
 // recognised app or router, is declared inside a function (a parameter, a factory's local), or hangs off
-// a mount whose path is computed, has an UNKNOWN prefix: its route is left as written and counted, so a
-// reader knows it may be missing one.
+// a mount whose path is computed, has an unknown prefix: it has no resolved route coordinate.
+
+export const MAX_MOUNT_PREFIXES = 5;
 
 export type RouterKind = 'express' | 'koa' | 'hono' | 'app';
 
@@ -47,11 +48,13 @@ export interface Mount {
 }
 
 export interface MountFacts {
-  routers: Map<string, { kind: RouterKind; ownPrefix: string }>;
+  routers: Map<string, { kind: RouterKind; ownPrefix: string | null }>;
   /** export name (`default` included) → local name */
   exports: Map<string, string>;
   /** Top-level constants holding a path or a list of paths, by local name. */
   constants: Map<string, string[]>;
+  /** Locals whose value is a function rather than a mount path. */
+  functions: Set<string>;
   /** Route receivers imported from a relative module (`const app = require('./app')`), by local name. */
   importedReceivers: Map<string, ModuleRef>;
   mounts: Mount[];
@@ -72,14 +75,20 @@ export function receiverName(id: any, ts: TsModule): string {
   return isModuleLevelBinding(id, ts) ? id.text : `${id.text}#nested`;
 }
 
-function stringProp(obj: any, name: string, ts: TsModule): string | undefined {
-  if (!obj || !ts.isObjectLiteralExpression(obj)) return undefined;
-  for (const p of obj.properties) {
-    if (ts.isPropertyAssignment(p) && p.name && ts.isIdentifier(p.name) && p.name.text === name && ts.isStringLiteralLike(p.initializer)) {
-      return p.initializer.text;
+function koaPrefix(options: any, ts: TsModule): string | null {
+  if (!options) return '';
+  if (!ts.isObjectLiteralExpression(options)) return null;
+  let prefix: string | null = '';
+  for (const property of options.properties) {
+    const name = property.name;
+    if (!name || ts.isComputedPropertyName(name)) return null;
+    if (name.text === 'prefix') {
+      prefix = ts.isPropertyAssignment(property) && ts.isStringLiteralLike(property.initializer)
+        ? property.initializer.text
+        : null;
     }
   }
-  return undefined;
+  return prefix;
 }
 
 function stringList(node: any, ts: TsModule): string[] | undefined {
@@ -92,14 +101,17 @@ function stringList(node: any, ts: TsModule): string[] | undefined {
 }
 
 /** What a router- or app-creating initializer makes, if it makes one. */
-function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKind; ownPrefix: string } | undefined {
+function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKind; ownPrefix: string | null } | undefined {
   if (!init) return undefined;
   // `.basePath('/api')` on a Hono app.
   if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'basePath') {
     const inner = routerOf(init.expression.expression, ts, bindings);
     const arg = init.arguments[0];
-    if (inner?.kind === 'hono' && arg && ts.isStringLiteralLike(arg)) return { kind: 'hono', ownPrefix: joinPath(inner.ownPrefix, arg.text) };
-    return inner;
+    if (inner?.kind !== 'hono') return undefined;
+    const ownPrefix = inner.ownPrefix !== null && arg && ts.isStringLiteralLike(arg)
+      ? joinPath(inner.ownPrefix, arg.text)
+      : null;
+    return { kind: 'hono', ownPrefix };
   }
   const callee = ts.isCallExpression(init) || ts.isNewExpression(init) ? init.expression : undefined;
   if (!callee) return undefined;
@@ -119,7 +131,7 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
   // new Router({ prefix }) from @koa/router or koa-router; new Koa(); new Hono().
   if (ts.isIdentifier(callee)) {
     const spec = from(callee.text);
-    if (spec === '@koa/router' || spec === 'koa-router') return { kind: 'koa', ownPrefix: stringProp(init.arguments?.[0], 'prefix', ts) ?? '' };
+    if (spec === '@koa/router' || spec === 'koa-router') return { kind: 'koa', ownPrefix: koaPrefix(init.arguments?.[0], ts) };
     if (spec === 'koa') return { kind: 'app', ownPrefix: '' };
     if (spec === 'hono' && callee.text === 'Hono') return { kind: 'hono', ownPrefix: '' };
   }
@@ -172,16 +184,16 @@ function mountPrefix(arg: any, ts: TsModule, bindings: Bindings, routers: Map<st
     if (routers.has(receiverName(arg, ts))) return { kind: 'none' };
     const ref = importRef(arg.text, bindings);
     if (ref) return { kind: 'ref', ref };
-    if (bindings.resolve(arg.text) !== undefined) return { kind: 'none' }; // a package's middleware: `helmet`
     const decl = declarationOf(arg, ts);
     const owner = decl?.parent;
     if (owner && ts.isFunctionDeclaration(owner)) return { kind: 'none' };
     if (owner && ts.isVariableDeclaration(owner) && owner.name === decl) {
       const init = owner.initializer;
-      const constant = stringList(init, ts);
-      if (constant) return { kind: 'paths', paths: constant };
-      // `rateLimit({…})`, `(req, res, next) => …`: middleware. A require of a module is handled above.
-      if (init && (ts.isCallExpression(init) || ts.isFunctionExpression(init) || ts.isArrowFunction(init))) return { kind: 'none' };
+      if ((owner.parent.flags & ts.NodeFlags.Const) !== 0) {
+        const constant = stringList(init, ts);
+        if (constant) return { kind: 'paths', paths: constant };
+        if (init && (ts.isFunctionExpression(init) || ts.isArrowFunction(init))) return { kind: 'none' };
+      }
     }
     return { kind: 'unknown' }; // `process.env.BASE || '/x'`, a parameter, an undeclared global
   }
@@ -191,7 +203,7 @@ function mountPrefix(arg: any, ts: TsModule, bindings: Bindings, routers: Map<st
       const a = arg.arguments[0];
       if (a && ts.isStringLiteralLike(a) && a.text.startsWith('.')) return { kind: 'ref', ref: { specifier: a.text, exportName: 'default' } };
     }
-    return { kind: 'none' }; // `cors()`, `router.routes()`
+    return { kind: 'unknown' }; // a call can return either a path or middleware
   }
 
   // `routes.prefix` off an imported module: a path constant or a router, decided once its module is read.
@@ -205,23 +217,28 @@ function mountPrefix(arg: any, ts: TsModule, bindings: Bindings, routers: Map<st
 }
 
 export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): MountFacts {
-  const routers = new Map<string, { kind: RouterKind; ownPrefix: string }>();
+  const routers = new Map<string, { kind: RouterKind; ownPrefix: string | null }>();
   const exports = new Map<string, string>();
   const constants = new Map<string, string[]>();
   const importedReceivers = new Map<string, ModuleRef>();
+  const functions = new Set<string>();
   const mounts: Mount[] = [];
   const isExported = (n: any) => Boolean(n.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword));
 
   // Top-level routers and path constants only: one declared in a function is that call's own, and two
   // functions can each declare a `router`. Those are found under a name no fact carries (receiverName).
   for (const st of sf.statements) {
+    if (ts.isFunctionDeclaration(st) && st.name && st.body) functions.add(st.name.text);
     if (!ts.isVariableStatement(st)) continue;
+    const immutable = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
     for (const d of st.declarationList.declarations) {
       if (!ts.isIdentifier(d.name) || !d.initializer) continue;
       const r = routerOf(d.initializer, ts, bindings);
       if (r) routers.set(d.name.text, r);
+      if (!immutable) continue;
       const constant = stringList(d.initializer, ts);
-      if (constant && (st.declarationList.flags & ts.NodeFlags.Const) !== 0) constants.set(d.name.text, constant);
+      if (constant) constants.set(d.name.text, constant);
+      if (ts.isFunctionExpression(d.initializer) || ts.isArrowFunction(d.initializer)) functions.add(d.name.text);
     }
   }
 
@@ -265,6 +282,7 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
         exports.set(name, local);
         const constant = stringList(right, ts);
         if (constant) constants.set(local, constant);
+        if (ts.isFunctionExpression(right) || ts.isArrowFunction(right)) functions.add(local);
       }
     }
   }
@@ -298,7 +316,7 @@ export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): Mo
   };
   walk(sf);
 
-  return { routers, exports, constants, importedReceivers, mounts };
+  return { routers, exports, constants, functions, importedReceivers, mounts };
 }
 
 export function joinPath(prefix: string, route: string): string {
@@ -360,12 +378,12 @@ export function createMountResolver(
         case 'unknown': paths = null; break;
         case 'ref': {
           const t = target(file, m.prefix.ref);
-          const constant = t ? factsOf(t[0])?.constants.get(t[1]) : undefined;
-          if (constant) paths = constant;
-          else if (t) {
-            // The module exports it, and not as a path: the first argument is a router or a middleware.
+          const targetFacts = t ? factsOf(t[0]) : undefined;
+          const constant = t ? targetFacts?.constants.get(t[1]) : undefined;
+          if (constant) paths = constant.every((p) => p === '' || p.startsWith('/')) ? constant : null;
+          else if (t && (targetFacts?.routers.has(t[1]) || targetFacts?.functions.has(t[1]))) {
             paths = [''];
-            firstIsChild = true;
+            firstIsChild = targetFacts?.routers.has(t[1]) ?? false;
           } else paths = null;
         }
       }
@@ -374,7 +392,8 @@ export function createMountResolver(
     }
   }
 
-  const prefixes = (k: string, depth: number): string[] | null => {
+  const memo = new Map<string, string[] | null>();
+  const resolvePrefixes = (k: string, depth: number): string[] | null => {
     if (depth > 8) return null;
     const [file, local] = split(k);
     const f = factsOf(file);
@@ -387,19 +406,32 @@ export function createMountResolver(
       const t = ref ? target(file, ref) : undefined;
       return t ? prefixes(key(...t), depth + 1) : null;
     }
+    if (router?.ownPrefix === null) return null;
     const own = router?.ownPrefix ?? '';
     if (edges.length === 0) {
       // An Express or Koa router serves nothing until mounted; an app, or a Hono app, unmounted is the root.
       return router!.kind === 'express' || router!.kind === 'koa' ? null : [own];
     }
-    const out: string[] = [];
+    const out = new Set<string>();
     for (const e of edges) {
       if (e.paths === null) return null;
       const parents = prefixes(e.parent, depth + 1);
       if (parents === null) return null;
-      for (const p of parents) for (const path of e.paths) out.push(joinPath(joinPath(p, path), own === '' ? '/' : own));
+      for (const p of parents) {
+        for (const path of e.paths) {
+          // Keep one extra prefix so the caller can report truncated route inventory.
+          if (out.size > MAX_MOUNT_PREFIXES) break;
+          const prefix = joinPath(joinPath(p, path), own || '/');
+          out.add(prefix === '/' ? '' : prefix);
+        }
+      }
     }
-    return [...new Set(out.map((p) => (p === '/' ? '' : p)))];
+    return [...out];
+  };
+  const prefixes = (k: string, depth: number): string[] | null => {
+    const cacheKey = `${depth}:${k}`;
+    if (!memo.has(cacheKey)) memo.set(cacheKey, resolvePrefixes(k, depth));
+    return memo.get(cacheKey) ?? null;
   };
 
   return (file, receiver) => prefixes(key(file, receiver), 0);

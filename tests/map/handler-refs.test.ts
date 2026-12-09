@@ -41,6 +41,7 @@ describe('route handlers passed by reference', () => {
 
   it('follows a named ESM import, a default-exported object and a class static method', async () => {
     const eps = await endpoints({
+      'app.ts': `import express from 'express'; import router from './routes'; const app = express(); app.use(router);`,
       'routes.ts': [
         `import express from 'express';`,
         `import { proxy } from './named';`,
@@ -81,6 +82,41 @@ describe('route handlers passed by reference', () => {
       ['/y/:u', 'app.js', true],
       ['/x', 'c.js', true],
     ]);
+  });
+
+  it('only follows wrappers that forward the original request', async () => {
+    const root = tree({
+      'app.js': [
+        `const express = require('express');`,
+        `const lodash = require('lodash');`,
+        `const app = express();`,
+        `const display = (req, res) => res.send(lodash.upperCase(req.query.label));`,
+        `const ignore = (_handler) => (_req, res) => res.send('hello');`,
+        `const replace = (handler) => (_req, res) => handler({query: {label: 'hello'}}, res);`,
+        `const forward = (handler) => (...args) => handler(...args);`,
+        `app.get('/ignored', ignore(display));`,
+        `app.get('/fixed', replace(display));`,
+        `app.get('/label', forward(display));`,
+      ].join('\n'),
+    });
+    const { map }: any = await buildInputMap(root);
+    expect(map.endpoints.map((e: any) => [e.route, e.inputs.map((i: any) => i.name)])).toEqual([
+      ['/label', ['label']],
+    ]);
+  });
+
+  it('does not treat a bound positional argument as a live request', async () => {
+    const root = tree({
+      'app.js': [
+        `const express = require('express');`,
+        `const lodash = require('lodash');`,
+        `const app = express();`,
+        `function display(settings, req, res) { res.send(lodash.upperCase(settings.query.heading)); }`,
+        `app.get('/fixed', display.bind(null, {query: {heading: 'hello'}}));`,
+      ].join('\n'),
+    });
+    const { map }: any = await buildInputMap(root);
+    expect(map.endpoints).toEqual([]);
   });
 
   it('makes no endpoint of a mounted router, a static handler or a package middleware', async () => {
@@ -147,6 +183,6 @@ describe('handler references and shadowing', () => {
         `mount(app);`,
       ].join('\n'),
     });
-    expect(eps).toEqual([expect.objectContaining({ route: '/inner', file: 'server.js' })]);
+    expect(eps).toEqual([expect.objectContaining({ route: undefined, file: 'server.js', proven: false })]);
   });
 });
