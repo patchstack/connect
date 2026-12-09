@@ -8,11 +8,25 @@ import { inputsFromHandler, inputsFromValidator } from './inputs.js';
 import { sinksFrom, type LocalSinks, type SinkContext } from './sinks.js';
 import { linkedFlows } from './flows.js';
 import { collectInvocations } from './invocations.js';
+import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
+
+/** A route whose handler lives in another module: resolved after the walk, in that module's own context. */
+export interface PendingHandlerRef extends HandlerImport {
+  method?: string;
+  route: string;
+}
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
 // --- entry-point recognizers -----------------------------------------------
-export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, bindings: Bindings, ctx: SinkContext): Omit<Endpoint, 'file'>[] {
+export function extractFromFile(
+  sf: any,
+  ts: TsModule,
+  localSinks: LocalSinks,
+  bindings: Bindings,
+  ctx: SinkContext,
+  pendingRefs?: PendingHandlerRef[],
+): Omit<Endpoint, 'file'>[] {
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
   const pagesApi = isPagesApiFile(ctx.owner);
@@ -99,13 +113,26 @@ export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, b
         const first = args[0];
         const route = first && ts.isStringLiteralLike(first) ? first.text : routeFromChain(node.expression.expression, ts);
         const handler = args[args.length - 1];
+        // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
+        const method = HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined;
         if (route !== undefined && isRoutePath(route) && handler && isFnLike(handler, ts)) {
           out.push(handlerEntry(route, 'route-registration', handler.parameters, handler.body, ts, localSinks, bindings, ctx, {
-            // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
-            method: HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined,
+            method,
             route,
             ...spanOf(node),
           }));
+        } else if (route !== undefined && isRoutePath(route) && handler && args.length >= 2) {
+          // Passed by reference: `app.get('/x', getUser)`, `router.post('/y', ctrl.create)`.
+          const resolved = resolveHandlerArg(handler, ts, bindings);
+          if (resolved && 'fn' in resolved) {
+            out.push(handlerEntry(route, 'route-registration', resolved.fn.parameters, resolved.fn.body, ts, localSinks, bindings, ctx, {
+              method,
+              route,
+              ...spanOf(node),
+            }));
+          } else if (resolved && pendingRefs) {
+            pendingRefs.push({ ...resolved.ref, method, route });
+          }
         }
       }
       // (3b) Fastify object form: `app.route({ method, url, handler })` — one endpoint per method.
@@ -126,6 +153,25 @@ export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, b
   };
   visit(sf);
   return out;
+}
+
+/**
+ * The endpoint for a handler found in another module. Everything about the handler (inputs, sinks, flows)
+ * is read in ITS file, with its imports, so sink coordinates point at the lines that make the calls.
+ */
+export function referencedHandlerEntry(
+  ref: PendingHandlerRef,
+  fn: HandlerFn,
+  ts: TsModule,
+  localSinks: LocalSinks,
+  bindings: Bindings,
+  ctx: SinkContext,
+): Omit<Endpoint, 'file'> {
+  return handlerEntry(ref.route, 'route-registration', fn.parameters, fn.body, ts, localSinks, bindings, ctx, {
+    method: ref.method,
+    route: ref.route,
+    ...spanOf(fn),
+  });
 }
 
 /** The function a module's default export names, when it is one: `export default function`, `export default fn`. */

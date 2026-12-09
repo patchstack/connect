@@ -1,0 +1,110 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildInputMap } from '../../src/map/index.js';
+
+const dirs: string[] = [];
+function tree(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'handler-refs-'));
+  dirs.push(dir);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { express: '^4', axios: '^1', lodash: '^4' } }));
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(join(dir, name, '..'), { recursive: true });
+    writeFileSync(join(dir, name), body);
+  }
+  return dir;
+}
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+async function endpoints(files: Record<string, string>) {
+  const { map }: any = await buildInputMap(tree(files));
+  return (map?.endpoints ?? []).map((e: any) => ({
+    route: e.route,
+    method: e.method,
+    file: e.file,
+    proven: e.flows.some((f: any) => f.confidence === 'exact-local' && f.ruleGeneratable === true),
+    sinks: e.sinks.map((s: any) => s.package).sort(),
+  }));
+}
+
+const PROXY = `async (req, res) => { const r = await axios.get(req.query.url); res.send(r.data); }`;
+
+describe('route handlers passed by reference', () => {
+  it('follows a CommonJS controller module read off the module object', async () => {
+    const eps = await endpoints({
+      'server.js': `const express = require('express');\nconst ctrl = require('./controllers/pages');\nconst app = express();\napp.get('/proxy', ctrl.proxy);`,
+      'controllers/pages.js': `const axios = require('axios');\nexports.proxy = ${PROXY};`,
+    });
+    expect(eps).toEqual([{ route: '/proxy', method: 'GET', file: 'controllers/pages.js', proven: true, sinks: ['axios'] }]);
+  });
+
+  it('follows a named ESM import, a default-exported object and a class static method', async () => {
+    const eps = await endpoints({
+      'routes.ts': [
+        `import express from 'express';`,
+        `import { proxy } from './named';`,
+        `import users from './users';`,
+        `import { OrdersController } from './orders';`,
+        `const router = express.Router();`,
+        `router.get('/a', proxy);`,
+        `router.post('/b', users.fetch);`,
+        `router.put('/c', OrdersController.sync);`,
+        `export default router;`,
+      ].join('\n'),
+      'named.ts': `import axios from 'axios';\nexport const proxy = ${PROXY};`,
+      'users.ts': `import axios from 'axios';\nconst fetch = ${PROXY};\nexport default { fetch };`,
+      'orders.ts': `import axios from 'axios';\nexport class OrdersController {\n  static async sync(req, res) { const r = await axios.get(req.body.url); res.send(r.data); }\n}`,
+    });
+    expect(eps.map((e: any) => [e.route, e.method, e.file, e.proven])).toEqual([
+      ['/a', 'GET', 'named.ts', true],
+      ['/b', 'POST', 'users.ts', true],
+      ['/c', 'PUT', 'orders.ts', true],
+    ]);
+  });
+
+  it('follows module.exports objects and a same-file function, through wrappers and bind', async () => {
+    const eps = await endpoints({
+      'app.js': [
+        `const express = require('express');`,
+        `const axios = require('axios');`,
+        `const asyncHandler = (fn) => (req, res, next) => fn(req, res).catch(next);`,
+        `const { proxy } = require('./c');`,
+        `const app = express();`,
+        `async function local(req, res) { const r = await axios.get(req.query.u); res.send(r.data); }`,
+        `app.get('/x', asyncHandler(proxy));`,
+        `app.get('/y/:u', local.bind(null));`,
+      ].join('\n'),
+      'c.js': `const axios = require('axios');\nconst proxy = ${PROXY};\nmodule.exports = { proxy };`,
+    });
+    expect(eps.map((e: any) => [e.route, e.file, e.proven])).toEqual([
+      ['/y/:u', 'app.js', true],
+      ['/x', 'c.js', true],
+    ]);
+  });
+
+  it('makes no endpoint of a mounted router, a static handler or a package middleware', async () => {
+    const eps = await endpoints({
+      'server.js': [
+        `const express = require('express');`,
+        `const api = require('./api');`,
+        `const app = express();`,
+        `app.use('/api', api);`,
+        `app.use('/static', express.static('public'));`,
+        `app.use('/limited', require('express-rate-limit')({ max: 5 }));`,
+      ].join('\n'),
+      'api.js': `const express = require('express');\nconst router = express.Router();\nmodule.exports = router;`,
+    });
+    expect(eps).toEqual([]);
+  });
+
+  it('leaves a handler it cannot find out, and says so', async () => {
+    const root = tree({
+      'server.js': `const express = require('express');\nconst c = require('./c');\nconst app = express();\napp.get('/z', c.make());\napp.get('/w', c.missing);`,
+      'c.js': `exports.make = () => (req, res) => res.send('ok');`,
+    });
+    const { map }: any = await buildInputMap(root);
+    expect(map.endpoints).toEqual([]);
+    expect(map.coverage.notes.join(' ')).toContain('1 route(s) name a handler imported from another module');
+  });
+});
