@@ -321,6 +321,8 @@ async function exists(filePath: string): Promise<boolean> {
  */
 async function workspaceRootAbove(cwd: string): Promise<string | null> {
   let dir = path.resolve(cwd);
+  // An app that is its own repository is not a member of anything above it.
+  if (await exists(path.join(dir, '.git'))) return null;
   for (let i = 0; i < 8; i++) {
     const parent = path.dirname(dir);
     if (parent === dir) return null;

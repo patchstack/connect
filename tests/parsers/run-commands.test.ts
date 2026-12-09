@@ -214,4 +214,44 @@ describe('a workspace member with no lockfile of its own', () => {
     const { scanLockfile } = await import('../../src/parsers/index.js');
     await expect(scanLockfile(dir)).rejects.toMatchObject({ code: 'LOCKFILE_NOT_FOUND' });
   });
+
+  describe('hosting config syntax it cannot misread as safe', () => {
+    const base = { 'package.json': pkg({ ...vite, scripts: { start: 'node server.js' } }) };
+    const unsafe: Array<[string, Record<string, string>]> = [
+      ['a TOML multi-line string', { 'railway.toml': '[deploy]\nstartCommand = """npm run dev"""\n' }],
+      ['a TOML literal multi-line string', { 'nixpacks.toml': "[start]\ncmd = '''vite preview'''\n" }],
+      ['a YAML single-quoted value with an escaped quote', { 'render.yaml': "services:\n  - type: web\n    startCommand: 'node server.js & echo ''up'' & npx vite preview'\n" }],
+      ['a Fly process group of any name', { 'fly.toml': 'app = "my-app"\n[processes]\nserver = "npm run dev"\n' }],
+      ['a quoted Fly process key', { 'fly.toml': 'app = "my-app"\n[processes]\n"web" = "npm run dev"\n' }],
+      ['a dotted TOML key', { 'railway.toml': 'deploy.startCommand = "npm run dev"\n' }],
+      ['a TOML inline table', { 'railway.toml': 'deploy = { startCommand = "npm run dev" }\n' }],
+      ['a render key opening a list item', { 'render.yaml': 'services:\n  - startCommand: npm run dev\n' }],
+      ['a render flow map', { 'render.yaml': 'services:\n  - {type: web, startCommand: npm run dev}\n' }],
+      ['a render Docker command', { 'render.yml': 'services:\n  - type: web\n    dockerCommand: npm run dev\n' }],
+      ['railway.json with a comment', { 'railway.json': '{ // prod\n "deploy": {"startCommand":"node server.js"} }' }],
+      ['a railway.json environment override', { 'railway.json': pkg({ deploy: { startCommand: 'node server.js' }, environments: { production: { deploy: { startCommand: 'npm run dev' } } } }) }],
+      ['a Dockerfile continuation across a blank line', { Dockerfile: 'FROM node:20\nCMD npm run migrate && \\\n\n    npm run dev\n' }],
+      ['a Dockerfile escape directive', { Dockerfile: '# escape=`\nFROM node:20\nCMD node server.js `\n  & npx vite preview\n' }],
+      ['Dockerfile.prod', { 'Dockerfile.prod': 'FROM node:20\nCMD ["npm","run","dev"]\n' }],
+      ['docker/Dockerfile', { 'docker/Dockerfile': 'FROM node:20\nCMD npx vite preview\n' }],
+      ['a compose command override', { 'docker-compose.yml': 'services:\n  web:\n    build: .\n    command: npm run dev\n' }],
+      ['nixpacks.json', { 'nixpacks.json': pkg({ start: { cmd: 'npm run dev' } }) }],
+      ['a Procfile worker', { Procfile: 'web: node server.js\nworker: tsx worker.ts\n' }],
+    ];
+    for (const [label, files] of unsafe) {
+      it(`fails closed on ${label}`, () => {
+        expect(startRunsDevTooling(app({ ...base, ...files }))).toBe(true);
+      });
+    }
+
+    it('still reads plain production configs as safe, Fly included', () => {
+      expect(startRunsDevTooling(app({
+        ...base,
+        'fly.toml': 'app = "my-app"\nprimary_region = "ams"\n[processes]\nweb = "node server.js"\n',
+        'railway.toml': '[deploy]\nstartCommand = "node server.js"\n',
+        'render.yaml': "services:\n  - type: web\n    startCommand: 'node server.js'\n",
+        Dockerfile: 'FROM node:20\nCMD node \\\n  server.js\n',
+      }))).toBe(false);
+    });
+  });
 });
