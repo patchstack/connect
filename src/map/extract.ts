@@ -17,7 +17,7 @@ import { findImportedHandler } from './handler-refs.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
 import { collectInvocations, createInvocationInventory } from './invocations.js';
 import { loadedByName } from './loaded-by-name.js';
-import { localPackagesOutside } from './local-packages.js';
+import { localPackageSourcesOutside } from './local-packages.js';
 
 const MAX_DEPENDENCY_INPUT_FLOWS_PER_MAP = 500;
 // Unproven flows across the whole map; see `boundUnprovenFlows`.
@@ -280,6 +280,66 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   }
   if (endpoints.length === 0) notes.push('No recognized server-side entry points found under the analyzed roots.');
 
+  // A sibling whose source is on disk is walked like the app's own code, for its imports and its dependency
+  // calls (no endpoints: a library package registers no routes of its own). One that can't be located, or
+  // whose walk hits a gap, stays a gap. Siblings' own workspace dependencies are followed too, bounded.
+  const outsidePackages: string[] = [];
+  const walkedSiblings: string[] = [];
+  const siblingQueue = localPackageSourcesOutside(cwd, boundary).map((p) => ({ ...p, depth: 0 }));
+  const siblingSeen = new Set<string>();
+  while (siblingQueue.length > 0) {
+    const sibling = siblingQueue.shift()!;
+    if (siblingSeen.has(sibling.name)) continue;
+    siblingSeen.add(sibling.name);
+    if (sibling.dir === null || !walkSibling(sibling.dir)) {
+      outsidePackages.push(sibling.name);
+      continue;
+    }
+    walkedSiblings.push(sibling.name);
+    if (sibling.depth < 3) {
+      for (const next of localPackageSourcesOutside(sibling.dir, boundary)) siblingQueue.push({ ...next, depth: sibling.depth + 1 });
+    }
+  }
+  outsidePackages.sort();
+  if (walkedSiblings.length > 0) {
+    notes.push(`Workspace package(s) outside the mapped directory were read for their imports and dependency calls: ${walkedSiblings.sort().join(', ')}. Their files appear in import sites with paths relative to the mapped directory.`);
+  }
+
+  function walkSibling(dir: string): boolean {
+    let real = dir;
+    try { real = realpathSync(dir); } catch { return false; }
+    const siblingStats: WalkStats = { discovered: 0, unwalked: 0, skippedWithSource: [], skippedUnknown: 0 };
+    const siblingFiles = collectSources(real, real, { followOutside: false }, [], new Set(), siblingStats);
+    if (siblingStats.unwalked > 0 || siblingStats.skippedWithSource.length > 0 || siblingStats.skippedUnknown > 0) return false;
+    let complete = true;
+    for (const file of siblingFiles) {
+      try {
+        const text = readFileSync(file, 'utf8');
+        const relFile = relative(boundary, file) // both real paths: the walk resolved the link;
+        if (isComponentFile(file)) {
+          const script = componentScript(text, file);
+          const scanned = script === null ? null : scanFileImports(script, ts);
+          if (scanned === null) complete = false;
+          else imports.add(relFile, scanned, false);
+          if (script !== null && countUnresolvableImports(script, ts) > 0) complete = false;
+          continue;
+        }
+        const scanned = scanFileImports(text, ts);
+        if (scanned === null) { complete = false; continue; }
+        imports.add(relFile, scanned, false);
+        imports.add(relFile, loadedByName(text), false);
+        if (countUnresolvableImports(text, ts) > 0) complete = false;
+        const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, guessScriptKind(ts, file));
+        const called = collectInvocations(sf, ts, buildModuleBindings(sf, ts), { file, owner: relFile, graph });
+        invocations.add(called.invocations);
+      } catch (e) {
+        if (typeof process !== 'undefined' && process.env?.PS_MAP_DEBUG) console.error('[patchstack] map sibling error', file, e);
+        complete = false;
+      }
+    }
+    return complete;
+  }
+
   const importList = imports.list();
   const unmodelled = importList.filter((d) => d.recognizedSinkKinds.length === 0).length;
   // A file we could not read is a file whose imports we do not know — the same unknown as a failed scan.
@@ -307,7 +367,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   };
   // Workspace packages the app depends on but this walk never entered. Only present when there are some,
   // so a map with none is byte-identical to one from before the field existed.
-  const outsidePackages = localPackagesOutside(cwd, boundary);
+
   const gaps = outsidePackages.length > 0
     ? { ...importCoverageGaps, localPackagesOutside: outsidePackages }
     : importCoverageGaps;

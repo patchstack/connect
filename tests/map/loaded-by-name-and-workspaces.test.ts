@@ -81,4 +81,35 @@ describe('the map', () => {
     expect(map.coverage.importsComplete).toBe(false);
     expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['@acme/db']);
   });
+
+  it('reads an installed workspace sibling and its calls, and stays complete', async () => {
+    const root = tree({
+      'packages/shared/package.json': '{"name":"@acme/shared"}',
+      'packages/shared/index.js': "const _ = require('lodash');\nexports.merge = (a, b) => _.merge(a, b);\n",
+      'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/shared': 'workspace:*', express: '^4', lodash: '^4' } }),
+      'apps/web/server.js': "const express = require('express');\nconst { merge } = require('@acme/shared');\nconst app = express();\napp.post('/m', (req, res) => res.json(merge({}, req.body)));\n",
+    });
+    mkdirSync(join(root, 'apps/web/node_modules/@acme'), { recursive: true });
+    symlinkSync(join(root, 'packages/shared'), join(root, 'apps/web/node_modules/@acme/shared'));
+    const { map }: any = await buildInputMap(join(root, 'apps/web'));
+    expect(map.coverage.importsComplete).toBe(true);
+    expect(map.coverage.importCoverageGaps?.localPackagesOutside).toBeUndefined();
+    const lodash = map.imports.find((i: any) => i.package === 'lodash');
+    expect(lodash.sites.map((s: any) => s.file)).toEqual(['../../packages/shared/index.js']);
+    expect((map.apiInvocations ?? []).some((i: any) => i.package === 'lodash')).toBe(true);
+  });
+
+  it('keeps a sibling it cannot fully read as a gap', async () => {
+    const root = tree({
+      'packages/plugins/package.json': '{"name":"@acme/plugins"}',
+      'packages/plugins/index.js': "module.exports = (name) => require(name);\n",
+      'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/plugins': 'workspace:*' } }),
+      'apps/web/server.js': "require('@acme/plugins');\n",
+    });
+    mkdirSync(join(root, 'apps/web/node_modules/@acme'), { recursive: true });
+    symlinkSync(join(root, 'packages/plugins'), join(root, 'apps/web/node_modules/@acme/plugins'));
+    const { map }: any = await buildInputMap(join(root, 'apps/web'));
+    expect(map.coverage.importsComplete).toBe(false);
+    expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['@acme/plugins']);
+  });
 });

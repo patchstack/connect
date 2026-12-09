@@ -21,6 +21,14 @@ function inside(root: string, path: string): boolean {
 
 /** Names of local dependencies whose source is outside `boundary` (or cannot be located). */
 export function localPackagesOutside(cwd: string, boundary: string): string[] {
+  return localPackageSourcesOutside(cwd, boundary).map((p) => p.name);
+}
+
+/**
+ * The same packages, with where their source is: the real directory a workspace link points at, or null when
+ * the package is declared local but its location is unknown (`workspace:*` and not installed).
+ */
+export function localPackageSourcesOutside(cwd: string, boundary: string): { name: string; dir: string | null }[] {
   let manifest: Record<string, unknown>;
   try {
     const parsed = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8'));
@@ -32,7 +40,7 @@ export function localPackagesOutside(cwd: string, boundary: string): string[] {
 
   let root = boundary;
   try { root = realpathSync(boundary); } catch { /* compare as given */ }
-  const outside = new Set<string>();
+  const outside = new Map<string, string | null>();
   for (const group of GROUPS) {
     const deps = manifest[group];
     if (typeof deps !== 'object' || deps === null) continue;
@@ -55,11 +63,11 @@ export function localPackagesOutside(cwd: string, boundary: string): string[] {
         target = spec.startsWith('workspace:') || path === '' ? '' : resolve(realpathOr(cwd), path);
       }
 
-      if (target !== null && (target === '' || !inside(root, target))) outside.add(name);
+      if (target !== null && (target === '' || !inside(root, target))) outside.set(name, target === '' ? null : target);
     }
   }
 
-  return [...outside].sort();
+  return [...outside.keys()].sort().map((name) => ({ name, dir: outside.get(name) ?? null }));
 }
 
 function realpathOr(path: string): string {
