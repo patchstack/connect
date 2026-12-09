@@ -7,6 +7,8 @@ interface LockfileV2Package {
   version?: string;
   link?: boolean;
   resolved?: string;
+  /** npm's own flag: reachable only through devDependencies, so `npm ci --omit=dev` leaves it out. */
+  dev?: boolean;
 }
 
 interface LockfileV2 {
@@ -17,6 +19,7 @@ interface LockfileV2 {
 
 interface LockfileV1Dependency {
   version: string;
+  dev?: boolean;
   dependencies?: Record<string, LockfileV1Dependency>;
 }
 
@@ -73,6 +76,9 @@ function extractFromV2(packages: Record<string, LockfileV2Package>): PackageEntr
       version: pkg.version,
       path: pkgPath,
       direct: isDirectV2(pkgPath),
+      // `devOptional` (reached through dev AND an optional production dependency) stays false: a
+      // production install can include it.
+      dev: pkg.dev === true,
     });
   }
 
@@ -102,7 +108,7 @@ function extractFromV1(
 ): PackageEntry[] {
   for (const [name, dep] of Object.entries(deps)) {
     if (typeof dep.version === 'string' && dep.version.length > 0) {
-      acc.push({ name, version: dep.version, direct: depth === 0 });
+      acc.push({ name, version: dep.version, direct: depth === 0, dev: dep.dev === true });
     }
     if (dep.dependencies) {
       extractFromV1(dep.dependencies, acc, depth + 1);

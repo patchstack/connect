@@ -28,6 +28,12 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
   const lines = raw.split(/\r?\n/);
   const directNames = collectDirectDepNames(lines);
   const packageKeys = collectPackagesBlockKeys(lines);
+  const devFlags = collectPackagesDevFlags(lines);
+  // v5-v8 mark a package `dev: true` when only devDependencies reach it, `dev: false` when only production
+  // does, and leave the flag off when both do: so there, a missing flag is production. v9 dropped the flag
+  // altogether, and an unknown version is not guessed at, so both read as unknown scope.
+  const major = lockfileMajor(lines);
+  const devKnown = major !== null && major >= 5 && major <= 8;
 
   if (packageKeys.length === 0) {
     throw new PatchstackError(
@@ -47,6 +53,7 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
       name: parsed.name,
       version: parsed.version,
       direct: directNames.has(parsed.name),
+      ...(devKnown ? { dev: devFlags.get(key) === true } : {}),
     });
   }
 
@@ -183,6 +190,64 @@ function collectPackagesBlockKeys(lines: string[]): string[] {
   }
 
   return keys;
+}
+
+/** The major of the top-level `lockfileVersion:` (`5.4`, `'6.0'`, `'9.0'`), or null when absent or unreadable. */
+function lockfileMajor(lines: string[]): number | null {
+  for (const line of lines) {
+    const match = /^lockfileVersion:\s*['"]?(\d+)(?:\.\d+)?['"]?\s*$/.exec(line);
+    if (match !== null) return Number(match[1]);
+  }
+  return null;
+}
+
+/**
+ * The `dev:` flag of each entry in the top-level `packages:` block, keyed like collectPackagesBlockKeys.
+ * Only a literal `true` or `false` counts; anything else leaves the entry without a flag.
+ */
+function collectPackagesDevFlags(lines: string[]): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  let inBlock = false;
+  let childIndent: number | null = null;
+  let current: string | null = null;
+
+  for (const line of lines) {
+    if (isBlankOrComment(line)) {
+      continue;
+    }
+
+    const indent = indentOf(line);
+
+    if (!inBlock) {
+      if (indent === 0 && line.trim() === 'packages:') {
+        inBlock = true;
+      }
+      continue;
+    }
+
+    if (indent === 0) {
+      break;
+    }
+
+    childIndent ??= indent;
+
+    if (indent === childIndent) {
+      const content = line.slice(indent);
+      current = content.endsWith(':') ? content.slice(0, -1) : null;
+      continue;
+    }
+
+    if (current === null || indent <= childIndent) {
+      continue;
+    }
+
+    const match = /^dev:\s*(true|false)\s*$/.exec(line.trim());
+    if (match !== null) {
+      flags.set(current, match[1] === 'true');
+    }
+  }
+
+  return flags;
 }
 
 /**

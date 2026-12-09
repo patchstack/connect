@@ -301,6 +301,10 @@ export async function postInputMap(
         Accept: 'application/json',
         'Content-Type': 'application/json',
         ...connectHeaders(),
+        // Which build this map describes, labelled as `scan` labels its manifest. A header rather than a map
+        // field, so the map's content and build identity stay exactly as they were. The server only weighs a
+        // map against the production manifest when production reported it.
+        ...(config.environment !== undefined ? { 'X-Patchstack-Environment': config.environment } : {}),
       },
       // `build_id` is additive to the v3 document: a reader that ignores it behaves exactly as before.
       // It is the digest of the policy map carrying these coordinates, so the server can serve a rule pinned

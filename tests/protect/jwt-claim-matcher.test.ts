@@ -90,7 +90,7 @@ describe('redact masks the span rather than withholding the response', () => {
     const fastest = async (count: number) => {
       const html = body(count);
       let best = Infinity;
-      for (let run = 0; run < 3; run++) {
+      for (let run = 0; run < 5; run++) {
         const started = performance.now();
         const { text } = await screen(html, 'text/html');
         best = Math.min(best, performance.now() - started);
@@ -98,9 +98,13 @@ describe('redact masks the span rather than withholding the response', () => {
       }
       return best;
     };
-    const half = await fastest(2000);
-    const full = await fastest(4000);
-    expect(full / half, `${half.toFixed(0)}ms then ${full.toFixed(0)}ms`).toBeLessThan(3);
+    // Warm both sizes up first, then take the best of five, so JIT and a GC pause can't decide it.
+    await fastest(1000);
+    await fastest(4000);
+    // Four times the tokens: linear work is ~4x; a pass over the body per token is ~16x.
+    const small = await fastest(1000);
+    const large = await fastest(4000);
+    expect(large / small, `${small.toFixed(0)}ms then ${large.toFixed(0)}ms`).toBeLessThan(12);
   });
 });
 

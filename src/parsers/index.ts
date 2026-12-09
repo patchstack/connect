@@ -8,6 +8,7 @@ import { walkNodeModules } from './node_modules.js';
 import { parsePnpmLockfile } from './pnpm.js';
 import { parseYarnLockfile } from './yarn.js';
 import { newReport, unreadableWarning, type ParseReport } from './report.js';
+import { productionDependencyNames, readText, startRunsDevTooling } from './run-commands.js';
 
 type LockfileFilename =
   | 'package-lock.json'
@@ -75,7 +76,46 @@ export async function detectLockfile(cwd: string): Promise<DetectedLockfile> {
   );
 }
 
+/**
+ * Read the app's packages from its lockfile (or installed tree).
+ *
+ * When the command that serves the app runs a devDependency (`"start": "vite preview"`, a Replit
+ * `npm run dev`), devDependencies are part of the live app, so "reached only through devDependencies"
+ * no longer means "not in production". The scope is then withheld for every package, exactly as for a
+ * lockfile that never recorded it.
+ */
 export async function scanLockfile(cwd: string): Promise<Manifest> {
+  let manifest: Manifest;
+  try {
+    manifest = await scanLockfileSources(cwd);
+  } catch (error) {
+    const root = error instanceof PatchstackError && error.code === 'LOCKFILE_NOT_FOUND' ? await workspaceRootAbove(cwd) : null;
+    if (root === null) throw error;
+    // A workspace member (Vercel's "Root Directory = apps/web") has no lockfile of its own: the workspace
+    // root's covers it. That file lists every member's packages, so this over-reports rather than going
+    // silent, and which of them only devDependencies reach is left unsaid: the root's scope is not this
+    // member's.
+    const rootManifest = await scanLockfileSources(root);
+    return {
+      ...rootManifest,
+      packages: rootManifest.packages.map(({ dev: _dev, ...entry }) => entry),
+      warnings: [
+        ...(rootManifest.warnings ?? []),
+        `No lockfile here; read the workspace's at ${path.relative(cwd, root) || '.'}, which lists every workspace member's packages.`,
+      ],
+    };
+  }
+  const production = productionDependencyNames(cwd);
+  // If a production dependency outgrew the lockfile's scope, its children can have outgrown it too.
+  const staleScope = manifest.packages.some((entry) => entry.dev === true && production.has(entry.name));
+  // Anything but a confident `false` (an unreadable package.json is null) leaves the run command unknown.
+  if (startRunsDevTooling(cwd) !== false || staleScope) {
+    return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
+  }
+  return manifest;
+}
+
+async function scanLockfileSources(cwd: string): Promise<Manifest> {
   const candidates = await presentLockfiles(cwd);
   if (candidates.length === 0) {
     // Preserve the exact historical error for the no-lockfile case.
@@ -179,7 +219,9 @@ export async function scanLockfile(cwd: string): Promise<Manifest> {
     `No package list matches package.json; checked ${firstParsed.filename}, so some packages may be missing. Reinstall your packages to fix this.`,
   );
 
-  return manifestWith(firstParsed.packages, warnings);
+  // A package added since this lockfile was written pulls in dependencies it never recorded, and the
+  // stale file can call one of them dev-only: its scope is not evidence.
+  return manifestWith(firstParsed.packages.map(({ dev: _dev, ...entry }) => entry), warnings);
 }
 
 function manifestWith(packages: PackageEntry[], warnings: string[]): Manifest {
@@ -270,4 +312,149 @@ async function exists(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * The nearest directory above `cwd` that declares a workspace (pnpm-workspace.yaml, or package.json
+ * `workspaces`) and holds a lockfile, when `cwd` is one of that workspace's members. Bounded, and stops at
+ * a repository root. A workspace that does not list `cwd` (a monorepo or home directory that merely
+ * contains it) is not its root: its lockfile describes other packages.
+ */
+async function workspaceRootAbove(cwd: string): Promise<string | null> {
+  const start = path.resolve(cwd);
+  let dir = start;
+  // An app that is its own repository is not a member of anything above it.
+  if (await exists(path.join(dir, '.git'))) return null;
+  for (let i = 0; i < 8; i++) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+
+    const patterns = workspacePatterns(dir);
+    if (patterns !== null && (await presentLockfiles(dir)).some((candidate) => candidate.strategy !== 'node-modules-walk')) {
+      return isWorkspaceMember(patterns, path.relative(dir, start).split(path.sep).join('/')) ? dir : null;
+    }
+    if (await exists(path.join(dir, '.git'))) return null;
+  }
+
+  return null;
+}
+
+/**
+ * The member patterns a directory declares, from package.json `workspaces` (an array, or `{ packages }`)
+ * and pnpm-workspace.yaml `packages:`. Null when it declares no workspace; a declaration that cannot be
+ * read gives no patterns, so nothing is its member.
+ */
+function workspacePatterns(dir: string): string[] | null {
+  let declares = false;
+  const patterns: string[] = [];
+  const strings = (value: unknown) => {
+    if (Array.isArray(value)) for (const item of value) if (typeof item === 'string') patterns.push(item);
+  };
+
+  const pnpm = readText(path.join(dir, 'pnpm-workspace.yaml'));
+  if (pnpm !== undefined) {
+    declares = true;
+    if (pnpm !== null) for (const item of pnpmPackages(pnpm)) patterns.push(item);
+  }
+
+  const text = readText(path.join(dir, 'package.json'));
+  if (typeof text === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'workspaces')) {
+        declares = true;
+        const workspaces = (parsed as { workspaces: unknown }).workspaces;
+        strings(Array.isArray(workspaces) ? workspaces : (workspaces as { packages?: unknown } | null)?.packages);
+      }
+    } catch {
+      // Not JSON: declares nothing, as before.
+    }
+  }
+
+  return declares ? patterns : null;
+}
+
+/** The `packages:` list of a pnpm-workspace.yaml, block or flow style. */
+function pnpmPackages(text: string): string[] {
+  const unquote = (item: string) => item.split(/\s#/)[0]!.trim().replace(/^"(.*)"$|^'(.*)'$/, '$1$2');
+  const lines = text.split(/\r?\n/);
+  const at = lines.findIndex((line) => /^packages[ \t]*:/.test(line));
+  if (at === -1) return [];
+  const rest = lines[at]!.slice(lines[at]!.indexOf(':') + 1).trim();
+  if (rest.startsWith('[')) {
+    const close = rest.indexOf(']');
+    return close === -1 ? [] : rest.slice(1, close).split(',').map(unquote).filter((item) => item !== '');
+  }
+  const out: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    if (/^[ \t]*(#.*)?$/.test(line)) continue;
+    const item = /^[ \t]*-[ \t]+(.*)$/.exec(line);
+    if (item === null) break; // the next top-level key
+    out.push(unquote(item[1]!));
+  }
+  return out;
+}
+
+/**
+ * Whether the relative path `member` is listed by the workspace patterns: an exact path, `*` within one
+ * segment, `**` across any number, and `!` patterns excluding. Any other glob syntax matches nothing.
+ */
+function isWorkspaceMember(patterns: string[], member: string): boolean {
+  const segments = member.split('/').filter((segment) => segment !== '' && segment !== '.');
+  if (segments.length === 0 || segments.includes('..')) return false;
+  const matches = (pattern: string) => {
+    const parts = pattern.replace(/\\/g, '/').split('/').filter((part) => part !== '' && part !== '.');
+    if (parts.length === 0 || parts.some((part) => /[?[\]{}()!+@]/.test(part) || part === '..')) return false;
+    return globSegments(parts, segments);
+  };
+  let included = false;
+  for (const pattern of patterns) {
+    if (pattern.startsWith('!')) {
+      if (matches(pattern.slice(1))) return false;
+    } else if (!included && matches(pattern)) {
+      included = true;
+    }
+  }
+  return included;
+}
+
+/** Path segments against glob segments, `**` spanning any number of them. Dynamic programming: linear in both. */
+function globSegments(parts: string[], segments: string[]): boolean {
+  // next[j]: parts from i+1 match segments from j.
+  let next = segments.map(() => false).concat(true);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const current = new Array<boolean>(segments.length + 1).fill(false);
+    for (let j = segments.length; j >= 0; j--) {
+      current[j] = parts[i] === '**'
+        ? next[j]! || (j < segments.length && current[j + 1]!)
+        : j < segments.length && wildcard(parts[i]!, segments[j]!) && next[j + 1]!;
+    }
+    next = current;
+  }
+  return next[0]!;
+}
+
+/** One segment against a pattern whose only special character is `*`, without backtracking blow-up. */
+function wildcard(pattern: string, text: string): boolean {
+  let p = 0;
+  let t = 0;
+  let star = -1;
+  let mark = 0;
+  while (t < text.length) {
+    if (p < pattern.length && pattern[p] !== '*' && pattern[p] === text[t]) {
+      p++;
+      t++;
+    } else if (p < pattern.length && pattern[p] === '*') {
+      star = p++;
+      mark = t;
+    } else if (star !== -1) {
+      p = star + 1;
+      t = ++mark;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === '*') p++;
+  return p === pattern.length;
 }

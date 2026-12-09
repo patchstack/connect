@@ -33,6 +33,12 @@ export interface PackageEntry {
   version: string;
   path?: string;
   direct?: boolean;
+  /**
+   * Whether the lockfile reaches this package only through `devDependencies`: true for build, lint and
+   * test tooling a production install leaves out, false when a production (or optional) dependency reaches
+   * it. Undefined when the source does not record it, which is not the same as false.
+   */
+  dev?: boolean;
 }
 
 export interface Manifest {
