@@ -9,11 +9,19 @@ import { sinksFrom, type LocalSinks, type SinkContext } from './sinks.js';
 import { linkedFlows } from './flows.js';
 import { collectInvocations } from './invocations.js';
 import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
+import { baseIdentifier } from './mounts.js';
+
+/**
+ * The router or app each route registration was made on, by the identifier it hangs off (`router` in
+ * `router.get(…)`), so its mount prefix can be applied once every file has been read. Never serialized.
+ */
+export const endpointReceiver = new WeakMap<object, string>();
 
 /** A route whose handler lives in another module: resolved after the walk, in that module's own context. */
 export interface PendingHandlerRef extends HandlerImport {
   method?: string;
   route: string;
+  receiver?: string;
 }
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
@@ -115,23 +123,29 @@ export function extractFromFile(
         const handler = args[args.length - 1];
         // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
         const method = HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined;
+        const receiver = baseIdentifier(node.expression.expression, ts);
+        const remember = (ep: Omit<Endpoint, 'file'>) => {
+          if (receiver) endpointReceiver.set(ep, receiver);
+          out.push(ep);
+        };
         if (route !== undefined && isRoutePath(route) && handler && isFnLike(handler, ts)) {
-          out.push(handlerEntry(route, 'route-registration', handler.parameters, handler.body, ts, localSinks, bindings, ctx, {
+          remember(handlerEntry(route, 'route-registration', handler.parameters, handler.body, ts, localSinks, bindings, ctx, {
             method,
             route,
             ...spanOf(node),
           }));
-        } else if (route !== undefined && isRoutePath(route) && handler && args.length >= 2) {
+        } else if (route !== undefined && isRoutePath(route) && handler && args.length >= 2 && mname !== 'use') {
+          // `use` with a reference is a mount or a middleware, not a route handler: see mounts.ts.
           // Passed by reference: `app.get('/x', getUser)`, `router.post('/y', ctrl.create)`.
           const resolved = resolveHandlerArg(handler, ts, bindings);
           if (resolved && 'fn' in resolved) {
-            out.push(handlerEntry(route, 'route-registration', resolved.fn.parameters, resolved.fn.body, ts, localSinks, bindings, ctx, {
+            remember(handlerEntry(route, 'route-registration', resolved.fn.parameters, resolved.fn.body, ts, localSinks, bindings, ctx, {
               method,
               route,
               ...spanOf(node),
             }));
           } else if (resolved && pendingRefs) {
-            pendingRefs.push({ ...resolved.ref, method, route });
+            pendingRefs.push({ ...resolved.ref, method, route, ...(receiver ? { receiver } : {}) });
           }
         }
       }

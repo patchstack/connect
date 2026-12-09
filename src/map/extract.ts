@@ -12,7 +12,8 @@ import { boundUnprovenFlows } from './flows.js';
 import { budgetDocument } from './budget.js';
 import { createModuleGraph } from './module-graph.js';
 import { isProvenFlow } from './coordinates.js';
-import { extractFromFile, referencedHandlerEntry, type PendingHandlerRef } from './entries.js';
+import { endpointReceiver, extractFromFile, referencedHandlerEntry, type PendingHandlerRef } from './entries.js';
+import { collectMountFacts, createMountResolver, joinPath, type MountFacts } from './mounts.js';
 import { findImportedHandler } from './handler-refs.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
 import { collectInvocations, createInvocationInventory } from './invocations.js';
@@ -67,6 +68,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   const hopTargets = new Set<string>();
   // Route registrations whose handler is imported from another module, resolved after the walk.
   const pendingRefs: { ref: PendingHandlerRef; from: string }[] = [];
+  // Per parsed file: its routers, their exports and mounts; and every route registration's receiver.
+  const mountFacts = new Map<string, MountFacts>();
+  const registered: { ep: Endpoint; file: string; receiver: string }[] = [];
 
   for (const file of files) {
     try {
@@ -127,7 +131,12 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       const refs: PendingHandlerRef[] = [];
       const found = extractFromFile(sf, ts, localSinks, bindings, ctx, refs);
       for (const ref of refs) pendingRefs.push({ ref, from: file });
-      for (const ep of found) addEndpoint(ep, relFile, fingerprint);
+      mountFacts.set(file, collectMountFacts(sf, ts, bindings));
+      for (const ep of found) {
+        const added = addEndpoint(ep, relFile, fingerprint);
+        const receiver = endpointReceiver.get(ep);
+        if (receiver) registered.push({ ep: added, file, receiver });
+      }
     } catch (e) {
       // The fail-open below is right for production but hides bugs during development: a crash in the
       // extractor looks identical to an unparseable file. PS_MAP_DEBUG surfaces it.
@@ -169,7 +178,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     if (!parsedTarget || !fn) { unresolvedHandlerRefs++; continue; }
     try {
       const ep = referencedHandlerEntry(ref, fn, ts, parsedTarget.localSinks, parsedTarget.bindings, parsedTarget.ctx);
-      addEndpoint(ep, relative(cwd, target), parsedTarget.fingerprint);
+      const added = addEndpoint(ep, relative(cwd, target), parsedTarget.fingerprint);
+      // The prefix belongs to where the route was REGISTERED, not where its handler is written.
+      if (ref.receiver) registered.push({ ep: added, file: from, receiver: ref.receiver });
       referencedHandlers++;
     } catch (e) {
       if (typeof process !== 'undefined' && process.env?.PS_MAP_DEBUG) console.error('[patchstack] map handler error', target, e);
@@ -177,7 +188,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     }
   }
 
-  function addEndpoint(ep: Omit<Endpoint, 'file'>, relFile: string, fingerprint: string): void {
+  function addEndpoint(ep: Omit<Endpoint, 'file'>, relFile: string, fingerprint: string): Endpoint {
     const links = ep.dependencyInputFlows ?? [];
     const remaining = Math.max(0, MAX_DEPENDENCY_INPUT_FLOWS_PER_MAP - dependencyInputFlowCount);
     if (links.length > remaining) {
@@ -206,7 +217,36 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
         if (derived.dynamic) ep.routeDynamic = true;
       }
     }
-    endpoints.push({ ...ep, file: relFile, fingerprint });
+    const added: Endpoint = { ...ep, file: relFile, fingerprint };
+    endpoints.push(added);
+    return added;
+  }
+
+  // --- router mount prefixes ----------------------------------------------------
+  // Applied after every route is known, since a router and its mount usually live in different files.
+  let unknownMountRoutes = 0;
+  {
+    const prefixesOf = createMountResolver(mountFacts, (fromFile, spec) => graph.resolveLocal(fromFile, spec));
+    for (const { ep, file, receiver } of registered) {
+      if (ep.route === undefined) continue;
+      const prefixes = prefixesOf(file, receiver);
+      if (prefixes === null) { unknownMountRoutes++; continue; }
+      const nonEmpty = prefixes.filter((p) => p !== '');
+      if (nonEmpty.length === 0) continue;
+      const original = ep.route;
+      const [first, ...rest] = prefixes.slice(0, 5);
+      const place = (target: Endpoint, prefix: string) => {
+        target.route = joinPath(prefix, original);
+        if (target.name === original) target.name = target.route;
+      };
+      // The same router mounted at more than one prefix serves the route at each of them.
+      for (const prefix of rest) {
+        const copy: Endpoint = { ...ep };
+        place(copy, prefix);
+        endpoints.push(copy);
+      }
+      place(ep, first!);
+    }
   }
 
   // --- one hop: the local modules an entry file imports ----------------------
@@ -245,6 +285,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   }
 
   notes.push('Static analysis is best-effort — this is the DETECTED surface, not a proof of completeness.');
+  if (unknownMountRoutes > 0) {
+    notes.push(`${unknownMountRoutes} route(s) are registered on a router whose mount point could not be found statically (a dynamic prefix, or a mount in code the map did not read). Their \`route\` is as written and may be missing a prefix, so do not scope a rule by it without checking.`);
+  }
   if (unresolvedHandlerRefs > 0) {
     notes.push(`${unresolvedHandlerRefs} route(s) name a handler imported from another module that could not be found statically (a computed export, a factory, or a module outside the project). Those routes are not in \`endpoints\`; their request inputs are unknown, not absent.`);
   }

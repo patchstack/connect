@@ -108,3 +108,25 @@ describe('route handlers passed by reference', () => {
     expect(map.coverage.notes.join(' ')).toContain('1 route(s) name a handler imported from another module');
   });
 });
+
+describe('a request namespace passed whole to a dependency', () => {
+  it('links it as an input named * that no rule can pin', async () => {
+    const root = tree({
+      'app.js': [
+        `const express = require('express');`,
+        `const _ = require('lodash');`,
+        `const app = express();`,
+        `app.post('/s', (req, res) => res.json(_.merge({}, { theme: 'light' }, req.body)));`,
+        `app.post('/u', (req, res) => res.json(_.merge({}, req.body.prefs)));`,
+      ].join('\n'),
+    });
+    const { map }: any = await buildInputMap(root);
+    const [whole, field] = map.endpoints;
+    expect(whole.inputs).toEqual([expect.objectContaining({ id: 'post:*', name: '*', source: 'body', runtimeParameter: null })]);
+    expect(whole.dependencyInputFlows).toEqual([expect.objectContaining({ api: 'merge', input: '*', inputId: 'post:*', argumentIndex: 2, argumentUse: 'direct' })]);
+    expect(whole.flows).toEqual([]);
+    // A field read is linked as before, and adds no whole-namespace input.
+    expect(field.inputs.map((i: any) => i.id)).toEqual(['post:prefs']);
+    expect(field.dependencyInputFlows[0]).toMatchObject({ input: 'prefs', inputId: 'post:prefs' });
+  });
+});
