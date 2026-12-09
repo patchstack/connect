@@ -1,0 +1,84 @@
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { loadedByName } from '../../src/map/loaded-by-name.js';
+import { localPackagesOutside } from '../../src/map/local-packages.js';
+import { buildInputMap } from '../../src/map/index.js';
+
+const dirs: string[] = [];
+function tree(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'byname-'));
+  dirs.push(dir);
+  for (const [name, body] of Object.entries(files)) {
+    mkdirSync(join(dir, name, '..'), { recursive: true });
+    writeFileSync(join(dir, name), body);
+  }
+  return dir;
+}
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+
+const specifiers = (text: string) => loadedByName(text).map((edge) => edge.specifier).sort();
+
+describe('loadedByName', () => {
+  it('reads an Express view engine', () => {
+    expect(specifiers(`const app = express();\napp.set('view engine', 'ejs');`)).toEqual(['ejs']);
+  });
+
+  it('reads knex, Sequelize and TypeORM drivers only beside their library', () => {
+    expect(specifiers(`import knex from 'knex';\nknex({ client: 'pg', connection })`)).toEqual(['pg']);
+    expect(specifiers(`new Sequelize(url, { dialect: 'postgres' })`)).toEqual(['pg', 'pg-hstore']);
+    expect(specifiers(`import { DataSource } from 'typeorm';\nnew DataSource({ type: 'mysql' })`)).toEqual(['mysql', 'mysql2']);
+    expect(specifiers(`const apollo = { client: 'pg' }`)).toEqual([]);
+  });
+
+  it('reads a pino transport target, not a relative one', () => {
+    expect(specifiers(`pino({ transport: { target: 'pino-pretty' } })`)).toEqual(['pino-pretty']);
+    expect(specifiers(`pino({ transport: { target: './log.js' } })`)).toEqual([]);
+  });
+
+  it('records the line of the load', () => {
+    expect(loadedByName(`// a\n// b\napp.set("view engine", "pug")`)[0]?.line).toBe(3);
+  });
+});
+
+describe('localPackagesOutside', () => {
+  it('names a workspace sibling linked from node_modules', () => {
+    const root = tree({
+      'packages/db/package.json': '{"name":"@acme/db"}',
+      'packages/db/index.js': "module.exports = require('pg')",
+      'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/db': 'workspace:*', express: '^4' } }),
+    });
+    mkdirSync(join(root, 'apps/web/node_modules/@acme'), { recursive: true });
+    symlinkSync(join(root, 'packages/db'), join(root, 'apps/web/node_modules/@acme/db'));
+    const web = join(root, 'apps/web');
+    expect(localPackagesOutside(web, web)).toEqual(['@acme/db']);
+    // Mapped from the root, the sibling is inside the walk.
+    expect(localPackagesOutside(web, root)).toEqual([]);
+  });
+
+  it('treats an uninstalled workspace: dependency as outside', () => {
+    const dir = tree({ 'package.json': JSON.stringify({ dependencies: { '@acme/ui': 'workspace:^' } }) });
+    expect(localPackagesOutside(dir, dir)).toEqual(['@acme/ui']);
+  });
+
+  it('ignores registry dependencies and a file: path inside the app', () => {
+    const dir = tree({ 'package.json': JSON.stringify({ dependencies: { express: '^4', local: 'file:./vendor/local' } }) });
+    expect(localPackagesOutside(dir, dir)).toEqual([]);
+  });
+});
+
+describe('the map', () => {
+  it('lists a view engine as imported and keeps a workspace app incomplete', async () => {
+    const root = tree({
+      'packages/db/package.json': '{"name":"@acme/db"}',
+      'apps/web/package.json': JSON.stringify({ dependencies: { '@acme/db': 'workspace:*', express: '^4', ejs: '^3' } }),
+      'apps/web/server.js': "const express = require('express');\nconst app = express();\napp.set('view engine', 'ejs');\napp.get('/', (req, res) => res.render('index'));\n",
+    });
+    const { map, error }: any = await buildInputMap(join(root, 'apps/web'));
+    expect(error).toBeUndefined();
+    expect(map.imports.map((i: any) => i.package)).toContain('ejs');
+    expect(map.coverage.importsComplete).toBe(false);
+    expect(map.coverage.importCoverageGaps.localPackagesOutside).toEqual(['@acme/db']);
+  });
+});

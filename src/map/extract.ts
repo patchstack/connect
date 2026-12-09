@@ -15,6 +15,8 @@ import { isProvenFlow } from './coordinates.js';
 import { extractFromFile } from './entries.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
 import { collectInvocations, createInvocationInventory } from './invocations.js';
+import { loadedByName } from './loaded-by-name.js';
+import { localPackagesOutside } from './local-packages.js';
 
 const MAX_DEPENDENCY_INPUT_FLOWS_PER_MAP = 500;
 // Unproven flows across the whole map; see `boundUnprovenFlows`.
@@ -87,6 +89,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
         const scanned = scanFileImports(text, ts);
         if (scanned === null) importScanFailures++; // this file's imports are unknown, not empty
         else imports.add(relFile, scanned, false);
+        imports.add(relFile, loadedByName(text), false);
         unresolvableImports += countUnresolvableImports(text, ts);
         continue;
       }
@@ -102,6 +105,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
         if (target !== undefined) hopTargets.add(target);
       }
       imports.add(relFile, collectFileImports(sf, ts), true);
+      imports.add(relFile, loadedByName(text), false);
       // Counted on this path too. A parsed file is not a covered file: `collectFileImports` requires a
       // string-literal specifier, so a computed require in an entry file is just as unattributable as
       // one in a pre-filtered file — and this is the path where it is easiest to assume otherwise.
@@ -250,8 +254,15 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     skippedDirsWithSource,
     skippedDirsUnsettled: stats.skippedUnknown,
   };
+  // Workspace packages the app depends on but this walk never entered. Only present when there are some,
+  // so a map with none is byte-identical to one from before the field existed.
+  const outsidePackages = localPackagesOutside(cwd, boundary);
+  const gaps = outsidePackages.length > 0
+    ? { ...importCoverageGaps, localPackagesOutside: outsidePackages }
+    : importCoverageGaps;
   const environmentalGaps =
-    failed.length + importScanFailures + stats.unwalked + stats.skippedWithSource.length + stats.skippedUnknown;
+    failed.length + importScanFailures + stats.unwalked + stats.skippedWithSource.length + stats.skippedUnknown
+    + outsidePackages.length;
   const importsComplete = environmentalGaps === 0 && unresolvableImports === 0;
   notes.push('`imports` lists every package the app imports, from ALL source files — not only files holding an entry point. Absence of a SINK for a package is never evidence; absence of the PACKAGE is evidence only when coverage.importsComplete is true.');
   notes.push(`${unmodelled} of ${importList.length} imported package(s) have no recognized sink family (recognizedSinkKinds: []). The extractor models a small set of API families, so for those packages it cannot tell whether input reaches them: a vulnerability in one must stay "needs review" and can never be closed as unreachable using this map.`);
@@ -263,6 +274,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   }
   if (stats.skippedUnknown > 0) {
     notes.push(`${stats.skippedUnknown} skipped director(ies) could not be settled either way — the probe for source hit its budget or the directory could not be read. Counted against completeness deliberately: "we stopped looking" is not the same answer as "nothing there".`);
+  }
+  if (outsidePackages.length > 0) {
+    notes.push(`The app depends on ${outsidePackages.length} local package(s) outside the mapped directory (${outsidePackages.slice(0, 10).join(', ')}): workspace siblings whose code ships with the app but was NOT walked, so their imports are missing from \`imports\`. Run the map at the workspace root for a complete inventory.`);
   }
   if (unresolvableImports > 0) {
     notes.push(`The import inventory is INCOMPLETE for a reason no re-run can fix: ${unresolvableImports} import(s) do not name a resolvable module — either the specifier is computed at runtime (\`require(REGISTRY[kind])\`) or the loader itself was aliased (\`const r = require\`), so which package is loaded is not knowable from the source. Those imports appear NOWHERE in \`imports\` — not as an unresolved entry, simply absent — so a package's absence is not evidence of it being unused. This is a property of the application's code, not a scan failure. Reported conservatively: an aliased loader counts even if every call through it uses a literal.`);
@@ -330,7 +344,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       filesSkipped: failed.length,
       pathsUnwalked: stats.unwalked,
       importsComplete,
-      importCoverageGaps,
+      importCoverageGaps: gaps,
       apiInvocations: invocationList.length,
       callsTotal: calls.total,
       callsDependency: calls.dependency,
