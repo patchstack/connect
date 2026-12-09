@@ -249,7 +249,56 @@ function declaredRunCommands(cwd: string): Array<string | null> {
     for (const match of procfile.matchAll(/^\s*web\s*:\s*(.+)$/gm)) found.push((match[1] ?? '').trim());
   }
 
+  // Container images: every CMD and ENTRYPOINT, exec form (a JSON array) or shell form.
+  for (const file of ['Dockerfile', 'Containerfile']) {
+    const text = readText(join(cwd, file));
+    if (text === null) continue;
+    const joined = text.replace(/\\\r?\n/g, ' ');
+    for (const match of joined.matchAll(/^\s*(?:CMD|ENTRYPOINT)\s+(.+)$/gim)) {
+      const value = (match[1] ?? '').trim();
+      found.push(value.startsWith('[') ? argv(value) : value);
+    }
+  }
+
+  // Hosting configs that name a start command: Railway, Nixpacks, Render, Fly.
+  const keyed: Array<[string, RegExp]> = [
+    ['railway.toml', /^\s*startCommand\s*=\s*(.+)$/gm],
+    ['nixpacks.toml', /^\s*cmd\s*=\s*(.+)$/gm],
+    ['render.yaml', /^\s*startCommand\s*:\s*(.+)$/gm],
+    ['fly.toml', /^\s*(?:app|web|cmd)\s*=\s*(.+)$/gm],
+  ];
+  for (const [file, pattern] of keyed) {
+    const text = readText(join(cwd, file));
+    if (text === null) continue;
+    for (const match of text.matchAll(pattern)) found.push(scalar((match[1] ?? '').trim()));
+  }
+  const railway = readJson(join(cwd, 'railway.json'));
+  if (typeof railway === 'object' && railway !== null) {
+    const command = (railway as { deploy?: { startCommand?: unknown } }).deploy?.startCommand;
+    if (command !== undefined) found.push(typeof command === 'string' ? command : null);
+  }
+
   return found;
+}
+
+/** A JSON argv array as one shell line, or null when it is not one. */
+function argv(value: string): string | null {
+  try {
+    const parts: unknown = JSON.parse(value);
+    if (!Array.isArray(parts) || parts.length === 0 || !parts.every((p) => typeof p === 'string')) return null;
+    return (parts as string[]).map((p) => `'${p.replace(/'/g, `'\\''`)}'`).join(' ');
+  } catch {
+    return null;
+  }
+}
+
+/** A TOML or YAML scalar: a quoted string, an argv array, or bare text. */
+function scalar(value: string): string | null {
+  if (value.startsWith('[')) return argv(value.replace(/'/g, '"'));
+  const quoted = /^"((?:[^"\\]|\\.)*)"|^'([^']*)'/.exec(value);
+  if (quoted) return quoted[1] ?? quoted[2] ?? null;
+  const bare = value.replace(/\s+#.*$/, '').trim();
+  return bare === '' || bare === '|' || bare === '>' ? null : bare;
 }
 
 /**

@@ -85,7 +85,26 @@ export async function detectLockfile(cwd: string): Promise<DetectedLockfile> {
  * lockfile that never recorded it.
  */
 export async function scanLockfile(cwd: string): Promise<Manifest> {
-  const manifest = await scanLockfileSources(cwd);
+  let manifest: Manifest;
+  try {
+    manifest = await scanLockfileSources(cwd);
+  } catch (error) {
+    const root = error instanceof PatchstackError && error.code === 'LOCKFILE_NOT_FOUND' ? await workspaceRootAbove(cwd) : null;
+    if (root === null) throw error;
+    // A workspace member (Vercel's "Root Directory = apps/web") has no lockfile of its own: the workspace
+    // root's covers it. That file lists every member's packages, so this over-reports rather than going
+    // silent, and which of them only devDependencies reach is left unsaid: the root's scope is not this
+    // member's.
+    const rootManifest = await scanLockfileSources(root);
+    return {
+      ...rootManifest,
+      packages: rootManifest.packages.map(({ dev: _dev, ...entry }) => entry),
+      warnings: [
+        ...(rootManifest.warnings ?? []),
+        `No lockfile here; read the workspace's at ${path.relative(cwd, root) || '.'}, which lists every workspace member's packages.`,
+      ],
+    };
+  }
   if (startRunsDevTooling(cwd) === true) {
     return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
   }
@@ -291,6 +310,36 @@ async function exists(filePath: string): Promise<boolean> {
   try {
     await access(filePath);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The nearest directory above `cwd` that declares a workspace (pnpm-workspace.yaml, or package.json
+ * `workspaces`) and holds a lockfile. Bounded, and stops at a repository root.
+ */
+async function workspaceRootAbove(cwd: string): Promise<string | null> {
+  let dir = path.resolve(cwd);
+  for (let i = 0; i < 8; i++) {
+    const parent = path.dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+
+    const declares = await exists(path.join(dir, 'pnpm-workspace.yaml'))
+      || (await readDeclaresWorkspaces(path.join(dir, 'package.json')));
+    if (declares && (await presentLockfiles(dir)).some((candidate) => candidate.strategy !== 'node-modules-walk')) return dir;
+    if (await exists(path.join(dir, '.git'))) return null;
+  }
+
+  return null;
+}
+
+async function readDeclaresWorkspaces(file: string): Promise<boolean> {
+  try {
+    const { readFile } = await import('node:fs/promises');
+    const parsed: unknown = JSON.parse(await readFile(file, 'utf8'));
+    return typeof parsed === 'object' && parsed !== null && 'workspaces' in parsed;
   } catch {
     return false;
   }

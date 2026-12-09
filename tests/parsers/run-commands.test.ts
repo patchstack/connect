@@ -157,3 +157,61 @@ describe('a stale lockfile', () => {
     expect(manifest.packages.find((p) => p.name === 'vite')?.dev).toBe(false);
   });
 });
+
+describe('run commands declared by hosting', () => {
+  const base = { dependencies: { express: '^4' }, devDependencies: { vite: '^5' }, scripts: { dev: 'vite' } };
+  const withFile = (name: string, body: string) => startRunsDevTooling(app({ 'package.json': pkg(base), [name]: body }));
+
+  it.each([
+    ['Dockerfile', 'FROM node:20\nCMD ["npm", "run", "dev"]\n'],
+    ['Dockerfile', 'FROM node:20\nCMD npm run dev\n'],
+    ['Containerfile', 'FROM node:20\nENTRYPOINT ["npx", "vite", "--host"]\n'],
+    ['railway.json', JSON.stringify({ deploy: { startCommand: 'npm run dev' } })],
+    ['railway.toml', '[deploy]\nstartCommand = "npm run dev"\n'],
+    ['nixpacks.toml', '[start]\ncmd = "vite preview"\n'],
+    ['render.yaml', 'services:\n  - type: web\n    startCommand: npm run dev\n'],
+    ['fly.toml', '[processes]\napp = "npm run dev"\n'],
+    ['Dockerfile', 'FROM node:20\nCMD [not json\n'],
+  ])('withholds for %s %#', (name, body) => {
+    expect(withFile(name, body)).toBe(true);
+  });
+
+  it.each([
+    ['Dockerfile', 'FROM node:20\nRUN npm ci --omit=dev\nCMD ["node", "server.js"]\n'],
+    ['railway.json', JSON.stringify({ deploy: { startCommand: 'node server.js' } })],
+    ['render.yaml', 'services:\n  - type: web\n    startCommand: node server.js\n'],
+  ])('keeps scope for %s %#', (name, body) => {
+    expect(withFile(name, body)).toBe(false);
+  });
+});
+
+describe('a workspace member with no lockfile of its own', () => {
+  it('reads the workspace root lockfile, without claiming scope', async () => {
+    const root = app({
+      'package.json': pkg({ name: 'mono', private: true, workspaces: ['apps/*'] }),
+      'package-lock.json': pkg({
+        name: 'mono', lockfileVersion: 3, requires: true,
+        packages: {
+          '': { name: 'mono', workspaces: ['apps/*'] },
+          'apps/web': { name: 'web', dependencies: { ms: '2.1.3' }, devDependencies: { vite: '5.0.0' } },
+          'node_modules/web': { resolved: 'apps/web', link: true },
+          'node_modules/ms': { version: '2.1.3' },
+          'node_modules/vite': { version: '5.0.0', dev: true },
+        },
+      }),
+      'apps/web/package.json': pkg({ name: 'web', dependencies: { ms: '2.1.3' }, devDependencies: { vite: '5.0.0' } }),
+    });
+    const { scanLockfile } = await import('../../src/parsers/index.js');
+    const manifest = await scanLockfile(join(root, 'apps/web'));
+
+    expect(manifest.packages.map((p) => p.name)).toEqual(expect.arrayContaining(['ms', 'vite']));
+    expect(manifest.packages.every((p) => p.dev === undefined)).toBe(true);
+    expect(manifest.warnings?.join(' ')).toContain('workspace');
+  });
+
+  it('still fails outside any workspace', async () => {
+    const dir = app({ 'package.json': pkg({ name: 'solo' }) });
+    const { scanLockfile } = await import('../../src/parsers/index.js');
+    await expect(scanLockfile(dir)).rejects.toMatchObject({ code: 'LOCKFILE_NOT_FOUND' });
+  });
+});
