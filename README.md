@@ -603,11 +603,17 @@ The projection behaves as follows:
 - **Inherited properties** are never read, so a polluted `Object.prototype` cannot add data. The
   specification and the recipient's `roles` are read from own properties too. The output has the
   normal `Object.prototype` and cannot declare a `__proto__` key.
+- **Output construction:** objects and arrays are filled before they receive their prototype, so a
+  setter added to `Object.prototype` or `Array.prototype` never sees a projected value, and no
+  `Array.prototype` method is called. Each output object and array carries an own, non-enumerable
+  `toJSON` that returns it unchanged, so `JSON.stringify` produces the same text even if a prototype
+  gains a `toJSON`. It does not appear in `Object.keys`, spread or `structuredClone`. A declared
+  `toJSON` field replaces it and is serialized as data.
 - **Getters and setters** are never invoked. A field that is an accessor is omitted. ORM models that
   expose columns through accessors (Mongoose documents, Sequelize instances) must be converted to
   plain data first, for example with `toObject()` or `get({ plain: true })`. A `Proxy` is consulted
   only through its `getOwnPropertyDescriptor` trap.
-- **`toJSON` is never called**, on the value, on nested objects, or on a `Date`.
+- **`toJSON` is never called** on the value, on nested objects, or on a `Date`.
 - **Scalars:** strings, finite numbers, booleans and `null` are kept. A real `Date`, identified by its
   internal slot rather than its tag, becomes its ISO string, and an invalid date is omitted. `BigInt`
   is omitted unless `bigint: 'string'` is set. `NaN`, `Infinity`, boxed primitives, functions,
@@ -620,7 +626,9 @@ The projection behaves as follows:
   rejected.
 - **Bounds:** `maxDepth` (default 32) limits specification nesting and is checked when the projection
   is created. `maxNodes` (default 200,000) counts visited values, including array holes and omitted elements,
-  so a sparse array with a huge `length` is bounded, and the entries of the recipient's `roles`. `maxChars` (default 16,777,216) counts projected string and key
+  so a sparse array with a huge `length` is bounded, and the entries of the recipient's `roles`. The
+  roles are read once per call into a lookup table, and each gated field then costs at most one
+  lookup per role it declares, however many roles the recipient holds. `maxChars` (default 16,777,216) counts projected string and key
   code units. Exceeding either runtime bound throws `OutputProjectionError` (`reason: 'nodes'` or
   `'chars'`), and no partial result is returned.
 - **Embedded serialized data:** a string is opaque. A field holding serialized JSON, such as a
