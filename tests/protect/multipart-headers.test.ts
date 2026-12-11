@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { RuleEngine } from '../../src/protect/engine/engine.js';
-import { fromFetchRequest, multipartPartHeaders } from '../../src/protect/engine/fetch.js';
+import { fromFetchRequest, multipartBoundaries, multipartPartHeaders, parseBody } from '../../src/protect/engine/fetch.js';
 import { fromNodeRequest } from '../../src/protect/engine/node.js';
 import { RequestResolver } from '../../src/protect/engine/request.js';
 import { validateBundle } from '../../src/protect/rules/validate.js';
@@ -141,6 +141,84 @@ describe('multipart sources through the adapters', () => {
     expect(record?.parsed).toBeNull();
     new RuleEngine({ firewall: [{ id: 'p', rule_v2: [{ parameter: 'post.a', match: { type: 'equals', value: '2' } }] }] }).evaluate(req);
     expect(record?.parsed).toBeNull();
+  });
+});
+
+/**
+ * Spellings a busboy-family parser accepts. busboy 1.x (under multer) unfolds a folded header. The
+ * dicer-based parsers (@fastify/busboy, under @fastify/multipart, and busboy 0.x) also read a part header
+ * written straight after the boundary, `boundary =B`, and `boundary*=`. Each case lists the field names
+ * and part headers those parsers hand the application; the guard must see the same ones.
+ */
+describe('multipart spellings a busboy-family parser accepts', () => {
+  const headerRule = new RuleEngine({ firewall: [{
+    id: 'part-header-name', phase: 'request', action: 'block',
+    rule_v2: [{ parameter: 'multipart.header_names', match: { type: 'regex', value: '/^\\s*(__proto__|constructor|prototype)\\s*$/im' } }],
+  }] });
+  const fieldRule = (key: string) => new RuleEngine({ firewall: [{
+    id: 'field-name', phase: 'request', action: 'block',
+    rule_v2: [{ parameter: 'body', match: { type: 'deep_key', key } }],
+  }] });
+
+  async function expectSeen(contentType: string, body: string, field: string, headerNames: string) {
+    for (const req of [node(body, contentType), await fetched(body, contentType)]) {
+      expect(Object.keys((req as { body: object }).body)).toContain(field);
+      expect(fieldRule(field).evaluate(req).blocked).toBe(true);
+      expect(resolve(req, 'multipart.header_names')).toContain(headerNames);
+      expect(headerRule.evaluate(req).blocked).toBe(true);
+    }
+  }
+
+  it('reads a part header written straight after the boundary, with no line end between', async () => {
+    const body = '--B\r\ncontent-disposition: form-data; name="ok"\r\n\r\n1\r\n--BContent-Disposition: form-data; name="glued"\r\n__proto__: x\r\n\r\n2\r\n--B--\r\n';
+    await expectSeen('multipart/form-data; boundary=B', body, 'glued', 'Content-Disposition\n__proto__');
+    expect(multipartPartHeaders(body, 'B').dispositions).toContain(' form-data; name="glued"');
+  });
+
+  it('reads the boundary from `boundary =B`', async () => {
+    const body = '--B\r\ncontent-disposition: form-data; name="sp"\r\n__proto__: x\r\n\r\n1\r\n--B--\r\n';
+    await expectSeen('multipart/form-data; boundary =B', body, 'sp', 'content-disposition\n__proto__');
+  });
+
+  it('reads the boundary from `boundary*=`, decoded as RFC 2231 or kept from its `=`', async () => {
+    const encoded = '--B\r\ncontent-disposition: form-data; name="ext"\r\n__proto__: x\r\n\r\n1\r\n--B--\r\n';
+    await expectSeen("multipart/form-data; boundary*=utf-8''B", encoded, 'ext', 'content-disposition\n__proto__');
+    // Without a charset and language, the dicer-based parser keeps the `=` in the boundary.
+    const bare = '--=B\r\ncontent-disposition: form-data; name="bare"\r\n__proto__: x\r\n\r\n1\r\n--=B--\r\n';
+    await expectSeen('multipart/form-data; boundary*=B', bare, 'bare', 'content-disposition\n__proto__');
+  });
+
+  it('reads a Content-Disposition folded onto a second line for the field name', async () => {
+    const body = '--B\r\ncontent-disposition: form-data;\r\n name="folded"\r\n__proto__: x\r\n\r\n1\r\n--B--\r\n';
+    await expectSeen('multipart/form-data; boundary=B', body, 'folded', 'content-disposition\n__proto__');
+  });
+
+  it('keeps every boundary a parser could read from one Content-Type', async () => {
+    // `boundary =A` for the dicer-based parsers, `boundary=B` for busboy 1.x and Request.formData().
+    const body = '--A\r\ncontent-disposition: form-data; name="viaA"\r\n__proto__: x\r\n\r\n1\r\n--A--\r\n--B\r\ncontent-disposition: form-data; name="viaB"\r\n\r\n1\r\n--B--\r\n';
+    await expectSeen('multipart/form-data; boundary =A; boundary=B', body, 'viaA', 'content-disposition\n__proto__');
+    await expectSeen('multipart/form-data; boundary =A; boundary=B', body, 'viaB', 'content-disposition\n__proto__');
+    // formidable takes the first `boundary=` anywhere in the header, `xboundary=` included.
+    const formidable = '--Q\r\ncontent-disposition: form-data; name="viaQ"\r\n__proto__: x\r\n\r\n1\r\n--Q--\r\n';
+    await expectSeen('multipart/form-data; xboundary=Q; boundary=B', formidable, 'viaQ', 'content-disposition\n__proto__');
+  });
+
+  it('lists each distinct boundary the parsers read, in filing order', () => {
+    expect(multipartBoundaries('multipart/form-data; boundary=B')).toEqual(['B']);
+    expect(multipartBoundaries('multipart/form-data; boundary="B"')).toEqual(['B']);
+    expect(multipartBoundaries('multipart/form-data; boundary =B')).toEqual(['B']);
+    expect(multipartBoundaries("multipart/form-data; boundary*=utf-8''%41B")).toEqual(['AB']);
+    expect(multipartBoundaries('multipart/form-data; boundary*=B')).toEqual(['=B']);
+    expect(multipartBoundaries('multipart/form-data; boundary =A; boundary=B')).toEqual(['B', 'A']);
+    expect(multipartBoundaries('multipart/form-data; xboundary=Q; boundary=B')).toEqual(['B', 'Q']);
+    expect(multipartBoundaries('multipart/form-data')).toEqual([]);
+  });
+
+  it('files a body every parser reads alike once, and never reads the preamble as a part', () => {
+    const body = '--B\r\ncontent-disposition: form-data; name="a"\r\n\r\n1\r\n--B--\r\n';
+    // `B` and `A` both name boundaries; the body uses only `B`, and `--A` appears nowhere.
+    const parsed = parseBody(body, 'multipart/form-data; boundary =A; boundary=B');
+    expect(parsed.body).toEqual({ a: '1' });
   });
 });
 

@@ -12,6 +12,7 @@
 // reads the body. What is timed is `RuleEngine#evaluate`, which includes the per-request normalization.
 import { deepKeyMatch, RuleEngine } from '../src/protect/engine/engine.js';
 import { fromNodeRequest } from '../src/protect/engine/node.js';
+import { multipartPartHeaders, parseBody } from '../src/protect/engine/fetch.js';
 
 const iterations = Number(process.argv[2]) > 0 ? Number(process.argv[2]) : 30;
 
@@ -99,4 +100,24 @@ for (const [label, body] of CASES) {
     `${label}${skips.length ? ` [skips: ${skips.join(',')}]` : ''}`,
     base.toFixed(3), deep.toFixed(3), `${(deep - base).toFixed(3)}`, walk.toFixed(3), patternWalk.toFixed(3), valueWalk.toFixed(3), raw.toFixed(3), `${(raw - base).toFixed(3)}`,
   ].join(' | '));
+}
+
+// Multipart: the body parse every multipart request pays, and the part-header record a `multipart.*` rule
+// builds on first use. Each body is about 1 MiB, the adapters' default cap.
+const MULTIPART_CT = 'multipart/form-data; boundary=b';
+const part = (name, content) => `--b\r\ncontent-disposition: form-data; name="${name}"\r\n\r\n${content}\r\n`;
+const MULTIPART_CASES = [
+  ['one 1 MiB file part', `--b\r\ncontent-disposition: form-data; name="f"; filename="a.bin"\r\ncontent-type: application/octet-stream\r\n\r\n${'A'.repeat(1 << 20)}\r\n--b--\r\n`],
+  ['20k small fields', Array.from({ length: 20_000 }, (_, i) => part(`f${i}`, 'value')).join('') + '--b--\r\n'],
+  ['90k empty parts', '--b\r\n\r\n\r\n'.repeat(90_000) + '--b--\r\n'],
+  ['boundary text throughout content', part('a', 'x\r\n--bX'.repeat(150_000)) + '--b--\r\n'],
+  ['folded dispositions, 20k parts', Array.from({ length: 20_000 }, (_, i) => `--b\r\ncontent-disposition: form-data;\r\n name="f${i}"\r\n\r\nv\r\n`).join('') + '--b--\r\n'],
+];
+console.log('');
+console.log('multipart, ms per body');
+console.log(['case', 'body parse', 'part-header record'].join(' | '));
+for (const [label, body] of MULTIPART_CASES) {
+  const parse = measure(() => parseBody(body, MULTIPART_CT));
+  const headers = measure(() => multipartPartHeaders(body, 'b'));
+  console.log([`${label} (${(body.length / 1024).toFixed(0)} KiB)`, parse.toFixed(3), headers.toFixed(3)].join(' | '));
 }

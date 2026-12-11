@@ -215,8 +215,8 @@ export function parseBody(rawBody, contentType) {
   if (isMultipart || isForm) {
     let parsed = { body: {}, files: undefined };
     if (isMultipart) {
-      const boundary = contentTypeParameters(contentType).get('boundary');
-      if (boundary) parsed = { ...parseMultipart(rawBody, boundary), parts: partHeadersRecord(rawBody, boundary) };
+      const boundaries = multipartBoundaries(contentType);
+      if (boundaries.length > 0) parsed = { ...parseMultipartReadings(rawBody, boundaries), parts: partHeadersRecord(rawBody, boundaries) };
     } else {
       for (const [k, v] of new URLSearchParams(rawBody)) appendOwn(parsed.body, k, v);
     }
@@ -243,17 +243,52 @@ function parseJsonObject(rawBody) {
   }
 }
 
+/**
+ * The body read under each boundary a parser could take from the Content-Type, merged. The first reading
+ * is the body as parsed under the first boundary; a later reading adds only the values the earlier ones
+ * do not already hold under that name, so a body every parser reads alike is filed once.
+ */
+function parseMultipartReadings(rawBody, boundaries) {
+  const merged = parseMultipart(rawBody, boundaries[0]);
+  for (const boundary of boundaries.slice(1)) {
+    const reading = parseMultipart(rawBody, boundary);
+    mergeReading(merged.body, reading.body, (a, b) => a === b);
+    mergeReading(merged.files, reading.files, (a, b) => a.filename === b.filename && a.type === b.type && a.content === b.content);
+  }
+  return merged;
+}
+
+function mergeReading(target, source, same) {
+  for (const name of Object.keys(source)) {
+    const values = Array.isArray(source[name]) ? source[name] : [source[name]];
+    for (const value of values) {
+      const held = Object.hasOwn(target, name) ? (Array.isArray(target[name]) ? target[name] : [target[name]]) : [];
+      if (!held.some((existing) => same(existing, value))) appendOwn(target, name, value);
+    }
+  }
+}
+
 export function parseMultipart(rawBody, boundary) {
   const body = {};
   const files = {};
-  for (const part of rawBody.split('--' + boundary)) {
+  const chunks = rawBody.split('--' + boundary);
+  // The text before the first delimiter is the preamble, not a part: under a boundary the body does not
+  // use, it is the whole body.
+  for (const part of chunks.slice(1)) {
     // Tolerate both CRLF and LF-only line endings (some clients/proxies send bare \n).
     const sep = /\r?\n\r?\n/.exec(part);
     if (!sep) continue;
     const rawHeaders = part.slice(0, sep.index);
-    const disposition = /content-disposition:([^\r\n]*)/i.exec(rawHeaders)?.[1];
-    if (disposition === undefined) continue;
-    const { names, filename } = dispositionFields(disposition);
+    // The value with any folded continuation lines (a line end followed by a space or tab). busboy and
+    // the dicer-based parsers unfold it by dropping the line end; a parser that does not fold reads the
+    // first line alone. The names of both readings are kept.
+    const folded = /content-disposition:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/i.exec(rawHeaders)?.[1];
+    if (folded === undefined) continue;
+    const unfolded = folded.replace(/\r?\n(?=[ \t])/g, '');
+    const { names, filename } = dispositionFields(unfolded);
+    if (unfolded !== folded) {
+      for (const name of dispositionFields(folded.split(/\r?\n/, 1)[0]).names) if (!names.includes(name)) names.push(name);
+    }
     if (names.length === 0) continue;
     const content = part.slice(sep.index + sep[0].length).replace(/\r?\n$/, '');
     // Capture the part's declared content-type and CONTENT (not just the filename), so rules can
@@ -278,11 +313,11 @@ export function parseMultipart(rawBody, boundary) {
  * The part-header record a request carries: read from the body text on first use, so a request no rule
  * asks about pays nothing beyond this object.
  */
-function partHeadersRecord(rawBody, boundary) {
+function partHeadersRecord(rawBody, boundaries) {
   return {
     parsed: null,
     read() {
-      this.parsed ??= multipartPartHeaders(rawBody, boundary);
+      this.parsed ??= multipartPartHeaders(rawBody, boundaries);
       return this.parsed;
     },
   };
@@ -293,12 +328,17 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /**
  * Each part's header names and Content-Disposition values, exactly as sent.
  *
- * Read two ways, and both readings kept. The strict reading is a parser that knows only CRLF: a delimiter
- * is the boundary at the start of a CRLF line, a header line ends at CRLF, and a bare CR or LF stays inside
- * the line it is in. The loose reading also takes a bare LF as a line end, as this module's own parser
- * does. Either way the boundary counts only at the start of a line and followed by optional whitespace and
- * a line end, or by `--`: the same text inside a header value, inside content, or as the start of a
- * longer boundary is not a delimiter.
+ * Read three ways, under each boundary a parser could take from the Content-Type, and every reading kept.
+ * The strict reading is a parser that knows only CRLF: a delimiter is the boundary at the start of a CRLF
+ * line, a header line ends at CRLF, and a bare CR or LF stays inside the line it is in. The loose reading
+ * also takes a bare LF as a line end, as this module's own parser does. In both, the boundary counts only
+ * when followed by optional whitespace and a line end, or by `--`: the same text inside a header value,
+ * inside content, or as the start of a longer boundary is not a delimiter.
+ *
+ * The third reading is the dicer-based parsers' (@fastify/busboy, busboy 0.x): a delimiter is the boundary
+ * at the start of a CRLF line, whatever follows it, and the part's header block is everything up to the
+ * next blank line. A header written straight after the boundary, with no line end between, is read as the
+ * part's first header. A line with no colon, or with a bare CR or LF, ends that parser's header list.
  *
  * `headerNames` has one entry per distinct header list: the names in order, one per line, each the text
  * before its line's first `:` (the whole line when there is none). A line starting with a space or a tab
@@ -306,69 +346,221 @@ const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
  * value: the text after the colon, continuation lines included, nothing trimmed. The preamble and the
  * epilogue are not parts.
  *
- * Nothing is capped: the work and the record are linear in the body, which the adapters already bound. A
- * count cap could be filled with cheap empty parts or headers to hide the one after it.
+ * Nothing is capped: the work and the record are linear in the body, which the adapters already bound,
+ * times the readings, at most three boundaries by three. A count cap could be filled with cheap empty
+ * parts or headers to hide the one after it.
  *
+ * @param {string} rawBody
+ * @param {string | string[]} boundaries
  * @returns {{ headerNames: string[], dispositions: string[] }}
  */
-export function multipartPartHeaders(rawBody, boundary) {
+export function multipartPartHeaders(rawBody, boundaries) {
   const text = String(rawBody);
-  const escaped = escapeRegExp(boundary);
-  const readings = [
-    { delimiter: new RegExp(`\r\n--${escaped}(?=[ \t]*\r\n|--)`), lineEnd: '\r\n', blockEnd: '\r\n\r\n' },
-    { delimiter: new RegExp(`\r?\n--${escaped}(?=[ \t]*\r?\n|--)`), lineEnd: /\r?\n/, blockEnd: /\r?\n\r?\n/ },
-  ];
   const headerNames = [];
   const dispositions = [];
   const seenNames = new Set();
   const seenValues = new Set();
+  const addValue = (value) => {
+    if (value !== null && !seenValues.has(value)) {
+      seenValues.add(value);
+      dispositions.push(value);
+    }
+  };
+  const addNames = (names) => {
+    const joined = names.join('\n');
+    if (names.length > 0 && !seenNames.has(joined)) {
+      seenNames.add(joined);
+      headerNames.push(joined);
+    }
+  };
 
-  for (const { delimiter, lineEnd, blockEnd } of readings) {
-    // A leading line end makes a delimiter at the very start of the body look like any other.
-    const chunks = ('\r\n' + text).split(delimiter);
+  for (const boundary of typeof boundaries === 'string' ? [boundaries] : boundaries) {
+    const escaped = escapeRegExp(boundary);
+    const readings = [
+      { delimiter: new RegExp(`\r\n--${escaped}(?=[ \t]*\r\n|--)`), lineEnd: '\r\n', blockEnd: '\r\n\r\n' },
+      { delimiter: new RegExp(`\r?\n--${escaped}(?=[ \t]*\r?\n|--)`), lineEnd: /\r?\n/, blockEnd: /\r?\n\r?\n/ },
+    ];
+    for (const { delimiter, lineEnd, blockEnd } of readings) {
+      // A leading line end makes a delimiter at the very start of the body look like any other.
+      const chunks = ('\r\n' + text).split(delimiter);
+      for (let index = 1; index < chunks.length; index++) {
+        const chunk = chunks[index];
+        if (chunk.startsWith('--')) continue;
+        // The rest of the delimiter line (transport padding) is not a header.
+        const lineBreak = typeof lineEnd === 'string' ? chunk.indexOf(lineEnd) : (lineEnd.exec(chunk)?.index ?? -1);
+        if (lineBreak === -1) continue;
+        const rest = chunk.slice(lineBreak + (chunk[lineBreak] === '\r' ? 2 : 1));
+        let end = typeof blockEnd === 'string' ? rest.indexOf(blockEnd) : (blockEnd.exec(rest)?.index ?? -1);
+        // A line end straight after the delimiter line is an empty header block.
+        if (typeof blockEnd === 'string' ? rest.startsWith('\r\n') : /^\r?\n/.test(rest)) end = 0;
+        const block = end === -1 ? rest : rest.slice(0, end);
+        if (block === '') continue;
+
+        const names = [];
+        let value = null;
+        for (const line of block.split(lineEnd)) {
+          if (line === '') continue;
+          if (line[0] === ' ' || line[0] === '\t') {
+            if (value !== null) value += '\r\n' + line;
+            continue;
+          }
+          addValue(value);
+          value = null;
+          const colon = line.indexOf(':');
+          const name = colon === -1 ? line : line.slice(0, colon);
+          names.push(name);
+          if (colon !== -1 && name.trim().toLowerCase() === 'content-disposition') value = line.slice(colon + 1);
+        }
+        addValue(value);
+        addNames(names);
+      }
+    }
+
+    // The dicer reading: `\r\n--boundary` anywhere a line starts, and the header block runs from straight
+    // after it to the first blank line, empty lines skipped.
+    const chunks = ('\r\n' + text).split(`\r\n--${boundary}`);
     for (let index = 1; index < chunks.length; index++) {
       const chunk = chunks[index];
       if (chunk.startsWith('--')) continue;
-      // The rest of the delimiter line (transport padding) is not a header.
-      const lineBreak = typeof lineEnd === 'string' ? chunk.indexOf(lineEnd) : (lineEnd.exec(chunk)?.index ?? -1);
-      if (lineBreak === -1) continue;
-      const rest = chunk.slice(lineBreak + (chunk[lineBreak] === '\r' ? 2 : 1));
-      let end = typeof blockEnd === 'string' ? rest.indexOf(blockEnd) : (blockEnd.exec(rest)?.index ?? -1);
-      // A line end straight after the delimiter line is an empty header block.
-      if (typeof blockEnd === 'string' ? rest.startsWith('\r\n') : /^\r?\n/.test(rest)) end = 0;
-      const block = end === -1 ? rest : rest.slice(0, end);
-      if (block === '') continue;
-
+      const end = chunk.indexOf('\r\n\r\n');
+      // A header block that never ends is never handed to the application.
+      if (end === -1) continue;
       const names = [];
       let value = null;
-      const flush = () => {
-        if (value !== null && !seenValues.has(value)) {
-          seenValues.add(value);
-          dispositions.push(value);
-        }
-        value = null;
-      };
-      for (const line of block.split(lineEnd)) {
+      let continues = false;
+      for (const line of chunk.slice(0, end).split('\r\n')) {
         if (line === '') continue;
-        if (line[0] === ' ' || line[0] === '\t') {
+        if (line.includes('\r') || line.includes('\n')) break;
+        if (continues && (line[0] === ' ' || line[0] === '\t')) {
           if (value !== null) value += '\r\n' + line;
           continue;
         }
-        flush();
         const colon = line.indexOf(':');
-        const name = colon === -1 ? line : line.slice(0, colon);
+        if (colon < 1) break;
+        addValue(value);
+        const name = line.slice(0, colon);
         names.push(name);
-        if (colon !== -1 && name.trim().toLowerCase() === 'content-disposition') value = line.slice(colon + 1);
+        continues = true;
+        value = name.trim().toLowerCase() === 'content-disposition' ? line.slice(colon + 1) : null;
       }
-      flush();
-      const joined = names.join('\n');
-      if (names.length > 0 && !seenNames.has(joined)) {
-        seenNames.add(joined);
-        headerNames.push(joined);
-      }
+      addValue(value);
+      addNames(names);
     }
   }
   return { headerNames, dispositions };
+}
+
+/**
+ * Every boundary a multipart parser could take from a Content-Type value, distinct and non-empty, in the
+ * order the guard files the body under them:
+ *
+ * - the WHATWG MIME type parser's and busboy 1.x's: the first `boundary` parameter whose name is a plain
+ *   token, so `boundary =B` names nothing;
+ * - the dicer-based parsers' (@fastify/busboy, busboy 0.x): whitespace outside quotes is dropped, so
+ *   `boundary =B` is `B`, and `boundary*=` is read as an RFC 2231 extended value: `utf-8''B` is `B`, and
+ *   with no charset and language the `=` is kept, so `boundary*=B` is `=B`;
+ * - formidable's: the first `boundary=` anywhere in the value, `xboundary=` included.
+ *
+ * @returns {string[]}
+ */
+export function multipartBoundaries(contentType) {
+  const text = String(contentType ?? '');
+  const found = [];
+  const add = (value) => {
+    if (typeof value === 'string' && value !== '' && !found.includes(value)) found.push(value);
+  };
+  add(contentTypeParameters(text).get('boundary'));
+  add(legacyBoundary(text));
+  const formidable = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(text);
+  if (formidable) add(formidable[1] || formidable[2]);
+  return found;
+}
+
+const LEGACY_KEY = 0;
+const LEGACY_VALUE = 1;
+const LEGACY_CHARSET = 2;
+const LEGACY_LANG = 3;
+
+/** A latin1 string's bytes read in `charset`; the string unchanged when the charset is not known. */
+function decodeBytes(text, charset) {
+  try {
+    return new TextDecoder(charset).decode(Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff));
+  } catch {
+    return text;
+  }
+}
+
+/**
+ * The boundary as the dicer-based parsers read it: a port of @fastify/busboy's `parseParams`, kept to the
+ * steps that decide the value. The first parameter named `boundary`, in any case, wins.
+ */
+function legacyBoundary(text) {
+  if (text.indexOf(';') === -1) return undefined;
+  const res = [];
+  let state = LEGACY_KEY;
+  let charset = '';
+  let inquote = false;
+  let escaping = false;
+  let p = 0;
+  let tmp = '';
+  const decodeTail = () => {
+    if (charset) {
+      if (tmp.length) tmp = decodeBytes(tmp.replace(/%[a-fA-F0-9]{2}/g, (m) => String.fromCharCode(parseInt(m.slice(1), 16))), charset);
+      charset = '';
+    } else if (/[^\x00-\x7f]/.test(tmp)) {
+      tmp = decodeBytes(tmp, 'utf-8');
+    }
+  };
+  for (let i = 0; i < text.length; ++i) {
+    const char = text[i];
+    if (char === '\\' && inquote) {
+      if (escaping) escaping = false;
+      else {
+        escaping = true;
+        continue;
+      }
+    } else if (char === '"') {
+      if (!escaping) {
+        if (inquote) {
+          inquote = false;
+          state = LEGACY_KEY;
+          while (i + 1 < text.length && text[i + 1] !== ';') ++i;
+        } else inquote = true;
+        continue;
+      } else escaping = false;
+    } else {
+      if (escaping && inquote) tmp += '\\';
+      escaping = false;
+      if ((state === LEGACY_CHARSET || state === LEGACY_LANG) && char === "'") {
+        if (state === LEGACY_CHARSET) {
+          state = LEGACY_LANG;
+          charset = tmp.substring(1);
+        } else state = LEGACY_VALUE;
+        tmp = '';
+        continue;
+      } else if (state === LEGACY_KEY && (char === '*' || char === '=') && res.length) {
+        state = char === '*' ? LEGACY_CHARSET : LEGACY_VALUE;
+        res[p] = [tmp, undefined];
+        tmp = '';
+        continue;
+      } else if (!inquote && char === ';') {
+        state = LEGACY_KEY;
+        decodeTail();
+        if (res[p] === undefined) res[p] = tmp;
+        else res[p][1] = tmp;
+        tmp = '';
+        ++p;
+        continue;
+      } else if (!inquote && (char === ' ' || char === '\t')) continue;
+    }
+    tmp += char;
+  }
+  decodeTail();
+  if (res[p] === undefined) {
+    if (tmp) res[p] = tmp;
+  } else res[p][1] = tmp;
+  for (const entry of res) if (Array.isArray(entry) && /^boundary$/i.test(entry[0])) return entry[1];
+  return undefined;
 }
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -380,8 +572,8 @@ const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
  * splits a multipart body on the same boundary the application's parser does: parameters are walked in
  * order, a quoted value keeps any `;` or `=` it holds, the first occurrence of a name wins, and a
  * parameter whose name is not a plain token — `boundary =x`, say — is skipped rather than trimmed into
- * a match. Searching the header text instead would let `xboundary=`, or `boundary=` inside an earlier
- * quoted value, stand in for the real parameter.
+ * a match. The other parsers' readings, which do trim it or search the header text, are added beside this
+ * one by `multipartBoundaries`.
  */
 function contentTypeParameters(value) {
   const text = String(value ?? '');

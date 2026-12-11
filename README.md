@@ -877,6 +877,18 @@ Two more sources read each multipart part's headers as sent:
 - A boundary counts only at the start of a line, followed by optional whitespace and a line end, or by
   `--`. The same text inside a header value, inside content, or at the start of a longer boundary is not a
   delimiter.
+- Each part is also read the way the dicer-based parsers read it (`@fastify/busboy`, under
+  `@fastify/multipart`, and busboy 0.x). There, a boundary at the start of a CRLF line is a delimiter
+  whatever follows it, so a header written straight after the boundary, with no line end between, is the
+  part's first header. A line with no colon, or with a bare CR or LF, ends that parser's header list.
+- The body is split under every boundary a parser could take from the Content-Type, and the fields of
+  each reading are merged. `Request.formData()` and busboy 1.x take the first `boundary` parameter whose
+  name is a plain token. The dicer-based parsers drop whitespace outside quotes, so `boundary =B` is `B`,
+  and read `boundary*=` as an RFC 2231 extended value: `boundary*=utf-8''B` is `B`, and `boundary*=B` is
+  `=B`. formidable takes the first `boundary=` anywhere in the value. This applies to the field names
+  `body`, `post.*` and `files.*` read, too.
+- A Content-Disposition folded onto a second line is unfolded for its field name and filename, as busboy
+  does. The names its first line gives alone are kept as well.
 - Every part and header is read. The work is linear in the body, which the adapters already cap. A count
   cap is not used, because cheap empty parts or headers could fill it and hide the part after it.
 - The record is built the first time a rule reads it. A request no rule asks about pays nothing.
