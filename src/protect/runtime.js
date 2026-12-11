@@ -314,14 +314,14 @@ export async function createProtection(options = {}) {
     pulseAuth: rulesAuth,
     detectionState: preFetchState,
   });
-  // A key that this site refuses is a key for another project: a copy of the app that registered a site of
-  // its own and kept that site's key beside this site's UUID. It can never fetch this site's rules or report
-  // for it, and a guard holding it is silently frozen on its bundled rules. The reader in the rules file was
-  // issued for THIS site, so the guard goes on exactly as an app deployed without the key does.
+  // A key that this site refuses can never fetch its rules or report for it: a revoked key, or one made for
+  // another project, such as a copy of the app that registered a site of its own and kept that site's key
+  // beside this site's UUID. A guard holding it is silently frozen on its bundled rules. The reader in the
+  // rules file was issued for THIS site, so the guard goes on exactly as an app deployed without the key does.
   if (pulseAuth && reader && reader !== pulseAuth && /^API returned 40[13]$/.test(bundle.source?.reason ?? '')) {
     const message =
       'Patchstack: the API key this guard found was refused for site ' + options.siteUuid +
-      ', so it belongs to another project. The guard is fetching rules and reporting with the read-only ' +
+      ': it is invalid, revoked, or made for another project. The guard is fetching rules and reporting with the read-only ' +
       'credential in its rules file instead. Run npx @patchstack/connect login in the project and redeploy ' +
       'to replace the key.';
     notify(onError, new Error(message), 'onError');
