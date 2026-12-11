@@ -7,15 +7,17 @@ const req = (url: string, headers: Record<string, string> = {}) =>
   ({ url, headers: { get: (k: string) => headers[k.toLowerCase()] ?? null } }) as unknown as Request;
 
 /** A transport that answers the token exchange and records each live report. */
-function transport(status = 202) {
-  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+function transport(status = 202, reply: string | null | ((body: Record<string, unknown>) => string | null) = '{}') {
+  const posts: Array<{ url: string; body: Record<string, unknown>; signal?: AbortSignal | null }> = [];
   const fetchImpl = vi.fn(async (url: string, init: RequestInit = {}) => {
     const target = String(url);
     if (target.endsWith('/token')) {
       return new Response(JSON.stringify({ access_token: 'jwt', expires_in: 3600 }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
-    posts.push({ url: target, body: JSON.parse(String(init.body)) });
-    return new Response('{}', { status, headers: { 'content-type': 'application/json' } });
+    const body = JSON.parse(String(init.body));
+    posts.push({ url: target, body, signal: init.signal });
+    const text = typeof reply === 'function' ? reply(body) : reply;
+    return new Response(text, { status, headers: text === null ? {} : { 'content-type': 'application/json' } });
   });
   return { fetchImpl, posts };
 }
@@ -92,6 +94,154 @@ describe('createLiveReporter', () => {
     await r.note('https://my-app.example.com'); // fails (503), sets a cooldown
     await r.note('https://my-app.example.com'); // within cooldown → no attempt
     expect(posts).toHaveLength(1);
+  });
+});
+
+describe('createLiveReporter: the service acknowledges the build it stored', () => {
+  const BUILD = 'ab'.repeat(32);
+  const ORIGIN = 'https://my-app.example.com';
+  const MINUTE = 60_000;
+  let now = 1_000_000;
+
+  beforeEach(() => {
+    clearPulseToken();
+    now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+  });
+  afterEach(() => { clearPulseToken(); vi.restoreAllMocks(); });
+
+  /** Call note() once a minute for `minutes` minutes, the way steady traffic would. */
+  async function traffic(r: ReturnType<typeof reporter>, minutes: number) {
+    for (let i = 0; i < minutes; i++) {
+      now += MINUTE;
+      await r.note(ORIGIN);
+    }
+  }
+
+  it('is done when the service echoes this guard\'s build_id', async () => {
+    const { fetchImpl, posts } = transport(202, (body) => JSON.stringify({ build_id: body.build_id }));
+    const r = reporter(fetchImpl, { buildId: BUILD.toUpperCase() });
+    await r.note(ORIGIN);
+    await traffic(r, 120);
+    expect(posts).toHaveLength(1);
+    expect(r.due(ORIGIN)).toBe(false);
+  });
+
+  it('retries a 202 that says the build was not stored, after a cooldown, until it is acknowledged', async () => {
+    let stored = false;
+    const { fetchImpl, posts } = transport(202, (body) => JSON.stringify(stored ? { build_id: body.build_id } : { build_id: null, retry: true }));
+    const r = reporter(fetchImpl, { buildId: BUILD });
+
+    await r.note(ORIGIN);
+    await r.note(ORIGIN); // same instant: no second attempt
+    expect(posts).toHaveLength(1);
+
+    now += MINUTE - 1;
+    expect(r.due(ORIGIN)).toBe(false);
+    now += 1;
+    stored = true;
+    await r.note(ORIGIN);
+    expect(posts).toHaveLength(2);
+
+    await traffic(r, 120);
+    expect(posts).toHaveLength(2);
+  });
+
+  it.each([
+    ['null build_id', JSON.stringify({ build_id: null })],
+    ['another build_id', JSON.stringify({ build_id: 'cd'.repeat(32) })],
+    ['malformed build_id', JSON.stringify({ build_id: 'not-a-build' })],
+    ['retry with the same build_id', JSON.stringify({ build_id: 'ab'.repeat(32), retry: true })],
+  ])('does not count a 2xx with %s as acknowledged', async (_label, reply) => {
+    const { fetchImpl, posts } = transport(202, reply);
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note(ORIGIN);
+    now += MINUTE;
+    await r.note(ORIGIN);
+    expect(posts).toHaveLength(2);
+  });
+
+  it.each([
+    ['no body', null],
+    ['an empty body', ''],
+    ['a JSON object without build_id', '{}'],
+    ['a JSON object with other fields', JSON.stringify({ status: 'ok' })],
+    ['a body that is not JSON', 'Accepted'],
+    ['a JSON array', '[]'],
+  ])('treats a 2xx with %s as an older service that stored it', async (_label, reply) => {
+    const { fetchImpl, posts } = transport(202, reply);
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note(ORIGIN);
+    await traffic(r, 60);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('is done on a 2xx for a guard with no build id, unless the service asks for a retry', async () => {
+    const plain = transport(202, JSON.stringify({ build_id: null }));
+    const r1 = reporter(plain.fetchImpl);
+    await r1.note(ORIGIN);
+    await traffic(r1, 60);
+    expect(plain.posts).toHaveLength(1);
+
+    clearPulseToken();
+    const retry = transport(202, JSON.stringify({ build_id: null, retry: true }));
+    const r2 = reporter(retry.fetchImpl);
+    await r2.note(ORIGIN);
+    now += MINUTE;
+    await r2.note(ORIGIN);
+    expect(retry.posts).toHaveLength(2);
+  });
+
+  it('backs off from one minute, doubling to a 30-minute cap, and stops after a bounded number of attempts', async () => {
+    const { fetchImpl, posts } = transport(503);
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    const sentAt: number[] = [];
+    const start = now;
+    await r.note(ORIGIN);
+    sentAt.push(0);
+    // A day of traffic, one request a second's worth of chances compressed to one per minute.
+    for (let i = 0; i < 24 * 60; i++) {
+      now += MINUTE;
+      const before = posts.length;
+      await r.note(ORIGIN);
+      if (posts.length > before) sentAt.push((now - start) / MINUTE);
+    }
+    const gaps = sentAt.slice(1).map((t, i) => t - sentAt[i]!);
+    expect(gaps).toEqual([1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30]);
+    expect(posts).toHaveLength(12);
+    expect(r.due(ORIGIN)).toBe(false);
+  });
+
+  it('starts the backoff over after an acknowledged report, for the next origin', async () => {
+    let fail = true;
+    const { fetchImpl, posts } = transport(202, (body) => JSON.stringify(fail ? { build_id: null, retry: true } : { build_id: body.build_id }));
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note(ORIGIN);
+    now += MINUTE;
+    await r.note(ORIGIN);
+    now += 2 * MINUTE;
+    fail = false;
+    await r.note(ORIGIN);
+    expect(posts).toHaveLength(3);
+    fail = true;
+    now += MINUTE;
+    await r.note('https://www.my-app.example.com');
+    now += MINUTE;
+    await r.note('https://www.my-app.example.com');
+    expect(posts).toHaveLength(5);
+  });
+
+  it('schedules no timer and bounds each attempt with an abort signal', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval'] });
+    try {
+      const { fetchImpl, posts } = transport(503);
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(posts[0]!.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
