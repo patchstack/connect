@@ -112,6 +112,7 @@ export class RequestResolver {
   // Built on first use and kept for the evaluation: every rule reading `body` or `query` shares them.
   #fileNames;
   #sentQueryNames;
+  #textBody;
 
   constructor(req) {
     this.#req = req;
@@ -154,7 +155,13 @@ export class RequestResolver {
     // string as sent, which an extended parser stripped of prototype keys while another parser in the
     // same application can still read them.
     if (parameter === 'body') {
-      const values = this.#wholeContainer(this.#req.body);
+      // A text parser in the host (express.text, bodyParser.text) leaves the body a string, which the
+      // handler then reads as JSON. The Node and Fetch adapters read such a body as JSON already, so a
+      // host-parsed string is read the same way: as its JSON object or array, when it is one.
+      const body = typeof this.#req.body === 'string'
+        ? (this.#textBody ??= { value: jsonContainer(this.#req.body) }).value
+        : this.#req.body;
+      const values = this.#wholeContainer(body);
       const fileNames = (this.#fileNames ??= { value: this.#fileFieldNames() }).value;
       if (fileNames !== null) values.push(fileNames);
       return values;
@@ -661,5 +668,15 @@ export class RequestResolver {
 
     this.#cookies = parseCookieHeader(this.#req.headers?.cookie);
     return this.#cookies;
+  }
+}
+
+/** The text parsed as JSON when that yields an object or array; otherwise null. */
+function jsonContainer(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed !== null && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
 }

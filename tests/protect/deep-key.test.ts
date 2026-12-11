@@ -222,6 +222,19 @@ describe('deep_key through the adapters', () => {
     expect(engine.evaluate(req).blocked).toBe(true);
   });
 
+  it('reads a text body a host parser left as a string the way the adapters read it', () => {
+    // A text parser (express.text, bodyParser.text) hands the handler the string, which the handler then
+    // reads as JSON. The Node and Fetch adapters already read a text/plain body as JSON; a host-parsed
+    // string has to be read the same way.
+    const text = (body: string) => ({ method: 'POST', url: '/x', headers: { 'content-type': 'text/plain' }, body });
+    expect(engine.evaluate(text('{"__proto__":{"x":1}}')).blocked).toBe(true);
+    expect(engine.evaluate(text('{"a":{"constructor":{"prototype":{"x":1}}}}')).blocked).toBe(true);
+    expect(engine.evaluate(text('[{"__proto__":{"x":1}}]')).blocked).toBe(true);
+    expect(engine.evaluate(text('{"constructor":"Volvo","note":"__proto__"}')).blocked).toBe(false);
+    expect(engine.evaluate(text('just {"__proto__" text that is not JSON')).blocked).toBe(false);
+    expect(engine.evaluate(text('"__proto__"')).blocked).toBe(false);
+  });
+
   it('reads a JSON value inside a field once json_decode says so', () => {
     const rule = {
       id: 'synthetic-field-pollution',
