@@ -536,6 +536,25 @@ export function createServerFnGuard(opts: {
   protection: Protection;
 }): (data: unknown) => Promise<{ rule?: string; message: string } | null>;
 
+export interface SseFrame {
+  /** Event text. CRLF, CR, and LF are normalized to EventSource's newline. */
+  data?: string;
+  /** Single-line event name without NUL. Omit for a message event. */
+  event?: string;
+  /** Single-line event ID without NUL. The empty string resets EventSource's last event ID. */
+  id?: string;
+  /** Reconnection delay as an integer from 0 to 2,147,483,647 ms. */
+  retry?: number;
+  /** Optional comment text for a heartbeat or stream annotation. */
+  comment?: string;
+}
+
+/** Serialize one complete Server-Sent Events frame as UTF-8-ready text. */
+export function createSseSerializer(options?: {
+  /** Maximum UTF-8 bytes per encoded frame, including field prefixes and delimiters. Defaults to 64 KiB. */
+  maxFrameBytes?: number;
+}): (frame: SseFrame) => string;
+
 /** Wire limits for an explicitly selected JSON decoding boundary. */
 export interface JsonBodyLimits {
   /** Maximum UTF-8 bytes read across all chunks. */

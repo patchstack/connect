@@ -683,6 +683,13 @@ separate in the report. HTTP middleware does not establish coverage of jobs, que
 or services deployed elsewhere. Connect prints a local plan; it does not automatically contact another
 AI model. A framework or hosting upgrade requires this review again.
 
+## Opt-in Server-Sent Events serialization
+
+The `/protect` entry point exports `createSseSerializer` for applications that own an SSE writer. It
+serializes structured fields as one complete UTF-8-ready frame, validates single-line metadata, and
+caps each frame's encoded bytes. The application adds it at the writer and owns delivery and
+cancellation. See the [SSE writer example](README.md#serialize-server-sent-events-at-the-writer).
+
 ## Rules
 
 - Never invent or guess a UUID — the scan provisions it, the widget silently no-ops on a fake one.

@@ -335,6 +335,60 @@ the local credential file. Never expose it as a `NEXT_PUBLIC_*` variable. A pass
 proof of live protection: the running guard's `ruleSource`, `mode`, and coverage determine what it
 actually received and screened.
 
+### Serialize Server-Sent Events at the writer
+
+Use `createSseSerializer` from `@patchstack/connect/protect` where an application emits structured
+Server-Sent Events. It returns one complete event-stream frame. `data` and `comment` accept multiline
+strings and normalize CRLF, CR, and LF into SSE lines. `event` and `id` accept single-line strings
+without NUL. An empty `id` clears the client's last event ID. Use a comment for a heartbeat and an
+integer `retry` from 0 to 2,147,483,647 ms for the reconnection delay. Choose control fields in the
+application and carry untrusted event content in `data`.
+
+```js
+import { createSseSerializer } from '@patchstack/connect/protect';
+
+const serialize = createSseSerializer({ maxFrameBytes: 16 * 1024 });
+
+function streamUpdates(updates) {
+  const encoder = new TextEncoder();
+  const body = updates.pipeThrough(new TransformStream({
+    transform(frame, controller) {
+      let text;
+      try {
+        text = serialize(frame);
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        // Skip an oversized event instead of ending the stream, and keep its id so a
+        // reconnecting client resumes after it rather than replaying it forever.
+        text = serialize({ event: 'skipped', id: frame.id, data: '' });
+      }
+      controller.enqueue(encoder.encode(text));
+    },
+  }));
+  return new Response(body, {
+    headers: {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+    },
+  });
+}
+```
+
+In this Fetch example, `updates` is the application's readable stream of frame objects. Produce it
+with a pull-based `ReadableStream`, or check `controller.desiredSize` before enqueuing, so a slow client
+doesn't make frames pile up in memory. An oversized frame throws a `RangeError`. If that escapes, the
+response ends and the client reconnects, so catch it as shown. While the stream is idle, send a
+comment frame such as `serialize({ comment: '' })` every 15 to 30 seconds, or proxies may close the
+connection. In Node HTTP, write the returned string using UTF-8 and follow the response's backpressure
+signals. Wire the
+serializer before each frame reaches the response. The framework and application own the stream,
+including backpressure, disconnects, and any upstream buffering.
+
+The default frame budget is 64 KiB of UTF-8, including framing. Invalid fields throw `TypeError` and
+an oversized frame throws `RangeError` before the serializer returns any text for that frame. Handle
+that failure at the writer. Once headers have been sent, use the framework's stream error or close
+handling. Pass `JSON.stringify(value)` as `data` when your event format uses JSON.
+
 ### Bound JSON before calling a decoder
 
 On a handler that reads JSON itself, opt in to `readBoundedJsonBody` before calling your decoder. The helper consumes the original UTF-8 byte stream and enforces the configured byte, nesting, and token limits. Set those limits from valid traffic for the route. Every JSON string, scalar, bracket, brace, comma, and colon counts as one token.
