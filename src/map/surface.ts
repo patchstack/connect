@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DeploymentShape, ServerSurface, SurfaceSignal, TsModule } from './types.js';
 
@@ -27,7 +27,9 @@ import type { DeploymentShape, ServerSurface, SurfaceSignal, TsModule } from './
 // Three rules keep `static-build-detected` from becoming the default for an unrecognised stack:
 //
 //   1. It needs a static generator NAMED. Absence of server signals is not evidence; `endpoints: []` is
-//      what an unparsed framework looks like, and entry-point recognition has no completeness flag.
+//      what an unparsed framework looks like, and entry-point recognition has no completeness flag. The
+//      one stand-in is a hand-written HTML site (`plainHtmlSite`): there the claim rests on reading every
+//      script file in the project, not on what the entry-point recognizer happened to find.
 //   2. A server-framework dependency blocks it. An app with `express` installed and no endpoint we could
 //      read is a parsing gap, not a static site.
 //   3. Any deployment shape blocks it — config and `layout` included. A root `api/` folder holding source
@@ -83,6 +85,92 @@ export const SERVER_DEPENDENCIES = [
 export const CONDITIONAL_SERVER_DEPENDENCIES: Array<{ dep: string; staticWhen: string }> = [
   { dep: '@sveltejs/kit', staticWhen: '@sveltejs/adapter-static' },
 ];
+
+/**
+ * Packages a hand-written HTML site may carry and still be one: this package, and type checking.
+ * Anything else may be a bundler, a generator, or a server this check does not know, so it is not one.
+ */
+const PLAIN_SITE_PACKAGES = /^(?:@patchstack\/connect|typescript|@types\/.+)$/;
+
+/** A script that runs only this package's own commands, as `setup` wires them. */
+const OWN_SCRIPT = /^\s*(?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;&|]*(?:(?:&&|;)\s*(?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;&|]*)*$/;
+
+/** Platform configs that can declare a server runtime for a folder of files. */
+const RUNTIME_CONFIGS = ['sf.json', 'sf.jsonc'];
+
+/**
+ * Source that receives requests. Textual and deliberately broad, since a miss here withholds protection:
+ * a listening server, a `serve()` call, or a module whose default export is a fetch handler, which is how
+ * worker runtimes are written and which needs no import that would show up elsewhere.
+ */
+const SERVES_REQUESTS = /\b(?:createServer|createSecureServer|Bun\.serve|Deno\.serve|serve\s*\(|\.listen\s*\(|express\s*\(|fastify\s*\(|new\s+(?:Hono|Koa|Elysia)\b|onRequest\b)|\bexport\s+default\s*\{[\s\S]{0,400}?\bfetch\b|addEventListener\(\s*['"]fetch['"]/;
+
+const SCRIPT_FILE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const PLAIN_SITE_MAX_FILES = 2000;
+const PLAIN_SITE_MAX_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Whether every script file in the project was read and none of them serves. Only `node_modules` and
+ * `.git` are not walked; a file too large to read, a tree too large to finish, or an unreadable entry
+ * answers no.
+ */
+function noSourceServes(cwd: string): boolean {
+  const pending = [cwd];
+  let files = 0;
+
+  while (pending.length > 0) {
+    const dir = pending.pop() as string;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+
+    for (const entry of entries) {
+      if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) return false;
+      if (entry.isDirectory()) {
+        pending.push(full);
+        continue;
+      }
+      if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) continue;
+
+      if (++files > PLAIN_SITE_MAX_FILES) return false;
+      try {
+        if (statSync(full).size > PLAIN_SITE_MAX_BYTES) return false;
+        if (SERVES_REQUESTS.test(readFileSync(full, 'utf8'))) return false;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * A hand-written static site: an `index.html` at the project root, no build tooling, no package beyond
+ * this one and type checking, no scripts beyond the ones `setup` wires, no runtime config, and no script
+ * file anywhere in the project that serves a request. Such a project is uploaded to a host as-is, so its
+ * own files are the whole deployment, and the check reads all of them.
+ */
+export const PLAIN_HTML_LABEL = 'plain HTML (index.html, no build step)';
+
+export function plainHtmlSite(cwd: string): boolean {
+  if (!existsSync(join(cwd, 'index.html'))) return false;
+  if (RUNTIME_CONFIGS.some((file) => existsSync(join(cwd, file)))) return false;
+
+  const manifest = readManifest(cwd);
+  if (manifest !== null) {
+    const deps = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
+    if (!deps.every((dep) => PLAIN_SITE_PACKAGES.test(dep))) return false;
+    if (!Object.values(manifest.scripts ?? {}).every((script) => OWN_SCRIPT.test(script))) return false;
+  }
+
+  return noSourceServes(cwd);
+}
 
 /** Astro and Next ship both modes, so the adapter or the output setting decides. */
 export const SSR_ADAPTERS = ['@astrojs/node', '@astrojs/vercel', '@astrojs/cloudflare', '@astrojs/netlify', '@astrojs/deno'];
@@ -212,6 +300,8 @@ function exportedConfigIsStatic(sf: any, ts: TsModule): boolean {
  * rules the static reading out entirely.
  */
 function staticSignals(cwd: string, ts: TsModule | undefined): SurfaceSignal[] {
+  if (plainHtmlSite(cwd)) return [{ signal: 'static-generator', source: PLAIN_HTML_LABEL }];
+
   const manifest = readManifest(cwd);
   if (manifest === null) return [];
 
