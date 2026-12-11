@@ -13,6 +13,79 @@ import { parseCookieHeader } from './cookies.js';
 // as an own property without importing engine internals; a visitor has no way to set one.
 export const REQUEST_TARGET = Symbol.for('@patchstack/connect.requestTarget');
 export const REQUEST_PATH = Symbol('requestPath');
+// The request as the transport delivered it, beside the normalized copy rules usually read. Keyed by a
+// private symbol so no request field, and nothing a client sends, can stand in for it.
+export const RAW_REQUEST = Symbol('rawRequest');
+
+// Node's default `maxHeadersCount`. A header list longer than this is not one Node itself would accept,
+// so the rest is not read.
+const MAX_RAW_HEADER_PAIRS = 2000;
+
+/**
+ * The request target and header list exactly as received, with where the target came from.
+ *
+ * `targetSource` is `transport` when the target is the request line itself: an adapter preserved it as
+ * `REQUEST_TARGET`, or the request is a Node `IncomingMessage` (it has its own `rawHeaders`), whose `url`
+ * and Express's `originalUrl` are the request-line bytes. Anything else is `url`: the path and query of a
+ * URL a platform already parsed, which has resolved dot segments and turned `\` into `/`.
+ */
+function rawRequestOf(req) {
+    const preserved = requestField(req, REQUEST_TARGET);
+    const rawHeaders = requestField(req, 'rawHeaders');
+    const fromNode = Array.isArray(rawHeaders);
+    let target;
+    let targetSource;
+    if (typeof preserved === 'string') {
+        target = preserved;
+        targetSource = 'transport';
+    } else {
+        const url = requestField(req, 'originalUrl') ?? requestField(req, 'url');
+        if (typeof url === 'string') {
+            target = url;
+            targetSource = fromNode ? 'transport' : 'url';
+        }
+    }
+
+    // The header list is built on first use: every request carries this record, and few rules read it.
+    const source = fromNode ? rawHeaders : requestField(req, 'headers');
+    let headers = null;
+    return {
+        target,
+        targetSource,
+        headerNamesPreserved: fromNode,
+        get headers() {
+            if (headers === null) headers = fromNode ? rawHeaderPairs(source) : parsedHeaderPairs(source);
+            return headers;
+        },
+    };
+}
+
+/** Node's `rawHeaders`, alternating names and values, as `[name, value]` pairs. */
+function rawHeaderPairs(rawHeaders) {
+    const pairs = [];
+    const limit = Math.min(rawHeaders.length - (rawHeaders.length % 2), MAX_RAW_HEADER_PAIRS * 2);
+    for (let i = 0; i < limit; i += 2) {
+        const name = rawHeaders[i];
+        const value = rawHeaders[i + 1];
+        if (typeof name === 'string' && typeof value === 'string') pairs.push([name, value]);
+    }
+    return pairs;
+}
+
+/** A parsed header object as `[name, value]` pairs, one per value of a multi-valued header. */
+function parsedHeaderPairs(parsed) {
+    const pairs = [];
+    if (parsed === null || typeof parsed !== 'object') return pairs;
+    for (const name of Object.keys(parsed).slice(0, MAX_RAW_HEADER_PAIRS)) {
+        const value = parsed[name];
+        if (Array.isArray(value)) {
+            for (const each of value) if (typeof each === 'string') pairs.push([name, each]);
+        } else if (typeof value === 'string') {
+            pairs.push([name, value]);
+        }
+    }
+    return pairs;
+}
 
 /** Path only, split before one percent-decoding pass. No filesystem or text normalization. */
 export function requestPath(target) {
@@ -429,6 +502,7 @@ export function normalizeRequest(req, options = {}) {
     const headers = requestField(req, 'headers') || {};
 
     return {
+        [RAW_REQUEST]: rawRequestOf(req),
         [REQUEST_PATH]: requestPath(requestField(req, REQUEST_TARGET)
             ?? requestField(req, 'originalUrl') ?? url),
         query: normalizeObject(requestField(req, 'query') || {}, options),

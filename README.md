@@ -752,6 +752,82 @@ far is still screened, and the limit reached is reported through `onSkip` and `c
 withhold rules that name `response.body_framing` from clients without this capability and vary its
 response and ETag accordingly.
 
+### Key paths anywhere in a request body
+
+Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body` and `query`.
+
+- `body` is the whole parsed request body, and `query` the whole parsed query string, as structures.
+  The keyed forms give the field names away (`post.*` answers with values only). A scalar matcher on
+  either fans out over every leaf, as on any structured value.
+- `deep_key` takes `key`: one dot-separated path, or a list of them, of at most 8 segments. It matches
+  when the value contains the path at any depth. Consecutive segments match across nesting levels and
+  inside one field name written in bracket or dot notation. So `constructor.prototype` matches
+  `{"constructor":{"prototype":{}}}`, a form field `a[constructor][prototype][x]`, and a key
+  `a.constructor.prototype`. It does not match a field named `constructor` that holds a string or an
+  object without a `prototype`. Names are compared exactly. Only own keys count: a key reached through
+  a prototype is never a match, and getters are not run. JSON escapes are decoded before the key exists,
+  so `"__proto__"` matches like `"__proto__"`. A string value has no keys; add `json_decode` to read
+  a JSON field.
+- The search is iterative. It stops at depth 1000, the normalizer's bound, and after 1,000,000 containers
+  and keys. No body under the 1 MiB adapter cap reaches the second. Reaching either bound is reported as
+  the `container-cap` skip.
+
+One rule covers the prototype-pollution class in JSON, urlencoded and multipart bodies and the query
+string:
+
+```json
+{
+  "phase": "request",
+  "action": "block",
+  "rule_v2": [{ "parameter": ["body", "query"], "match": { "type": "deep_key", "key": ["__proto__", "constructor.prototype"] } }]
+}
+```
+
+Authenticated rules requests advertise `X-Patchstack-Deep-Key: 1`. The rules service must withhold rules
+that use `deep_key`, `body` or `query` from clients without this capability, and vary its response and
+ETag accordingly. A guard on an earlier contract refuses such a rule with a reported reason; it never runs
+it as something else.
+
+### The request as received
+
+Rule contract 2.14 also adds server sources that skip normalization entirely. They are not decoded,
+case-folded or whitespace-collapsed, and dot segments, backslashes and slash runs are kept as they came.
+
+| Source | Value |
+| --- | --- |
+| `server.REQUEST_URI_RAW` | The request target, path and query, exactly as the application received it. |
+| `server.REQUEST_TARGET_SOURCE` | `transport` when that target is the HTTP request line; `url` when it is the path and query of a URL the platform already parsed. |
+| `server.RAW_HTTP_<NAME>` | Each value of the named header, verbatim. One value per occurrence where the transport keeps duplicates apart. The name is compared without case; `_` stands for `-`. |
+| `server.RAW_HEADER_NAMES` | The header names as sent, one per line, in order and original letter case. Names only, never values. |
+
+Where the bytes come from depends on the adapter:
+
+- **Node** (`.node()`, `createNodeMiddleware`) and **Express** (`.express()`, `createMiddleware`) read
+  the request line and Node's `rawHeaders`. `REQUEST_TARGET_SOURCE` is `transport`. Express's
+  `originalUrl` is used, so a mounted router's rewrite of `url` does not apply.
+- The scaffolded **Fastify** plugin preserves the request line, so `REQUEST_TARGET_SOURCE` is
+  `transport`. It screens through the Fetch path, so headers behave as described next.
+- **Fetch and edge** runtimes (`.fetch()`, `fetchGuard`, Workers, Bun, Deno, and Next.js middleware) see
+  only the URL their platform built. Its parser has already resolved `.`, `..`, `%2e` and `%2e%2e` segments
+  and turned `\` into `/`. Percent-escapes, slash runs and the query survive. `REQUEST_URI_RAW` answers
+  with that path and query, which is what a router on the same platform reads. `REQUEST_TARGET_SOURCE` is
+  `url`, and each evaluation that reads `REQUEST_URI_RAW` records the `raw-target-unavailable` skip. A host
+  seam that preserved the request line (as the Fastify plugin does) makes it `transport` again. Header
+  names arrive lower-cased with duplicates merged. `RAW_HTTP_<NAME>` returns the merged value, and
+  `RAW_HEADER_NAMES` records the `raw-headers-unavailable` skip.
+- In Next.js middleware the router runs on the Node server's request line, which middleware never sees.
+  A payload that relies on dot segments or backslashes is invisible there. Require
+  `server.REQUEST_TARGET_SOURCE` to equal `transport` in rules whose payload a URL parser would rewrite,
+  so they cannot match on a different reading of the request.
+
+Authenticated rules requests advertise `X-Patchstack-Raw-Request: 1`. The rules service must withhold rules
+naming any of these sources from clients without this capability, and vary its response and ETag
+accordingly. The raw header prefix is `RAW_HTTP_`, not `HTTP_RAW_`, so an earlier guard refuses these rules
+instead of reading them as a header nobody sends.
+
+`node --expose-gc scripts/bench-engine-capabilities.mjs` measures the per-request cost of both
+capabilities on small, 1 MiB and deeply nested bodies.
+
 ## What gets sent
 
 ```json

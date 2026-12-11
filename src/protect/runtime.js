@@ -862,6 +862,9 @@ export async function createProtection(options = {}) {
         url: requestField(req, 'url'),
         originalUrl: requestField(req, 'originalUrl'),
         headers: requestField(req, 'headers'),
+        // The header list as the transport delivered it, and the mark that `originalUrl` is the request
+        // line itself: Node sets both on the request it parsed, so a raw-request rule reads real bytes.
+        rawHeaders: requestField(req, 'rawHeaders'),
         query: requestField(req, 'query'),
         body: requestField(req, 'body'),
         files: requestField(req, 'files'),

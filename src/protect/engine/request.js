@@ -1,5 +1,5 @@
 import { parseCookieHeader } from './cookies.js';
-import { decodeHtmlEntities, safeUrlDecode, REQUEST_PATH } from './normalizer.js';
+import { decodeHtmlEntities, safeUrlDecode, RAW_REQUEST, REQUEST_PATH } from './normalizer.js';
 import { setOwn } from './own.js';
 
 // Resolvable DATA attributes of an uploaded file part (files.<name>.<attr>). The engine only exposes
@@ -129,6 +129,16 @@ export class RequestResolver {
 
     if (parameter === 'all') {
       return this.#resolveAll();
+    }
+
+    // The whole parsed body and query string, as structures. A key-shape matcher (`deep_key`) needs the
+    // field NAMES, and every keyed form gives them away: `post.*` answers with values only.
+    if (parameter === 'body') {
+      return this.#wholeContainer(this.#req.body);
+    }
+
+    if (parameter === 'query') {
+      return this.#wholeContainer(this.#req.query);
     }
 
     const dotIndex = parameter.indexOf('.');
@@ -339,10 +349,42 @@ export class RequestResolver {
     return Object.hasOwn(cookies, key) ? [cookies[key]] : [];
   }
 
+  #wholeContainer(value) {
+    return value !== null && typeof value === 'object' ? [value] : [];
+  }
+
+  #rawRequest() {
+    const raw = Object.hasOwn(this.#req, RAW_REQUEST) ? this.#req[RAW_REQUEST] : undefined;
+    return raw !== null && typeof raw === 'object' ? raw : null;
+  }
+
   #resolveServer(key) {
     const req = this.#req;
 
     switch (key) {
+      case 'REQUEST_URI_RAW': {
+        // Exactly the target the application was handed: no decoding, and no case, whitespace, slash or
+        // dot-segment handling. Where only a platform-parsed URL exists, that is what an app on the
+        // platform routes on; it is still answered, and the gap is reported, because the request line
+        // itself was never observed.
+        const raw = this.#rawRequest();
+        if (raw === null || typeof raw.target !== 'string') return [];
+        if (raw.targetSource !== 'transport') this.noteSkip('raw-target-unavailable');
+        return [raw.target];
+      }
+      case 'REQUEST_TARGET_SOURCE': {
+        const raw = this.#rawRequest();
+        return raw !== null && typeof raw.targetSource === 'string' ? [raw.targetSource] : [];
+      }
+      case 'RAW_HEADER_NAMES': {
+        // Names only, in arrival order and spelling, one per line: letter case and duplicates survive
+        // where the transport kept them. No values, so a rule naming this source permits capturing no
+        // header value.
+        const raw = this.#rawRequest();
+        if (raw === null) return [];
+        if (!raw.headerNamesPreserved) this.noteSkip('raw-headers-unavailable');
+        return [raw.headers.map(([name]) => name).join('\n')];
+      }
       case 'REQUEST_URI':
         return [req.originalUrl ?? req.url ?? '/'];
       case 'REQUEST_PATH':
@@ -367,6 +409,18 @@ export class RequestResolver {
       case 'CONTENT_LENGTH':
         return req.headers?.['content-length'] ? [req.headers['content-length']] : [];
       default: {
+        if (key.startsWith('RAW_HTTP_')) {
+          // Every occurrence of the header, each value exactly as received and not normalized. The name
+          // is compared without regard to case, as HTTP defines it.
+          const raw = this.#rawRequest();
+          if (raw === null) return [];
+          const wanted = key.substring(9).toLowerCase().replace(/_/g, '-');
+          const values = [];
+          for (const [name, value] of raw.headers) {
+            if (name.toLowerCase() === wanted) values.push(value);
+          }
+          return values;
+        }
         if (key.startsWith('HTTP_')) {
           const headerName = key.substring(5).toLowerCase().replace(/_/g, '-');
           const headers = req.headers;

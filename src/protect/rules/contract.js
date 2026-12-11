@@ -12,7 +12,7 @@
 // `rule-contract.json` is the published form. `tests/protect/rule-contract.test.ts` reads the engine's own
 // source and asserts these descriptions match what it implements.
 
-export const CONTRACT_VERSION = '2.13';
+export const CONTRACT_VERSION = '2.14';
 
 /**
  * Every parameter source, and what it accepts after the dot.
@@ -29,6 +29,10 @@ export const SOURCES = Object.freeze({
   all: Object.freeze({ keyed: false }),
   false: Object.freeze({ keyed: false }),
   rules: Object.freeze({ keyed: false, group: true }),
+  // The whole parsed body and the whole parsed query string, as structures. They exist for matchers that
+  // read field NAMES (`deep_key`); a scalar matcher on them fans out over every leaf, as on any object.
+  body: Object.freeze({ keyed: false }),
+  query: Object.freeze({ keyed: false }),
 
   get: Object.freeze({ keyed: true, keys: 'any', wildcard: true }),
   post: Object.freeze({ keyed: true, keys: 'any', wildcard: true }),
@@ -44,13 +48,18 @@ export const SOURCES = Object.freeze({
     optional_key_suffixes: Object.freeze(['content', 'filename', 'type']),
   }),
 
+  // `REQUEST_URI_RAW`, `REQUEST_TARGET_SOURCE`, `RAW_HEADER_NAMES` and `RAW_HTTP_<NAME>` read the request
+  // as received, before any normalization. The raw prefix deliberately does not begin with `HTTP_`: a
+  // guard that predates it then refuses the rule, where an `HTTP_`-prefixed spelling would have been
+  // accepted as an ordinary header that is never sent, and the rule would ship and never match.
   server: Object.freeze({
     keyed: true,
     keys: Object.freeze([
       'REQUEST_URI', 'REQUEST_PATH', 'REQUEST_METHOD', 'HTTP_USER_AGENT', 'HTTP_REFERER', 'HTTP_HOST',
       'REMOTE_ADDR', 'ip', 'CONTENT_TYPE', 'CONTENT_LENGTH',
+      'REQUEST_URI_RAW', 'REQUEST_TARGET_SOURCE', 'RAW_HEADER_NAMES',
     ]),
-    key_prefixes: Object.freeze(['HTTP_']),
+    key_prefixes: Object.freeze(['HTTP_', 'RAW_HTTP_']),
   }),
 
   response: Object.freeze({
@@ -70,7 +79,7 @@ export const SOURCES = Object.freeze({
  */
 export const MATCH_TYPES = Object.freeze([
   'array_in_array', 'array_key_value', 'contains', 'cors_reflected', 'cross_origin',
-  'ctype_alnum', 'ctype_digit', 'ctype_special', 'equals', 'equals_strict',
+  'ctype_alnum', 'ctype_digit', 'ctype_special', 'deep_key', 'equals', 'equals_strict',
   'hostname', 'in_array', 'inline_js_xss', 'inline_xss', 'internal_host', 'is_numeric',
   'isset', 'jwt_claim_equals', 'less_than', 'more_than', 'not_contains', 'not_in_array', 'off_origin',
   'quotes', 'regex', 'stripos',
@@ -160,6 +169,13 @@ export const MATCH_OPERANDS = Object.freeze({
   jwt_claim_equals: Object.freeze({
     required: Object.freeze(['claim', 'value']),
     shapes: Object.freeze({ claim: 'non-empty-string', value: 'non-empty-string' }),
+  }),
+  // A key path present anywhere in a structured value, at any depth: own keys only, consecutive
+  // segments matched across nesting levels and inside bracket- or dot-notation field names. `key` is
+  // one dot-separated path or a list of them, e.g. ["__proto__", "constructor.prototype"].
+  deep_key: Object.freeze({
+    required: Object.freeze(['key']),
+    shapes: Object.freeze({ key: 'string-or-string-list' }),
   }),
   regex: Object.freeze({ required: Object.freeze(['value']), shapes: Object.freeze({ value: 'regex-literal' }) }),
   contains: Object.freeze({ required: Object.freeze(['value']), shapes: Object.freeze({ value: 'non-empty-string' }) }),
@@ -510,6 +526,7 @@ export const LIMITS = Object.freeze({
   maxOperandItems: 256,
   maxMapEntries: 128,
   maxPathSegments: 64,
+  maxDeepKeySegments: 8,
 });
 
 /** The shape of a condition group: this parameter, and a nested `rules` array. */
@@ -687,6 +704,26 @@ export function matchProblem(match, parameter) {
     const paths = Array.isArray(match.key) ? match.key : [match.key];
     if (paths.some((path) => typeof path === 'string' && path.split('.').length > LIMITS.maxPathSegments)) {
       return `match type "array_key_value" key has more than ${LIMITS.maxPathSegments} path segments`;
+    }
+  }
+
+  if (match.type === 'deep_key') {
+    const paths = Array.isArray(match.key) ? match.key : [match.key];
+    for (const path of paths) {
+      const segments = String(path).split('.');
+      // An empty segment is not a field name: `a..b` or a leading dot would be read as a shorter path
+      // than the one written, and match more than its author meant.
+      if (segments.some((segment) => segment === '')) {
+        return `match type "deep_key" key ${JSON.stringify(path)} has an empty path segment`;
+      }
+      // Field names are split at brackets before they are compared, so a segment holding one can never
+      // equal anything. The path is written with dots whatever notation the request uses.
+      if (segments.some((segment) => /[[\]]/.test(segment))) {
+        return `match type "deep_key" key ${JSON.stringify(path)} uses brackets; write the path with dots, as in "a.b"`;
+      }
+      if (segments.length > LIMITS.maxDeepKeySegments) {
+        return `match type "deep_key" key has more than ${LIMITS.maxDeepKeySegments} path segments`;
+      }
     }
   }
 

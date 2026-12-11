@@ -518,9 +518,162 @@ function arrayKeyValue(value, matchObj) {
 }
 
 // Match types that operate on the whole container (not per-leaf): `isset` (presence) and
-// `array_in_array` / `array_key_value` (structural). Everything else is a scalar matcher that must
-// fan out over the leaves of an object/array value.
-const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_value']);
+// `array_in_array` / `array_key_value` / `deep_key` (structural). Everything else is a scalar matcher
+// that must fan out over the leaves of an object/array value.
+const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_value', 'deep_key']);
+
+// Bounds for the `deep_key` walk. The depth is the normalizer's, so every level it normalized is
+// searched. The entry budget counts containers and keys together, and is above what any 1 MiB body can
+// produce (a container costs at least two bytes of JSON and a distinct key at least four), so a body the
+// adapters accept is searched whole; only a larger one supplied by a host parser can reach it.
+const DEEP_KEY_MAX_DEPTH = 1000;
+const DEEP_KEY_MAX_ENTRIES = 1_000_000;
+
+// The characters that split one field name into segments the way path-setting parsers read it:
+// `a[__proto__][x]` (bracket notation, kept as one literal key by a flat form parser) and
+// `a.__proto__.x` (dot paths, read by unflatten and set-by-path helpers).
+const KEY_SEGMENT_SEPARATOR = /[[\].]/;
+
+function keySegments(name) {
+  if (!KEY_SEGMENT_SEPARATOR.test(name)) return [name];
+  const out = [];
+  for (const part of name.split(KEY_SEGMENT_SEPARATOR)) if (part !== '') out.push(part);
+  return out;
+}
+
+/** The own value at `key`, without running a getter or reading through a prototype. */
+function ownDataValue(node, key) {
+  const descriptor = Object.getOwnPropertyDescriptor(node, key);
+  return descriptor !== undefined && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+}
+
+/**
+ * Does `path` (a list of segments) continue from position `j` inside `value`?
+ *
+ * Used once a field name's own segments are exhausted partway through a path: `{"constructor":
+ * {"prototype": …}}` spells `constructor.prototype` across two levels. Only plain objects continue a
+ * path; an array between two segments is not that path. Bounded by the path's length, at most
+ * `maxDeepKeySegments`, and by the budget shared with the walk.
+ */
+function pathContinues(value, path, j, budget) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const name of Object.keys(value)) {
+    if (--budget.entries < 0) return false;
+    if (segmentsMatchFrom(keySegments(name), 0, path, j, () => ownDataValue(value, name), budget)) return true;
+  }
+  return false;
+}
+
+function segmentsMatchFrom(segments, i, path, j, valueOf, budget) {
+  while (i < segments.length && j < path.length) {
+    if (segments[i] !== path[j]) return false;
+    i++;
+    j++;
+  }
+  if (j === path.length) return true;
+  // The name ended before the path did: the rest of the path has to be spelled by the value's own keys.
+  return i === segments.length && pathContinues(valueOf(), path, j, budget);
+}
+
+/**
+ * `deep_key`: does the value contain, at any depth, an own key whose name spells one of `paths`?
+ *
+ * Each path is a list of segments, and matches where consecutive segments appear in the structure —
+ * across nesting levels, within one bracket- or dot-notation field name, or both. So
+ * `constructor.prototype` matches `{"constructor":{"prototype":{}}}`, a form field named
+ * `constructor[prototype][x]`, and a key `a.constructor.prototype.x`; it does not match a field named
+ * `constructor` that holds a string or an object without a `prototype`.
+ *
+ * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
+ * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
+ * key). Iterative, with a depth bound and an entry budget; `truncated` says a bound was reached and
+ * part of the value was not searched.
+ *
+ * @returns {{ matched: boolean, truncated: boolean }}
+ */
+export function deepKeyMatch(root, paths) {
+  if (root === null || typeof root !== 'object' || paths.length === 0) return { matched: false, truncated: false };
+  const firsts = new Set(paths.map((path) => path[0]));
+  const budget = { entries: DEEP_KEY_MAX_ENTRIES };
+  // Two parallel stacks rather than a pair per node: a 1 MiB body can hold a third of a million
+  // containers, and an allocation for each is most of the walk's cost.
+  //
+  // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
+  // the walk together. A shared or cyclic node, which only a host-built object can contain, is bounded
+  // by the depth bound and the entry budget, and reaching either is reported.
+  const nodes = [root];
+  const depths = [0];
+  let truncated = false;
+
+  while (nodes.length > 0) {
+    const node = nodes.pop();
+    const childDepth = depths.pop() + 1;
+    if (--budget.entries < 0) return { matched: false, truncated: true };
+
+    if (Array.isArray(node)) {
+      // Indices are not field names, so an array only contributes the containers inside it. A hole is
+      // skipped rather than read, since reading one consults the prototype.
+      for (let index = 0; index < node.length; index++) {
+        if (--budget.entries < 0) return { matched: false, truncated: true };
+        if (!Object.hasOwn(node, index)) continue;
+        const child = node[index];
+        if (child === null || typeof child !== 'object') continue;
+        if (childDepth >= DEEP_KEY_MAX_DEPTH) {
+          truncated = true;
+          continue;
+        }
+        nodes.push(child);
+        depths.push(childDepth);
+      }
+      continue;
+    }
+
+    for (const name of Object.keys(node)) {
+      if (--budget.entries < 0) return { matched: false, truncated: true };
+      const child = ownDataValue(node, name);
+      const segments = keySegments(name);
+      for (let i = 0; i < segments.length; i++) {
+        if (!firsts.has(segments[i])) continue;
+        for (const path of paths) {
+          if (path[0] !== segments[i]) continue;
+          if (segmentsMatchFrom(segments, i, path, 0, () => child, budget)) return { matched: true, truncated: false };
+        }
+      }
+      if (child === null || typeof child !== 'object') continue;
+      if (childDepth >= DEEP_KEY_MAX_DEPTH) {
+        truncated = true;
+        continue;
+      }
+      nodes.push(child);
+      depths.push(childDepth);
+    }
+  }
+
+  return { matched: false, truncated };
+}
+
+// Parsed once per match object: rules are immutable once loaded, and this runs on every request.
+const deepKeyPathCache = new WeakMap();
+function deepKeyPathsOf(matchObj) {
+  let paths = deepKeyPathCache.get(matchObj);
+  if (paths === undefined) {
+    paths = deepKeyPaths(matchObj);
+    deepKeyPathCache.set(matchObj, paths);
+  }
+  return paths;
+}
+
+/** The segment lists a `deep_key` match names, from its `key` operand. */
+function deepKeyPaths(matchObj) {
+  const keys = Array.isArray(matchObj?.key) ? matchObj.key : [matchObj?.key];
+  const paths = [];
+  for (const key of keys) {
+    if (typeof key !== 'string') continue;
+    const path = key.split('.').filter((segment) => segment !== '');
+    if (path.length > 0) paths.push(path);
+  }
+  return paths;
+}
 
 // Iteratively collect every scalar (non-object) leaf of a structured value. Iterative + bounded
 // (depth and node caps) so a pathologically deep/large attacker payload STOPS at the bound rather
@@ -1203,6 +1356,11 @@ export function matchValue(type, value, matchVal, matchObj) {
       // specific key must hold a specific value.
       return arrayKeyValue(value, matchObj);
 
+    case 'deep_key':
+      // A key path anywhere in a structured value — the prototype-pollution shape. A string has no keys;
+      // a rule that wants one parsed says so with `json_decode`.
+      return deepKeyMatch(value, deepKeyPaths(matchObj)).matched;
+
     // file_contains (uploaded-file content scanning) is NOT WordPress-specific, but is
     // not yet implemented in the JS engine (needs multipart body access). Kept as an
     // explicit, documented no-match rather than silently hitting `default`.
@@ -1388,6 +1546,15 @@ export class RuleEngine {
     for (let value of values) {
       if (mutations) {
         value = resolver.applyMutations(mutations, value);
+      }
+
+      // deep_key searches the structure itself. Handled here rather than in `matchValue` so a bound it
+      // reached is reported, and so a large container is never coerced to a string first.
+      if (match.type === 'deep_key') {
+        const { matched, truncated } = deepKeyMatch(value, deepKeyPathsOf(match));
+        if (truncated) resolver.noteSkip('container-cap');
+        if (matched) return true;
+        continue;
       }
 
       // array_key_value inspects the object as a whole (it navigates a key path),

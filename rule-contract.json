@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.",
-  "version": "2.13",
+  "version": "2.14",
   "sources": {
     "raw": {
       "keyed": false
@@ -14,6 +14,12 @@
     "rules": {
       "keyed": false,
       "group": true
+    },
+    "body": {
+      "keyed": false
+    },
+    "query": {
+      "keyed": false
     },
     "get": {
       "keyed": true,
@@ -57,10 +63,14 @@
         "REMOTE_ADDR",
         "ip",
         "CONTENT_TYPE",
-        "CONTENT_LENGTH"
+        "CONTENT_LENGTH",
+        "REQUEST_URI_RAW",
+        "REQUEST_TARGET_SOURCE",
+        "RAW_HEADER_NAMES"
       ],
       "key_prefixes": [
-        "HTTP_"
+        "HTTP_",
+        "RAW_HTTP_"
       ]
     },
     "response": {
@@ -94,6 +104,7 @@
     "ctype_alnum",
     "ctype_digit",
     "ctype_special",
+    "deep_key",
     "equals",
     "equals_strict",
     "hostname",
@@ -169,6 +180,14 @@
       "shapes": {
         "claim": "non-empty-string",
         "value": "non-empty-string"
+      }
+    },
+    "deep_key": {
+      "required": [
+        "key"
+      ],
+      "shapes": {
+        "key": "string-or-string-list"
       }
     },
     "regex": {
@@ -444,6 +463,7 @@
     "maxParameterItems": 64,
     "maxOperandItems": 256,
     "maxMapEntries": 128,
-    "maxPathSegments": 64
+    "maxPathSegments": 64,
+    "maxDeepKeySegments": 8
   }
 }

@@ -158,6 +158,8 @@ export function fromNodeRequest(req, rawBody = '', options = {}) {
 
   return {
     [REQUEST_TARGET]: requestField(req, 'originalUrl') ?? requestField(req, 'url'),
+    // The header list as received: names in their sent case and order, duplicates kept apart.
+    ...(Array.isArray(requestField(req, 'rawHeaders')) ? { rawHeaders: requestField(req, 'rawHeaders') } : {}),
     method,
     url: uri,
     originalUrl: uri,
