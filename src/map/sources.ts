@@ -199,6 +199,32 @@ export interface WalkStats {
    * protection this probe does not do, so it is unsettled rather than assumed empty.
    */
   skippedUnknown: number;
+  /** The directories counted in `skippedUnknown`, absolute, like `skippedWithSource`. */
+  skippedUnknownDirs?: string[];
+}
+
+/**
+ * What a directory skipped by name usually is. A guess from the name alone, reported so a reader can
+ * weigh the skip; it is never evidence about what the directory actually holds.
+ *
+ *   build-output   what a bundler or framework writes (`dist`, `.next`, `.nuxt`, `.output`, …)
+ *   tool-cache     caches and reports a tool writes (`.turbo`, `.cache`, `coverage`, `tmp`)
+ *   static-assets  files served as they are (`public`, `static`, `assets`)
+ *   vendored       third-party code copied in (`vendor`)
+ *   hidden         any other dot-directory
+ */
+export type SkippedDirKind = 'build-output' | 'tool-cache' | 'static-assets' | 'vendored' | 'hidden';
+
+const BUILD_OUTPUT_DIRS = new Set(['dist', 'build', 'out', '.next', '.nuxt', '.svelte-kit', '.output', '.vercel', '.wrangler']);
+const TOOL_CACHE_DIRS = new Set(['coverage', '.turbo', '.cache', 'tmp', 'temp', '__pycache__']);
+const STATIC_ASSET_DIRS = new Set(['public', 'static', 'assets']);
+
+export function skippedDirKind(name: string): SkippedDirKind {
+  if (BUILD_OUTPUT_DIRS.has(name)) return 'build-output';
+  if (TOOL_CACHE_DIRS.has(name)) return 'tool-cache';
+  if (STATIC_ASSET_DIRS.has(name)) return 'static-assets';
+  if (name === 'vendor') return 'vendored';
+  return 'hidden';
 }
 
 /**
@@ -237,11 +263,15 @@ export function collectSources(
       const probeable = !SKIP_IS_DEFINITIONAL.has(e.name);
       // A SYMLINK named like a skipped directory is not `isDirectory()`, so it was not probed at all and
       // moved no counter — the same bypass as inside the probe, one level up.
-      if (probeable && !e.isDirectory() && e.isSymbolicLink()) stats.skippedUnknown++;
+      const unsettled = () => {
+        stats.skippedUnknown++;
+        (stats.skippedUnknownDirs ??= []).push(join(dir, e.name));
+      };
+      if (probeable && !e.isDirectory() && e.isSymbolicLink()) unsettled();
       else if (probeable && e.isDirectory()) {
         const held = probeForSource(join(dir, e.name), probeBudget);
         if (held === true) stats.skippedWithSource.push(join(dir, e.name));
-        else if (held === 'unknown') stats.skippedUnknown++;
+        else if (held === 'unknown') unsettled();
       }
       continue;
     }

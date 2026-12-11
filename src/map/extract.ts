@@ -1,10 +1,11 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { relative, resolve } from 'node:path';
-import type { SiteInputMap, Endpoint, TsModule } from './types.js';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
+import type { SiteInputMap, Endpoint, SkippedDirGap, TsModule } from './types.js';
+import { createGitignoreMatcher } from './gitignore.js';
 import { guessScriptKind } from './ast.js';
 import { buildModuleBindings } from './bindings.js';
-import { collectSources, componentScript, detectDeploymentShapes, detectFramework, hasEntrySignal, isComponentFile, isInside, type WalkStats } from './sources.js';
+import { collectSources, componentScript, detectDeploymentShapes, detectFramework, hasEntrySignal, isComponentFile, isInside, skippedDirKind, type WalkStats } from './sources.js';
 import { classifyServerSurface, surfaceNote } from './surface.js';
 import { functionNameFromPath, isPagesApiFile, routeFromFilePath } from './routes.js';
 import { collectLocalSinks } from './sinks.js';
@@ -471,13 +472,29 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // Workspace packages the app depends on but this walk never entered. Only present when there are some,
   // so a map with none is byte-identical to one from before the field existed.
 
-  const gaps = outsidePackages.length > 0
-    ? { ...importCoverageGaps, localPackagesOutside: outsidePackages }
-    : importCoverageGaps;
   const environmentalGaps =
     failed.length + importScanFailures + stats.unwalked + stats.skippedWithSource.length + stats.skippedUnknown
     + outsidePackages.length;
   const importsComplete = environmentalGaps === 0 && unresolvableImports === 0;
+  const skipped = describeSkippedDirs(cwd, stats);
+  const sourceRoots = sourceRootsOf(cwd, files);
+  const onlyIgnoredBuildOutput =
+    failed.length + importScanFailures + stats.unwalked + unresolvableImports + outsidePackages.length === 0
+    && skipped.truncated === 0
+    && skipped.dirs.every((d) => d.gitignored && (d.kind === 'build-output' || d.kind === 'tool-cache'))
+    && sourceRoots.length > 0;
+  // The reasons are added only to an incomplete inventory, so a complete map is byte-identical to one
+  // from before they existed and keeps its build identity.
+  const gaps = {
+    ...importCoverageGaps,
+    ...(outsidePackages.length > 0 ? { localPackagesOutside: outsidePackages } : {}),
+    ...(importsComplete ? {} : {
+      ...(skipped.dirs.length > 0 ? { skippedDirs: skipped.dirs } : {}),
+      ...(skipped.truncated > 0 ? { skippedDirsTruncated: skipped.truncated } : {}),
+      sourceRoots,
+      importsCompleteExceptIgnoredBuildOutput: onlyIgnoredBuildOutput,
+    }),
+  };
   notes.push('`imports` lists every package the app imports, from ALL source files — not only files holding an entry point. Absence of a SINK for a package is never evidence; absence of the PACKAGE is evidence only when coverage.importsComplete is true.');
   notes.push(`${unmodelled} of ${importList.length} imported package(s) have no recognized sink family (recognizedSinkKinds: []). The extractor models a small set of API families, so for those packages it cannot tell whether input reaches them: a vulnerability in one must stay "needs review" and can never be closed as unreachable using this map.`);
   if (environmentalGaps > 0) {
@@ -594,3 +611,33 @@ export { runtimeCoordinate } from './coordinates.js';
 export { functionNameFromPath, routeFromFilePath } from './routes.js';
 export type { WalkStats } from './sources.js';
 export type { ModuleGraph } from './sinks.js';
+
+const SKIPPED_DIRS_CAP = 50;
+const SOURCE_ROOTS_CAP = 20;
+
+/** The skipped directories that count against completeness, repo-relative, with what is known about each. */
+function describeSkippedDirs(cwd: string, stats: WalkStats): { dirs: SkippedDirGap[]; truncated: number } {
+  const ignored = createGitignoreMatcher(cwd);
+  const all: SkippedDirGap[] = [
+    ...stats.skippedWithSource.map((d) => ({ dir: d, holdsSource: true as const })),
+    ...(stats.skippedUnknownDirs ?? []).map((d) => ({ dir: d, holdsSource: 'unknown' as const })),
+  ]
+    .map(({ dir, holdsSource }) => {
+      const rel = relative(cwd, dir).split(sep).join('/');
+      return { path: rel, kind: skippedDirKind(basename(dir)), gitignored: ignored(relative(cwd, dir)), holdsSource };
+    })
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { dirs: all.slice(0, SKIPPED_DIRS_CAP), truncated: Math.max(0, all.length - SKIPPED_DIRS_CAP) };
+}
+
+/** The first path segment of every walked source file inside the project, `.` for files at its root. */
+function sourceRootsOf(cwd: string, files: string[]): string[] {
+  const roots = new Set<string>();
+  for (const file of files) {
+    const rel = relative(cwd, file);
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) continue;
+    const parts = rel.split(sep);
+    roots.add(parts.length === 1 ? '.' : parts[0]!);
+  }
+  return [...roots].sort().slice(0, SOURCE_ROOTS_CAP);
+}
