@@ -55,6 +55,7 @@ export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
 
 // Per-site live rule client (Patchstack for JavaScript). Re-exported for callers/tests that want to use it directly.
 export { PulseRuleClient };
+export { createSseSerializer } from './sse-serializer.js';
 
 // Server-function guard. Modern Lovable apps mutate data through TanStack server functions
 // (browser → server fn → server-side Supabase client), which bypass the browser-side tunnel the

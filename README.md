@@ -335,6 +335,45 @@ the local credential file. Never expose it as a `NEXT_PUBLIC_*` variable. A pass
 proof of live protection: the running guard's `ruleSource`, `mode`, and coverage determine what it
 actually received and screened.
 
+### Serialize Server-Sent Events at the writer
+
+Use `createSseSerializer` from `@patchstack/connect/protect` where an application emits structured
+Server-Sent Events. It returns one complete event-stream frame. `data` and `comment` accept multiline
+strings and normalize CRLF, CR, and LF into SSE lines. `event` and `id` accept single-line strings
+without NUL. An empty `id` clears the client's last event ID. Use a comment for a heartbeat and a
+non-negative integer `retry` to set the client's reconnection delay in milliseconds.
+
+```js
+import { createSseSerializer } from '@patchstack/connect/protect';
+
+const serialize = createSseSerializer({ maxFrameBytes: 16 * 1024 });
+
+function streamUpdates(updates) {
+  const encoder = new TextEncoder();
+  const body = updates.pipeThrough(new TransformStream({
+    transform(frame, controller) {
+      controller.enqueue(encoder.encode(serialize(frame)));
+    },
+  }));
+  return new Response(body, {
+    headers: {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+    },
+  });
+}
+```
+
+In this Fetch example, `updates` is the application's readable stream of frame objects. In Node HTTP,
+write the returned string using UTF-8 and follow the response's backpressure signals. Wire the
+serializer before each frame reaches the response. The framework and application own the stream,
+including backpressure, disconnects, and any upstream buffering.
+
+The default frame budget is 64 KiB of UTF-8, including framing. Invalid fields throw `TypeError` and
+an oversized frame throws `RangeError` before the serializer returns any text for that frame. Handle
+that failure at the writer. Once headers have been sent, use the framework's stream error or close
+handling. Pass `JSON.stringify(value)` as `data` when your event format uses JSON.
+
 ### Bound JSON before calling a decoder
 
 On a handler that reads JSON itself, opt in to `readBoundedJsonBody` before calling your decoder. The helper consumes the original UTF-8 byte stream and enforces the configured byte, nesting, and token limits. Set those limits from valid traffic for the route. Every JSON string, scalar, bracket, brace, comma, and colon counts as one token.
