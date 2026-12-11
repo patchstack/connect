@@ -129,6 +129,25 @@ describe('inferEnvironment', () => {
     });
   });
 
+  it('decides a Coolify build by the branch it deploys, and reads a preview as a sandbox', () => {
+    expect(
+      inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc', COOLIFY_BRANCH: 'main', COOLIFY_FQDN: 'app.example.test' }),
+    ).toEqual({
+      environment: 'production',
+      evidence: ['coolify: COOLIFY_BRANCH=main (a production branch by name)'],
+      source: 'platform',
+    });
+    expect(inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc', COOLIFY_BRANCH: 'pull/12/head' })).toEqual({
+      environment: 'sandbox',
+      evidence: ['coolify: COOLIFY_BRANCH=pull/12/head (not a production branch by name)'],
+      source: 'platform',
+    });
+    expect(inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc', COOLIFY_BRANCH: 'staging' }).environment).toBe('sandbox');
+    // A branch with no Coolify resource behind it is not a Coolify build.
+    expect(inferEnvironment({ COOLIFY_BRANCH: 'main' }).environment).toBe('local');
+    expect(inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc' }).environment).toBe('local');
+  });
+
   it('decides a Cloudflare Workers Builds build by its branch name', () => {
     expect(inferEnvironment({ WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' })).toEqual({
       environment: 'production',
