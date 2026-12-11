@@ -263,6 +263,26 @@ describe('computeChains', () => {
     expect(computeChains(graph).byIdentity.get('leaf@1.0.0')!.chains).toEqual([{ path: ['a'] }]);
   });
 
+  it('keeps the scope of each node a name resolves to, and merges the chains only after the walks', () => {
+    const graph = newGraph();
+    graph.nodes.set('a-1', { name: 'a', version: '1.0.0' });
+    graph.nodes.set('a-2', { name: 'a', version: '2.0.0' });
+    for (const name of ['dev-leaf', 'shared', 'mid']) graph.nodes.set(name, { name, version: '1.0.0' });
+    addEdge(graph, 'a-1', 'dev-leaf');
+    // The dev copy reaches `shared` in one step, the production copy in two: production still wins.
+    addEdge(graph, 'a-1', 'shared');
+    addEdge(graph, 'a-2', 'mid');
+    addEdge(graph, 'mid', 'shared');
+    graph.roots.push({ name: 'a', id: 'a-1', dev: true }, { name: 'a', id: 'a-2', dev: false });
+
+    const result = computeChains(graph);
+
+    expect(result.byIdentity.get('dev-leaf@1.0.0')).toEqual({ direct: false, chains: [{ path: ['a'], dev: true }], roots: 1 });
+    expect(result.byIdentity.get('shared@1.0.0')).toEqual({ direct: false, chains: [{ path: ['a', 'mid'] }], roots: 1 });
+    expect(result.byIdentity.get('mid@1.0.0')!.chains).toEqual([{ path: ['a'] }]);
+    expect(result.complete).toBe(true);
+  });
+
   it('counts a package installed twice at one version once per direct dependency', () => {
     const graph = newGraph();
     graph.nodes.set('a', { name: 'a', version: '1.0.0' });
@@ -422,4 +442,173 @@ describe('a project with workspaces', () => {
     expect(payload.chainsComplete).toBe(false);
     expect(payload.packages.some((p) => 'direct' in p)).toBe(false);
   });
+
+  /**
+   * Two importers resolve one name to two versions: the root declares `foo@^1` for development, workspace
+   * `a` declares `foo@^2` for production. Only foo 1 depends on `bar`, so every chain to bar starts in a
+   * devDependency, whatever scope the other copy of foo has.
+   */
+  const SPLIT_SCOPE: Record<string, Record<string, string>> = {
+    npm: {
+      'package.json': JSON.stringify({ name: 'root', workspaces: ['packages/a'], devDependencies: { foo: '^1.0.0' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } }),
+      'package-lock.json': JSON.stringify({
+        name: 'root',
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          '': { name: 'root', workspaces: ['packages/a'], devDependencies: { foo: '^1.0.0' } },
+          'node_modules/a': { resolved: 'packages/a', link: true },
+          'node_modules/foo': { version: '1.0.0', dev: true, dependencies: { bar: '^1.0.0' } },
+          'node_modules/bar': { version: '1.0.0', dev: true },
+          'packages/a': { name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } },
+          'packages/a/node_modules/foo': { version: '2.0.0' },
+        },
+      }),
+    },
+    pnpm: {
+      'package.json': JSON.stringify({ name: 'root', devDependencies: { foo: '^1.0.0' } }),
+      'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } }),
+      'pnpm-lock.yaml': [
+        "lockfileVersion: '9.0'",
+        '',
+        'importers:',
+        '',
+        '  .:',
+        '    devDependencies:',
+        '      foo:',
+        '        specifier: ^1.0.0',
+        '        version: 1.0.0',
+        '',
+        '  packages/a:',
+        '    dependencies:',
+        '      foo:',
+        '        specifier: ^2.0.0',
+        '        version: 2.0.0',
+        '',
+        'packages:',
+        '',
+        '  bar@1.0.0:',
+        '    resolution: {integrity: sha512-b}',
+        '',
+        '  foo@1.0.0:',
+        '    resolution: {integrity: sha512-f1}',
+        '',
+        '  foo@2.0.0:',
+        '    resolution: {integrity: sha512-f2}',
+        '',
+        'snapshots:',
+        '',
+        '  bar@1.0.0: {}',
+        '',
+        '  foo@1.0.0:',
+        '    dependencies:',
+        '      bar: 1.0.0',
+        '',
+        '  foo@2.0.0: {}',
+        '',
+      ].join('\n'),
+    },
+    'yarn-berry': {
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'], devDependencies: { foo: '^1.0.0' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } }),
+      'yarn.lock': [
+        '__metadata:',
+        '  version: 8',
+        '  cacheKey: 10c0',
+        '',
+        '"a@workspace:packages/a":',
+        '  version: 0.0.0-use.local',
+        '  resolution: "a@workspace:packages/a"',
+        '  dependencies:',
+        '    foo: "npm:^2.0.0"',
+        '  languageName: unknown',
+        '  linkType: soft',
+        '',
+        '"bar@npm:^1.0.0":',
+        '  version: 1.0.0',
+        '  resolution: "bar@npm:1.0.0"',
+        '  languageName: node',
+        '  linkType: hard',
+        '',
+        '"foo@npm:^1.0.0":',
+        '  version: 1.0.0',
+        '  resolution: "foo@npm:1.0.0"',
+        '  dependencies:',
+        '    bar: "npm:^1.0.0"',
+        '  languageName: node',
+        '  linkType: hard',
+        '',
+        '"foo@npm:^2.0.0":',
+        '  version: 2.0.0',
+        '  resolution: "foo@npm:2.0.0"',
+        '  languageName: node',
+        '  linkType: hard',
+        '',
+        '"root@workspace:.":',
+        '  version: 0.0.0-use.local',
+        '  resolution: "root@workspace:."',
+        '  dependencies:',
+        '    foo: "npm:^1.0.0"',
+        '  languageName: unknown',
+        '  linkType: soft',
+        '',
+      ].join('\n'),
+    },
+    'yarn-v1': {
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'], devDependencies: { foo: '^1.0.0' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } }),
+      'yarn.lock': [
+        '# yarn lockfile v1',
+        '',
+        '',
+        'bar@^1.0.0:',
+        '  version "1.0.0"',
+        '  resolved "https://registry.yarnpkg.com/bar/-/bar-1.0.0.tgz#b"',
+        '',
+        'foo@^1.0.0:',
+        '  version "1.0.0"',
+        '  resolved "https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz#f1"',
+        '  dependencies:',
+        '    bar "^1.0.0"',
+        '',
+        'foo@^2.0.0:',
+        '  version "2.0.0"',
+        '  resolved "https://registry.yarnpkg.com/foo/-/foo-2.0.0.tgz#f2"',
+        '',
+      ].join('\n'),
+    },
+    bun: {
+      'package.json': JSON.stringify({ name: 'root', workspaces: ['packages/*'], devDependencies: { foo: '^1.0.0' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } }),
+      'bun.lock': JSON.stringify({
+        lockfileVersion: 1,
+        workspaces: {
+          '': { name: 'root', devDependencies: { foo: '^1.0.0' } },
+          'packages/a': { name: 'a', version: '1.0.0', dependencies: { foo: '^2.0.0' } },
+        },
+        packages: {
+          a: ['a@workspace:packages/a'],
+          bar: ['bar@1.0.0', '', {}, 'sha512-b'],
+          foo: ['foo@1.0.0', '', { dependencies: { bar: '^1.0.0' } }, 'sha512-f1'],
+          'a/foo': ['foo@2.0.0', '', {}, 'sha512-f2'],
+        },
+      }),
+    },
+  };
+
+  it.each(Object.keys(SPLIT_SCOPE))(
+    '%s: keeps a chain dev when only the dev copy of a name two importers resolve differently reaches it',
+    async (manager) => {
+      const payload = await payloadOf(projectOf(SPLIT_SCOPE[manager]!));
+
+      expect(payload.chainsComplete).toBe(true);
+      expect(entry(payload, 'foo@1.0.0').direct).toBe(true);
+      expect(entry(payload, 'foo@2.0.0').direct).toBe(true);
+      const bar = entry(payload, 'bar@1.0.0');
+      expect(bar).toMatchObject({ direct: false, devChains: [['foo']], chainRoots: 1 });
+      expect(bar).not.toHaveProperty('chains');
+    },
+  );
 });

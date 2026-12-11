@@ -92,8 +92,9 @@ export const identityOf = (node: GraphNode): string => `${node.name}@${node.vers
  * Shortest parent chains for every package in the graph.
  *
  * One breadth-first walk per direct-dependency NAME, from every node that name resolves to (a workspace
- * may pin its own copy). The first time a walk reaches a package is its shortest chain from that root, so
- * each package keeps its best chain per root and the `maxChains` shortest of those overall. The cost is
+ * may pin its own copy), split in two when those nodes differ in scope. The first time a walk reaches a
+ * package is its shortest chain from that root, so each package keeps its best chain per root and the
+ * `maxChains` shortest of those overall. The cost is
  * roots × (nodes + edges), and memory stays linear in the graph: parents are kept for the current walk
  * only.
  */
@@ -122,21 +123,20 @@ export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFA
     return out;
   });
 
-  // A name declared by several importers is a dev root only if every importer declares it as dev.
-  const roots = new Map<string, { targets: number[]; dev: boolean }>();
+  // Scope belongs to each node a name resolves to, not to the name: two importers can resolve one name to
+  // two versions, one for development and one for production, and what only the dev copy pulls in is dev.
+  // A node several importers declare is a dev root only if every one of them declares it as dev.
+  const roots = new Map<string, Map<number, boolean>>();
   for (const root of graph.roots) {
     const at = index.get(root.id);
     if (at === undefined) continue;
-    const entry = roots.get(root.name);
-    if (entry === undefined) roots.set(root.name, { targets: [at], dev: root.dev });
-    else {
-      if (!entry.targets.includes(at)) entry.targets.push(at);
-      entry.dev = entry.dev && root.dev;
-    }
+    let targets = roots.get(root.name);
+    if (targets === undefined) roots.set(root.name, (targets = new Map()));
+    targets.set(at, (targets.get(at) ?? true) && root.dev);
   }
 
   const direct = new Uint8Array(identities.length);
-  for (const { targets } of roots.values()) for (const at of targets) direct[identityOfNode[at]!] = 1;
+  for (const targets of roots.values()) for (const at of targets.keys()) direct[identityOfNode[at]!] = 1;
 
   const edgeCount = adjacency.reduce((n, list) => n + list.length, 0);
   if (roots.size * (ids.length + edgeCount) > (limits.maxWork ?? Infinity)) {
@@ -153,36 +153,42 @@ export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFA
   const depth = new Int32Array(ids.length);
   const seenIn = new Int32Array(ids.length).fill(-1);
 
+  // Each name is walked twice: from its production nodes, then from its dev-only nodes. The second walk
+  // skips every node the first one reached, so a chain is dev only when no production node of the same
+  // name reaches the package, and the two walks together still visit each node once per name.
   const names = [...roots.keys()].sort();
   names.forEach((rootName, r) => {
-    const { targets, dev } = roots.get(rootName)!;
-    const queue: number[] = [];
-    for (const at of targets) {
-      if (seenIn[at] === r) continue;
-      seenIn[at] = r;
-      parent[at] = -1;
-      depth[at] = 0;
-      queue.push(at);
-    }
-    for (let head = 0; head < queue.length; head++) {
-      const node = queue[head]!;
-      reached[node] = 1;
-      const identity = identityOfNode[node]!;
-      if (lastRoot[identity] !== r) {
-        // The first visit of this identity in a breadth-first walk is its shortest chain from this root.
-        lastRoot[identity] = r;
-        rootCount[identity]!++;
-        const d = depth[node]!;
-        if (direct[identity] === 0 && d >= 1 && d <= limits.maxDepth) {
-          offer(best, identity, { depth: d, dev, root: rootName }, () => pathTo(node, parent, ids, graph), limits.maxChains);
-        }
+    const targets = roots.get(rootName)!;
+    for (const dev of [false, true]) {
+      const walk = 2 * r + (dev ? 1 : 0);
+      const queue: number[] = [];
+      for (const [at, targetDev] of targets) {
+        if (targetDev !== dev || seenIn[at]! >= 2 * r) continue;
+        seenIn[at] = walk;
+        parent[at] = -1;
+        depth[at] = 0;
+        queue.push(at);
       }
-      for (const next of adjacency[node]!) {
-        if (seenIn[next] === r) continue;
-        seenIn[next] = r;
-        parent[next] = node;
-        depth[next] = depth[node]! + 1;
-        queue.push(next);
+      for (let head = 0; head < queue.length; head++) {
+        const node = queue[head]!;
+        reached[node] = 1;
+        const identity = identityOfNode[node]!;
+        if (lastRoot[identity] !== r) {
+          // The first visit of this identity in a breadth-first walk is its shortest chain from this root.
+          lastRoot[identity] = r;
+          rootCount[identity]!++;
+          const d = depth[node]!;
+          if (direct[identity] === 0 && d >= 1 && d <= limits.maxDepth) {
+            offer(best, identity, { depth: d, dev, root: rootName }, () => pathTo(node, parent, ids, graph), limits.maxChains);
+          }
+        }
+        for (const next of adjacency[node]!) {
+          if (seenIn[next]! >= 2 * r) continue;
+          seenIn[next] = walk;
+          parent[next] = node;
+          depth[next] = depth[node]! + 1;
+          queue.push(next);
+        }
       }
     }
   });
