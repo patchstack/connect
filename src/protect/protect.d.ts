@@ -553,7 +553,7 @@ export class JsonBodyError extends Error {
 }
 
 /** The default reader interface shared by Fetch bodies and Node's Readable.toWeb(). */
-export interface JsonBodyStream {
+export interface BodyByteStream {
   getReader(): {
     read(): Promise<{ done: false; value: Uint8Array } | { done: true; value?: unknown }>;
     cancel(): Promise<void>;
@@ -561,8 +561,210 @@ export interface JsonBodyStream {
   };
 }
 
+export interface JsonBodyStream extends BodyByteStream {}
+
+export interface BodyReadLimits {
+  /** Maximum bytes emitted by the supplied stream across all chunks. */
+  maxBytes: number;
+  /** Optional deadline for the entire read, from 1 to 2,147,483,647 ms. */
+  timeoutMs?: number;
+}
+
+export class BodyReadError extends Error {
+  constructor(reason: 'bytes' | 'timeout');
+  readonly reason: 'bytes' | 'timeout';
+  readonly status: 408 | 413;
+}
+
+/** Consumes a byte stream and returns exactly its original bytes, backed by their own ArrayBuffer. */
+export function readBoundedBody(
+  body: BodyByteStream | null,
+  limits: BodyReadLimits,
+): Promise<ReturnType<Uint8Array['slice']>>;
+
 /** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
 export function readBoundedJsonBody(
   body: JsonBodyStream | null,
   limits: JsonBodyLimits,
 ): Promise<string>;
+
+export interface GraphQLBudgetOptions {
+  /** Total estimated cost across all operations in a request. */
+  maxCost: number;
+  /** Maximum number of nested fields. A root field counts as depth 1. */
+  maxDepth: number;
+  /** Maximum number of operations in a request, including requests that permit batching. */
+  maxOperations: number;
+  /** Maximum document definitions and visited selections, including fragment expansion. Defaults to 10,000. */
+  maxAnalysisNodes?: number;
+  /** Weights keyed by schema field name. Each weight defaults to 1. */
+  fieldWeights?: Readonly<Record<string, { readonly cost?: number; readonly childMultiplier?: number }>>;
+}
+
+export interface GraphQLBudgetOperation {
+  /** The parsed executable document from the server, including any resolved persisted operation. */
+  document: { readonly kind: 'Document'; readonly definitions: readonly { readonly kind: string }[] };
+  operationName?: string | null;
+}
+
+export type GraphQLBudgetDecision =
+  | { allowed: true; cost: number; depth: number; operations: number }
+  | { allowed: false; reason: 'operations' | 'cost' | 'depth' | 'analysis-nodes' | 'invalid-document' };
+
+/** Creates a local pre-execution budget for whole GraphQL requests. */
+export function createGraphQLBudget(options: GraphQLBudgetOptions):
+  (operations: readonly GraphQLBudgetOperation[]) => GraphQLBudgetDecision;
+
+export interface ResolvedRouteAccess<Args extends readonly unknown[]> {
+  /** Application-defined identifier bound when the handler is registered. */
+  readonly routeId: string;
+  /** The selected handler's arguments, in their original order. */
+  readonly args: readonly [...Args];
+}
+
+export interface ResolvedRouteGuardOptions<
+  AuthArgs extends readonly unknown[],
+  Denied,
+  DeniedArgs extends readonly unknown[] = AuthArgs,
+> {
+  authorize: (access: ResolvedRouteAccess<AuthArgs>) => boolean | PromiseLike<boolean>;
+  onDenied: (access: ResolvedRouteAccess<DeniedArgs>) => Denied;
+}
+
+/** Creates an authorization wrapper for promise-aware request handlers. */
+export function createResolvedRouteGuard<
+  AuthArgs extends readonly unknown[],
+  Denied,
+  DeniedArgs extends readonly unknown[] = AuthArgs,
+>(options: ResolvedRouteGuardOptions<AuthArgs, Denied, DeniedArgs>): <
+  Receiver,
+  HandlerArgs extends [...AuthArgs, ...unknown[]] & [...DeniedArgs, ...unknown[]],
+  Result,
+>(
+  routeId: string,
+  handler: (this: Receiver, ...args: HandlerArgs) => Result,
+) => (this: Receiver, ...args: HandlerArgs) => Promise<Awaited<Result> | Awaited<Denied>>;
+
+export interface RedirectPolicyOptions {
+  /** Absolute http or https origins the application serves, for example `https://app.example`. The first is the default base. */
+  publicOrigins: string | readonly string[];
+  /** External origins every check may redirect to. */
+  externalOrigins?: readonly string[];
+  /** External origins allowed only when a check names the route ID, in addition to `externalOrigins`. */
+  routes?: Readonly<Record<string, { readonly externalOrigins?: readonly string[] }>>;
+  /** Where a denied redirect goes. Must pass the policy. Defaults to `/`. */
+  fallback?: string;
+  /** Longest destination accepted, in UTF-16 code units. Defaults to 4,096. */
+  maxLength?: number;
+}
+
+export type RedirectDenialReason =
+  | 'invalid'
+  | 'too-long'
+  | 'control-character'
+  | 'scheme'
+  | 'credentials'
+  | 'origin'
+  | 'ambiguous-path'
+  | 'untrusted-base';
+
+export type RedirectDecision =
+  | {
+      allowed: true;
+      /** `same-origin` destinations are returned as a path; others as an absolute URL. */
+      kind: 'same-origin' | 'public' | 'external';
+      /** The parsed and reserialized destination. Send this, never the input. */
+      location: string;
+    }
+  | { allowed: false; reason: RedirectDenialReason; location: string };
+
+export interface RedirectContext {
+  /** A key of `routes`, selecting that route's external origins. */
+  routeId?: string;
+  /** The request URL, for resolving relative destinations. Its origin must be one of `publicOrigins`. */
+  base?: string | URL;
+}
+
+export interface RedirectInit extends RedirectContext {
+  status?: 301 | 302 | 303 | 307 | 308;
+  headers?: ConstructorParameters<typeof Headers>[0];
+}
+
+export interface RedirectPolicy {
+  /** Decides where a redirect to `target` may go. Denials carry the fallback location. */
+  check(target: unknown, context?: RedirectContext): RedirectDecision;
+  /** Builds a redirect Response to the checked location, or to the fallback when denied. */
+  redirect(target: unknown, init?: RedirectInit): Response;
+}
+
+/** Creates a redirect destination policy that parses destinations as browsers do. */
+export function createRedirectPolicy(options: RedirectPolicyOptions): RedirectPolicy;
+
+export interface OutputFieldContext<Recipient = unknown> {
+  /** The recipient the application verified and passed to the projection. */
+  readonly recipient: Recipient | undefined;
+  /** The object or array that holds the field, as the application supplied it. */
+  readonly source: object;
+  readonly key: string | number;
+}
+
+export interface OutputFieldRules {
+  /** The field is included only when `recipient.roles` contains one of these. */
+  readonly roles?: readonly string[];
+  /** The field is included only when this returns `true`. Runs synchronously for each occurrence. */
+  readonly allow?: (context: OutputFieldContext<any>) => boolean;
+}
+
+/** `true`, or an object without `fields` or `items`, declares a JSON scalar (string, finite number, boolean or null). */
+export interface OutputValueSpec extends OutputFieldRules {
+  readonly fields?: undefined;
+  readonly items?: undefined;
+}
+
+export interface OutputObjectSpec extends OutputFieldRules {
+  readonly fields: Readonly<Record<string, OutputSpec>>;
+  readonly items?: undefined;
+}
+
+export interface OutputArraySpec extends OutputFieldRules {
+  readonly items: OutputSpec;
+  readonly fields?: undefined;
+}
+
+export type OutputSpec = true | OutputValueSpec | OutputObjectSpec | OutputArraySpec;
+
+/** The projected shape. Every field is optional: absent, inherited, accessor and mismatched values are omitted. */
+export type ProjectedOutput<Spec> =
+  Spec extends { readonly fields: infer Fields }
+    ? { -readonly [Key in keyof Fields]?: ProjectedOutput<Fields[Key]> } | null
+    : Spec extends { readonly items: infer Item }
+      ? ProjectedOutput<Item>[] | null
+      : string | number | boolean | null;
+
+export interface OutputProjectionOptions {
+  /** Deepest specification nesting accepted. Defaults to 32. */
+  maxDepth?: number;
+  /** Most values visited in one projection, including array holes and the recipient's roles. Defaults to 200,000. */
+  maxNodes?: number;
+  /** Most UTF-16 code units across projected strings and keys. Defaults to 16,777,216. */
+  maxChars?: number;
+  /** `omit` (default) drops BigInt values; `string` emits their decimal string. */
+  bigint?: 'omit' | 'string';
+}
+
+export class OutputProjectionError extends Error {
+  constructor(reason: 'nodes' | 'chars');
+  readonly reason: 'nodes' | 'chars';
+}
+
+/**
+ * Creates a projection that copies only the declared own data fields of a structured result.
+ * Output objects and arrays are plain. When `Object.prototype` or `Array.prototype` carries a `toJSON`
+ * as a call starts, each one of that call also gets an own, non-enumerable `toJSON` set to `undefined`,
+ * which `JSON.stringify` skips, so the inherited one cannot change their JSON. A `toJSON` added later,
+ * before the result is serialized, is not shadowed.
+ */
+export function createOutputProjection<const Spec extends OutputSpec>(
+  spec: Spec,
+  options?: OutputProjectionOptions,
+): (value: unknown, context?: { readonly recipient?: unknown }) => ProjectedOutput<Spec> | undefined;

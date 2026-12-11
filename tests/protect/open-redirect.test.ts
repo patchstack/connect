@@ -38,6 +38,23 @@ describe('off_origin — open-redirect detection', () => {
     expect(out.status).toBe(302);
   });
 
+  it.each(['http:evil.com', 'http:/evil.com', 'https:evil.com'])(
+    'blocks a scheme-relative Location %s that leaves the host under one of the schemes',
+    async (location) => {
+      const p: any = await setup();
+      for (const page of ['https://app.example.com/go', 'http://app.example.com/go']) {
+        const out = await p.screenResponse(redirect(location), req(page));
+        expect(out.status).toBe(500);
+      }
+    },
+  );
+
+  it('still allows a same-host path that resolves identically under both schemes', async () => {
+    const p: any = await setup();
+    const out = await p.screenResponse(redirect('/evil.com'), req('https://app.example.com/go'));
+    expect(out.status).toBe(302);
+  });
+
   it('does not flag a non-3xx response that carries a Location header', async () => {
     const p: any = await setup();
     const out = await p.screenResponse(redirect('https://evil.com/x', 200), req('https://app.example.com/go'));

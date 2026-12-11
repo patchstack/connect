@@ -1031,13 +1031,19 @@ function isOffOriginRedirect(resolver) {
     // `//evil.com` or backslash `/\evil.com` resolves off-origin (flagged) — the canonical
     // open-redirect payloads that a base-less `new URL()` used to treat as "relative & safe".
     const loc = String(location).replace(/[\t\r\n]/g, '').replace(/\\/g, '/');
-    let target;
-    try {
-      target = new URL(loc, 'http://' + host).host.toLowerCase();
-    } catch {
-      return false; // unresolvable even with a base → not a redirect we can judge
+    // The request scheme is not known here, and a scheme-relative Location resolves differently on
+    // each: `http:evil.com` is the path `/evil.com` on an http page but `http://evil.com/` on an https
+    // page (and `https:evil.com` the reverse). Flag it if it leaves the host under either scheme.
+    for (const scheme of ['http://', 'https://']) {
+      let target;
+      try {
+        target = new URL(loc, scheme + host).host.toLowerCase();
+      } catch {
+        return false; // unresolvable even with a base → not a redirect we can judge
+      }
+      if (normalizeDefaultPort(target) !== normalizeDefaultPort(host)) return true;
     }
-    return normalizeDefaultPort(target) !== normalizeDefaultPort(host);
+    return false;
   } catch {
     return false;
   }

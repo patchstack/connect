@@ -361,6 +361,293 @@ Catch `JsonBodyError` at the route boundary and use its `status` for the respons
 
 Call the helper before any body parser or framework decoder reads the stream. On Node HTTP, adapt the untouched request with `Readable.toWeb(request)`. Adapt the request itself, not a `Readable` you built from it: on Node 20, cancelling a `Readable.toWeb` stream made with `Readable.from` or a hand-written `Readable` throws an uncaught error when the helper stops early. Give the helper the identity-encoded JSON stream. For compressed inputs, enforce a decompression budget upstream and hand it the bounded, decompressed stream. Routes opt in at the call site and the runtime inspection cap is a separate setting. Size `maxBytes` for memory too: while reading, a request can hold up to about three times `maxBytes` (the byte buffer as it grows, then the decoded text).
 
+### Bound raw request bodies before parsing or verification
+
+Use `readBoundedBody` in a route that owns the request stream, including signed webhooks and other
+non-JSON inputs. It returns the original bytes and can enforce a deadline for the entire read.
+
+```js
+import { BodyReadError, readBoundedBody } from '@patchstack/connect/protect';
+
+async function handleWebhook(request) {
+  try {
+    const bytes = await readBoundedBody(request.body, { maxBytes: 64 * 1024, timeoutMs: 2_000 });
+    return await verifyAndProcessWebhook(bytes, request.headers);
+  } catch (error) {
+    if (error instanceof BodyReadError) {
+      // Node HTTP/1.1: close the connection, or a slow client keeps sending the rest of the body.
+      return new Response(null, { status: error.status, headers: { connection: 'close' } });
+    }
+    throw error;
+  }
+}
+```
+
+Call it before a parser or body-consuming middleware. The limit applies to the supplied stream. If
+that stream is compressed, apply a separate decoded-size limit while decompressing it. The result holds
+exactly the bytes received, in its own `ArrayBuffer`, so it can go straight to a signature check.
+Choose a byte limit and deadline for each route from normal traffic. While reading, a request can hold
+up to about twice `maxBytes`. On a native Node HTTP route, adapt the untouched request with
+`Readable.toWeb(request)`. After a `BodyReadError`, send `Connection: close` (or destroy `res.socket`;
+`request.socket` is already `null` by then). Otherwise Node keeps reading the rest of the body until its
+request timeout. HTTP/2 drops the header, and Bun keeps the connection open either way.
+
+### Budget GraphQL work before execution
+
+Create a budget for one schema or endpoint. After the server parses and validates the documents,
+checks access, and resolves any persisted queries, inspect the **whole request** before executing any
+operation. Supply the actual operation name and document that will be passed to the executor.
+
+```js
+import { createGraphQLBudget } from '@patchstack/connect/protect';
+
+const inspect = createGraphQLBudget({
+  maxOperations: 2,
+  maxDepth: 8,
+  maxCost: 150,
+  fieldWeights: { catalog: { cost: 5, childMultiplier: 20 } },
+});
+
+// Parse with a token limit: graphql-js has none by default, and parsing runs before the budget.
+// const document = parse(source, { maxTokens: 2_000 }); // Supported from GraphQL.js 16.6.0 on the 16.x line
+
+// Inside the server's pre-execution hook, after validation and persisted-query lookup:
+const decision = inspect(resolvedOperations); // [{ document, operationName }]
+if (!decision.allowed) return rejectGraphQLRequest(decision.reason);
+```
+
+Each expanded field costs one unit by default. Aliases use the underlying field's configured cost,
+and fragment spreads count each time they are traversed. `childMultiplier` estimates list fan-out
+and applies to all nested selections. Choose it from the maximum list size the application actually
+enforces. The estimate includes conditional selections and fields the executor may merge. The
+separate `maxAnalysisNodes` limit bounds document definitions and selection visits during inspection.
+
+Weights are static and keyed by field name. A list argument or variable, such as `nodes(ids: $ids)`,
+costs the same at any length, so cap list arguments in the schema or resolvers. Introspection fields
+(`types`, `fields`, `possibleTypes`) are not weighted either: disable introspection in production, or
+give those names a `childMultiplier`. An application field with the same name shares its weight.
+
+Keep the server's own validation, payload, response-size, and execution-time limits. Verify that your
+parser enforces the configured token limit before relying on it. To tune the execution budget, record
+the verdict during normal traffic, then reject at the hook once the limits are set. A subscription
+budget checks operation admission. The application still owns limits on subsequent events and the
+connection.
+
+### Authorize the selected route or action
+
+Use `createResolvedRouteGuard` to bind an application-defined route ID to the handler your
+framework actually dispatches. Use a fixed ID from your application when registering the handler.
+Verify identity from the application's session or authentication layer before checking permission.
+This example uses a Fetch-style handler.
+
+```js
+import { createResolvedRouteGuard } from '@patchstack/connect/protect';
+
+const protectRoute = createResolvedRouteGuard({
+  async authorize({ routeId, args: [request] }) {
+    const principal = await sessions.verify(request);
+    return principal?.permissions.has(routeId) === true;
+  },
+  onDenied: () => new Response(null, { status: 403 }),
+});
+
+// Register this function as the framework's final handler for document creation.
+const createDocument = protectRoute('documents.create', handleCreateDocument);
+```
+
+The wrapper runs the handler only after authorization returns `true`. A denial calls `onDenied`,
+which must finish the response or return a response the framework will send. Authorization errors
+follow the host's error path without invoking the handler. Authorization runs on every invocation.
+
+Wrap every entry point to the protected operation. Give distinct methods or actions separate IDs when
+their policies differ. If the framework dispatches an alias to the same wrapped handler, that alias
+uses the same policy. Any side-effectful middleware that runs first needs its own check.
+
+The wrapper returns a promise and preserves the handler's arguments, receiver, and declared arity.
+Register it where the framework accepts promise-returning request handlers. In Express, use it for
+request handlers and register error middleware separately. On Express 4, forward promise rejections
+to `next`:
+
+```js
+const forExpress4 = (route) => (req, res, next) =>
+  route(req, res, next).catch((error) => next(error || new Error('Rejected promise')));
+app.post('/documents', forExpress4(protectRoute('documents.create', handleCreateDocument)));
+```
+
+On Fastify, the wrapped handler and the denial callback must return the payload, or return or await
+`reply`. A handler that calls `reply.send()` later without returning `reply` sends an empty 200, and so
+does a denial that does. Keep route schemas and hooks on the normal framework registration.
+
+### Check redirect destinations before sending them
+
+Use `createRedirectPolicy` wherever the application turns a value it did not write itself into a
+redirect: a `next` or `returnTo` parameter, a SAML `RelayState`, an OAuth `redirect_uri` it is about
+to send, or a stored URL. Create one policy at startup with the origins the application serves.
+
+```js
+import { createRedirectPolicy } from '@patchstack/connect/protect';
+
+const redirects = createRedirectPolicy({
+  publicOrigins: ['https://app.example.com'],
+  routes: {
+    'auth.login': {},
+    'auth.openid': { externalOrigins: ['https://login.idp.example'] },
+  },
+  fallback: '/login?error=redirect',
+});
+
+// Fetch-style handler (Workers, Next.js route handlers, Hono, Remix loaders and actions):
+export function GET(request) {
+  const next = new URL(request.url).searchParams.get('next');
+  return redirects.redirect(next, { status: 303, routeId: 'auth.login' });
+}
+
+// Express:
+app.post('/auth/saml/acs', express.urlencoded({ extended: false }), (req, res) => {
+  const decision = redirects.check(req.body.RelayState, { routeId: 'auth.login' });
+  res.redirect(303, decision.location);
+});
+
+// Fastify:
+fastify.get('/login', (request, reply) =>
+  reply.redirect(redirects.check(request.query.next, { routeId: 'auth.login' }).location, 303));
+```
+
+`check` returns `{ allowed: true, kind, location }` or `{ allowed: false, reason, location }`. On a
+denial, `location` is the fallback, so a handler can always send `decision.location`. Log or count the
+`reason` if you want to see denials. `redirect` builds the Fetch `Response` for you.
+
+The policy parses each destination with the WHATWG URL parser, which browsers use, against the
+first public origin or against `base`. It then compares the serialized origin exactly, including the
+scheme and the port. A destination passes only if its origin is a public origin, a policy-wide
+`externalOrigins` entry, or an entry for the `routeId` the call names. The returned `location` is
+built from the parsed URL, never copied from the input. Same-origin destinations come back as a path,
+and other destinations as an absolute URL. Each denial reason covers these cases:
+
+- `origin`: protocol-relative (`//evil`) and backslash forms (`/\evil`, `\/evil`, `https://evil\@good`),
+  a scheme-relative `http:evil` when the base is `https:` (or `https:evil` on an `http:` base), a
+  different port, a homograph host (compared in its punycode form), and a trailing-dot host. When
+  the scheme matches the base, the parser reads `https:evil` as the same-origin path `/evil`, and the
+  policy allows it and returns that path.
+- `control-character`: tab, CR, LF, any other C0 control, or DEL anywhere in the value. Browsers
+  silently drop tab, CR and LF, which turns `/\t/evil` into `//evil`.
+- `scheme`: anything other than `http:` and `https:`, including `javascript:`, `data:`, `vbscript:`
+  and `blob:`.
+- `credentials`: any userinfo, such as `https://good@evil`.
+- `ambiguous-path`: a path that starts with `//` after the parser resolves dot segments, or after one
+  round of percent-decoding. Examples are `/..//evil`, `/%2F%2Fevil`, `/%5Cevil` and `/%09/evil`.
+  Such a path could become a protocol-relative URL in a later step.
+- `untrusted-base`: a `base` outside `publicOrigins`. Never build `base` from a Host header you have
+  not checked.
+- `invalid`: an empty value, a value that does not parse, or a value that is not a string.
+- `too-long`: a value longer than `maxLength` (4,096 by default).
+
+Leading and trailing spaces are trimmed as browsers trim them. The policy covers only the redirects
+the application passes through it. Redirects issued by a framework, a proxy, an identity provider or
+client-side navigation need their own handling. An allowed external origin is trusted for every path
+on it. Keep separate route IDs for flows that need different allowlists. For OAuth and OpenID, also
+fix the server-set `redirect_uri`, `state` and `nonce` so request parameters cannot override them.
+
+### Project structured output for a recipient
+
+Use `createOutputProjection` at the point where a structured result is serialized: before
+`res.json`, before a Fastify handler returns, and before a cache, export or queue write. Declare the
+fields a client may receive for that operation. Everything else is dropped.
+
+```js
+import { createOutputProjection, createResolvedRouteGuard } from '@patchstack/connect/protect';
+
+const documentOutput = createOutputProjection({
+  fields: {
+    id: true,
+    title: true,
+    owner: {
+      fields: {
+        name: true,
+        // A relation check on the object that holds the field.
+        email: { allow: ({ recipient, source }) => recipient?.id === source.id },
+      },
+    },
+    audit: { roles: ['admin'], items: { fields: { at: true, action: true } } },
+  },
+});
+
+const verified = new WeakMap();
+const protectRoute = createResolvedRouteGuard({
+  async authorize({ routeId, args: [request] }) {
+    const principal = await sessions.verify(request);
+    if (!principal?.permissions.has(routeId)) return false;
+    verified.set(request, principal); // { id, roles: ['admin', ...] }
+    return true;
+  },
+  onDenied: (_access) => new Response(null, { status: 403 }),
+});
+
+const readDocument = protectRoute('documents.read', async (request) => {
+  const document = await loadDocument(request);
+  return Response.json(documentOutput(document, { recipient: verified.get(request) }));
+});
+```
+
+A field specification is `true` for a JSON scalar, `{ fields: { ... } }` for an object, or
+`{ items: spec }` for an array. Any of the object forms can add `roles` or an `allow(context)`
+callback, or both. `roles` passes when `recipient.roles` contains one of the names. `allow`
+receives `{ recipient, source, key }` and the field is kept only if it returns exactly `true`. When
+both are declared, both must pass. Without a recipient, every gated field is omitted. The recipient is
+whatever object the application passes. It has to come from the application's own verification,
+because the projection does not authenticate anyone.
+
+The projection behaves as follows:
+
+- **Unknown fields** are dropped at every level, and fields are emitted in specification order.
+- **Inherited properties** are never read, so a polluted `Object.prototype` cannot add data. The
+  specification and the recipient's `roles` are read from own properties too. The output has the
+  normal `Object.prototype` and cannot declare a `__proto__` key.
+- **Output construction:** objects and arrays are filled before they receive their prototype, so a
+  setter added to `Object.prototype` or `Array.prototype` never sees a projected value, and no
+  `Array.prototype` method is called. Output objects and arrays are plain: they have no own
+  properties besides their fields (and an array's `length`), so they pass React's plain-object check
+  for values sent from a Server Component or a Server Action. Each call first checks, by reading
+  descriptors and without calling anything, whether `Object.prototype` or `Array.prototype` carries a
+  `toJSON`. If one does, every output object and array of that call gets an own, non-enumerable
+  `toJSON` set to `undefined`, which `JSON.stringify` skips, so the text is the same as without it. It
+  does not appear in `Object.keys`, spread or `structuredClone`. A `toJSON` added to either prototype
+  after the check, by an `allow` callback or between the call and serialization, is not shadowed:
+  serialize the result in the same step as projecting it. A declared `toJSON` field is serialized as
+  data.
+- **Getters and setters** are never invoked. A field that is an accessor is omitted. ORM models that
+  expose columns through accessors (Mongoose documents, Sequelize instances) must be converted to
+  plain data first, for example with `toObject()` or `get({ plain: true })`. A `Proxy` is consulted
+  only through its `getOwnPropertyDescriptor` trap.
+- **`toJSON` is never called** on the value, on nested objects, or on a `Date`.
+- **Scalars:** strings, finite numbers, booleans and `null` are kept. A real `Date`, identified by its
+  internal slot rather than its tag, becomes its ISO string, and an invalid date is omitted. `BigInt`
+  is omitted unless `bigint: 'string'` is set. `NaN`, `Infinity`, boxed primitives, functions,
+  symbols and objects in a scalar position are omitted.
+- **Containers:** `null` passes for an object or array field. A non-object where an object is
+  declared, a non-array where an array is declared, array holes, and mismatched elements are omitted.
+  A root value that does not match returns `undefined`.
+- **Cycles:** the projection follows the specification, not the input graph, so cyclic input produces
+  a finite tree. Shared references are copied into each place they appear. A cyclic specification is
+  rejected.
+- **Bounds:** `maxDepth` (default 32) limits specification nesting and is checked when the projection
+  is created. `maxNodes` (default 200,000) counts visited values, including array holes and omitted elements,
+  so a sparse array with a huge `length` is bounded, and the entries of the recipient's `roles`. The
+  roles are read once per call into a lookup table, and each gated field then costs at most one
+  lookup per role it declares, however many roles the recipient holds. `maxChars` (default 16,777,216) counts projected string and key
+  code units. Exceeding either runtime bound throws `OutputProjectionError` (`reason: 'nodes'` or
+  `'chars'`), and no partial result is returned.
+- **Embedded serialized data:** a string is opaque. A field holding serialized JSON, such as a
+  stringified configuration, is returned whole if it is declared and is never parsed or filtered.
+  Parse it and project the parsed value yourself, or do not declare it.
+
+The projection covers structured results passed to it at the seams the application wires. It does
+not cover streaming responses, file or archive downloads, SDK objects serialized elsewhere, error
+responses, logs, or any route that does not call it. It decides which fields leave, not which records
+do: selecting the right object, checking that the recipient may read it, and tenant isolation remain
+the application's responsibility, as does the database query. Apply it before any cache keyed only
+by the resource, or the first recipient's projection is served to the next one.
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a
