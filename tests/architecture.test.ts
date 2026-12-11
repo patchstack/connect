@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -215,6 +215,16 @@ describe('classifyArchitecture: a hand-written HTML site', () => {
     expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
 
     writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ ...base, scripts: { ...base.scripts, start: 'node app.js' } }));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown when a file could not be read in full', () => {
+    // A link may point at a server outside the project, and a file past the size cap is not read.
+    symlinkSync(path.join(cwd, 'game'), path.join(cwd, 'linked'));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+
+    rmSync(path.join(cwd, 'linked'));
+    writeFileSync(path.join(cwd, 'game', 'bundle.js'), `// ${'x'.repeat(2 * 1024 * 1024)}\n`);
     expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
   });
 
