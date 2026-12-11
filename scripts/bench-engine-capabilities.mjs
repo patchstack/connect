@@ -121,3 +121,22 @@ for (const [label, body] of MULTIPART_CASES) {
   const headers = measure(() => multipartPartHeaders(body, 'b'));
   console.log([`${label} (${(body.length / 1024).toFixed(0)} KiB)`, parse.toFixed(3), headers.toFixed(3)].join(' | '));
 }
+
+// The key-name scan past the walk's budget, on host-built values no adapter produces. The walk's budget is
+// set to 0 so the scan runs at once; its own bound is the default unless stated.
+const sparse = [];
+sparse.length = 1_000_000_000;
+sparse[7] = { a: 1 };
+sparse[999_999_999] = { b: 1 };
+const wideHost = Array.from({ length: 200_000 }, (_, i) => ({ [`k${i}`]: i }));
+console.log('');
+console.log('deep_key key-name scan past the walk budget, ms');
+console.log(['case', 'scan', 'result'].join(' | '));
+for (const [label, value, scanBound] of [
+  ['sparse array, length 1e9, 2 elements', sparse, undefined],
+  ['200k host objects', wideHost, undefined],
+  ['200k host objects, scan bound 100k', wideHost, 100_000],
+]) {
+  const result = deepKeyMatch(value, PATHS, 0, scanBound);
+  console.log([label, measure(() => deepKeyMatch(value, PATHS, 0, scanBound)).toFixed(3), JSON.stringify(result)].join(' | '));
+}

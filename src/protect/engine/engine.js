@@ -530,6 +530,11 @@ const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_v
 // build, reaches it; the value's key names are then scanned instead (`keyNamesMayHold`), and the bound
 // is reported.
 const DEEP_KEY_MAX_ENTRIES = 4_000_000;
+// The key-name scan's own bound, counting the key names and array elements it reads. The walk's budget
+// counts containers and keys together, so a value the walk ran out on can still fit this bound, and the
+// scan then reads every name in it. Reaching the bound ends the scan, and the inspection is reported as
+// incomplete (`key-scan-cap`) rather than as no match, so the scan is never silently narrower than the walk.
+const DEEP_KEY_MAX_SCAN_ENTRIES = 4_000_000;
 
 // The characters that split one field name into segments the way path-setting parsers read it:
 // `a[__proto__][x]` (bracket notation, kept as one literal key by a flat form parser) and
@@ -566,15 +571,22 @@ function ownDataValue(node, key) {
  * wider than the walk, never narrower.
  *
  * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
- * inherited method runs. Unlike the walk it tracks the nodes it has seen, so a shared or cyclic node is
- * read once and the scan ends; it only runs past the budget, where that cost is no longer the common case.
+ * inherited method runs. An array's elements are its own index properties, read from its property list,
+ * so a sparse array costs the elements it holds, not its `length`; they are the slots the walk reads that
+ * hold anything. Unlike the walk it tracks the nodes it has seen, so a shared or cyclic node is read once.
+ *
+ * The scan has its own bound, `maxEntries` key names and array elements. Reaching it returns `null`: the value was not
+ * read whole, and the caller reports that rather than a miss.
+ *
+ * @returns {boolean | null}
  */
-function keyNamesMayHold(root, spec) {
+function keyNamesMayHold(root, spec, maxEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
   const { paths, keyPattern } = spec;
   const wanted = [...new Set(paths.flat())];
   const found = new Set();
   const seen = new Set([root]);
   const nodes = [root];
+  let entries = maxEntries;
   const push = (child) => {
     if (child !== null && typeof child === 'object' && !seen.has(child)) {
       seen.add(child);
@@ -582,14 +594,19 @@ function keyNamesMayHold(root, spec) {
     }
   };
 
+  // Only names are counted: every node but the root is reached through one, and is read once.
   while (nodes.length > 0) {
     const node = nodes.pop();
     if (Array.isArray(node)) {
-      const length = ownDataValue(node, 'length');
-      for (let index = 0; index < length; index++) push(ownDataValue(node, index));
+      for (const name of Object.getOwnPropertyNames(node)) {
+        if (!ARRAY_INDEX.test(name)) continue;
+        if (--entries < 0) return null;
+        push(ownDataValue(node, name));
+      }
       continue;
     }
     for (const name of Object.keys(node)) {
+      if (--entries < 0) return null;
       if (keyPattern !== null && keyNameMatches(keyPattern, name)) return true;
       if (wanted.length > 0) {
         const text = name.replace(BRACKET_QUOTING, '');
@@ -700,11 +717,12 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null)
  * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
  * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
  * key). Iterative and unbounded in depth, with an entry budget. Past the budget the value's key names are
- * scanned instead (`keyNamesMayHold`); `truncated` says that happened.
+ * scanned instead (`keyNamesMayHold`); `truncated` says that happened. The scan has its own bound;
+ * `incomplete` says it reached that too, so the value was not read whole and `matched: false` is not a miss.
  *
- * @returns {{ matched: boolean, truncated: boolean }}
+ * @returns {{ matched: boolean, truncated: boolean, incomplete?: true }}
  */
-export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES) {
+export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES, maxScanEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
   if (Array.isArray(spec)) spec = { paths: spec, keyPattern: null, valueMatch: null };
   const paths = spec.paths ?? [];
   const keyPattern = spec.keyPattern ?? null;
@@ -716,7 +734,10 @@ export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES) {
   const budget = { entries: maxEntries };
   const valueTest = valueMatch === null ? null : (spec.valueTest ?? valueTestOf(valueMatch));
   const accept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, budget);
-  const pastBudget = () => ({ matched: keyNamesMayHold(root, { paths, keyPattern }), truncated: true });
+  const pastBudget = () => {
+    const held = keyNamesMayHold(root, { paths, keyPattern }, maxScanEntries);
+    return held === null ? { matched: false, truncated: true, incomplete: true } : { matched: held, truncated: true };
+  };
   const MATCHED = { matched: true, truncated: false };
   // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
   // the walk together. A shared or cyclic node, which only a host-built object can contain, is bounded
@@ -1728,8 +1749,9 @@ export class RuleEngine {
       // deep_key searches the structure itself. Handled here rather than in `matchValue` so a bound it
       // reached is reported, and so a large container is never coerced to a string first.
       if (match.type === 'deep_key') {
-        const { matched, truncated } = deepKeyMatch(value, deepKeySpecOf(match));
+        const { matched, truncated, incomplete } = deepKeyMatch(value, deepKeySpecOf(match));
         if (truncated) resolver.noteSkip('container-cap');
+        if (incomplete) resolver.noteSkip('key-scan-cap');
         if (matched) return true;
         continue;
       }

@@ -91,6 +91,32 @@ describe('deep_key key_regex', () => {
     expect(deepKeyMatch({ 'a["proto"]': 1 }, segment)).toEqual({ matched: true, truncated: false });
     expect(deepKeyMatch([{ 'a["proto"]': 1 }, {}, {}, {}], segment, 2)).toEqual({ matched: true, truncated: true });
   });
+
+  it('past its budget reads only the elements a sparse array holds, not every slot up to its length', () => {
+    const spec = { paths: [], keyPattern: /`/, valueMatch: null };
+    const sparse: unknown[] = [];
+    sparse.length = 300_000_000;
+    sparse[5] = {};
+    sparse[299_999_999] = { 'x`y': 1 };
+    const started = performance.now();
+    expect(deepKeyMatch([sparse, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(performance.now() - started).toBeLessThan(500);
+    // An index property the walk would read is read by the scan too, enumerable or not.
+    const hidden: unknown[] = [{}, {}];
+    Object.defineProperty(hidden, 1, { value: { 'x`y': 1 }, enumerable: false });
+    expect(deepKeyMatch([hidden, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+  });
+
+  it('reports a key-name scan that reached its own bound as incomplete, not as no match', () => {
+    const spec = { paths: [['__proto__']], keyPattern: null, valueMatch: null };
+    const wide = Array.from({ length: 50 }, (_, i) => ({ [`k${i}`]: { [`n${i}`]: 1 } }));
+    // Read last: the scan takes the array's elements from the end.
+    wide.unshift({ ['__proto__']: 1 } as never);
+    expect(deepKeyMatch(wide, spec, 2, 10)).toEqual({ matched: false, truncated: true, incomplete: true });
+    // Within the bound, the scan answers as before.
+    expect(deepKeyMatch(wide, spec, 2, 1000)).toMatchObject({ matched: true, truncated: true });
+    expect(deepKeyMatch(wide, spec, 2, 1000).incomplete).toBeUndefined();
+  });
 });
 
 describe('deep_key with a nested match on the value', () => {
