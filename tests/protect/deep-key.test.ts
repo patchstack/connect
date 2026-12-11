@@ -119,6 +119,16 @@ describe('deepKeyMatch', () => {
     expect(deepKeyMatch({ constructor: { a: 1, b: 2, c: 3 } }, paths('constructor.prototype'), 3).truncated).toBe(true);
   });
 
+  it('past its budget, still finds a path segment that holds a quote or a backslash', () => {
+    // Outside brackets a name is compared as written, so the scan has to read it as written too.
+    const quoted = [['a"b'], ["c'd"], ['e\\f']];
+    for (const [segment] of quoted) {
+      const body = [{ [`x.${segment}`]: 1 }, {}, {}, {}];
+      expect(deepKeyMatch(body, [[segment]]), segment).toEqual({ matched: true, truncated: false });
+      expect(deepKeyMatch(body, [[segment]], 2), segment).toEqual({ matched: true, truncated: true });
+    }
+  });
+
   it('runs no getter in an array', () => {
     let ran = false;
     const list: any[] = [{}, {}];

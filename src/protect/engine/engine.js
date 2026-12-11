@@ -559,8 +559,9 @@ function ownDataValue(node, key) {
 
 /**
  * Past the walk's budget: could the value hold one of `paths`? A path qualifies when each of its segments
- * appears in some own key name, read with bracket quoting dropped. Every name the walk would have
- * compared is among those, so this is wider than the walk, never narrower.
+ * appears in some own key name, read as written or with bracket quoting dropped (the walk unquotes only
+ * inside brackets, so a segment holding a quote can match a name as written). Every name the walk would
+ * have compared is among those, so this is wider than the walk, never narrower.
  *
  * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
  * inherited method runs. Unlike the walk it tracks the nodes it has seen, so a shared or cyclic node is
@@ -589,7 +590,7 @@ function keyNamesMayHold(root, paths) {
       const text = name.replace(BRACKET_QUOTING, '');
       let grew = false;
       for (const segment of wanted) {
-        if (!found.has(segment) && text.includes(segment)) {
+        if (!found.has(segment) && (text.includes(segment) || name.includes(segment))) {
           found.add(segment);
           grew = true;
         }
