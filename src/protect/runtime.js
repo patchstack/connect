@@ -1870,7 +1870,8 @@ export async function createProtection(options = {}) {
       if (refresh?.wait) refresh.promise.then(() => handler(req, res, next)).catch(next);
       else handler(req, res, next);
     };
-    // Screened in the same tick unless there is a live report to send first, which is once per origin.
+    // Screened in the same tick unless there is a live report to send first: at most one a minute, and
+    // a bounded number per process (see live-report.js).
     const proceed = () => {
       const request = nodeHeadersOf(req);
       if (liveReportDue(request)) noteLive(request).then(screen, screen);

@@ -212,7 +212,7 @@ describe('createLiveReporter: the service acknowledges the build it stored', () 
     expect(r.due(ORIGIN)).toBe(false);
   });
 
-  it('starts the backoff over after an acknowledged report, for the next origin', async () => {
+  it('keeps each origin\'s backoff its own', async () => {
     let fail = true;
     const { fetchImpl, posts } = transport(202, (body) => JSON.stringify(fail ? { build_id: null, retry: true } : { build_id: body.build_id }));
     const r = reporter(fetchImpl, { buildId: BUILD });
@@ -229,6 +229,69 @@ describe('createLiveReporter: the service acknowledges the build it stored', () 
     now += MINUTE;
     await r.note('https://www.my-app.example.com');
     expect(posts).toHaveLength(5);
+  });
+
+  it('does not let forged hosts the service will not verify spend the real origin\'s attempts', async () => {
+    const { fetchImpl, posts } = transport(202, (body) =>
+      JSON.stringify(body.origin === ORIGIN ? { build_id: body.build_id } : { build_id: null, retry: true }));
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    // A forged host, timed to land just after each cooldown, for as long as it keeps getting attempts.
+    for (let i = 0; i < 24 * 60; i++) {
+      now += MINUTE;
+      await r.note('https://forged.example.net');
+    }
+    expect(posts).toHaveLength(12);
+    now += MINUTE;
+    await r.note(ORIGIN);
+    expect(posts).toHaveLength(13);
+    expect(posts[12]!.body.origin).toBe(ORIGIN);
+    expect(r.due(ORIGIN)).toBe(false);
+  });
+
+  it('sends at most one report a minute across origins, and tracks at most 16 origins', async () => {
+    const { fetchImpl, posts } = transport(503);
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note('https://h0.example.net');
+    await r.note('https://h1.example.net'); // same minute: refused
+    expect(posts).toHaveLength(1);
+    for (let i = 1; i < 40; i++) {
+      now += MINUTE;
+      await r.note(`https://h${i}.example.net`);
+    }
+    expect(new Set(posts.map((p) => p.body.origin)).size).toBe(16);
+    expect(r.due('https://h99.example.net')).toBe(false);
+  });
+
+  it('accepts an echoed build_id in upper case', async () => {
+    const { fetchImpl, posts } = transport(202, JSON.stringify({ build_id: BUILD.toUpperCase() }));
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note(ORIGIN);
+    await traffic(r, 60);
+    expect(posts).toHaveLength(1);
+  });
+
+  it('does not count a reply past 16 KiB as acknowledged', async () => {
+    const { fetchImpl, posts } = transport(202, JSON.stringify({ build_id: BUILD, pad: 'x'.repeat(17 * 1024) }));
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note(ORIGIN);
+    now += MINUTE;
+    await r.note(ORIGIN);
+    expect(posts).toHaveLength(2);
+  });
+
+  it('reads a reply whose body is not a web stream (a custom transport)', async () => {
+    const posts: unknown[] = [];
+    const fetchImpl = vi.fn(async (url: string, init: RequestInit = {}) => {
+      if (String(url).endsWith('/token')) {
+        return new Response(JSON.stringify({ access_token: 'jwt', expires_in: 3600 }), { status: 200 });
+      }
+      posts.push(init.body);
+      return { ok: true, status: 202, headers: new Headers(), body: {}, text: async () => '' } as unknown as Response;
+    });
+    const r = reporter(fetchImpl, { buildId: BUILD });
+    await r.note(ORIGIN);
+    await traffic(r, 60);
+    expect(posts).toHaveLength(1);
   });
 
   it('schedules no timer and bounds each attempt with an abort signal', async () => {

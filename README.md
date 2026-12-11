@@ -544,7 +544,7 @@ The live report is `POST monitor/pulse/live/<uuid>` with `{"origin", "checksum"?
 | 2xx with no body, a body that is not a JSON object, or an object with neither `build_id` nor `retry` | A service from before this contract: done, as before. |
 | Any other status (such as `503`), a network error, or no answer within 1.5 seconds | Send again later. |
 
-A guard that sent no `build_id` is done on any 2xx without `"retry": true`. "Later" means the first request after a cooldown that starts at one minute and doubles with each unacknowledged report, up to thirty minutes; an acknowledged report puts it back to one minute. A process sends at most 12 live reports in all, and sets no timer, so retrying never adds a request of its own or keeps the process alive.
+A guard that sent no `build_id` is done on any 2xx without `"retry": true`. "Later" means the first request for that origin after its cooldown, which starts at one minute and doubles with each unacknowledged report, up to thirty minutes. Each origin gets at most 12 reports, the process tracks at most 16 origins, and it sends at most one report a minute across all of them. It sets no timer, so retrying never adds a request of its own or keeps the process alive. The budget is per origin because the origin comes from request headers: a host the service will not verify cannot use up the real one's reports.
 
 ### `scan` as a build hook
 

@@ -8,9 +8,13 @@ const DEFAULT_BASE_URL = 'https://api.patchstack.com/monitor/pulse';
 // without one report attempt per request. Each unacknowledged attempt in a row doubles it, up to the cap.
 const RETRY_COOLDOWN_MS = 60_000;
 const MAX_RETRY_COOLDOWN_MS = 30 * 60_000;
-// Every report this process may send, across all origins: about four hours of backoff against a service
-// that never acknowledges, then silence until the next restart.
+// Reports per origin: about four hours of backoff against a service that never acknowledges, then silence
+// for that origin until the next restart. Per origin, because the origin comes from request headers: a
+// forged host the service will not verify must not spend the real origin's attempts or raise its backoff.
 const MAX_ATTEMPTS = 12;
+// Origins tracked per process. Past this a new origin is not reported, which bounds the process's reports
+// at MAX_ORIGINS × MAX_ATTEMPTS, and never more than one a minute across all origins.
+const MAX_ORIGINS = 16;
 // An acknowledgement is a few dozen bytes; anything past this is not one.
 const MAX_REPLY_BYTES = 16 * 1024;
 // A deliberately tight bound: this runs inline on the FIRST request the guard serves on a new origin, so a
@@ -71,6 +75,20 @@ function acknowledged(text, buildId) {
 }
 
 /**
+ * A reply's body, at most {@link MAX_REPLY_BYTES}; throws past that. A transport whose body is not a web
+ * stream (a custom `fetchImpl`) is read whole, still bounded in time by the attempt's abort signal.
+ *
+ * @param {Response} response
+ */
+async function replyText(response) {
+  if (response.body === null) return '';
+  if (typeof response.body?.getReader === 'function') return readBoundedText(response, MAX_REPLY_BYTES);
+  const text = await response.text();
+  if (text.length > MAX_REPLY_BYTES) throw new Error('reply too large');
+  return text;
+}
+
+/**
  * The public origin the guard is serving, as the proxy in front of it presents it.
  *
  * `request.url` names the public address only when the app terminates its own connections. Behind a reverse
@@ -113,7 +131,7 @@ export function publicOriginOf(request) {
  * The browser widget only checks in when a real browser loads the page, so a server-rendered app with no
  * visitors yet — or one Patchstack cannot reach to observe — never registers as deployed even while its
  * guard is plainly running. The guard knows what the widget would report (the public host it serves), and
- * it is already making authenticated requests, so it reports it once per origin.
+ * it is already making authenticated requests, so it reports it, once per origin when the service stores it.
  *
  * Sent INLINE on the first request for an origin rather than as background work: an edge runtime freezes
  * the moment it answers, which cancels a fire-and-forget request, and the context needed for `waitUntil`
@@ -126,8 +144,9 @@ export function publicOriginOf(request) {
  *
  * The service may accept a report without storing it (a storage failure, an origin it has not verified
  * yet), so a 2xx alone does not end reporting: see {@link acknowledged}. Anything unacknowledged is sent
- * again by a later request once a cooldown passes — one minute, doubling to thirty — and the process sends
- * at most {@link MAX_ATTEMPTS} reports in all. No timer: a process with no requests sends nothing more.
+ * again by a later request once its cooldown passes — one minute, doubling to thirty, per origin — at most
+ * {@link MAX_ATTEMPTS} times per origin, for at most {@link MAX_ORIGINS} origins, and never more than one
+ * report a minute in all. No timer: a process with no requests sends nothing more.
  *
  * @param {{ siteUuid?: string, pulseAuth?: string, baseUrl?: string, fetchImpl?: typeof fetch, buildId?: string | null }} opts
  */
@@ -144,10 +163,9 @@ export function createLiveReporter(opts) {
   const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : undefined;
   const buildId = canonicalBuildId(opts.buildId);
 
-  const reported = new Set();
-  let nextAttemptAt = 0;
-  let attempts = 0;
-  let failuresInARow = 0;
+  /** @type {Map<string, { done: boolean, attempts: number, failuresInARow: number, nextAttemptAt: number }>} */
+  const origins = new Map();
+  let nextAnyAttemptAt = 0;
 
   /**
    * Would `note(origin)` send anything now? Synchronous, so a seam that answers in the same tick when
@@ -156,12 +174,16 @@ export function createLiveReporter(opts) {
    * @param {string | undefined} origin
    */
   const due = (origin) => {
-    if (typeof origin !== 'string' || origin === '' || reported.has(origin)) return false;
+    if (typeof origin !== 'string' || origin === '') return false;
+    const state = origins.get(origin);
+    if (state !== undefined && (state.done || state.attempts >= MAX_ATTEMPTS)) return false;
     let host;
     try { host = new URL(origin).hostname; } catch { return false; }
     if (host === '' || isLocalHost(host)) return false;
 
-    return attempts < MAX_ATTEMPTS && Date.now() >= nextAttemptAt;
+    const now = Date.now();
+    if (now < nextAnyAttemptAt) return false;
+    return state === undefined ? origins.size < MAX_ORIGINS : now >= state.nextAttemptAt;
   };
 
   return {
@@ -175,10 +197,13 @@ export function createLiveReporter(opts) {
      */
     async note(origin, checksum) {
       if (!due(origin)) return;
-      attempts++;
+      let state = origins.get(origin);
+      if (state === undefined) origins.set(origin, (state = { done: false, attempts: 0, failuresInARow: 0, nextAttemptAt: 0 }));
+      state.attempts++;
       const startedAt = Date.now();
       // Set before the request, so concurrent requests in the meantime do not send a second report.
-      nextAttemptAt = startedAt + Math.min(RETRY_COOLDOWN_MS * 2 ** failuresInARow, MAX_RETRY_COOLDOWN_MS);
+      nextAnyAttemptAt = startedAt + RETRY_COOLDOWN_MS;
+      state.nextAttemptAt = startedAt + Math.min(RETRY_COOLDOWN_MS * 2 ** state.failuresInARow, MAX_RETRY_COOLDOWN_MS);
 
       let done = false;
       try {
@@ -198,18 +223,16 @@ export function createLiveReporter(opts) {
           fetchImpl,
         );
         if (response && response.ok) {
-          const text = response.body === null ? '' : await readBoundedText(response, MAX_REPLY_BYTES);
+          const text = await replyText(response);
           done = acknowledged(text, buildId);
         }
       } catch {
         /* fail open; the cooldown lets a later request try again */
       }
       if (done) {
-        reported.add(origin); // stored — never again this process
-        failuresInARow = 0;
-        nextAttemptAt = startedAt + RETRY_COOLDOWN_MS;
+        state.done = true; // stored — never again this process
       } else {
-        failuresInARow++;
+        state.failuresInARow++;
       }
     },
   };

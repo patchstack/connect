@@ -67,7 +67,7 @@ export interface ChainLimits {
   maxChains: number;
   maxDepth: number;
   /**
-   * Steps the walks may take: one walk per direct dependency over the whole graph. A real app's graph
+   * Steps the walks may take: one walk per direct-dependency name and scope over the whole graph. A real app's graph
    * needs a few million at most; past this the chains are not worked out and only `direct` is reported.
    */
   maxWork?: number;
