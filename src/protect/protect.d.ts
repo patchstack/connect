@@ -759,8 +759,10 @@ export class OutputProjectionError extends Error {
 
 /**
  * Creates a projection that copies only the declared own data fields of a structured result.
- * Output objects and arrays carry an own, non-enumerable `toJSON` set to `undefined`, which
- * `JSON.stringify` skips, so an inherited `toJSON` cannot change their JSON.
+ * Output objects and arrays are plain. When `Object.prototype` or `Array.prototype` carries a `toJSON`
+ * as a call starts, each one of that call also gets an own, non-enumerable `toJSON` set to `undefined`,
+ * which `JSON.stringify` skips, so the inherited one cannot change their JSON. A `toJSON` added later,
+ * before the result is serialized, is not shadowed.
  */
 export function createOutputProjection<const Spec extends OutputSpec>(
   spec: Spec,

@@ -605,10 +605,16 @@ The projection behaves as follows:
   normal `Object.prototype` and cannot declare a `__proto__` key.
 - **Output construction:** objects and arrays are filled before they receive their prototype, so a
   setter added to `Object.prototype` or `Array.prototype` never sees a projected value, and no
-  `Array.prototype` method is called. Each output object and array carries an own, non-enumerable
-  `toJSON` set to `undefined`, which `JSON.stringify` skips, so it produces the same text even if a
-  prototype gains a `toJSON`. It does not appear in `Object.keys`, spread or `structuredClone`. A declared
-  `toJSON` field replaces it and is serialized as data.
+  `Array.prototype` method is called. Output objects and arrays are plain: they have no own
+  properties besides their fields (and an array's `length`), so they pass React's plain-object check
+  for values sent from a Server Component or a Server Action. Each call first checks, by reading
+  descriptors and without calling anything, whether `Object.prototype` or `Array.prototype` carries a
+  `toJSON`. If one does, every output object and array of that call gets an own, non-enumerable
+  `toJSON` set to `undefined`, which `JSON.stringify` skips, so the text is the same as without it. It
+  does not appear in `Object.keys`, spread or `structuredClone`. A `toJSON` added to either prototype
+  after the check, by an `allow` callback or between the call and serialization, is not shadowed:
+  serialize the result in the same step as projecting it. A declared `toJSON` field is serialized as
+  data.
 - **Getters and setters** are never invoked. A field that is an accessor is omitted. ORM models that
   expose columns through accessors (Mongoose documents, Sequelize instances) must be converted to
   plain data first, for example with `toObject()` or `get({ plain: true })`. A `Proxy` is consulted

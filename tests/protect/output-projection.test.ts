@@ -402,28 +402,63 @@ describe('createOutputProjection: output construction', () => {
     }
   });
 
-  it('serializes the same when Object.prototype or Array.prototype gains toJSON', () => {
-    const project = createOutputProjection({ fields: { id: true, nested: { fields: { id: true } }, list: { items: { fields: { id: true } } } } });
-    const result = project({ id: 1, nested: { id: 2 }, list: [{ id: 3 }] });
-    const expected = '{"id":1,"nested":{"id":2},"list":[{"id":3}]}';
-    const hook = { value: () => SECRET, writable: true };
-    expect(withInherited(Object.prototype, 'toJSON', hook, () => JSON.stringify(result))).toBe(expected);
-    expect(withInherited(Array.prototype, 'toJSON', hook, () => JSON.stringify(result))).toBe(expected);
-    expect(JSON.stringify(result)).toBe(expected);
-    expect(Object.keys(result!)).toEqual(['id', 'nested', 'list']);
-    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
-    expect(Array.isArray(result!.list)).toBe(true);
+  const SHAPE = { fields: { id: true, nested: { fields: { id: true } }, list: { items: { fields: { id: true } } } } } as const;
+  const SHAPE_INPUT = { id: 1, nested: { id: 2 }, list: [{ id: 3 }] };
+  const SHAPE_JSON = '{"id":1,"nested":{"id":2},"list":[{"id":3}]}';
+  const containersOf = (result: any): object[] => [result, result.nested, result.list, result.list[0]];
+
+  // React's check on a value passed from a Server Component (Next.js App Router, Server Actions): in
+  // development, an object whose prototype is Object.prototype but which has a non-enumerable own
+  // property is reported as "an object with methods". Arrays have a non-enumerable own `length`.
+  function isSimpleObject(object: object): boolean {
+    if (Object.getPrototypeOf(object) !== Object.prototype) return false;
+    return Object.getOwnPropertyNames(object).every((name) => Object.getOwnPropertyDescriptor(object, name)!.enumerable);
+  }
+
+  it('returns plain containers when neither prototype carries a toJSON', () => {
+    const result = createOutputProjection(SHAPE)(SHAPE_INPUT) as any;
+    for (const container of containersOf(result)) {
+      const hidden = Object.getOwnPropertyNames(container).filter(
+        (name) => name !== 'length' && !Object.getOwnPropertyDescriptor(container, name)!.enumerable,
+      );
+      expect(hidden).toEqual([]);
+      expect(Object.getOwnPropertySymbols(container)).toEqual([]);
+    }
+    expect([result, result.nested, result.list[0]].every(isSimpleObject)).toBe(true);
+    expect(Object.getPrototypeOf(result.list)).toBe(Array.prototype);
+    expect(JSON.stringify(result)).toBe(SHAPE_JSON);
   });
 
-  it('shadows an inherited toJSON with nothing JSON.stringify has to call', () => {
-    // A callable own toJSON is one function call per container on every serialization, and it keeps
-    // V8 off its fast path: JSON.stringify of a large result took about twice as long.
-    const project = createOutputProjection({ fields: { nested: { fields: { id: true } }, list: { items: { fields: { id: true } } } } });
-    const result = project({ nested: { id: 1 }, list: [{ id: 2 }] }) as { nested: object; list: object[] };
-    for (const container of [result, result.nested, result.list, result.list[0]]) {
-      const descriptor = Object.getOwnPropertyDescriptor(container, 'toJSON');
-      expect(descriptor).toEqual({ value: undefined, writable: true, enumerable: false, configurable: true });
+  it('shadows a toJSON either prototype carries when the projection runs, with the same JSON', () => {
+    const project = createOutputProjection(SHAPE);
+    const hook = { value: () => SECRET, writable: true };
+    for (const prototype of [Object.prototype, Array.prototype]) {
+      const text = withInherited(prototype, 'toJSON', hook, () => {
+        const result = project(SHAPE_INPUT);
+        for (const container of containersOf(result)) {
+          // Not callable, so JSON.stringify skips it and makes no call per container.
+          expect(Object.getOwnPropertyDescriptor(container, 'toJSON')).toEqual({ value: undefined, writable: true, enumerable: false, configurable: true });
+        }
+        expect(Object.keys(result!)).toEqual(['id', 'nested', 'list']);
+        expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+        expect(Array.isArray(result!.list)).toBe(true);
+        return JSON.stringify(result);
+      });
+      expect(text).toBe(SHAPE_JSON);
     }
+  });
+
+  it('checks the prototypes for toJSON without calling it or a getter', () => {
+    // Plain counters: a mock would record calls in an array and re-enter an Array.prototype hook.
+    let gets = 0;
+    let calls = 0;
+    const getter = { get: () => { gets++; return () => { calls++; return SECRET; }; } };
+    const project = createOutputProjection(SHAPE);
+    for (const prototype of [Object.prototype, Array.prototype]) {
+      const text = withInherited(prototype, 'toJSON', getter, () => JSON.stringify(project(SHAPE_INPUT)));
+      expect(text).toBe(SHAPE_JSON);
+    }
+    expect([gets, calls]).toEqual([0, 0]);
   });
 
   it('serializes a declared toJSON field as data', () => {
@@ -447,16 +482,21 @@ describe('createOutputProjection: role check cost', () => {
     const rows = 20_000;
     const project = createOutputProjection({ items: { fields: { id: true, secret: { roles: ['admin'] } } } });
     const input = Array.from({ length: rows }, (_, id) => ({ id, secret: SECRET }));
-    const roles = Array.from({ length: 20_000 }, (_, index) => `role-${index}`);
-    const started = performance.now();
+    const list = Array.from({ length: 20_000 }, (_, index) => `role-${index}`);
+    // Every read of a recipient role goes through this trap. A rescan per gated field would read the
+    // whole list once per row, 4e8 reads; one pass reads `length` and each entry once.
+    let reads = 0;
+    const roles = new Proxy(list, {
+      getOwnPropertyDescriptor: (target, key) => { reads++; return Reflect.getOwnPropertyDescriptor(target, key); },
+    });
     const result = project(input, { recipient: { roles } }) as Array<Record<string, unknown>>;
-    const elapsed = performance.now() - started;
     expect(result).toHaveLength(rows);
     expect(result[0]).toEqual({ id: 0 });
-    // A rescan per field is 4e8 comparisons, several seconds; one lookup per field is a few milliseconds.
-    expect(elapsed).toBeLessThan(500);
-    roles.push('admin');
+    expect(reads).toBe(list.length + 1);
+    list.push('admin');
+    reads = 0;
     expect((project(input, { recipient: { roles } }) as unknown[])[rows - 1]).toEqual({ id: rows - 1, secret: SECRET });
+    expect(reads).toBe(list.length + 1);
   });
 
   it('reads the recipient roles once per call', () => {

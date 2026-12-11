@@ -15,10 +15,12 @@ const SPEC_KEYS = new Set(['fields', 'items', 'roles', 'allow']);
 const MAX_SPEC_NODES = 10_000;
 const BIGINT_MODES = new Set(['omit', 'string']);
 
-// Output containers carry this as an own, non-enumerable toJSON holding `undefined`. JSON.stringify
-// finds it before any toJSON a prototype supplies and, since it is not callable, serializes the
-// container's own enumerable fields as they stand. Nothing is called per container, so serialization
-// costs what it costs for a plain object. The descriptor has no prototype, so a polluted `get` or
+// When Object.prototype or Array.prototype carries a toJSON as a projection runs, its output
+// containers carry this as an own, non-enumerable toJSON holding `undefined`. JSON.stringify finds it
+// before the inherited one and, since it is not callable, serializes the container's own enumerable
+// fields as they stand, with no call per container. Otherwise the containers get no own toJSON at all:
+// a non-enumerable own property is what makes React's development check report a value passed from a
+// Server Component as an object with methods. The descriptor has no prototype, so a polluted `get` or
 // `set` cannot join it.
 const serializeHook = {
   __proto__: null,
@@ -31,13 +33,20 @@ const serializeHook = {
 // Output containers are filled while they have no prototype, so writing a field is a plain own
 // write: no inherited setter can run, whatever Object.prototype or Array.prototype holds. Their
 // usual prototype is restored once they are complete.
+//
+// Does either prototype an output container receives carry a toJSON? Read as an own descriptor, so
+// neither a getter nor the toJSON itself runs. Whatever it holds, data or accessor, JSON.stringify
+// would read it, so any toJSON there counts.
+function prototypesCarryToJSON() {
+  return ownDescriptor(ObjectPrototype, 'toJSON') !== undefined || ownDescriptor(ArrayPrototype, 'toJSON') !== undefined;
+}
 function openContainer(container) {
   setPrototypeOf(container, null);
   return container;
 }
 
-function closeContainer(container, prototype) {
-  if (!hasOwn(container, 'toJSON')) defineProperty(container, 'toJSON', serializeHook);
+function closeContainer(container, prototype, shadowToJSON) {
+  if (shadowToJSON && !hasOwn(container, 'toJSON')) defineProperty(container, 'toJSON', serializeHook);
   setPrototypeOf(container, prototype);
   return container;
 }
@@ -150,6 +159,9 @@ export function createOutputProjection(spec, options) {
 
   return function projectOutput(value, context) {
     const recipient = ownValue(context, 'recipient');
+    // Checked once per call, before any container is built. A toJSON added to either prototype after
+    // this point, by an allow callback or once the result is returned, is not shadowed.
+    const shadowToJSON = prototypesCarryToJSON();
     let nodes = 0;
     let chars = 0;
     let held;
@@ -252,7 +264,7 @@ export function createOutputProjection(spec, options) {
           const projected = project(node.items, descriptor.value);
           if (projected !== SKIP) output[count++] = projected;
         }
-        return closeContainer(output, ArrayPrototype);
+        return closeContainer(output, ArrayPrototype, shadowToJSON);
       }
 
       if (isArray(input)) return SKIP;
@@ -273,7 +285,7 @@ export function createOutputProjection(spec, options) {
         // A declared toJSON field takes the hook's place, and JSON.stringify serializes it as data.
         output[key] = projected;
       }
-      return closeContainer(output, ObjectPrototype);
+      return closeContainer(output, ObjectPrototype, shadowToJSON);
     }
 
     const projected = project(root, value);
