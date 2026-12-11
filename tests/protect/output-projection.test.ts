@@ -360,3 +360,73 @@ describe('createOutputProjection: limits and configuration', () => {
     expect(() => createOutputProjection(true, options as never)).toThrow(TypeError);
   });
 });
+
+describe('createOutputProjection: output construction', () => {
+  // Installs an inherited accessor or method for one call and always removes it again.
+  function withInherited<T>(target: object, key: PropertyKey, descriptor: PropertyDescriptor, run: () => T): T {
+    Object.defineProperty(target, key, { configurable: true, ...descriptor });
+    try {
+      return run();
+    } finally {
+      delete (target as Record<PropertyKey, unknown>)[key];
+    }
+  }
+
+  it('defines output fields and elements without running inherited setters', () => {
+    // A plain counter: a mock would record its calls in an array and re-enter the inherited setter.
+    let calls = 0;
+    const set = () => { calls++; };
+    const project = createOutputProjection({ fields: { id: true, nested: { fields: { id: true } }, list: { items: true } } });
+    const input = { id: 1, nested: { id: 2 }, list: ['a', 'b'] };
+    const result = withInherited(Object.prototype, 'id', { set }, () =>
+      withInherited(Array.prototype, 0, { set }, () => project(input)));
+    expect(calls).toBe(0);
+    expect(Object.getOwnPropertyDescriptor(result, 'id')).toEqual({ value: 1, writable: true, enumerable: true, configurable: true });
+    expect(JSON.stringify(result)).toBe('{"id":1,"nested":{"id":2},"list":["a","b"]}');
+  });
+
+  it('builds arrays without calling Array.prototype methods or iterators', () => {
+    const project = createOutputProjection({ fields: { list: { items: true } } });
+    const { push } = Array.prototype;
+    const iterator = Array.prototype[Symbol.iterator];
+    try {
+      Array.prototype.push = function () { return push.call(this, SECRET); };
+      Array.prototype[Symbol.iterator] = function* () { yield ['list', { kind: 'value' }]; };
+      const result = project({ list: [1, 2] });
+      Array.prototype.push = push;
+      Array.prototype[Symbol.iterator] = iterator;
+      expect(result).toEqual({ list: [1, 2] });
+    } finally {
+      Array.prototype.push = push;
+      Array.prototype[Symbol.iterator] = iterator;
+    }
+  });
+
+  it('serializes the same when Object.prototype or Array.prototype gains toJSON', () => {
+    const project = createOutputProjection({ fields: { id: true, nested: { fields: { id: true } }, list: { items: { fields: { id: true } } } } });
+    const result = project({ id: 1, nested: { id: 2 }, list: [{ id: 3 }] });
+    const expected = '{"id":1,"nested":{"id":2},"list":[{"id":3}]}';
+    const hook = { value: () => SECRET, writable: true };
+    expect(withInherited(Object.prototype, 'toJSON', hook, () => JSON.stringify(result))).toBe(expected);
+    expect(withInherited(Array.prototype, 'toJSON', hook, () => JSON.stringify(result))).toBe(expected);
+    expect(JSON.stringify(result)).toBe(expected);
+    expect(Object.keys(result!)).toEqual(['id', 'nested', 'list']);
+    expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+    expect(Array.isArray(result!.list)).toBe(true);
+  });
+
+  it('serializes a declared toJSON field as data', () => {
+    const project = createOutputProjection({ fields: { toJSON: true, nested: { fields: { toJSON: { fields: { a: true } } } } } });
+    const result = project({ toJSON: 'x', nested: { toJSON: { a: 1 } } });
+    expect(result).toEqual({ toJSON: 'x', nested: { toJSON: { a: 1 } } });
+    expect(JSON.stringify(result)).toBe('{"toJSON":"x","nested":{"toJSON":{"a":1}}}');
+  });
+
+  it('keeps a serialized result in step with later changes by the caller', () => {
+    const result = createOutputProjection({ fields: { id: true, list: { items: true } } })({ id: 1, list: [1] }) as { id: number; list: number[]; extra?: string };
+    result.extra = 'e';
+    result.list.push(2);
+    expect(JSON.stringify(result)).toBe('{"id":1,"list":[1,2],"extra":"e"}');
+    expect(structuredClone(result)).toEqual({ id: 1, list: [1, 2], extra: 'e' });
+  });
+});

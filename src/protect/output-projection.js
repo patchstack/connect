@@ -1,6 +1,7 @@
 // Captured once so a later change to the prototypes cannot alter how values are read.
 const ownDescriptor = Object.getOwnPropertyDescriptor;
 const hasOwn = Object.hasOwn;
+const defineProperty = Object.defineProperty;
 const isArray = Array.isArray;
 const dateTime = Date.prototype.getTime;
 const dateISOString = Date.prototype.toISOString;
@@ -10,6 +11,25 @@ const SPEC_KEYS = new Set(['fields', 'items', 'roles', 'allow']);
 // Bounds construction when one specification object is shared by many fields.
 const MAX_SPEC_NODES = 10_000;
 const BIGINT_MODES = new Set(['omit', 'string']);
+
+// Output containers carry this as an own, non-enumerable toJSON. JSON.stringify finds it before any
+// toJSON a prototype supplies, and serializes the container's own enumerable fields as they stand.
+const serializeOwnFields = Object.freeze(function toJSON() {
+  return this;
+});
+
+// Defines a field as assignment would, but without consulting the prototype chain, so an inherited
+// setter never runs. The descriptor has no prototype, so a polluted `get` or `set` cannot join it.
+function defineField(target, key, value) {
+  defineProperty(target, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+}
+
+function newContainer(container) {
+  defineProperty(container, 'toJSON', {
+    __proto__: null, value: serializeOwnFields, writable: true, enumerable: false, configurable: true,
+  });
+  return container;
+}
 
 export class OutputProjectionError extends Error {
   constructor(reason) {
@@ -83,7 +103,7 @@ function compile(spec, path, depth, state) {
     }
     node.kind = 'object';
     node.entries = Object.keys(fields).map(key => {
-      // Output objects are ordinary objects, where assigning `__proto__` would replace the prototype.
+      // A consumer that copies the result by assignment would set the prototype from such a field.
       if (key === '__proto__') throw new TypeError(`${path}.fields cannot declare __proto__`);
       return [key, compile(fields[key], `${path}.${key}`, depth + 1, state)];
     });
@@ -188,7 +208,8 @@ export function createOutputProjection(spec, options) {
 
       if (node.kind === 'array') {
         if (!isArray(input)) return SKIP;
-        const output = [];
+        const output = newContainer([]);
+        let count = 0;
         // An array's length is an own data property; reading the descriptor keeps a Proxy's get
         // trap out of it as well.
         // A Proxy can report any value; a non-number is never coerced, which would run its valueOf.
@@ -203,14 +224,18 @@ export function createOutputProjection(spec, options) {
           }
           // An element that is projected is counted once, by project.
           const projected = project(node.items, descriptor.value);
-          if (projected !== SKIP) output.push(projected);
+          if (projected !== SKIP) defineField(output, count++, projected);
         }
         return output;
       }
 
       if (isArray(input)) return SKIP;
-      const output = {};
-      for (const [key, child] of node.entries) {
+      const output = newContainer({});
+      const { entries } = node;
+      // Indexed, so a replaced array iterator cannot change which fields are visited.
+      for (let index = 0; index < entries.length; index++) {
+        const key = entries[index][0];
+        const child = entries[index][1];
         // A data property of the object itself: accessors are never invoked and inherited
         // properties are never read. A Proxy is consulted only through its descriptor trap.
         const descriptor = ownDescriptor(input, key);
@@ -219,7 +244,8 @@ export function createOutputProjection(spec, options) {
         const projected = project(child, descriptor.value);
         if (projected === SKIP) continue;
         countChars(key.length);
-        output[key] = projected;
+        // A declared toJSON field replaces the hook, and JSON.stringify serializes it as data.
+        defineField(output, key, projected);
       }
       return output;
     }
