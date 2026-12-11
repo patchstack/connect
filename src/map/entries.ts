@@ -8,14 +8,47 @@ import { inputsFromHandler, inputsFromValidator } from './inputs.js';
 import { sinksFrom, type LocalSinks, type SinkContext } from './sinks.js';
 import { linkedFlows } from './flows.js';
 import { collectInvocations } from './invocations.js';
+import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
+import { chainReceiver } from './mounts.js';
+
+/**
+ * The router or app each route registration was made on, by the identifier it hangs off (`router` in
+ * `router.get(…)`), so its mount prefix can be applied once every file has been read. Never serialized.
+ */
+export const endpointReceiver = new WeakMap<object, string>();
+
+/** A route whose handler lives in another module: resolved after the walk, in that module's own context. */
+export interface PendingHandlerRef extends HandlerImport {
+  method?: string;
+  route: string;
+  receiver?: string;
+}
+
+export interface HandlerDiscovery {
+  pending: PendingHandlerRef[];
+  unresolved: number;
+  loadWrapper(ref: HandlerImport): HandlerFn | undefined;
+}
 
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
 
 // --- entry-point recognizers -----------------------------------------------
-export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, bindings: Bindings, ctx: SinkContext): Omit<Endpoint, 'file'>[] {
+export function extractFromFile(
+  sf: any,
+  ts: TsModule,
+  localSinks: LocalSinks,
+  bindings: Bindings,
+  ctx: SinkContext,
+  handlerDiscovery: HandlerDiscovery,
+): Omit<Endpoint, 'file'>[] {
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
   const pagesApi = isPagesApiFile(ctx.owner);
+  const routeReceiver = (expression: any) => chainReceiver(expression, ts);
+  const remember = (ep: Omit<Endpoint, 'file'>, receiver: string) => {
+    endpointReceiver.set(ep, receiver);
+    out.push(ep);
+  };
 
   const visit = (node: any) => {
     if (ts.isVariableStatement(node) && hasExport(node, ts)) {
@@ -97,15 +130,30 @@ export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, b
       if (ROUTE_REGISTER.has(mname)) {
         const args = node.arguments;
         const first = args[0];
-        const route = first && ts.isStringLiteralLike(first) ? first.text : routeFromChain(node.expression.expression, ts);
+        const fromChain = !(first && ts.isStringLiteralLike(first));
+        const route = fromChain ? routeFromChain(node.expression.expression, ts) : first.text;
         const handler = args[args.length - 1];
+        // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
+        const method = HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined;
         if (route !== undefined && isRoutePath(route) && handler && isFnLike(handler, ts)) {
-          out.push(handlerEntry(route, 'route-registration', handler.parameters, handler.body, ts, localSinks, bindings, ctx, {
-            // `use`/`all` register handlers but are not HTTP methods — leave method undefined.
-            method: HTTP_METHODS.has(mname.toUpperCase()) ? mname.toUpperCase() : undefined,
+          remember(handlerEntry(route, 'route-registration', handler.parameters, handler.body, ts, localSinks, bindings, ctx, {
+            method,
             route,
             ...spanOf(node),
-          }));
+          }), routeReceiver(node.expression.expression));
+        } else if (route !== undefined && isRoutePath(route) && handler && (args.length >= 2 || (fromChain && args.length >= 1)) && mname !== 'use') {
+          // `use` with a reference is a mount or a middleware, not a route handler: see mounts.ts.
+          // Passed by reference: `app.get('/x', getUser)`, `router.post('/y', ctrl.create)`.
+          const resolved = resolveHandlerArg(handler, ts, bindings, handlerDiscovery.loadWrapper);
+          if (resolved && 'fn' in resolved) {
+            remember(handlerEntry(route, 'route-registration', resolved.fn.parameters, resolved.fn.body, ts, localSinks, bindings, ctx, {
+              method,
+              route,
+              ...spanOf(node),
+            }), routeReceiver(node.expression.expression));
+          } else if (resolved) {
+            handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver: routeReceiver(node.expression.expression) });
+          } else handlerDiscovery.unresolved++;
         }
       }
       // (3b) Fastify object form: `app.route({ method, url, handler })` — one endpoint per method.
@@ -114,8 +162,9 @@ export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, b
         if (arg && ts.isObjectLiteralExpression(arg)) {
           const reg = routeObject(arg, ts);
           if (reg.url && isRoutePath(reg.url) && reg.handler) {
+            const receiver = routeReceiver(node.expression.expression);
             for (const m of reg.methods.length ? reg.methods : [undefined]) {
-              out.push(handlerEntry(reg.url, 'route-registration', reg.handler.parameters, reg.handler.body, ts, localSinks, bindings, ctx, { method: m, route: reg.url, ...spanOf(node) }));
+              remember(handlerEntry(reg.url, 'route-registration', reg.handler.parameters, reg.handler.body, ts, localSinks, bindings, ctx, { method: m, route: reg.url, ...spanOf(node) }), receiver);
             }
           }
         }
@@ -126,6 +175,25 @@ export function extractFromFile(sf: any, ts: TsModule, localSinks: LocalSinks, b
   };
   visit(sf);
   return out;
+}
+
+/**
+ * The endpoint for a handler found in another module. Everything about the handler (inputs, sinks, flows)
+ * is read in ITS file, with its imports, so sink coordinates point at the lines that make the calls.
+ */
+export function referencedHandlerEntry(
+  ref: PendingHandlerRef,
+  fn: HandlerFn,
+  ts: TsModule,
+  localSinks: LocalSinks,
+  bindings: Bindings,
+  ctx: SinkContext,
+): Omit<Endpoint, 'file'> {
+  return handlerEntry(ref.route, 'route-registration', fn.parameters, fn.body, ts, localSinks, bindings, ctx, {
+    method: ref.method,
+    route: ref.route,
+    ...spanOf(fn),
+  });
 }
 
 /** The function a module's default export names, when it is one: `export default function`, `export default fn`. */

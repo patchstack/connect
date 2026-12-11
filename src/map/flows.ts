@@ -1,4 +1,4 @@
-import type { AddressSpace, ApiInvocation, ArgumentRole, DependencyInputFlow, Flow, InputField, Limitation, Sink, TsModule } from './types.js';
+import type { AddressSpace, ApiInvocation, ArgumentRole, DependencyInputFlow, Flow, InputField, InputSource, Limitation, Sink, TsModule } from './types.js';
 import { bindingKey, calleeName, isValueRead, lineOf, rootIdentifierNode } from './ast.js';
 import { declarationOf, isGlobal } from './scope.js';
 import { REQ_SOURCES } from './inputs.js';
@@ -157,8 +157,8 @@ function spaceOfKey(key: string | undefined): AddressSpace | undefined {
 // the rest as "may reach". Matching is per (address space, path): a read of `query.id` is not evidence
 // about the body field `id`.
 // Spread onto an endpoint: `flows`, plus `limitations` only when there are any (keeps the common case clean).
-export function linkedFlows(body: any, params: any, inputs: InputField[], sinks: Sink[], ts: TsModule, invocations: ApiInvocation[] = []): { flows: Flow[]; flowsTruncated?: true; limitations?: Limitation[]; dependencyInputFlows?: DependencyInputFlow[]; dependencyInputFlowsTruncated?: true } {
-  const { flows: linked, limitations, dependencyInputFlows, dependencyInputFlowsTruncated } = linkFlows(body, params, inputs, sinks, ts, invocations);
+export function linkedFlows(body: any, params: any, inputs: InputField[], sinks: Sink[], ts: TsModule, invocations: ApiInvocation[] = []): { flows: Flow[]; flowsTruncated?: true; limitations?: Limitation[]; dependencyInputFlows?: DependencyInputFlow[]; dependencyInputFlowsTruncated?: true; inputs?: InputField[] } {
+  const { flows: linked, limitations, dependencyInputFlows, dependencyInputFlowsTruncated, wholeInputs } = linkFlows(body, params, inputs, sinks, ts, invocations);
   const { flows, truncated } = boundUnprovenFlows(linked, MAX_UNPROVEN_FLOWS_PER_ENDPOINT);
   return {
     flows,
@@ -166,6 +166,30 @@ export function linkedFlows(body: any, params: any, inputs: InputField[], sinks:
     ...(limitations.length > 0 ? { limitations } : {}),
     ...(dependencyInputFlows.length > 0 ? { dependencyInputFlows } : {}),
     ...(dependencyInputFlowsTruncated ? { dependencyInputFlowsTruncated: true as const } : {}),
+    // Spread after the caller's own `inputs`, so a whole-namespace input joins them only when one was linked.
+    ...(wholeInputs.length > 0 ? { inputs: [...inputs, ...wholeInputs] } : {}),
+  };
+}
+
+// A request namespace handed to a dependency whole (`_.merge({}, defaults, req.body)`): the classic
+// prototype-pollution shape, and invisible while inputs were only ever fields. Recorded as an input named
+// `*` with NO runtime parameter: the engine addresses fields, not namespaces, so no rule can pin it and
+// nothing downstream may treat the link as a coordinate. It is evidence for a reviewer, not a rule.
+const WHOLE_NAMESPACE: Partial<Record<AddressSpace, { source: InputSource; label: string }>> = {
+  post: { source: 'body', label: 'body' },
+  get: { source: 'query', label: 'query string' },
+  cookie: { source: 'cookie', label: 'cookies' },
+};
+
+function wholeNamespaceInput(space: AddressSpace): InputField | undefined {
+  const ns = WHOLE_NAMESPACE[space];
+  if (!ns) return undefined;
+  return {
+    id: `${space}:*`,
+    name: '*',
+    source: ns.source,
+    runtimeParameter: null,
+    runtimeParameterReason: `the whole request ${ns.label} is passed on: no single parameter names what reaches the call`,
   };
 }
 
@@ -176,9 +200,10 @@ function linkFlows(
   sinks: Sink[],
   ts: TsModule,
   invocations: ApiInvocation[],
-): { flows: Flow[]; limitations: Limitation[]; dependencyInputFlows: DependencyInputFlow[]; dependencyInputFlowsTruncated: boolean } {
-  if (!bodyNode || inputs.length === 0 || (sinks.length === 0 && invocations.length === 0)) {
-    return { flows: [], limitations: [], dependencyInputFlows: [], dependencyInputFlowsTruncated: false };
+): { flows: Flow[]; limitations: Limitation[]; dependencyInputFlows: DependencyInputFlow[]; dependencyInputFlowsTruncated: boolean; wholeInputs: InputField[] } {
+  // No inputs still leaves dependency calls to look at: a namespace passed whole names no field.
+  if (!bodyNode || (sinks.length === 0 && invocations.length === 0) || (inputs.length === 0 && invocations.length === 0)) {
+    return { flows: [], limitations: [], dependencyInputFlows: [], dependencyInputFlowsTruncated: false, wholeInputs: [] };
   }
 
   // Tainted roots and the PATH each one stands for. `req` → '' (its own members are the path);
@@ -417,6 +442,7 @@ function linkFlows(
   const dependencyInputFlows: DependencyInputFlow[] = [];
   let dependencyInputFlowsTruncated = false;
   const seenDependencyInputs = new Set<string>();
+  const wholeInputs: InputField[] = [];
   const modeledCalls = new Set(sinks.filter((s) => s.file === undefined && s.start !== undefined && s.end !== undefined)
     .map((s) => `${s.start}:${s.end}`));
   for (const invocation of invocations) {
@@ -436,10 +462,20 @@ function linkFlows(
           // An unlocated request namespace is not enough to identify which runtime parameter a rule
           // would inspect; keep this list to links whose address space is known.
           if (read.space === undefined) continue;
-          for (const input of inputs) {
+          let candidates = inputs;
+          if (read.path === '') {
+            // The namespace itself, not a field of it.
+            let whole = wholeInputs.find((i) => i.id === `${read.space}:*`);
+            if (!whole) {
+              whole = wholeNamespaceInput(read.space);
+              if (whole) wholeInputs.push(whole);
+            }
+            candidates = whole ? [whole] : [];
+          }
+          for (const input of candidates) {
             if (addressSpaceOf(input.source) !== read.space) continue;
-            const inputPath = normalizePath(input.name);
-            if (read.path !== inputPath && !read.path.startsWith(inputPath + '.')) continue;
+            const inputPath = input.name === '*' ? '' : normalizePath(input.name);
+            if (input.name !== '*' && read.path !== inputPath && !read.path.startsWith(inputPath + '.')) continue;
             const key = `${span}:${argumentIndex}:${input.id}:${invocation.package}:${invocation.symbol}`;
             if (seenDependencyInputs.has(key)) continue;
             seenDependencyInputs.add(key);
@@ -467,7 +503,9 @@ function linkFlows(
       }
     }
   }
-  return { flows, limitations: dedupeLimitations(allLimits), dependencyInputFlows, dependencyInputFlowsTruncated };
+  // A whole-namespace input exists only for the links that named it.
+  const linkedWhole = wholeInputs.filter((i) => dependencyInputFlows.some((d) => d.inputId === i.id));
+  return { flows, limitations: dedupeLimitations(allLimits), dependencyInputFlows, dependencyInputFlowsTruncated, wholeInputs: linkedWhole };
 }
 
 function dedupeLimitations(list: Limitation[]): Limitation[] {

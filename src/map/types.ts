@@ -495,6 +495,12 @@ export interface Coverage {
      * directory could not be read. A gap, because "we stopped looking" is not "nothing there".
      */
     skippedDirsUnsettled?: number;
+    /**
+     * Local packages the app depends on (`workspace:`, `file:`, `link:`, or a symlink out of node_modules)
+     * whose source lies outside the mapped directory, so their imports were not walked. Present only when
+     * non-empty.
+     */
+    localPackagesOutside?: string[];
   };
   /** Source roots analyzed, repo-relative. */
   roots: string[];

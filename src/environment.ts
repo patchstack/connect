@@ -17,8 +17,8 @@ import type { Environment, EnvironmentSource } from './types.js';
  * `production` is claimed only when the platform building this project says so through its OWN
  * variables. Some name the tier outright — Vercel's `VERCEL_TARGET_ENV` or `VERCEL_ENV`, Netlify's `CONTEXT`, GitLab's
  * `CI_ENVIRONMENT_TIER` — and the same variable naming a preview makes the build `sandbox`: not the live
- * site, and known not to be. Others name only the branch: Cloudflare Pages and Workers Builds, AWS
- * Amplify, GitHub Actions, and GitLab without a tier. There the label rests on the branch NAME — `main`,
+ * site, and known not to be. Others name only the branch: Cloudflare Pages and Workers Builds, Coolify,
+ * AWS Amplify, GitHub Actions, and GitLab without a tier. There the label rests on the branch NAME — `main`,
  * `master`, `production`, `prod`, `release` and `live` are taken to be the branch that goes live, any other
  * branch is a preview — which is an assumption, and the evidence line says so. A pull-request build
  * anywhere is `sandbox`: it is a check, not a deploy. A Replit Deployment is `production` and the Replit
@@ -156,6 +156,15 @@ const DISCRIMINATORS: readonly Discriminator[] = [
         return environmentFromBranch('WORKERS_CI_BRANCH', env.WORKERS_CI_BRANCH);
       }
       return null;
+    },
+  },
+  {
+    // Coolify names the branch it deploys and no tier. A preview deployment builds `pull/<id>/head`,
+    // which is not a production branch by name.
+    platform: 'coolify',
+    read: (env) => {
+      if (!set(env.COOLIFY_RESOURCE_UUID) || !set(env.COOLIFY_BRANCH)) return null;
+      return environmentFromBranch('COOLIFY_BRANCH', env.COOLIFY_BRANCH);
     },
   },
   {
@@ -303,10 +312,13 @@ export interface InferredEnvironment {
  *                only after every platform discriminator has declined, so a builder-made project
  *                deployed through Netlify, Vercel or Cloudflare is still decided by that platform.
  *                A builder project is `production` only while a build lifecycle script is running.
+ * @param versions The runtime's `process.versions`. A WebContainer names itself there, not in the
+ *                 environment.
  */
 export function inferEnvironment(
   env: EnvLike = process.env,
   builder: string | null = null,
+  versions: Readonly<Record<string, string | undefined>> = process.versions,
 ): InferredEnvironment {
   for (const discriminator of DISCRIMINATORS) {
     const verdict = discriminator.read(env);
@@ -317,6 +329,17 @@ export function inferEnvironment(
         source: 'platform',
       };
     }
+  }
+
+  // A WebContainer runs Node inside the owner's browser tab: it is how Bolt and StackBlitz run a
+  // project's editor. Whatever runs there, a build included, is a preview nobody else can reach, and
+  // never the published site.
+  if (set(versions.webcontainer)) {
+    return {
+      environment: 'sandbox',
+      evidence: [`webcontainer: process.versions.webcontainer=${versions.webcontainer} (an editor preview in the browser)`],
+      source: 'platform',
+    };
   }
 
   // Only a build is the publish step. An install, a direct run or a dev script in the same project is

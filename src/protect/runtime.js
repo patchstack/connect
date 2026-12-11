@@ -48,6 +48,7 @@ import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
+export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 // The seam side of `protect --check --runtime`. Exported because a scaffolded guard is a file in the
 // app, and it has to be able to answer a verification request without carrying the logic itself.
 export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
@@ -248,21 +249,16 @@ export async function createProtection(options = {}) {
   const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : 5_000;
   // Resolved once and threaded through ctx: reading it is a filesystem hit on
   // runtimes that have one, and refreshes should not repeat it.
-  const pulseAuth = await resolvePulseAuth(options);
+  // `let`: both are replaced at boot when the site refuses the key (see below).
+  let pulseAuth = await resolvePulseAuth(options);
   // Rules are fetched with the site credential when there is one, and otherwise with the read-only
   // rules-reader shipped in the guard's own rules file — the case of a published app built without the
   // site credential. The reader is used for nothing else: reporting and the activation responder need
   // the site credential, and without it they stay off.
-  const rulesAuth = pulseAuth ?? bundledRulesReader(options.rules);
-  // Reports the live deployment from the running server (host, and build when the guard carries one), so a
-  // server-rendered app registers as deployed without waiting for a browser to load the widget. Uses the
-  // same credential the rules fetch does; a no-op without one, or without a site.
-  const liveReporter = createLiveReporter({
-    siteUuid: options.siteUuid,
-    pulseAuth: rulesAuth,
-    baseUrl: options.pulseRulesUrl,
-    fetchImpl: options.fetchImpl,
-  });
+  const reader = bundledRulesReader(options.rules);
+  let rulesAuth = pulseAuth ?? reader;
+  // Set when Patchstack refused the key for this site and the guard went on with the reader instead.
+  let keyRefused = false;
   // A site UUID with no credential behind it, said out loud ONCE at boot.
   //
   // Resolution reads the config files, so it needs a filesystem and a working directory. The
@@ -313,10 +309,40 @@ export async function createProtection(options = {}) {
   // Read once and reused below, so the state reported on the fetch and the state compared against the
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
-  const bundle = await resolveRules(options, store, {
+  let bundle = await resolveRules(options, store, {
     timeoutMs: bootTimeoutMs,
     pulseAuth: rulesAuth,
     detectionState: preFetchState,
+  });
+  // A key that this site refuses can never fetch its rules or report for it: a revoked key, or one made for
+  // another project, such as a copy of the app that registered a site of its own and kept that site's key
+  // beside this site's UUID. A guard holding it is silently frozen on its bundled rules. The reader in the
+  // rules file was issued for THIS site, so the guard goes on exactly as an app deployed without the key does.
+  if (pulseAuth && reader && reader !== pulseAuth && /^API returned 40[13]$/.test(bundle.source?.reason ?? '')) {
+    const message =
+      'Patchstack: the API key this guard found was refused for site ' + options.siteUuid +
+      ': it is invalid, revoked, or made for another project. The guard is fetching rules and reporting with the read-only ' +
+      'credential in its rules file instead. Run npx @patchstack/connect login in the project and redeploy ' +
+      'to replace the key.';
+    notify(onError, new Error(message), 'onError');
+    console.warn(message);
+    keyRefused = true;
+    pulseAuth = undefined;
+    rulesAuth = reader;
+    bundle = await resolveRules(options, store, {
+      timeoutMs: bootTimeoutMs,
+      pulseAuth: rulesAuth,
+      detectionState: stateFor(await cachedOrigin()).state,
+    });
+  }
+  // Reports the live deployment from the running server (host, and build when the guard carries one), so a
+  // server-rendered app registers as deployed without waiting for a browser to load the widget. Uses the
+  // same credential the rules fetch does; a no-op without one, or without a site.
+  const liveReporter = createLiveReporter({
+    siteUuid: options.siteUuid,
+    pulseAuth: rulesAuth,
+    baseUrl: options.pulseRulesUrl,
+    fetchImpl: options.fetchImpl,
   });
   let synchronization = bundle.synchronization ?? null;
   let lastCheckedAt = bundle.source?.ok ? Date.now() : null;
@@ -2127,7 +2153,8 @@ export async function createProtection(options = {}) {
   // rule. Loaded once, up front, only when a refresh path is enabled — a refresh-off production
   // guard never pulls in the scan pipeline; a load/report failure never blocks the rule refresh.
   let reporter = null;
-  if (refreshable && options.siteUuid && options.reportManifest !== false && cwd) {
+  // Not with a refused key: the manifest post reads the same key from the project and is refused every tick.
+  if (refreshable && options.siteUuid && options.reportManifest !== false && cwd && !keyRefused) {
     try {
       ({ reportManifest: reporter } = await import('./refresh-manifest.js'));
     } catch (err) {

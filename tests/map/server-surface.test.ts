@@ -88,6 +88,19 @@ describe('a static build, only when one is named', () => {
     expect(await stateOf(VITE_APP)).toBe('static-build-detected');
   });
 
+  it('reports a static build for a hand-written HTML site with no package.json, and not once a file serves', async () => {
+    const site = { 'index.html': '<script src="app.js"></script>', 'app.js': 'document.title = "hi";' };
+
+    expect(await mapOf(site)).toMatchObject({
+      serverSurface: {
+        state: 'static-build-detected',
+        evidence: [{ signal: 'static-generator', source: 'plain HTML (index.html, no build step)' }],
+      },
+    });
+    expect(await stateOf({ ...site, 'worker.js': 'export default { fetch: () => new Response("hi") };' }))
+      .toBe('unknown');
+  });
+
   it('recognizes the other common generators', async () => {
     expect(await stateOf({ 'package.json': JSON.stringify({ devDependencies: { 'react-scripts': '5' } }) }))
       .toBe('static-build-detected');

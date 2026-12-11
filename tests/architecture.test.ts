@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -149,5 +149,87 @@ describe('classifyArchitecture: none needs positive static-only evidence', () =>
     manifest({ '@11ty/eleventy': '^3.0.0' });
     writeFileSync(path.join(cwd, 'index.js'), "console.log('build helper, serves nothing');\n");
     expect(classifyArchitecture(cwd).requestPath).toBe('none');
+  });
+});
+
+describe('classifyArchitecture: a hand-written HTML site', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(path.join(tmpdir(), 'patchstack-architecture-plain-'));
+    // What `setup` leaves in a project with no build step: its own package, a dependency scan on install,
+    // and the generic guard module, which nothing in such a project imports.
+    writeFileSync(path.join(cwd, 'index.html'), '<!doctype html><script src="game/engine.js"></script>');
+    writeFileSync(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({
+        name: 'site',
+        scripts: { postinstall: 'patchstack-connect scan' },
+        dependencies: { '@patchstack/connect': '^0.5.0' },
+        devDependencies: { typescript: '^5.0.0' },
+      }),
+    );
+    mkdirSync(path.join(cwd, 'game'));
+    writeFileSync(path.join(cwd, 'game', 'engine.js'), 'window.addEventListener("keydown", () => {});\n');
+    mkdirSync(path.join(cwd, 'patchstack'));
+    writeFileSync(
+      path.join(cwd, 'patchstack', 'guard.cjs'),
+      readFileSync(new URL('../src/protect/templates/generic-guard.cjs', import.meta.url), 'utf8'),
+    );
+  });
+
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('has no request path', () => {
+    const verdict = classifyArchitecture(cwd);
+
+    expect(verdict.requestPath).toBe('none');
+    expect(verdict.evidence).toEqual(['static build: plain HTML (index.html, no build step)']);
+  });
+
+  // Each of these serves without an import or a file name the entry-point lists would catch, so only the
+  // read of every script file stands between it and a verdict that withholds protection.
+  it.each([
+    ['a node:http server under any file name', 'tools/main.js', "require('http').createServer(() => {}).listen(3000);"],
+    ['a Bun server', 'run.ts', "Bun.serve({ fetch: () => new Response('hi') });"],
+    ['a worker handler', 'handler.ts', 'export default {\n  async fetch(request) { return new Response("hi"); },\n};'],
+    ['a Pages-style function', 'deep/route.js', 'export const onRequest = () => new Response("hi");'],
+  ])('is unknown beside %s', (_label, file, source) => {
+    mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    writeFileSync(path.join(cwd, file), source);
+
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown when a platform config can declare a runtime', () => {
+    writeFileSync(path.join(cwd, 'sf.jsonc'), '{ "runtime": { "kind": "functions", "entry": "handler.ts" } }');
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown with any other package, or any script that is not one setup wires', () => {
+    const base = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ ...base, dependencies: { ...base.dependencies, esbuild: '^0.20.0' } }));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ ...base, scripts: { ...base.scripts, start: 'node app.js' } }));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown when a file could not be read in full', () => {
+    // A link may point at a server outside the project, and a file past the size cap is not read.
+    symlinkSync(path.join(cwd, 'game'), path.join(cwd, 'linked'));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+
+    rmSync(path.join(cwd, 'linked'));
+    writeFileSync(path.join(cwd, 'game', 'bundle.js'), `// ${'x'.repeat(2 * 1024 * 1024)}\n`);
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('needs the index.html', () => {
+    rmSync(path.join(cwd, 'index.html'));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
   });
 });

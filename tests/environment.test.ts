@@ -129,6 +129,25 @@ describe('inferEnvironment', () => {
     });
   });
 
+  it('decides a Coolify build by the branch it deploys, and reads a preview as a sandbox', () => {
+    expect(
+      inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc', COOLIFY_BRANCH: 'main', COOLIFY_FQDN: 'app.example.test' }),
+    ).toEqual({
+      environment: 'production',
+      evidence: ['coolify: COOLIFY_BRANCH=main (a production branch by name)'],
+      source: 'platform',
+    });
+    expect(inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc', COOLIFY_BRANCH: 'pull/12/head' })).toEqual({
+      environment: 'sandbox',
+      evidence: ['coolify: COOLIFY_BRANCH=pull/12/head (not a production branch by name)'],
+      source: 'platform',
+    });
+    expect(inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc', COOLIFY_BRANCH: 'staging' }).environment).toBe('sandbox');
+    // A branch with no Coolify resource behind it is not a Coolify build.
+    expect(inferEnvironment({ COOLIFY_BRANCH: 'main' }).environment).toBe('local');
+    expect(inferEnvironment({ COOLIFY_RESOURCE_UUID: 'r1abc' }).environment).toBe('local');
+  });
+
   it('decides a Cloudflare Workers Builds build by its branch name', () => {
     expect(inferEnvironment({ WORKERS_CI: '1', WORKERS_CI_BRANCH: 'main' })).toEqual({
       environment: 'production',
@@ -262,6 +281,31 @@ describe('inferEnvironment', () => {
     expect(inferEnvironment({ GITHUB_ACTIONS: 'true', GITHUB_REF_NAME: '' }).environment).toBe('local');
     expect(inferEnvironment({ GITLAB_CI: 'true', CI_ENVIRONMENT_TIER: '', CI_COMMIT_BRANCH: '' }).environment).toBe('local');
     expect(inferEnvironment({ REPL_ID: '', REPLIT_DEPLOYMENT: '' }).environment).toBe('local');
+  });
+});
+
+describe('inferEnvironment in a WebContainer', () => {
+  const webcontainer = { node: '20.19.1', webcontainer: '0.1.0' };
+
+  it('reads a run inside a WebContainer, a build included, as sandbox', () => {
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, null, webcontainer)).toEqual({
+      environment: 'sandbox',
+      evidence: ['webcontainer: process.versions.webcontainer=0.1.0 (an editor preview in the browser)'],
+      source: 'platform',
+    });
+  });
+
+  it('lets the hosting platform decide first, so a build where it deploys is graded by that platform', () => {
+    expect(inferEnvironment({ NETLIFY: 'true', CONTEXT: 'production' }, null, webcontainer).environment).toBe('production');
+  });
+
+  it('reads a WebContainer as sandbox ahead of the builder rule, which would call a build a publish', () => {
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, 'lovable', webcontainer).environment).toBe('sandbox');
+  });
+
+  it('is unchanged for an ordinary Node runtime', () => {
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, null, { node: '20.19.1' }).environment).toBe('local');
+    expect(inferEnvironment({ npm_lifecycle_event: 'build' }, null, { node: '20.19.1', webcontainer: '' }).environment).toBe('local');
   });
 });
 

@@ -219,6 +219,15 @@ function capEndpoint(e: Endpoint, limits: IngestLimits): Endpoint {
 
   let links = e.dependencyInputFlows;
   let linksTruncated = e.dependencyInputFlowsTruncated === true;
+  // A link names its input: one whose input was capped away would point at nothing.
+  if (links !== undefined && inputs.omitted > 0) {
+    const kept = new Set(inputs.kept.map((i) => i.id));
+    const linked = links.filter((l) => l.inputId === undefined || kept.has(l.inputId));
+    if (linked.length < links.length) {
+      links = linked;
+      linksTruncated = true;
+    }
+  }
   if (links !== undefined && links.length > limits.dependencyInputFlowsPerEndpoint) {
     links = links.slice(0, limits.dependencyInputFlowsPerEndpoint);
     linksTruncated = true;

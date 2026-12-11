@@ -270,7 +270,7 @@ Only when the person asks you to publish the site. Start with `npx @patchstack/c
 
    **How each environment is labelled:**
 
-   - A build platform's tier (Vercel, Netlify, Render, Railway, GitLab CI) or a branch named `main`, `master`, `production`, `prod`, `release` or `live` (Cloudflare Pages and Workers Builds, AWS Amplify, GitHub Actions, GitLab CI without a tier) reports `production`; a preview, pull request or other branch there reports `sandbox`, as does the Replit workspace, while a Replit Deployment reports `production`.
+   - A build platform's tier (Vercel, Netlify, Render, Railway, GitLab CI) or a branch named `main`, `master`, `production`, `prod`, `release` or `live` (Cloudflare Pages and Workers Builds, Coolify, AWS Amplify, GitHub Actions, GitLab CI without a tier) reports `production`; a preview, pull request or other branch there reports `sandbox`, as does the Replit workspace, while a Replit Deployment reports `production`.
    - A build in a project the builder generated and builds for itself (Lovable, Replit) reports `production` without an override, because the edit preview is a dev server and a build is the publish step — which is exactly why the sandbox label belongs in the workspace process and not in a file. Anything other than a build lifecycle script in such a project (an install, `setup`, a direct `scan`) reports `sandbox`.
    - A scan on a developer's machine, in a CI runner this does not know (`CI=true` alone), or on a platform with no such signal reports `local` on its own, and the dashboard shows that app as configured, not deployed.
 
@@ -737,6 +737,10 @@ set **`trustLocalRuleScope: true`** to take responsibility for the match.
 
 Running `setup` authorizes this workflow, including its prebuild map uploads. Standalone mapping sends nothing without `--upload`. The identifier is a one-way
 digest of the map — never a message, an author, a diff, a branch name, source text, or environment value.
+
+## Opt-in JSON body limits
+
+The `/protect` entry point exports `readBoundedJsonBody` for route handlers that own their JSON decoder. It enforces host-configured byte, nesting, and token limits before decoding. Wire it on the original body stream before a parser consumes it. The host chooses the routes and limits and handles the error status. The helper processes the body locally.
 
 ## Runtime guard reporting
 

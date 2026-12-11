@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { posix } from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
 
@@ -28,6 +29,15 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
   const lines = raw.split(/\r?\n/);
   const directNames = collectDirectDepNames(lines);
   const packageKeys = collectPackagesBlockKeys(lines);
+  const devFlags = collectPackagesDevFlags(lines);
+  // v5-v8 mark a package `dev: true` when only devDependencies reach it, `dev: false` when only production
+  // does, and leave the flag off when both do: so there, a missing flag is production. v9 dropped the flag
+  // altogether, and an unknown version is not guessed at, so both read as unknown scope.
+  const major = lockfileMajor(lines);
+  // v9 has no flag, but the scope is still in the file: walk the resolved graph from every importer's
+  // production dependencies. Anything that walk does not reach is only there for devDependencies.
+  const v9Production = major === 9 ? v9ProductionKeys(lines) : null;
+  const devKnown = (major !== null && major >= 5 && major <= 8) || v9Production !== null;
 
   if (packageKeys.length === 0) {
     throw new PatchstackError(
@@ -47,6 +57,9 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
       name: parsed.name,
       version: parsed.version,
       direct: directNames.has(parsed.name),
+      ...(devKnown
+        ? { dev: v9Production !== null ? !v9Production.has(unquote(key)) : devFlags.get(key) === true }
+        : {}),
     });
   }
 
@@ -183,6 +196,64 @@ function collectPackagesBlockKeys(lines: string[]): string[] {
   }
 
   return keys;
+}
+
+/** The major of the top-level `lockfileVersion:` (`5.4`, `'6.0'`, `'9.0'`), or null when absent or unreadable. */
+function lockfileMajor(lines: string[]): number | null {
+  for (const line of lines) {
+    const match = /^lockfileVersion:\s*['"]?(\d+)(?:\.\d+)?['"]?\s*$/.exec(line);
+    if (match !== null) return Number(match[1]);
+  }
+  return null;
+}
+
+/**
+ * The `dev:` flag of each entry in the top-level `packages:` block, keyed like collectPackagesBlockKeys.
+ * Only a literal `true` or `false` counts; anything else leaves the entry without a flag.
+ */
+function collectPackagesDevFlags(lines: string[]): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  let inBlock = false;
+  let childIndent: number | null = null;
+  let current: string | null = null;
+
+  for (const line of lines) {
+    if (isBlankOrComment(line)) {
+      continue;
+    }
+
+    const indent = indentOf(line);
+
+    if (!inBlock) {
+      if (indent === 0 && line.trim() === 'packages:') {
+        inBlock = true;
+      }
+      continue;
+    }
+
+    if (indent === 0) {
+      break;
+    }
+
+    childIndent ??= indent;
+
+    if (indent === childIndent) {
+      const content = line.slice(indent);
+      current = content.endsWith(':') ? content.slice(0, -1) : null;
+      continue;
+    }
+
+    if (current === null || indent <= childIndent) {
+      continue;
+    }
+
+    const match = /^dev:\s*(true|false)\s*$/.exec(line.trim());
+    if (match !== null) {
+      flags.set(current, match[1] === 'true');
+    }
+  }
+
+  return flags;
 }
 
 /**
@@ -325,6 +396,161 @@ function collectFromTopLevelSection(
       out.add(name);
     }
   }
+}
+
+function unquote(s: string): string {
+  const t = s.trim();
+  return (t.startsWith("'") && t.endsWith("'")) || (t.startsWith('"') && t.endsWith('"')) ? t.slice(1, -1) : t;
+}
+
+/** `name: value` on one line, both unquoted; null for a line that opens a nested block. */
+function keyValue(trimmed: string): [string, string] | null {
+  const m = /^('[^']+'|"[^"]+"|[^:\s]+):\s+(.+)$/.exec(trimmed);
+  return m ? [unquote(m[1] ?? ''), unquote(m[2] ?? '')] : null;
+}
+
+/** The snapshot key a dependency `name` at `version` resolves to; null for a workspace link. */
+function snapshotKey(name: string, version: string): string | null {
+  if (version.startsWith('link:')) return null;
+  // An alias resolves to another package: `string-width-cjs: string-width@4.2.3`.
+  if (/^@?[^@()]+@[^@]/.test(version) && !/^\d/.test(version)) return version;
+  return `${name}@${version}`;
+}
+
+/**
+ * pnpm 9: the package keys (peer suffix stripped) that some importer's `dependencies` or
+ * `optionalDependencies` reach through `snapshots:`. Null when the graph cannot be walked with certainty
+ * (no snapshots, or an edge naming a snapshot that is not there): scope is then unknown, never guessed.
+ */
+function v9ProductionKeys(lines: string[]): Set<string> | null {
+  const roots: string[] = [];
+  const graph = new Map<string, string[]>();
+  const importers = new Set<string>();
+  const productionLinks: (string | null)[] = [];
+  const unresolvedSnapshots = new Set<string>();
+
+  // importers > <path> > dependencies|optionalDependencies > <name>: > version: <v>
+  let section: 'importers' | 'snapshots' | null = null;
+  let importerIndent = -1;
+  let importerFieldIndent = -1;
+  let importer = '';
+  let prodSection = false;
+  let depEntryIndent = -1;
+  let depName: string | null = null;
+  let snapshot: string | null = null;
+  let snapshotIndent = -1;
+  let snapshotFieldIndent = -1;
+
+  const recordRoot = (name: string, version: string) => {
+    const target = snapshotKey(name, version);
+    if (target !== null) roots.push(target);
+    else {
+      const link = version.slice('link:'.length).replaceAll('\\', '/');
+      productionLinks.push(link === '' || posix.isAbsolute(link) || /^[a-z]:/i.test(link)
+        ? null : posix.normalize(posix.join(importer, link)));
+    }
+  };
+
+  for (const line of lines) {
+    if (isBlankOrComment(line)) continue;
+    const indent = indentOf(line);
+    const trimmed = line.trim();
+    if (indent === 0) {
+      if (depName !== null) return null;
+      section = trimmed === 'importers:' ? 'importers' : trimmed === 'snapshots:' ? 'snapshots' : null;
+      prodSection = false;
+      snapshot = null;
+      depName = null;
+      continue;
+    }
+    if (section === 'importers') {
+      const key = stripTrailingColon(trimmed);
+      const kv = keyValue(trimmed);
+      if (importerIndent < 0) importerIndent = indent;
+      if (indent === importerIndent) {
+        if (depName !== null || (key === null && kv?.[1] !== '{}')) return null;
+        importer = posix.normalize(unquote(key ?? kv![0]));
+        importers.add(importer);
+        importerFieldIndent = -1;
+        prodSection = false;
+        continue;
+      }
+      if (importerFieldIndent < 0) importerFieldIndent = indent;
+      if (indent === importerFieldIndent) {
+        if (depName !== null) return null;
+        const field = key ?? kv?.[0];
+        prodSection = field === 'dependencies' || field === 'optionalDependencies';
+        // A flow mapping is valid YAML, but its edges are outside this line reader's vocabulary.
+        if (prodSection && key === null && kv?.[1] !== '{}') return null;
+        depEntryIndent = -1;
+        continue;
+      }
+      if (!prodSection) continue;
+      if (depEntryIndent < 0) depEntryIndent = indent;
+      if (indent === depEntryIndent) {
+        if (depName !== null) return null;
+        if (key !== null) depName = unquote(key);
+        else if (kv) recordRoot(kv[0], kv[1]);
+        else return null;
+      } else if (kv?.[0] === 'version' && depName !== null) {
+        recordRoot(depName, kv[1]);
+        depName = null;
+      }
+      continue;
+    }
+    if (section === 'snapshots') {
+      if (snapshot === null || indent <= snapshotIndent) {
+        const key = stripTrailingColon(trimmed);
+        if (key === null) {
+          // A snapshot with nothing to say: `'foo@1.0.0': {}`.
+          const kv = keyValue(trimmed);
+          if (kv && kv[1] === '{}') graph.set(kv[0], graph.get(kv[0]) ?? []);
+          snapshot = null;
+          continue;
+        }
+        snapshot = unquote(key);
+        snapshotIndent = indent;
+        snapshotFieldIndent = -1;
+        graph.set(snapshot, graph.get(snapshot) ?? []);
+        prodSection = false;
+        continue;
+      }
+      const key = stripTrailingColon(trimmed);
+      const kv = keyValue(trimmed);
+      if (snapshotFieldIndent < 0) snapshotFieldIndent = indent;
+      if (indent === snapshotFieldIndent) {
+        // `dependencies:` and `optionalDependencies:` ship; `transitivePeerDependencies:` is a list of names.
+        const field = key ?? kv?.[0];
+        prodSection = field === 'dependencies' || field === 'optionalDependencies';
+        if (prodSection && key === null && kv?.[1] !== '{}') return null;
+        continue;
+      }
+      if (!prodSection) continue;
+      if (kv === null) return null;
+      const target = snapshotKey(kv[0], kv[1]);
+      if (target !== null) graph.get(snapshot)!.push(target);
+      else unresolvedSnapshots.add(snapshot); // no importer path to resolve a snapshot-relative link
+    }
+  }
+
+  if (importers.size === 0 || depName !== null || graph.size === 0
+      || productionLinks.some((link) => link === null || !importers.has(link))) return null;
+  const seen = new Set<string>();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const key = queue.pop()!;
+    if (seen.has(key)) continue;
+    const edges = graph.get(key);
+    if (edges === undefined || unresolvedSnapshots.has(key)) return null;
+    seen.add(key);
+    queue.push(...edges);
+  }
+  const production = new Set<string>();
+  for (const key of seen) {
+    const paren = key.indexOf('(');
+    production.add(paren >= 0 ? key.slice(0, paren) : key);
+  }
+  return production;
 }
 
 function stripTrailingColon(s: string): string | null {
