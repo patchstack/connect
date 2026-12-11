@@ -617,7 +617,7 @@ a generic guard file and lists the wiring under `To do`. This finishes it for an
    | --- | --- | --- |
    | `fetch(request, …)` returning a `Response`: Cloudflare Workers, Bun, Deno, Hono, an `export default { fetch }` module | `protectFetch` | `export default { fetch: protectFetch(app.fetch.bind(app)) }` |
    | `(req, res)` on Node's `http` server, including what Koa's `app.callback()` returns | `patchstackMiddleware`, before anything reads the body | `http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res)))` |
-   | Express or Connect | `patchstackMiddleware`, registered first, before body parsers and routes | `app.use(patchstackMiddleware)` |
+   | Express or Connect | The generic guard's `patchstackMiddleware`, before body parsers and routes. It reads the request stream itself. If the guard file is the Express guard `protect` wrote, register it after the body parser instead: it reads the parsed `req.body` and never the stream | `app.use(patchstackMiddleware)` |
    | Fastify | the plugin `protect` writes for it | run `npx @patchstack/connect protect` |
 
    Keep any extra arguments the host passes (`env`, `ctx`) flowing through to the handler. The wrapped
