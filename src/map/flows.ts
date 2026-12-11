@@ -3,7 +3,7 @@ import { bindingKey, calleeName, isValueRead, lineOf, rootIdentifierNode } from 
 import { declarationOf, isGlobal } from './scope.js';
 import { REQ_SOURCES } from './inputs.js';
 import { addressSpaceOf, isProvenFlow } from './coordinates.js';
-import { argumentRoleOf, CANDIDATE_FAMILIES } from './sinks.js';
+import { argumentRoleOf, CANDIDATE_FAMILIES, roleMethodOf } from './sinks.js';
 
 const MAX_DEPENDENCY_INPUT_FLOWS_PER_ENDPOINT = 100;
 /**
@@ -334,11 +334,14 @@ function linkFlows(
       // (`.update({…}).eq('id', data.id)` is one operation). Never the enclosing statement: a sibling
       // expression such as `Promise.all([audit(data.title), db.insert({…})])` must not lend evidence.
       for (const call of fluentChainCalls(node, ts)) {
-        const method = calleeName(call, ts);
+        // The sink's own call is read by the API it was recognized as (see `roleMethodOf`); the other
+        // calls of its chain by their own names.
+        const own = call === node;
+        const method = own ? roleMethodOf(sink, calleeName(call, ts)) : calleeName(call, ts);
         const args = call.arguments ?? [];
         for (const a of args) for (const l of sinkArgumentLimitations(a, ts, rootPath)) sinkLimits.push(l);
         for (let i = 0; i < args.length; i++) {
-          const role = argumentRoleOf(sink.kind, method, i, args.length);
+          const role = argumentRoleOf(sink.kind, method, i, args.length, own ? sink.package : undefined);
           // Is the ARGUMENT ITSELF the read (`readFileSync(req.body.p)`), or does the read sit inside a
           // larger expression (`readFileSync('/tmp/' + req.body.p)`)? Both mean the value arrives in the
           // same parameter, but only the first says what reaches the sink is exactly what arrived — the

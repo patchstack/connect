@@ -37,17 +37,24 @@ const packageSinkModels = () => {
   if (!block) throw new Error('could not find PACKAGE_SINK_MODELS in src/map/capabilities.ts');
 
   return [...block.matchAll(/\{([\s\S]*?)\}/g)].map((entry) => {
+    const optional = (name) => new RegExp(`\\b${name}: '([^']+)'`).exec(entry[1])?.[1];
     const field = (name) => {
-      const value = new RegExp(`${name}: '([^']+)'`).exec(entry[1])?.[1];
+      const value = optional(name);
       if (!value) throw new Error(`PACKAGE_SINK_MODELS entry is missing ${name}`);
       return value;
     };
+    const index = /\bargumentIndex: (\d+)/.exec(entry[1])?.[1];
+    const receiver = optional('receiver');
+    const candidateFamily = optional('candidateFamily');
+    // Key order is the contract's: a record without the optional fields serializes as it always has.
     return {
       package: field('package'),
       api: field('api'),
+      ...(receiver !== undefined ? { receiver } : {}),
       sinkKind: field('sinkKind'),
       argumentRole: field('argumentRole'),
-      candidateFamily: field('candidateFamily'),
+      ...(index !== undefined ? { argumentIndex: Number(index) } : {}),
+      ...(candidateFamily !== undefined ? { candidateFamily } : {}),
     };
   });
 };
@@ -69,6 +76,7 @@ const manifest = {
   inputSources: arrayOf('INPUT_SOURCES'),
   invocationKinds: arrayOf('INVOCATION_KINDS'),
   invocationResolutions: arrayOf('INVOCATION_RESOLUTIONS'),
+  sinkModelReceivers: arrayOf('SINK_MODEL_RECEIVERS'),
   packageSinkModels: packageSinkModels(),
 };
 

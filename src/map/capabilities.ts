@@ -20,7 +20,7 @@
  * member is breaking and bumps the MAJOR, because a consumer pinned to the old list will keep emitting a
  * value that can no longer match.
  */
-export const CAPABILITY_VERSION = '1.3.0';
+export const CAPABILITY_VERSION = '1.4.0';
 
 /** Sink families the extractor recognizes. A dangerous OPERATION, not a package. */
 export const SINK_KINDS = ['db', 'fs', 'http', 'exec', 'eval'] as const;
@@ -95,12 +95,37 @@ export const INPUT_SOURCES = [
 ] as const;
 
 /**
+ * How a modeled API is reached from the package, for `PACKAGE_SINK_MODELS[].receiver`:
+ *
+ *   export       a named export, called on the module object (`tar.x(o)`) or as an imported name
+ *                (`import { x } from 'tar'; x(o)`). A dotted `api` names a static member of an export
+ *                (`MongoClient.connect`).
+ *   module       the module object itself, called (`const spawn = require('cross-spawn'); spawn(c)`);
+ *                `api` is the name the package documents for that call.
+ *   constructor  an export constructed with `new` (`new Client(url)`).
+ *   instance     a method on a value the package returned through a traced factory
+ *                (`const User = mongoose.model(...); User.find(filter)`).
+ *
+ * A record without `receiver` is reached as an export, an export's member, or a destructured import.
+ */
+export const SINK_MODEL_RECEIVERS = ['export', 'module', 'constructor', 'instance'] as const;
+
+/**
  * Package APIs whose implementation is modeled as a sink.
  *
  * The generic vocabularies above can say that an `eval`/`code` flow exists, but an author deciding
  * whether a particular package supports a sink-side reachability detector also needs to know which APIs
  * the extractor actually recognizes. Publishing this table keeps that decision tied to the recognizer
  * instead of leaving every consumer to guess from the package name.
+ *
+ * `argumentIndex` is the argument that carries attacker data (0 when absent). `candidateFamily` is the
+ * mitigation class a request value in that argument supports, and is absent where none is blockable by a
+ * rule: such a model still reports the call and which request values reach it — the reachability a
+ * verdict needs — without claiming a rule can be compiled from it.
+ *
+ * Only APIs that take attacker data as an argument are modeled. A package whose flaws are reached through
+ * its own parsing of protocol data (a TLS peer, an SMTP server, a crafted key) has no argument a request
+ * value flows into, and stays visible through the import and API-invocation inventories instead.
  */
 export const PACKAGE_SINK_MODELS = [
   {
@@ -110,13 +135,58 @@ export const PACKAGE_SINK_MODELS = [
     argumentRole: 'code',
     candidateFamily: 'code-injection',
   },
-] as const satisfies readonly {
+  // `spawn(command, args, options)`: the module is the spawn function, and `spawn`/`sync` are its
+  // members. The command is resolved through a shell on Windows.
+  { package: 'cross-spawn', api: 'spawn', receiver: 'module', sinkKind: 'exec', argumentRole: 'command', argumentIndex: 0, candidateFamily: 'command-injection' },
+  { package: 'cross-spawn', api: 'spawn', receiver: 'export', sinkKind: 'exec', argumentRole: 'command', argumentIndex: 0, candidateFamily: 'command-injection' },
+  { package: 'cross-spawn', api: 'sync', receiver: 'export', sinkKind: 'exec', argumentRole: 'command', argumentIndex: 0, candidateFamily: 'command-injection' },
+  // Every undici entry point that opens a connection takes the origin or URL first.
+  { package: 'undici', api: 'request', receiver: 'export', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'stream', receiver: 'export', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'pipeline', receiver: 'export', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'connect', receiver: 'export', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'upgrade', receiver: 'export', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'fetch', receiver: 'export', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'Client', receiver: 'constructor', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'Pool', receiver: 'constructor', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'WebSocket', receiver: 'constructor', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  { package: 'undici', api: 'EventSource', receiver: 'constructor', sinkKind: 'http', argumentRole: 'url', argumentIndex: 0, candidateFamily: 'ssrf' },
+  // `x`/`extract` write an archive's entries to disk and `t`/`list` parse one; the options object names
+  // the archive file and the target directory. No rule family: the danger is the archive's content.
+  { package: 'tar', api: 'x', receiver: 'export', sinkKind: 'fs', argumentRole: 'options', argumentIndex: 0 },
+  { package: 'tar', api: 'extract', receiver: 'export', sinkKind: 'fs', argumentRole: 'options', argumentIndex: 0 },
+  { package: 'tar', api: 't', receiver: 'export', sinkKind: 'fs', argumentRole: 'options', argumentIndex: 0 },
+  { package: 'tar', api: 'list', receiver: 'export', sinkKind: 'fs', argumentRole: 'options', argumentIndex: 0 },
+  // The connection string decides which server the driver talks to and with which credentials.
+  { package: 'mongodb', api: 'MongoClient', receiver: 'constructor', sinkKind: 'db', argumentRole: 'url', argumentIndex: 0 },
+  { package: 'mongodb', api: 'MongoClient.connect', receiver: 'export', sinkKind: 'db', argumentRole: 'url', argumentIndex: 0 },
+  { package: 'mongoose', api: 'connect', receiver: 'export', sinkKind: 'db', argumentRole: 'url', argumentIndex: 0 },
+  { package: 'mongoose', api: 'createConnection', receiver: 'export', sinkKind: 'db', argumentRole: 'url', argumentIndex: 0 },
+  // A model's query filter: request data here can carry query operators (`$ne`, `$where`), which the
+  // filter sanitizer is meant to strip. A bound value, so no injection family.
+  { package: 'mongoose', api: 'find', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'findOne', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'findOneAndUpdate', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'findOneAndDelete', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'findOneAndReplace', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'updateOne', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'updateMany', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'deleteOne', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'deleteMany', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'replaceOne', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'countDocuments', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  { package: 'mongoose', api: 'exists', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+] as const satisfies readonly PackageSinkModel[];
+
+export interface PackageSinkModel {
   package: string;
   api: string;
+  receiver?: (typeof SINK_MODEL_RECEIVERS)[number];
   sinkKind: (typeof SINK_KINDS)[number];
   argumentRole: (typeof ARGUMENT_ROLES)[number];
-  candidateFamily: (typeof CANDIDATE_FAMILIES)[number];
-}[];
+  argumentIndex?: number;
+  candidateFamily?: (typeof CANDIDATE_FAMILIES)[number];
+}
 
 /** The whole contract, as the other repos consume it. Key order is stable so the JSON is diffable. */
 export const CAPABILITY_MANIFEST = {
@@ -132,6 +202,7 @@ export const CAPABILITY_MANIFEST = {
   inputSources: INPUT_SOURCES,
   invocationKinds: INVOCATION_KINDS,
   invocationResolutions: INVOCATION_RESOLUTIONS,
+  sinkModelReceivers: SINK_MODEL_RECEIVERS,
   packageSinkModels: PACKAGE_SINK_MODELS,
 } as const;
 

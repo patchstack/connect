@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ArgumentRole, CandidateFamily, Sink, SinkKind, TsModule } from './types.js';
-import { PACKAGE_SINK_MODELS } from './capabilities.js';
+import { PACKAGE_SINK_MODELS as MODEL_TABLE, type PackageSinkModel } from './capabilities.js';
 import {
   isFnLike,
   isShadowedByEnclosingBinding,
@@ -12,6 +12,9 @@ import {
 } from './ast.js';
 import { npmPackageOf, type Bindings } from './bindings.js';
 import { declarationOf } from './scope.js';
+
+// Read through the record type, where the per-record optional fields are declared.
+const PACKAGE_SINK_MODELS: readonly PackageSinkModel[] = MODEL_TABLE;
 
 const DB_OPS = new Set(['insert', 'update', 'delete', 'select', 'upsert', 'rpc']);
 const PRISMA_OPS = new Set(['create', 'createMany', 'update', 'updateMany', 'delete', 'deleteMany', 'upsert', 'findFirst', 'findUnique', 'findMany', 'count', 'aggregate']);
@@ -68,12 +71,35 @@ const isDeserializePackage = (pkg: string) => deserializeModel(pkg) !== undefine
  */
 export function recognizedSinkKinds(pkg: string): SinkKind[] {
   const kinds: SinkKind[] = [];
-  if (isDbPackage(pkg)) kinds.push('db');
-  if (isFsPackage(pkg)) kinds.push('fs');
-  if (isExecPackage(pkg)) kinds.push('exec');
-  if (isHttpPackage(pkg)) kinds.push('http');
+  const modeled = (kind: SinkKind) => PACKAGE_SINK_MODELS.some((m) => m.package === pkg && m.sinkKind === kind);
+  if (isDbPackage(pkg) || modeled('db')) kinds.push('db');
+  if (isFsPackage(pkg) || modeled('fs')) kinds.push('fs');
+  if (isExecPackage(pkg) || modeled('exec')) kinds.push('exec');
+  if (isHttpPackage(pkg) || modeled('http')) kinds.push('http');
   if (isDeserializePackage(pkg)) kinds.push('eval');
   return kinds;
+}
+
+/** The model for a package API reached through `receiver`, among the records that name a receiver. */
+function receiverModel(pkg: string, receiver: NonNullable<PackageSinkModel['receiver']>, api: string): PackageSinkModel | undefined {
+  return PACKAGE_SINK_MODELS.find((m) => m.receiver === receiver && m.package === pkg && m.api === api);
+}
+
+/**
+ * The method name to read a sink's own call by. The callee's name, unless it names no API the generic
+ * table knows and the sink came from a package model: a module called under a local name
+ * (`crossSpawn(cmd)`), an aliased import, or a static member (`MongoClient.connect`) is read as the API
+ * it was recognized as.
+ */
+export function roleMethodOf(sink: Pick<Sink, 'kind' | 'package' | 'op'>, calleeName: string | undefined): string | undefined {
+  if (calleeName !== undefined && ARGUMENT_ROLES[sink.kind]?.[calleeName] !== undefined) return calleeName;
+  return sinkModelOf(sink) !== undefined ? sink.op : calleeName;
+}
+
+/** The model a recognized sink came from, by its package, kind and op. */
+export function sinkModelOf(sink: Pick<Sink, 'kind' | 'package' | 'op'>): PackageSinkModel | undefined {
+  if (sink.package === undefined || sink.op === undefined) return undefined;
+  return PACKAGE_SINK_MODELS.find((m) => m.package === sink.package && m.sinkKind === sink.kind && m.api === sink.op);
 }
 
 export interface ModuleGraph {
@@ -233,13 +259,13 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
   // specifier yields no package, and that is a positive fact (the receiver is app code) rather than the
   // absence of one (an untraceable receiver such as a handler param). The member-call recognizers below
   // need that distinction — `import * as helper from './util'; helper.exec(x)` is not child_process.
-  const baseOf = (base: any): { pkg?: string; local?: boolean; root?: string; spec?: string; relative?: boolean } => {
+  const baseOf = (base: any): { pkg?: string; local?: boolean; root?: string; spec?: string; relative?: boolean; factory?: boolean } => {
     const root = base ? rootIdentifier(base, ts) : undefined;
     if (!root) return {};
     const spec = bindings.resolve(root);
     const relative = spec !== undefined && (spec.startsWith('.') || spec.startsWith('/'));
     const pkg = npmPackageOf(spec);
-    if (pkg) return { pkg, root, spec };
+    if (pkg) return { pkg, root, spec, ...(bindings.originOf(root) === 'factory' ? { factory: true } : {}) };
     // A RELATIVE receiver is app code — unless one hop away it is a dependency. `import { db } from
     // './lib/db'` where that module does `export const db = createClient(...)` is the most common layout
     // in generated apps, and treating it as app code made the sink vanish entirely. Ask the target module
@@ -248,7 +274,7 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
     // `import * as helper from './util'; helper.exec(x)` correctly sink-free.
     if (relative && ctx && spec) {
       const viaModule = ctx.graph.importedBinding(ctx.file, spec, bindings.exportNameOf(root) ?? root);
-      if (viaModule) return { pkg: viaModule.package, root, spec };
+      if (viaModule) return { pkg: viaModule.package, root, spec, ...(viaModule.origin === 'factory' ? { factory: true } : {}) };
     }
     return { local: bindings.locals.has(root), root, spec, relative };
   };
@@ -278,6 +304,46 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
     return undefined;
   };
   const push = (s: Sink) => sinks.push(s);
+  /**
+   * A call or construction of a modeled package API (`PACKAGE_SINK_MODELS` records with a `receiver`).
+   * The receiver must resolve to the package through this file's imports, or for `instance` through a
+   * traced factory; a name that merely matches is app code. One sink per call: a call an earlier
+   * recognizer already reported under the same kind is left to it.
+   */
+  const modeledSink = (n: any, constructing: boolean) => {
+    const callee = n.expression;
+    const names: string[] = [];
+    let cur = callee;
+    while (ts.isPropertyAccessExpression(cur)) {
+      names.unshift(cur.name.text);
+      cur = cur.expression;
+    }
+    let found: { model: PackageSinkModel; pkg: string } | undefined;
+    if (ts.isIdentifier(cur) && !isShadowedByEnclosingBinding(n, cur.text, ts)) {
+      const root = cur.text;
+      const pkg = npmPackageOf(bindings.resolve(root));
+      if (pkg && bindings.originOf(root) === 'direct') {
+        const prefix = bindings.isPackageMember(root) ? [bindings.exportNameOf(root) ?? root] : [];
+        const api = [...prefix, ...names].join('.');
+        const model = constructing ? receiverModel(pkg, 'constructor', api)
+          : api === '' ? PACKAGE_SINK_MODELS.find((m) => m.receiver === 'module' && m.package === pkg)
+          : receiverModel(pkg, 'export', api);
+        if (model) found = { model, pkg };
+      }
+    }
+    if (!found && !constructing && ts.isPropertyAccessExpression(callee)) {
+      const b = baseOf(callee.expression);
+      const model = b.pkg && b.factory && !isShadowedByEnclosingBinding(n, b.root!, ts)
+        ? receiverModel(b.pkg, 'instance', callee.name.text)
+        : undefined;
+      if (model) found = { model, pkg: b.pkg! };
+    }
+    if (!found) return;
+    const span = spanOf(n);
+    const kind = found.model.sinkKind;
+    if (sinks.some((s) => s.kind === kind && s.start !== undefined && s.start === span.start && s.end === span.end)) return;
+    push({ kind, package: found.pkg, op: found.model.api, attribution: 'import', ...span });
+  };
   const visit = (n: any) => {
     // A function that is DECLARED here but not invoked here is not reached by this endpoint — walking
     // into it would report sinks the endpoint never touches (e.g. an unused local helper that shells
@@ -383,6 +449,8 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
         }
       }
     }
+    if (ts.isCallExpression(n) && (ts.isIdentifier(n.expression) ? !bindings.locals.has(n.expression.text) : true)) modeledSink(n, false);
+    if (ts.isNewExpression(n)) modeledSink(n, true);
     if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === 'Function'
         && !bindings.locals.has('Function') && !isShadowedByEnclosingBinding(n, 'Function', ts)) {
       push({ kind: 'eval', op: 'new Function', attribution: 'global', ...spanOf(n) });
@@ -440,18 +508,23 @@ export const CANDIDATE_FAMILIES: Record<string, Partial<Record<ArgumentRole, Can
   eval: { code: 'code-injection' },
 };
 
-/** Role of argument `index` for this call, given the sink kind it was recognized as. */
-export function argumentRoleOf(sinkKind: string, method: string | undefined, index: number, total = 0): ArgumentRole {
+/**
+ * Role of argument `index` for this call, given the sink kind it was recognized as.
+ *
+ * `pkg` is the sink's package, given only for the sink's OWN call: a package model is that package's API
+ * and says nothing about a same-named method of another package, or of another call in the same chain.
+ */
+export function argumentRoleOf(sinkKind: string, method: string | undefined, index: number, total = 0, pkg?: string): ArgumentRole {
   // `new Function(a, b, "return a+b")` — every argument but the LAST declares a parameter name; only the
   // last one is executable code. An index-based table cannot express that.
   if (sinkKind === 'eval' && method === 'Function') return index === total - 1 ? 'code' : 'args';
   // `unserialize(payload)` — the payload IS the executed code, so argument 0 carries the `code` role and
   // therefore the `code-injection` candidate family. Without this the flow lands on `unknown` and no rule
-  // can be compiled from it.
-  const packageModel = PACKAGE_SINK_MODELS.find(
-    (model) => model.sinkKind === sinkKind && model.api === method,
+  // can be compiled from it. Other arguments of a modeled call fall through to the generic table.
+  const packageModel = pkg === undefined ? undefined : PACKAGE_SINK_MODELS.find(
+    (model) => model.package === pkg && model.sinkKind === sinkKind && model.api === method,
   );
-  if (packageModel) return index === 0 ? packageModel.argumentRole : 'unknown';
+  if (packageModel && index === (packageModel.argumentIndex ?? 0)) return packageModel.argumentRole;
   const table = method ? ARGUMENT_ROLES[sinkKind]?.[method] : undefined;
   return table?.[index] ?? 'unknown';
 }
