@@ -80,4 +80,27 @@ describe('GraphQL execution budgets', () => {
     expect(() => guard({ maxAnalysisNodes: 0 })).toThrow(/maxAnalysisNodes/);
     expect(() => guard({ fieldWeights: { books: { childMultiplier: 0 } } })).toThrow(/books\.childMultiplier/);
   });
+
+  it('carries a list multiplier through fragment spreads and inline fragments', () => {
+    const inspect = guard({ maxCost: 100, fieldWeights: { catalog: { childMultiplier: 10 } } });
+    const direct = { allowed: true, cost: 21, depth: 2, operations: 1 };
+    expect(inspect([op('{ catalog { a b } }')])).toEqual(direct);
+    expect(inspect([op('{ catalog { ...F } } fragment F on Catalog { a b }')])).toEqual(direct);
+    expect(inspect([op('{ catalog { ... on Catalog { a b } } }')])).toEqual(direct);
+  });
+
+  it('compounds nested list multipliers', () => {
+    const inspect = guard({ maxCost: 100, fieldWeights: { catalog: { childMultiplier: 10 }, items: { childMultiplier: 5 } } });
+    // 1 for catalog, then 10 × (1 for items + 5 × 1 for a).
+    expect(inspect([op('{ catalog { items { a } } }')])).toEqual({ allowed: true, cost: 61, depth: 3, operations: 1 });
+    expect(guard({ maxCost: 60, fieldWeights: { catalog: { childMultiplier: 10 }, items: { childMultiplier: 5 } } })([op('{ catalog { items { a } } }')]))
+      .toEqual({ allowed: false, reason: 'cost' });
+  });
+
+  it('caps analysis nodes across the whole batch, not per operation', () => {
+    const input = op('{ a b c }');
+    const inspect = guard({ maxAnalysisNodes: 6 });
+    expect(inspect([input])).toMatchObject({ allowed: true });
+    expect(inspect([input, input])).toEqual({ allowed: false, reason: 'analysis-nodes' });
+  });
 });

@@ -13,8 +13,8 @@ export class BodyReadError extends Error {
   }
 }
 
-/** Consume an exclusively owned byte stream without decoding it. */
-export async function readBoundedBody(body, limits) {
+/** Consume an exclusively owned byte stream without decoding it. Returns a view on the growth buffer. */
+export async function readBodyView(body, limits) {
   const { maxBytes, timeoutMs } = limits ?? {};
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new TypeError('maxBytes must be a positive safe integer');
@@ -63,4 +63,11 @@ export async function readBoundedBody(body, limits) {
     if (!finished) cancel();
     reader.releaseLock();
   }
+}
+
+/** Consume an exclusively owned byte stream and return exactly its bytes, in their own ArrayBuffer. */
+export async function readBoundedBody(body, limits) {
+  const view = await readBodyView(body, limits);
+  // Callers verify signatures over `.buffer`; a view on a larger growth buffer would carry padding.
+  return view.byteLength === view.buffer.byteLength ? view : view.slice();
 }

@@ -69,4 +69,37 @@ describe('resolved route authorization', () => {
     expect(() => protect('  ', vi.fn())).toThrow(/routeId/);
     expect(() => protect('catalog.read', null)).toThrow(/handler/);
   });
+
+  it('refuses Express error-handling middleware, which is recognised only by its four parameters', () => {
+    const protectRoute = createResolvedRouteGuard({ authorize: () => true, onDenied: () => undefined });
+    expect(() => protectRoute('errors.report', (_error: unknown, _req: unknown, _res: unknown, _next: unknown) => undefined))
+      .toThrow(new TypeError('error-handling middleware cannot be wrapped'));
+    expect(() => protectRoute('documents.read', (_req: unknown, _res: unknown, _next: unknown) => undefined)).not.toThrow();
+  });
+
+  it('runs authorization again on every invocation', async () => {
+    const decisions = [true, false];
+    const handler = vi.fn(() => 'ran');
+    const onDenied = vi.fn(() => 'denied');
+    const wrapped = createResolvedRouteGuard({ authorize: () => decisions.shift(), onDenied })('documents.read', handler);
+    await expect(wrapped()).resolves.toBe('ran');
+    await expect(wrapped()).resolves.toBe('denied');
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('hands a failing authorization to next through the documented Express 4 adapter', async () => {
+    const protectRoute = createResolvedRouteGuard({
+      authorize: () => { JSON.parse('not a token'); return true; },
+      onDenied: () => undefined,
+    });
+    const handler = vi.fn();
+    const forExpress4 = (route: (...args: unknown[]) => Promise<unknown>) =>
+      (req: unknown, res: unknown, next: (error?: unknown) => void) => route(req, res, next).catch(next);
+    const next = vi.fn();
+    // Express 4 ignores the returned promise, so the adapter must settle it itself.
+    forExpress4(protectRoute('documents.create', handler))({}, {}, next);
+    await vi.waitFor(() => expect(next).toHaveBeenCalledOnce());
+    expect(next.mock.calls[0][0]).toBeInstanceOf(SyntaxError);
+    expect(handler).not.toHaveBeenCalled();
+  });
 });

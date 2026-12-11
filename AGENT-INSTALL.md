@@ -743,9 +743,9 @@ digest of the map — never a message, an author, a diff, a branch name, source 
 The `/protect` entry point exports helpers the application can wire at a boundary it owns:
 
 - `readBoundedJsonBody` applies byte, nesting, and token limits before JSON decoding.
-- `readBoundedBody` limits bytes and total read time while consuming a body, then returns its original bytes.
-- `createGraphQLBudget` checks the cost, field depth, and operation count of a parsed and validated request before resolver execution.
-- `createResolvedRouteGuard` runs application authorization at a selected handler registered under a fixed route ID. The application supplies the verified identity, permission decision, and denial response.
+- `readBoundedBody` limits bytes and total read time while consuming a body, then returns its original bytes. On Node, close the connection after a `BodyReadError`.
+- `createGraphQLBudget` checks the cost, field depth, and operation count of a parsed and validated request before resolver execution. Parse with a `maxTokens` limit first, cap list arguments, and disable introspection in production.
+- `createResolvedRouteGuard` runs application authorization at a selected handler registered under a fixed route ID. The application supplies the verified identity, permission decision, and denial response. On Express 4, pass the wrapper's rejections to `next` (see the README); on Fastify, return or await `reply`. It refuses Express error-handling middleware.
 
 These helpers run locally. The application chooses the routes and limits, registers the helpers, and handles their decisions. See the [runtime examples](README.md#bound-json-before-calling-a-decoder).
 

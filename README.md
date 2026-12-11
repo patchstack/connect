@@ -374,17 +374,22 @@ async function handleWebhook(request) {
     const bytes = await readBoundedBody(request.body, { maxBytes: 64 * 1024, timeoutMs: 2_000 });
     return await verifyAndProcessWebhook(bytes, request.headers);
   } catch (error) {
-    if (error instanceof BodyReadError) return new Response(null, { status: error.status });
+    if (error instanceof BodyReadError) {
+      // Close the connection: a slow client could otherwise keep sending the rest of the body.
+      return new Response(null, { status: error.status, headers: { connection: 'close' } });
+    }
     throw error;
   }
 }
 ```
 
 Call it before a parser or body-consuming middleware. The limit applies to the supplied stream. If
-that stream is compressed, apply a separate decoded-size limit while decompressing it. Use the bytes
-in the returned view for signature checks. Choose a byte limit and deadline for each route from normal
-traffic. On a native Node HTTP route, adapt the untouched request with `Readable.toWeb(request)`.
-Early cancellation can close that connection before an HTTP error response is sent.
+that stream is compressed, apply a separate decoded-size limit while decompressing it. The result holds
+exactly the bytes received, in its own `ArrayBuffer`, so it can go straight to a signature check.
+Choose a byte limit and deadline for each route from normal traffic. While reading, a request can hold
+up to about twice `maxBytes`. On a native Node HTTP route, adapt the untouched request with
+`Readable.toWeb(request)`. After a `BodyReadError`, send `Connection: close` or destroy
+`request.socket`: Node otherwise keeps reading the rest of the body until its own `requestTimeout`.
 
 ### Budget GraphQL work before execution
 
@@ -402,6 +407,9 @@ const inspect = createGraphQLBudget({
   fieldWeights: { catalog: { cost: 5, childMultiplier: 20 } },
 });
 
+// Parse with a token limit: graphql-js has none by default, and parsing runs before the budget.
+// const document = parse(source, { maxTokens: 2_000 });
+
 // Inside the server's pre-execution hook, after validation and persisted-query lookup:
 const decision = inspect(resolvedOperations); // [{ document, operationName }]
 if (!decision.allowed) return rejectGraphQLRequest(decision.reason);
@@ -413,7 +421,13 @@ and applies to all nested selections. Choose it from the maximum list size the a
 enforces. The estimate includes conditional selections and fields the executor may merge. The
 separate `maxAnalysisNodes` limit bounds document definitions and selection visits during inspection.
 
-Keep the server's own parser, validation, payload, response-size, and execution-time limits. To tune
+Weights are static and keyed by field name. A list argument or variable, such as `nodes(ids: $ids)`,
+costs the same at any length, so cap list arguments in the schema or resolvers. Introspection fields
+(`types`, `fields`, `possibleTypes`) are not weighted either: disable introspection in production, or
+give those names a `childMultiplier`. An application field with the same name shares its weight.
+
+Keep the server's own validation, payload, response-size, and execution-time limits, and set a parser
+token limit as above. To tune
 the budget, record the verdict without enforcing it on normal traffic, then reject at the hook once
 the limits are set. A subscription budget checks operation admission. The application still owns
 limits on subsequent events and the connection.
@@ -448,11 +462,20 @@ Wrap every entry point to the protected operation. Give distinct methods or acti
 their policies differ. If the framework dispatches an alias to the same wrapped handler, that alias
 uses the same policy. Any side-effectful middleware that runs first needs its own check.
 
-The wrapper returns a promise and preserves the handler's arguments and receiver. Register it where the
-framework accepts promise-returning request handlers. With Express 4, forward promise rejections to
-`next`. In a Fastify denial callback, set the status and return the payload, or await `reply.send()`.
-With a delayed Fastify response, return or await `reply` so the framework waits for it. Keep route
-schemas and hooks on the normal framework registration.
+The wrapper returns a promise and preserves the handler's arguments and receiver. It refuses Express
+error-handling middleware (four parameters), which Express recognises only by its parameter count.
+Register it where the framework accepts promise-returning request handlers. Express 4 ignores the
+promise, so a failing authorization becomes an unhandled rejection that stops the process. Forward it
+to `next`:
+
+```js
+const forExpress4 = (route) => (req, res, next) => route(req, res, next).catch(next);
+app.post('/documents', forExpress4(protectRoute('documents.create', handleCreateDocument)));
+```
+
+On Fastify, the wrapped handler and the denial callback must return the payload, or return or await
+`reply`. A handler that calls `reply.send()` later without returning `reply` sends an empty 200, and so
+does a denial that does. Keep route schemas and hooks on the normal framework registration.
 
 ### Verifying the guard at runtime (opt-in)
 

@@ -576,8 +576,11 @@ export class BodyReadError extends Error {
   readonly status: 408 | 413;
 }
 
-/** Consumes a byte stream and returns its original bytes in a Uint8Array view. */
-export function readBoundedBody(body: BodyByteStream | null, limits: BodyReadLimits): Promise<Uint8Array>;
+/** Consumes a byte stream and returns exactly its original bytes, backed by their own ArrayBuffer. */
+export function readBoundedBody(
+  body: BodyByteStream | null,
+  limits: BodyReadLimits,
+): Promise<Uint8Array & { readonly buffer: ArrayBuffer }>;
 
 /** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
 export function readBoundedJsonBody(

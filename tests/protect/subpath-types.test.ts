@@ -49,6 +49,9 @@ it('typechecks admission guards through both package exports', () => {
     export function rawBody(request: Request) {
       return readBoundedBody(request.body, { maxBytes: 16, timeoutMs: 50 });
     }
+    export async function verifySignature(request: Request, key: CryptoKey, signature: ArrayBuffer) {
+      return crypto.subtle.verify('HMAC', key, signature, await readBoundedBody(request.body, { maxBytes: 16 }));
+    }
     const inspect = createGraphQLBudget({ maxCost: 4, maxDepth: 2, maxOperations: 1 });
     export const verdict = inspect([{ document: parse('{ title }') }]);
     const protectRoute = createResolvedRouteGuard({

@@ -20,6 +20,8 @@ export function createResolvedRouteGuard(options) {
       throw new TypeError('routeId must be a non-empty string');
     }
     if (typeof handler !== 'function') throw new TypeError('handler must be a function');
+    // Express selects error middleware by declaring four parameters, which a wrapper cannot keep.
+    if (handler.length >= 4) throw new TypeError('error-handling middleware cannot be wrapped');
 
     return async function guardedRoute(...args) {
       const access = Object.freeze({ routeId, args: Object.freeze(args) });

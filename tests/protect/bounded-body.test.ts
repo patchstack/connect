@@ -82,4 +82,34 @@ describe('bounded raw bodies', () => {
     await expect(readBoundedBody(body, { maxBytes: 10, timeoutMs: 2 ** 31 })).rejects.toThrow(/timeoutMs/);
     expect(body.locked).toBe(false);
   });
+
+  it('enforces the deadline on a source that is always ready, without relying on the timer', async () => {
+    // Each clock reading advances 10 ms. The source never stalls, so only the per-read check can stop it.
+    let clock = 0;
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => (clock += 10));
+    try {
+      const one = new Uint8Array(1024);
+      const body = new ReadableStream<Uint8Array>({ pull(controller) { controller.enqueue(one); } });
+      await expect(readBoundedBody(body, { maxBytes: 1024 * 1024, timeoutMs: 50 })).rejects.toMatchObject({ reason: 'timeout', status: 408 });
+      expect(body.locked).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it.each([Number.NaN, Infinity, 0, -1, 1.5, '16', undefined])('rejects a byte limit of %s before locking the stream', async maxBytes => {
+    const body = new ReadableStream<Uint8Array>();
+    await expect(readBoundedBody(body, { maxBytes: maxBytes as number })).rejects.toBeInstanceOf(TypeError);
+    expect(body.locked).toBe(false);
+  });
+
+  it('returns exactly the received bytes in their own buffer, ready for WebCrypto', async () => {
+    const payload = new TextEncoder().encode('{"event":"paid"}');
+    const bytes = await readBoundedBody(new Request('https://localhost/', { method: 'POST', body: payload }).body, { maxBytes: 1 << 20 });
+    expect(bytes.byteOffset).toBe(0);
+    expect(bytes.buffer.byteLength).toBe(payload.byteLength);
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('test-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+    const signature = await crypto.subtle.sign('HMAC', key, payload);
+    await expect(crypto.subtle.verify('HMAC', key, signature, bytes)).resolves.toBe(true);
+  });
 });

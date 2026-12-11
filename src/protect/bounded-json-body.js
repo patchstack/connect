@@ -1,4 +1,4 @@
-import { BodyReadError, readBoundedBody } from './bounded-body.js';
+import { BodyReadError, readBodyView } from './bounded-body.js';
 
 function positiveLimit(name, value) {
   if (!Number.isSafeInteger(value) || value < 1) {
@@ -69,7 +69,7 @@ export async function readBoundedJsonBody(body, limits) {
   const maxTokens = positiveLimit('maxTokens', limits?.maxTokens);
   let bytes;
   try {
-    bytes = await readBoundedBody(body, { maxBytes });
+    bytes = await readBodyView(body, { maxBytes });
   } catch (error) {
     if (error instanceof BodyReadError && error.reason === 'bytes') throw new JsonBodyError('bytes');
     throw error;
