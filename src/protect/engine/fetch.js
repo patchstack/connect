@@ -12,6 +12,7 @@ import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { REQUEST_TARGET, requestField } from './normalizer.js';
+import { decodeRequestBody, requestCodings } from './content-encoding.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
 // (fail-open) rather than buffered into memory — matches the node adapter's maxBodyBytes.
@@ -36,10 +37,12 @@ export async function fromFetchRequest(request, options = {}) {
 
   let rawBody = '';
   let bodyInspectionSkip = null;
+  let bodyEncoding = null;
   if (method !== 'GET' && method !== 'HEAD') {
-    const read = await readCappedText(request, maxBodyBytes);
+    const read = await readCappedText(request, maxBodyBytes, requestCodings(headers['content-encoding']));
     rawBody = read.text;
     bodyInspectionSkip = read.skip;
+    bodyEncoding = read.encoding ?? null;
   }
 
   const contentType = headers['content-type'] || '';
@@ -77,14 +80,15 @@ export async function fromFetchRequest(request, options = {}) {
     // Verbatim body text: preserves literal keys (e.g. `__proto__`) that JSON.stringify
     // drops, so prototype-pollution rules on `raw` are robust.
     _rawBody: rawBody,
-    ...(bodyInspectionSkip === null ? {} : { _bodyInspectionSkip: bodyInspectionSkip })
+    ...(bodyInspectionSkip === null ? {} : { _bodyInspectionSkip: bodyInspectionSkip }),
+    ...(bodyInspectionSkip === null || bodyEncoding === null ? {} : { _bodyEncoding: bodyEncoding })
   };
 }
 
 // Read a bounded request-body prefix for inspection. The clone is cancelled as soon as the cap is
 // reached, which also bounds the unread branch retained by the stream tee while the original request
-// waits for its handler.
-async function readCappedText(request, max) {
+// waits for its handler. A body under content `codings` is then decoded, the cap counting decoded bytes.
+async function readCappedText(request, max, codings = []) {
   // Do NOT skip scanning based on a declared Content-Length: an attacker can declare a huge length
   // (or none) to dodge inspection while sending a small exploit body. Always stream-scan the prefix
   // up to `max` (buffering is bounded to `max`; the rest is drained but not retained). Anything past
@@ -111,6 +115,7 @@ async function readCappedText(request, max) {
         buffered += take;
         if (buffered >= max) {
           void reader.cancel().catch(() => {});
+          if (codings.length > 0) return decodeContent(concatChunks(chunks, buffered), codings, max, true);
           return { text: decodeChunks(chunks, buffered), skip: 'body-cap' };
         }
       }
@@ -120,10 +125,17 @@ async function readCappedText(request, max) {
     } finally {
       reader.releaseLock();
     }
+    if (codings.length > 0) return decodeContent(concatChunks(chunks, buffered), codings, max, false);
     return { text: decodeChunks(chunks, buffered), skip: null };
   }
 
   return { text: '', skip: 'unreadable-body' };
+}
+
+async function decodeContent(bytes, codings, maxBytes, truncated) {
+  const decoded = await decodeRequestBody(bytes, codings, { maxBytes, truncated });
+  // `TextDecoder` replaces a character cut off at the end of a partial body rather than throwing.
+  return { text: decodeChunks([decoded.bytes], decoded.bytes.byteLength), skip: decoded.skip, encoding: codings.join(', ') };
 }
 
 function decodeChunks(chunks, total) {

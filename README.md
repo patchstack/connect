@@ -724,7 +724,30 @@ required positive condition on rules that depend on safely reframed UTF-8 output
 a Fetch response body, it removes the original `Content-Length` and `Content-Encoding` so the host can
 frame the replacement. Header-only changes keep the original body bytes and framing.
 
-Authenticated rules requests advertise `X-Patchstack-Response-Body-Framing: 1`. The rules service must
+Authenticated rules requests advertise `X-Patchstack-Response-Body-Framing: 1`.
+
+### Compressed request bodies
+
+The adapters that read the request stream themselves (`node()` and the Fetch adapters `fetch()` and
+`fetchGuard()`) decode a body sent under `Content-Encoding` before rules match, so rules see the same
+text a body parser such as Express's `express.json()` hands the application. They decode `gzip`
+(and `x-gzip`), `deflate` (with or without its zlib wrapper), `br`, and `zstd` where the running Node
+has it, including up to three codings applied one over another. On Node this uses `node:zlib`; the edge
+build uses `DecompressionStream`, which decodes the formats that runtime supports. `express()`, and
+`node()` registered after a body parser, screen the body the parser already decoded.
+
+The body byte limit (`maxBodyBytes`, 1 MiB by default) counts decoded bytes. Decoding also stops once
+output passes 64 KiB and exceeds 200 bytes for each byte received. In every case the text decoded so
+far is still screened, and the limit reached is reported through `onSkip` and `coverage()`:
+
+| Reason | Meaning |
+| --- | --- |
+| `body-cap` | the decoded body reached the byte limit |
+| `decode-ratio` | the decoded body reached the compression-ratio limit |
+| `encoded-body` | a coding this runtime cannot decode, or more than three; the bytes as received are screened |
+| `decode-failed` | the body is not valid in its declared coding; what decoded, or else the bytes as received, is screened |
+
+`node()` does not hand any of these bodies on as `req.body`, as with a body over the byte limit. The rules service must
 withhold rules that name `response.body_framing` from clients without this capability and vary its
 response and ETag accordingly.
 
