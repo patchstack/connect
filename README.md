@@ -409,7 +409,7 @@ const inspect = createGraphQLBudget({
 });
 
 // Parse with a token limit: graphql-js has none by default, and parsing runs before the budget.
-// const document = parse(source, { maxTokens: 2_000 }); // graphql-js 16; earlier versions ignore it
+// const document = parse(source, { maxTokens: 2_000 }); // Supported from GraphQL.js 16.6.0 on the 16.x line
 
 // Inside the server's pre-execution hook, after validation and persisted-query lookup:
 const decision = inspect(resolvedOperations); // [{ document, operationName }]
@@ -427,11 +427,11 @@ costs the same at any length, so cap list arguments in the schema or resolvers. 
 (`types`, `fields`, `possibleTypes`) are not weighted either: disable introspection in production, or
 give those names a `childMultiplier`. An application field with the same name shares its weight.
 
-Keep the server's own validation, payload, response-size, and execution-time limits, and set a parser
-token limit as above. To tune
-the budget, record the verdict without enforcing it on normal traffic, then reject at the hook once
-the limits are set. A subscription budget checks operation admission. The application still owns
-limits on subsequent events and the connection.
+Keep the server's own validation, payload, response-size, and execution-time limits. Verify that your
+parser enforces the configured token limit before relying on it. To tune the execution budget, record
+the verdict during normal traffic, then reject at the hook once the limits are set. A subscription
+budget checks operation admission. The application still owns limits on subsequent events and the
+connection.
 
 ### Authorize the selected route or action
 
@@ -463,11 +463,9 @@ Wrap every entry point to the protected operation. Give distinct methods or acti
 their policies differ. If the framework dispatches an alias to the same wrapped handler, that alias
 uses the same policy. Any side-effectful middleware that runs first needs its own check.
 
-The wrapper returns a promise and preserves the handler's arguments and receiver. It refuses a handler that
-declares four or more parameters, since Express treats those as error middleware. To guard another
-four-parameter function, wrap `(...args) => handler(...args)`.
-Register it where the framework accepts promise-returning request handlers. Express 4 ignores the
-promise, so a failing authorization becomes an unhandled rejection that stops the process. Forward it
+The wrapper returns a promise and preserves the handler's arguments, receiver, and declared arity.
+Register it where the framework accepts promise-returning request handlers. In Express, use it for
+request handlers and register error middleware separately. On Express 4, forward promise rejections
 to `next`:
 
 ```js

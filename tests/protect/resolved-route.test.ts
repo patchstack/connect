@@ -70,11 +70,17 @@ describe('resolved route authorization', () => {
     expect(() => protect('catalog.read', null)).toThrow(/handler/);
   });
 
-  it('refuses Express error-handling middleware, which is recognised only by its four parameters', () => {
-    const protectRoute = createResolvedRouteGuard({ authorize: () => true, onDenied: () => undefined });
-    expect(() => protectRoute('errors.report', (_error: unknown, _req: unknown, _res: unknown, _next: unknown) => undefined))
-      .toThrow(/four or more parameters/);
-    expect(() => protectRoute('documents.read', (_req: unknown, _res: unknown, _next: unknown) => undefined)).not.toThrow();
+  it('preserves declared arity and the receiver of a four-argument handler', async () => {
+    const authorize = vi.fn(() => true);
+    const protectRoute = createResolvedRouteGuard({ authorize, onDenied: () => undefined });
+    const receiver = { label: 'catalog' };
+    function handler(this: typeof receiver, first: number, second: number, third: number, fourth: number) {
+      return `${this.label}:${first + second + third + fourth}`;
+    }
+    const wrapped = protectRoute('catalog.list', handler);
+    expect(wrapped.length).toBe(4);
+    await expect(wrapped.call(receiver, 1, 2, 3, 4)).resolves.toBe('catalog:10');
+    expect(authorize).toHaveBeenCalledExactlyOnceWith({ routeId: 'catalog.list', args: [1, 2, 3, 4] });
   });
 
   it('runs authorization again on every invocation', async () => {

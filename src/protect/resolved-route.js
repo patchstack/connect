@@ -20,17 +20,16 @@ export function createResolvedRouteGuard(options) {
       throw new TypeError('routeId must be a non-empty string');
     }
     if (typeof handler !== 'function') throw new TypeError('handler must be a function');
-    // Express treats a function declaring four or more parameters as error middleware, which a wrapper
-    // cannot keep. Wrapping one as an ordinary handler would hand it the request as the error.
-    if (handler.length >= 4) {
-      throw new TypeError('handlers that declare four or more parameters cannot be wrapped (Express treats them as error middleware); wrap (...args) => handler(...args) instead');
-    }
 
-    return async function guardedRoute(...args) {
+    async function guardedRoute(...args) {
       const access = Object.freeze({ routeId, args: Object.freeze(args) });
       const allowed = await invokePolicy(authorize, access, 'Route authorization failed');
       if (allowed === true) return Reflect.apply(handler, this, args);
       return invokePolicy(onDenied, access, 'Route denial handling failed');
-    };
+    }
+
+    // Routers such as Express use the declared arity to classify handlers.
+    Object.defineProperty(guardedRoute, 'length', { value: handler.length });
+    return guardedRoute;
   };
 }
