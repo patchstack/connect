@@ -478,6 +478,160 @@ On Fastify, the wrapped handler and the denial callback must return the payload,
 `reply`. A handler that calls `reply.send()` later without returning `reply` sends an empty 200, and so
 does a denial that does. Keep route schemas and hooks on the normal framework registration.
 
+### Check redirect destinations before sending them
+
+Use `createRedirectPolicy` wherever the application turns a value it did not write itself into a
+redirect: a `next` or `returnTo` parameter, a SAML `RelayState`, an OAuth `redirect_uri` it is about
+to send, or a stored URL. Create one policy at startup with the origins the application serves.
+
+```js
+import { createRedirectPolicy } from '@patchstack/connect/protect';
+
+const redirects = createRedirectPolicy({
+  publicOrigins: ['https://app.example.com'],
+  routes: {
+    'auth.login': {},
+    'auth.openid': { externalOrigins: ['https://login.idp.example'] },
+  },
+  fallback: '/login?error=redirect',
+});
+
+// Fetch-style handler (Workers, Next.js route handlers, Hono, Remix loaders and actions):
+export function GET(request) {
+  const next = new URL(request.url).searchParams.get('next');
+  return redirects.redirect(next, { status: 303, routeId: 'auth.login' });
+}
+
+// Express:
+app.post('/auth/saml/acs', express.urlencoded({ extended: false }), (req, res) => {
+  const decision = redirects.check(req.body.RelayState, { routeId: 'auth.login' });
+  res.redirect(303, decision.location);
+});
+
+// Fastify:
+fastify.get('/login', (request, reply) =>
+  reply.redirect(redirects.check(request.query.next, { routeId: 'auth.login' }).location, 303));
+```
+
+`check` returns `{ allowed: true, kind, location }` or `{ allowed: false, reason, location }`. On a
+denial, `location` is the fallback, so a handler can always send `decision.location`. Log or count the
+`reason` if you want to see denials. `redirect` builds the Fetch `Response` for you.
+
+The policy parses each destination with the WHATWG URL parser, which browsers use, against the
+first public origin or against `base`. It then compares the serialized origin exactly, including the
+scheme and the port. A destination passes only if its origin is a public origin, a policy-wide
+`externalOrigins` entry, or an entry for the `routeId` the call names. The returned `location` is
+built from the parsed URL, never copied from the input. Same-origin destinations come back as a path,
+and other destinations as an absolute URL. Each denial reason covers these cases:
+
+- `origin`: protocol-relative (`//evil`) and backslash forms (`/\evil`, `\/evil`, `https://evil\@good`),
+  scheme-relative `http:evil`, a different port, a homograph host (compared in its punycode form),
+  and a trailing-dot host.
+- `control-character`: tab, CR, LF, any other C0 control, or DEL anywhere in the value. Browsers
+  silently drop tab, CR and LF, which turns `/\t/evil` into `//evil`.
+- `scheme`: anything other than `http:` and `https:`, including `javascript:`, `data:`, `vbscript:`
+  and `blob:`.
+- `credentials`: any userinfo, such as `https://good@evil`.
+- `ambiguous-path`: a path that starts with `//` after the parser resolves dot segments, or after one
+  round of percent-decoding. Examples are `/..//evil`, `/%2F%2Fevil`, `/%5Cevil` and `/%09/evil`.
+  Such a path could become a protocol-relative URL in a later step.
+- `untrusted-base`: a `base` outside `publicOrigins`. Never build `base` from a Host header you have
+  not checked.
+- `invalid`: an empty value, a value that does not parse, or a value that is not a string.
+- `too-long`: a value longer than `maxLength` (4,096 by default).
+
+Leading and trailing spaces are trimmed as browsers trim them. The policy covers only the redirects
+the application passes through it. Redirects issued by a framework, a proxy, an identity provider or
+client-side navigation need their own handling. An allowed external origin is trusted for every path
+on it. Keep separate route IDs for flows that need different allowlists. For OAuth and OpenID, also
+fix the server-set `redirect_uri`, `state` and `nonce` so request parameters cannot override them.
+
+### Project structured output for a recipient
+
+Use `createOutputProjection` at the point where a structured result is serialized: before
+`res.json`, before a Fastify handler returns, and before a cache, export or queue write. Declare the
+fields a client may receive for that operation. Everything else is dropped.
+
+```js
+import { createOutputProjection, createResolvedRouteGuard } from '@patchstack/connect/protect';
+
+const documentOutput = createOutputProjection({
+  fields: {
+    id: true,
+    title: true,
+    owner: {
+      fields: {
+        name: true,
+        // A relation check on the object that holds the field.
+        email: { allow: ({ recipient, source }) => recipient?.id === source.id },
+      },
+    },
+    audit: { roles: ['admin'], items: { fields: { at: true, action: true } } },
+  },
+});
+
+const verified = new WeakMap();
+const protectRoute = createResolvedRouteGuard({
+  async authorize({ routeId, args: [request] }) {
+    const principal = await sessions.verify(request);
+    if (!principal?.permissions.has(routeId)) return false;
+    verified.set(request, principal); // { id, roles: ['admin', ...] }
+    return true;
+  },
+  onDenied: (_access) => new Response(null, { status: 403 }),
+});
+
+const readDocument = protectRoute('documents.read', async (request) => {
+  const document = await loadDocument(request);
+  return Response.json(documentOutput(document, { recipient: verified.get(request) }));
+});
+```
+
+A field specification is `true` for a JSON scalar, `{ fields: { ... } }` for an object, or
+`{ items: spec }` for an array. Any of the object forms can add `roles` or an `allow(context)`
+callback, or both. `roles` passes when `recipient.roles` contains one of the names. `allow`
+receives `{ recipient, source, key }` and the field is kept only if it returns exactly `true`. When
+both are declared, both must pass. Without a recipient, every gated field is omitted. The recipient is
+whatever object the application passes. It has to come from the application's own verification,
+because the projection does not authenticate anyone.
+
+The projection behaves as follows:
+
+- **Unknown fields** are dropped at every level, and fields are emitted in specification order.
+- **Inherited properties** are never read, so a polluted `Object.prototype` cannot add data. The
+  specification and the recipient's `roles` are read from own properties too. The output has the
+  normal `Object.prototype` and cannot declare a `__proto__` key.
+- **Getters and setters** are never invoked. A field that is an accessor is omitted. ORM models that
+  expose columns through accessors (Mongoose documents, Sequelize instances) must be converted to
+  plain data first, for example with `toObject()` or `get({ plain: true })`. A `Proxy` is consulted
+  only through its `getOwnPropertyDescriptor` trap.
+- **`toJSON` is never called**, on the value, on nested objects, or on a `Date`.
+- **Scalars:** strings, finite numbers, booleans and `null` are kept. A real `Date`, identified by its
+  internal slot rather than its tag, becomes its ISO string, and an invalid date is omitted. `BigInt`
+  is omitted unless `bigint: 'string'` is set. `NaN`, `Infinity`, boxed primitives, functions,
+  symbols and objects in a scalar position are omitted.
+- **Containers:** `null` passes for an object or array field. A non-object where an object is
+  declared, a non-array where an array is declared, array holes, and mismatched elements are omitted.
+  A root value that does not match returns `undefined`.
+- **Cycles:** the projection follows the specification, not the input graph, so cyclic input produces
+  a finite tree. Shared references are copied into each place they appear. A cyclic specification is
+  rejected.
+- **Bounds:** `maxDepth` (default 32) limits specification nesting and is checked when the projection
+  is created. `maxNodes` (default 200,000) counts visited values, including array holes, so a sparse
+  array with a huge `length` is bounded. `maxChars` (default 16,777,216) counts projected string and key
+  code units. Exceeding either runtime bound throws `OutputProjectionError` (`reason: 'nodes'` or
+  `'chars'`), and no partial result is returned.
+- **Embedded serialized data:** a string is opaque. A field holding serialized JSON, such as a
+  stringified configuration, is returned whole if it is declared and is never parsed or filtered.
+  Parse it and project the parsed value yourself, or do not declare it.
+
+The projection covers structured results passed to it at the seams the application wires. It does
+not cover streaming responses, file or archive downloads, SDK objects serialized elsewhere, error
+responses, logs, or any route that does not call it. It decides which fields leave, not which records
+do: selecting the right object, checking that the recipient may read it, and tenant isolation remain
+the application's responsibility, as does the database query. Apply it before any cache keyed only
+by the resource, or the first recipient's projection is served to the next one.
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a

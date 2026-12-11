@@ -1,0 +1,201 @@
+// Captured once so a later change to the prototypes cannot alter how values are read.
+const ownDescriptor = Object.getOwnPropertyDescriptor;
+const hasOwn = Object.hasOwn;
+const isArray = Array.isArray;
+const dateTime = Date.prototype.getTime;
+const dateISOString = Date.prototype.toISOString;
+
+const SKIP = Symbol('skip');
+const SPEC_KEYS = new Set(['fields', 'items', 'roles', 'allow']);
+// Bounds construction when one specification object is shared by many fields.
+const MAX_SPEC_NODES = 10_000;
+const BIGINT_MODES = new Set(['omit', 'string']);
+
+export class OutputProjectionError extends Error {
+  constructor(reason) {
+    super(reason === 'nodes' ? 'Projected output exceeds the configured value limit' :
+      'Projected output exceeds the configured character limit');
+    this.name = 'OutputProjectionError';
+    this.reason = reason;
+  }
+}
+
+// A data property the object itself holds, or undefined: never an inherited or accessor value.
+function ownValue(object, key) {
+  if (object === null || (typeof object !== 'object' && typeof object !== 'function')) return undefined;
+  const descriptor = ownDescriptor(object, key);
+  return descriptor !== undefined && hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+}
+
+// Compiled nodes have no prototype, so a polluted Object.prototype cannot supply roles or allow.
+function newNode(kind) {
+  return { __proto__: null, kind, roles: undefined, allow: undefined, entries: undefined, items: undefined };
+}
+
+function positiveLimit(name, value) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new TypeError(`${name} must be a positive safe integer`);
+  }
+  return value;
+}
+
+function compile(spec, path, depth, state) {
+  if (++state.specNodes > MAX_SPEC_NODES) throw new TypeError(`spec declares more than ${MAX_SPEC_NODES} fields`);
+  if (depth > state.maxDepth) throw new TypeError(`${path} nests deeper than maxDepth`);
+  if (spec === true) return newNode('value');
+  if (spec === null || typeof spec !== 'object' || isArray(spec)) {
+    throw new TypeError(`${path} must be true or a field specification object`);
+  }
+  const { ancestors } = state;
+  if (ancestors.has(spec)) throw new TypeError(`${path} refers back to an enclosing specification`);
+  for (const key of Object.keys(spec)) {
+    if (!SPEC_KEYS.has(key)) throw new TypeError(`${path} has unknown specification key ${key}`);
+  }
+
+  // Own properties only: a polluted Object.prototype must not add fields, roles or callbacks.
+  const fields = hasOwn(spec, 'fields') ? spec.fields : undefined;
+  const items = hasOwn(spec, 'items') ? spec.items : undefined;
+  const roles = hasOwn(spec, 'roles') ? spec.roles : undefined;
+  const allow = hasOwn(spec, 'allow') ? spec.allow : undefined;
+  if (fields !== undefined && items !== undefined) throw new TypeError(`${path} cannot declare both fields and items`);
+  if (depth === 0 && (roles !== undefined || allow !== undefined)) {
+    throw new TypeError('The root specification cannot declare roles or allow');
+  }
+
+  const node = newNode('value');
+  if (roles !== undefined) {
+    if (!isArray(roles) || roles.length === 0 || !roles.every(role => typeof role === 'string' && role !== '')) {
+      throw new TypeError(`${path}.roles must be a non-empty array of role names`);
+    }
+    node.roles = new Set(roles);
+  }
+  if (allow !== undefined) {
+    if (typeof allow !== 'function') throw new TypeError(`${path}.allow must be a function`);
+    node.allow = allow;
+  }
+
+  ancestors.add(spec);
+  if (fields !== undefined) {
+    if (fields === null || typeof fields !== 'object' || isArray(fields)) {
+      throw new TypeError(`${path}.fields must be a record of field specifications`);
+    }
+    node.kind = 'object';
+    node.entries = Object.keys(fields).map(key => {
+      // Output objects are ordinary objects, where assigning `__proto__` would replace the prototype.
+      if (key === '__proto__') throw new TypeError(`${path}.fields cannot declare __proto__`);
+      return [key, compile(fields[key], `${path}.${key}`, depth + 1, state)];
+    });
+  } else if (items !== undefined) {
+    node.kind = 'array';
+    node.items = compile(items, `${path}[]`, depth + 1, state);
+  }
+  ancestors.delete(spec);
+  return node;
+}
+
+/** Build a bounded plain result that holds only the declared own data fields of a value. */
+export function createOutputProjection(spec, options) {
+  const {
+    maxDepth = 32,
+    maxNodes = 200_000,
+    maxChars = 16 * 1024 * 1024,
+    bigint = 'omit',
+  } = options ?? {};
+  positiveLimit('maxDepth', maxDepth);
+  positiveLimit('maxNodes', maxNodes);
+  positiveLimit('maxChars', maxChars);
+  if (!BIGINT_MODES.has(bigint)) throw new TypeError('bigint must be "omit" or "string"');
+  const root = compile(spec, 'spec', 0, { maxDepth, ancestors: new Set(), specNodes: 0 });
+
+  return function projectOutput(value, context) {
+    const recipient = ownValue(context, 'recipient');
+    let nodes = 0;
+    let chars = 0;
+    const countNode = () => {
+      if (++nodes > maxNodes) throw new OutputProjectionError('nodes');
+    };
+    const countChars = length => {
+      chars += length;
+      if (chars > maxChars) throw new OutputProjectionError('chars');
+    };
+
+    function permitted(node, source, key) {
+      if (node.roles !== undefined) {
+        const held = ownValue(recipient, 'roles');
+        if (!isArray(held) || !held.some(role => node.roles.has(role))) return false;
+      }
+      return node.allow === undefined || node.allow({ recipient, source, key }) === true;
+    }
+
+    function leaf(input) {
+      switch (typeof input) {
+        case 'string':
+          countChars(input.length);
+          return input;
+        case 'number':
+          return Number.isFinite(input) ? input : SKIP;
+        case 'boolean':
+          return input;
+        case 'bigint':
+          if (bigint === 'omit') return SKIP;
+          return leaf(String(input));
+        case 'object': {
+          if (input === null) return null;
+          // A brand check: only a real Date passes, and neither its own nor an inherited toJSON runs.
+          let time;
+          try {
+            time = dateTime.call(input);
+          } catch {
+            return SKIP;
+          }
+          return Number.isFinite(time) ? leaf(dateISOString.call(input)) : SKIP;
+        }
+        default:
+          return SKIP;
+      }
+    }
+
+    function project(node, input) {
+      countNode();
+      if (node.kind === 'value') return leaf(input);
+      if (input === null) return null;
+      if (typeof input !== 'object') return SKIP;
+
+      if (node.kind === 'array') {
+        if (!isArray(input)) return SKIP;
+        const output = [];
+        // An array's length is an own data property; reading the descriptor keeps a Proxy's get
+        // trap out of it as well.
+        const length = ownValue(input, 'length');
+        for (let index = 0; index < length; index++) {
+          // Holes count too, so a sparse array with a huge length is still bounded.
+          countNode();
+          const descriptor = ownDescriptor(input, index);
+          if (descriptor === undefined || !hasOwn(descriptor, 'value')) continue;
+          if (!permitted(node.items, input, index)) continue;
+          const projected = project(node.items, descriptor.value);
+          if (projected !== SKIP) output.push(projected);
+        }
+        return output;
+      }
+
+      if (isArray(input)) return SKIP;
+      const output = {};
+      for (const [key, child] of node.entries) {
+        // A data property of the object itself: accessors are never invoked and inherited
+        // properties are never read. A Proxy is consulted only through its descriptor trap.
+        const descriptor = ownDescriptor(input, key);
+        if (descriptor === undefined || !hasOwn(descriptor, 'value')) continue;
+        if (!permitted(child, input, key)) continue;
+        const projected = project(child, descriptor.value);
+        if (projected === SKIP) continue;
+        countChars(key.length);
+        output[key] = projected;
+      }
+      return output;
+    }
+
+    const projected = project(root, value);
+    return projected === SKIP ? undefined : projected;
+  };
+}

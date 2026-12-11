@@ -747,6 +747,9 @@ The `/protect` entry point exports helpers the application can wire at a boundar
 - `createGraphQLBudget` checks the cost, field depth, and operation count of a parsed and validated request before resolver execution. Set and verify the parser’s token limit first (`maxTokens` is supported from GraphQL.js 16.6.0 on the 16.x line), cap list arguments, and disable introspection in production.
 - `createResolvedRouteGuard` runs application authorization at a selected handler registered under a fixed route ID. The application supplies the verified identity, permission decision, and denial response. On Express 4, pass the wrapper's rejections to `next` (see the README); on Fastify, return or await `reply`. It preserves declared arity so routers can still distinguish request handlers from error middleware.
 
+- `createRedirectPolicy` checks a redirect destination against the application's public origins and explicit external allowlists, parsing it as a browser does. Send the decision's `location`, never the raw input: on a denial it is the configured fallback. Wire it at every redirect that uses a value the application did not write itself, such as `next`, `returnTo`, SAML `RelayState`, or an outgoing OAuth `redirect_uri`.
+- `createOutputProjection` copies only the declared own data fields of a structured result, with optional role or relation rules for a recipient the application verified. Call it where the result is serialized, before any cache, export or queue write. It never runs getters or `toJSON`. Object selection and authorization stay with the application.
+
 These helpers run locally. The application chooses the routes and limits, registers the helpers, and handles their decisions. See the [runtime examples](README.md#bound-json-before-calling-a-decoder).
 
 ## Runtime guard reporting

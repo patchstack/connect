@@ -52,6 +52,8 @@ export { BodyReadError, readBoundedBody } from './bounded-body.js';
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 export { createGraphQLBudget } from './graphql-budget.js';
 export { createResolvedRouteGuard } from './resolved-route.js';
+export { createRedirectPolicy } from './redirect-policy.js';
+export { createOutputProjection, OutputProjectionError } from './output-projection.js';
 // The seam side of `protect --check --runtime`. Exported because a scaffolded guard is a file in the
 // app, and it has to be able to answer a verification request without carrying the logic itself.
 export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
