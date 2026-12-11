@@ -580,7 +580,7 @@ export class BodyReadError extends Error {
 export function readBoundedBody(
   body: BodyByteStream | null,
   limits: BodyReadLimits,
-): Promise<Uint8Array & { readonly buffer: ArrayBuffer }>;
+): Promise<ReturnType<Uint8Array['slice']>>;
 
 /** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
 export function readBoundedJsonBody(

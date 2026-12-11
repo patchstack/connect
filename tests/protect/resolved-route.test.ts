@@ -73,7 +73,7 @@ describe('resolved route authorization', () => {
   it('refuses Express error-handling middleware, which is recognised only by its four parameters', () => {
     const protectRoute = createResolvedRouteGuard({ authorize: () => true, onDenied: () => undefined });
     expect(() => protectRoute('errors.report', (_error: unknown, _req: unknown, _res: unknown, _next: unknown) => undefined))
-      .toThrow(new TypeError('error-handling middleware cannot be wrapped'));
+      .toThrow(/four or more parameters/);
     expect(() => protectRoute('documents.read', (_req: unknown, _res: unknown, _next: unknown) => undefined)).not.toThrow();
   });
 

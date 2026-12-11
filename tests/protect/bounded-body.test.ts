@@ -98,7 +98,8 @@ describe('bounded raw bodies', () => {
   });
 
   it.each([Number.NaN, Infinity, 0, -1, 1.5, '16', undefined])('rejects a byte limit of %s before locking the stream', async maxBytes => {
-    const body = new ReadableStream<Uint8Array>();
+    // A closed stream: if validation regressed, the read would finish at once rather than hang.
+    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } });
     await expect(readBoundedBody(body, { maxBytes: maxBytes as number })).rejects.toBeInstanceOf(TypeError);
     expect(body.locked).toBe(false);
   });
@@ -110,6 +111,7 @@ describe('bounded raw bodies', () => {
     expect(bytes.buffer.byteLength).toBe(payload.byteLength);
     const key = await crypto.subtle.importKey('raw', new TextEncoder().encode('test-key'), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
     const signature = await crypto.subtle.sign('HMAC', key, payload);
-    await expect(crypto.subtle.verify('HMAC', key, signature, bytes)).resolves.toBe(true);
+    // Verify over `.buffer`: WebCrypto honours a view's offset and length, so only this catches padding.
+    await expect(crypto.subtle.verify('HMAC', key, signature, bytes.buffer)).resolves.toBe(true);
   });
 });

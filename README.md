@@ -375,7 +375,7 @@ async function handleWebhook(request) {
     return await verifyAndProcessWebhook(bytes, request.headers);
   } catch (error) {
     if (error instanceof BodyReadError) {
-      // Close the connection: a slow client could otherwise keep sending the rest of the body.
+      // Node HTTP/1.1: close the connection, or a slow client keeps sending the rest of the body.
       return new Response(null, { status: error.status, headers: { connection: 'close' } });
     }
     throw error;
@@ -388,8 +388,9 @@ that stream is compressed, apply a separate decoded-size limit while decompressi
 exactly the bytes received, in its own `ArrayBuffer`, so it can go straight to a signature check.
 Choose a byte limit and deadline for each route from normal traffic. While reading, a request can hold
 up to about twice `maxBytes`. On a native Node HTTP route, adapt the untouched request with
-`Readable.toWeb(request)`. After a `BodyReadError`, send `Connection: close` or destroy
-`request.socket`: Node otherwise keeps reading the rest of the body until its own `requestTimeout`.
+`Readable.toWeb(request)`. After a `BodyReadError`, send `Connection: close` (or destroy `res.socket`;
+`request.socket` is already `null` by then). Otherwise Node keeps reading the rest of the body until its
+request timeout. HTTP/2 drops the header, and Bun keeps the connection open either way.
 
 ### Budget GraphQL work before execution
 
@@ -408,7 +409,7 @@ const inspect = createGraphQLBudget({
 });
 
 // Parse with a token limit: graphql-js has none by default, and parsing runs before the budget.
-// const document = parse(source, { maxTokens: 2_000 });
+// const document = parse(source, { maxTokens: 2_000 }); // graphql-js 16; earlier versions ignore it
 
 // Inside the server's pre-execution hook, after validation and persisted-query lookup:
 const decision = inspect(resolvedOperations); // [{ document, operationName }]
@@ -462,14 +463,16 @@ Wrap every entry point to the protected operation. Give distinct methods or acti
 their policies differ. If the framework dispatches an alias to the same wrapped handler, that alias
 uses the same policy. Any side-effectful middleware that runs first needs its own check.
 
-The wrapper returns a promise and preserves the handler's arguments and receiver. It refuses Express
-error-handling middleware (four parameters), which Express recognises only by its parameter count.
+The wrapper returns a promise and preserves the handler's arguments and receiver. It refuses a handler that
+declares four or more parameters, since Express treats those as error middleware. To guard another
+four-parameter function, wrap `(...args) => handler(...args)`.
 Register it where the framework accepts promise-returning request handlers. Express 4 ignores the
 promise, so a failing authorization becomes an unhandled rejection that stops the process. Forward it
 to `next`:
 
 ```js
-const forExpress4 = (route) => (req, res, next) => route(req, res, next).catch(next);
+const forExpress4 = (route) => (req, res, next) =>
+  route(req, res, next).catch((error) => next(error || new Error('Rejected promise')));
 app.post('/documents', forExpress4(protectRoute('documents.create', handleCreateDocument)));
 ```
 
