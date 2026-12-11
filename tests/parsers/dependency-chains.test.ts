@@ -174,6 +174,15 @@ describe('when the graph cannot be trusted whole', () => {
     expect(entry(payload, 'ms@2.1.3').chains).toEqual([['debug']]);
   });
 
+  it('does not count an optional dependency this platform skipped as missing', async () => {
+    const dir = copyOf('npm');
+    const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+    lock.packages['node_modules/debug'].optionalDependencies = { fsevents: '^2.3.3' };
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+
+    expect((await payloadOf(dir)).chainsComplete).toBe(true);
+  });
+
   it('says so when a package sits outside every chain', async () => {
     const dir = copyOf('npm');
     const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
@@ -254,6 +263,20 @@ describe('computeChains', () => {
     expect(computeChains(graph).byIdentity.get('leaf@1.0.0')!.chains).toEqual([{ path: ['a'] }]);
   });
 
+  it('counts a package installed twice at one version once per direct dependency', () => {
+    const graph = newGraph();
+    graph.nodes.set('a', { name: 'a', version: '1.0.0' });
+    graph.nodes.set('b', { name: 'b', version: '1.0.0' });
+    graph.nodes.set('leaf-1', { name: 'leaf', version: '1.0.0' });
+    graph.nodes.set('leaf-2', { name: 'leaf', version: '1.0.0' });
+    addEdge(graph, 'a', 'leaf-1');
+    addEdge(graph, 'a', 'b');
+    addEdge(graph, 'b', 'leaf-2');
+    graph.roots.push({ name: 'a', id: 'a', dev: false });
+
+    expect(computeChains(graph).byIdentity.get('leaf@1.0.0')).toEqual({ direct: false, chains: [{ path: ['a'] }], roots: 1 });
+  });
+
   it('terminates on a cycle', () => {
     const graph = newGraph();
     for (const name of ['a', 'b', 'c']) graph.nodes.set(name, { name, version: '1.0.0' });
@@ -324,6 +347,30 @@ describe('a project with workspaces', () => {
     expect(entry(payload, 'ms@2.1.2').chains).toEqual([['debug']]);
     // The workspace's own dependencies are roots; the workspace is not a parent of them.
     expect(entry(payload, 'lodash@4.17.21')).not.toHaveProperty('chains');
+  });
+
+  it('bun: a dependency on a workspace is no gap in the graph', async () => {
+    const dir = projectOf({
+      'package.json': JSON.stringify({ name: 'root', workspaces: ['packages/*'], dependencies: { a: 'workspace:*', debug: '^4.3.4' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { ms: '2.1.2' } }),
+      'bun.lock': JSON.stringify({
+        lockfileVersion: 1,
+        workspaces: {
+          '': { name: 'root', dependencies: { a: 'workspace:*', debug: '^4.3.4' } },
+          'packages/a': { name: 'a', version: '1.0.0', dependencies: { ms: '2.1.2' } },
+        },
+        packages: {
+          a: ['a@workspace:packages/a'],
+          debug: ['debug@4.3.4', '', { dependencies: { ms: '2.1.2' } }, 'sha512-x'],
+          ms: ['ms@2.1.2', '', {}, 'sha512-y'],
+        },
+      }),
+    });
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(true);
+    expect(entry(payload, 'ms@2.1.2').direct).toBe(true);
   });
 
   const YARN_V1_LOCK = [

@@ -145,7 +145,8 @@ describe('a complete inventory', () => {
 
 describe('the bounds', () => {
   it('caps the directory list and counts the rest', async () => {
-    const files: Record<string, string> = { 'src/server.ts': SERVER };
+    // Every directory is a gitignored build output, so only the ten left unlisted withhold the claim.
+    const files: Record<string, string> = { '.gitignore': 'dist\n', 'src/server.ts': SERVER };
     for (let i = 0; i < 60; i++) files[`pkg${String(i).padStart(2, '0')}/dist/x.js`] = BUILT;
     const dir = project(files);
 
@@ -217,6 +218,14 @@ describe('reading .gitignore', () => {
     mkdirSync(path.join(root, 'apps', 'web'), { recursive: true });
     writeFileSync(path.join(root, '.gitignore'), '.output\n');
     expect(createGitignoreMatcher(path.join(root, 'apps', 'web'))('.output')).toBe(true);
+  });
+
+  it('reads no .gitignore above the repository root for a path that leaves it', () => {
+    const outer = mkdtempSync(path.join(tmpdir(), 'ps-outer-'));
+    dirs.push(outer);
+    writeFileSync(path.join(outer, '.gitignore'), 'outside\n');
+    mkdirSync(path.join(outer, 'app', '.git'), { recursive: true });
+    expect(createGitignoreMatcher(path.join(outer, 'app'))(path.join('..', 'outside'))).toBe(false);
   });
 
   it('does not read a comment or blank line as a pattern', () => {

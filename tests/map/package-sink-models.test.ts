@@ -186,6 +186,15 @@ describe('a name that only matches', () => {
     expect(map.endpoints[0]!.sinks.filter((s) => s.package === 'tar')).toEqual([]);
   });
 
+  it('is not an export call when the receiver is a value the package returned', async () => {
+    // `connect` is modeled on the module; a model has no such method, and its value is not the module.
+    const map = await mapOf({
+      'server.js': server("const mongoose = require('mongoose');\nconst Model = mongoose.model('T', new mongoose.Schema({}));", 'Model.connect(req.body.v)'),
+    }, { mongoose: '8.0.0' });
+
+    expect(map.endpoints[0]!.sinks.filter((s) => s.package === 'mongoose')).toEqual([]);
+  });
+
   it('is not a module call on a named export the model does not list', async () => {
     const map = await mapOf({ 'server.js': server("const { Agent } = require('undici');", 'new Agent(req.body.v)') }, { undici: '6.0.0' });
 
