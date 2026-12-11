@@ -281,7 +281,7 @@ describe('deep_key in the contract', () => {
   });
 
   it.each([
-    [{ type: 'deep_key' }, /needs "key"/],
+    [{ type: 'deep_key' }, /exactly one of "key" or "key_regex"/],
     [{ type: 'deep_key', key: '' }, /non-empty string/],
     [{ type: 'deep_key', key: [] }, /non-empty string/],
     [{ type: 'deep_key', key: 'a..b' }, /empty path segment/],

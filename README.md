@@ -759,7 +759,7 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
 - `body` is the whole parsed request body, and `query` the whole parsed query string, as structures.
   The keyed forms give the field names away (`post.*` answers with values only). A scalar matcher on
   either fans out over every leaf, as on any structured value.
-- `deep_key` takes `key`: one dot-separated path, or a list of them, of at most 8 segments. It matches
+- `deep_key`'s `key` is one dot-separated path, or a list of them, of at most 8 segments. It matches
   when the value contains the path at any depth. Consecutive segments match across nesting levels and
   inside one field name written in bracket or dot notation. So `constructor.prototype` matches
   `{"constructor":{"prototype":{}}}`, a form field `a[constructor][prototype][x]`, and a key
@@ -783,6 +783,34 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
 - `deep_key` reads key names only. A path carried as a value, such as a JSON Patch `path` or a field
   holding `__proto__.x`, needs a value matcher on that field.
 
+`deep_key` takes exactly one of `key` or `key_regex`, and optionally `match`:
+
+- `key_regex` is a `/pattern/flags` literal, held to the same length and repetition-safety limits as a
+  `regex` match. It is tested on each key name as written and on each of its bracket or dot segments, so
+  `/^\d{7,}$/` matches the index in `items[4294967294]`. `g` and `y` are ignored.
+- `match` is a nested match on the value at the key, such as `in_array`, `equals`, `regex` or
+  `more_than`. The contract lists the allowed types in `nested_match_types`. Structural and whole-request
+  matchers are refused. The nested match runs on a scalar value and on every scalar inside arrays the
+  value holds, because a property-key coercion reads `["__proto__"]` as `"__proto__"`. It does not
+  match an object. With a path, the value is the one at the path's last segment, so the path has to end
+  where the field name ends: for `key: "data.type"`, `data[type]=__proto__` matches and
+  `data[type][x]=__proto__` does not. With `key_regex`, the value counts when the pattern matched the
+  whole name or its last segment.
+- Values the nested match reads count toward the search's budget. Past the budget, the key-name scan
+  uses `key` or `key_regex` and skips `match`, so it stays wider than the search.
+
+```json
+{ "parameter": ["body", "query"], "match": { "type": "deep_key", "key_regex": "/[^A-Za-z0-9_]/" } }
+```
+
+```json
+{ "parameter": "body", "match": { "type": "deep_key", "key": "type", "match": { "type": "in_array", "value": ["__proto__", "constructor", "prototype"] } } }
+```
+
+The first refuses a key name outside a column-name alphabet, for a query builder that writes keys out as
+column names. The second refuses a document `type` that names a prototype member, for a store that keys a
+lookup table by it.
+
 One rule covers the prototype-pollution class in JSON, urlencoded and multipart bodies and the query
 string:
 
@@ -795,7 +823,7 @@ string:
 ```
 
 Authenticated rules requests advertise `X-Patchstack-Deep-Key: 1`. The rules service must withhold rules
-that use `deep_key`, `body` or `query` from clients without this capability, and vary its response and
+that use `deep_key` (with any of its operands), `body` or `query` from clients without this capability, and vary its response and
 ETag accordingly. A guard on an earlier contract refuses such a rule with a reported reason; it never runs
 it as something else.
 

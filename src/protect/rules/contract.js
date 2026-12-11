@@ -170,12 +170,21 @@ export const MATCH_OPERANDS = Object.freeze({
     required: Object.freeze(['claim', 'value']),
     shapes: Object.freeze({ claim: 'non-empty-string', value: 'non-empty-string' }),
   }),
-  // A key path present anywhere in a structured value, at any depth: own keys only, consecutive
-  // segments matched across nesting levels and inside bracket- or dot-notation field names. `key` is
-  // one dot-separated path or a list of them, e.g. ["__proto__", "constructor.prototype"].
+  // A key present anywhere in a structured value, at any depth: own keys only. Named by exactly one of
+  // `key`, one dot-separated path or a list of them (consecutive segments matched across nesting levels
+  // and inside bracket- or dot-notation field names, e.g. ["__proto__", "constructor.prototype"]), or
+  // `key_regex`, a pattern tested on each key name as written and on each of its segments. `match`, when
+  // given, must also accept the value at that key: a scalar match from `nested_match_types`, tried on a
+  // scalar value and on the scalars inside arrays it holds.
   deep_key: Object.freeze({
-    required: Object.freeze(['key']),
-    shapes: Object.freeze({ key: 'string-or-string-list' }),
+    required: Object.freeze([]),
+    one_of: Object.freeze(['key', 'key_regex']),
+    shapes: Object.freeze({ key: 'string-or-string-list', key_regex: 'regex-literal', match: 'object' }),
+    nested_match_types: Object.freeze([
+      'contains', 'ctype_alnum', 'ctype_digit', 'ctype_special', 'equals', 'equals_strict', 'hostname',
+      'in_array', 'inline_js_xss', 'inline_xss', 'internal_host', 'is_numeric', 'jwt_claim_equals',
+      'less_than', 'more_than', 'not_contains', 'not_in_array', 'quotes', 'regex', 'stripos',
+    ]),
   }),
   regex: Object.freeze({ required: Object.freeze(['value']), shapes: Object.freeze({ value: 'regex-literal' }) }),
   contains: Object.freeze({ required: Object.freeze(['value']), shapes: Object.freeze({ value: 'non-empty-string' }) }),
@@ -708,7 +717,21 @@ export function matchProblem(match, parameter) {
   }
 
   if (match.type === 'deep_key') {
-    const paths = Array.isArray(match.key) ? match.key : [match.key];
+    const spec = MATCH_OPERANDS.deep_key;
+    const named = spec.one_of.filter((operand) => match[operand] !== undefined && match[operand] !== null);
+    if (named.length !== 1) return 'match type "deep_key" needs exactly one of "key" or "key_regex"';
+    if (match.match !== undefined) {
+      const sub = match.match;
+      if (sub === null || typeof sub !== 'object' || Array.isArray(sub)) {
+        return 'match type "deep_key" operand "match" must be a plain object';
+      }
+      // A structural or whole-request matcher reads no scalar, so nested here it would never match, or
+      // (another deep_key) would walk every value again under every key.
+      if (!spec.nested_match_types.includes(sub.type)) {
+        return `match type "deep_key" cannot nest ${JSON.stringify(sub.type)}; use one of: ${spec.nested_match_types.join(', ')}`;
+      }
+    }
+    const paths = match.key === undefined ? [] : Array.isArray(match.key) ? match.key : [match.key];
     for (const path of paths) {
       const segments = String(path).split('.');
       // An empty segment is not a field name: `a..b` or a leading dot would be read as a shorter path
@@ -897,7 +920,12 @@ export function ruleContract() {
     operandless_match_types: [...OPERANDLESS_MATCH_TYPES],
     operand_shapes: [...OPERAND_SHAPES],
     match_operands: Object.fromEntries(
-      Object.entries(MATCH_OPERANDS).map(([k, v]) => [k, { required: [...v.required], shapes: { ...(v.shapes ?? {}) } }]),
+      Object.entries(MATCH_OPERANDS).map(([k, v]) => [k, {
+        required: [...v.required],
+        ...(v.one_of ? { one_of: [...v.one_of] } : {}),
+        shapes: { ...(v.shapes ?? {}) },
+        ...(v.nested_match_types ? { nested_match_types: [...v.nested_match_types] } : {}),
+      }]),
     ),
     mutations: [...MUTATIONS],
     phases: [...PHASES],

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Per-request cost of the contract 2.14 capabilities: `deep_key` over the parsed body and query, and the
-// raw request-target source. Each case evaluates the same shaped request against a ruleset without and
+// raw request-target source, with the walk cost of `deep_key`'s key pattern and value match. Each case evaluates the same shaped request against a ruleset without and
 // with the capability rule, so the difference is what the rule adds to a request.
 //
 //   node --expose-gc scripts/bench-engine-capabilities.mjs [iterations]
@@ -66,6 +66,9 @@ function measure(fn) {
 
 const time = (engine, shaped) => measure(() => engine.evaluate(shaped));
 const PATHS = [['__proto__'], ['constructor', 'prototype']];
+// The two optional forms, walked alone: a key-name pattern, and a key whose value must match.
+const KEY_PATTERN = { paths: [], keyPattern: /[`"'\\]|^\d{7,}$/, valueMatch: null };
+const VALUE_MATCH = { paths: [['type']], keyPattern: null, valueMatch: { type: 'in_array', value: ['__proto__', 'constructor', 'prototype'] } };
 
 const engines = {
   baseline: new RuleEngine({ firewall: BASELINE }),
@@ -76,7 +79,7 @@ const engines = {
 console.log(`median of ${iterations} evaluations, ms per request (Node ${process.version})`);
 // The whole-request numbers include normalization, which dominates a large body and varies with GC; the
 // walk column is the deep_key search alone, on the same parsed body.
-console.log(['case', 'baseline', '+deep_key', 'delta', 'deep_key walk alone', '+raw URI', 'delta'].join(' | '));
+console.log(['case', 'baseline', '+deep_key', 'delta', 'deep_key walk alone', 'key_regex walk', 'value match walk', '+raw URI', 'delta'].join(' | '));
 for (const [label, body] of CASES) {
   let shaped;
   try {
@@ -89,9 +92,11 @@ for (const [label, body] of CASES) {
   const deep = time(engines.deepKey, shaped);
   const raw = time(engines.rawUri, shaped);
   const walk = measure(() => deepKeyMatch(shaped.body, PATHS));
+  const patternWalk = measure(() => deepKeyMatch(shaped.body, KEY_PATTERN));
+  const valueWalk = measure(() => deepKeyMatch(shaped.body, VALUE_MATCH));
   const skips = engines.deepKey.evaluate(shaped).skips ?? [];
   console.log([
     `${label}${skips.length ? ` [skips: ${skips.join(',')}]` : ''}`,
-    base.toFixed(3), deep.toFixed(3), `${(deep - base).toFixed(3)}`, walk.toFixed(3), raw.toFixed(3), `${(raw - base).toFixed(3)}`,
+    base.toFixed(3), deep.toFixed(3), `${(deep - base).toFixed(3)}`, walk.toFixed(3), patternWalk.toFixed(3), valueWalk.toFixed(3), raw.toFixed(3), `${(raw - base).toFixed(3)}`,
   ].join(' | '));
 }

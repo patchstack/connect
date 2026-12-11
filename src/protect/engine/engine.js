@@ -558,16 +558,19 @@ function ownDataValue(node, key) {
 }
 
 /**
- * Past the walk's budget: could the value hold one of `paths`? A path qualifies when each of its segments
- * appears in some own key name, read as written or with bracket quoting dropped (the walk unquotes only
- * inside brackets, so a segment holding a quote can match a name as written). Every name the walk would
- * have compared is among those, so this is wider than the walk, never narrower.
+ * Past the walk's budget: could the value hold a key the spec names? A path qualifies when each of its
+ * segments appears in some own key name, read as written or with bracket quoting dropped (the walk
+ * unquotes only inside brackets, so a segment holding a quote can match a name as written). A key pattern
+ * qualifies when it matches some own key name or one of its segments, the same candidates the walk tests.
+ * A nested value match is not applied. Every name the walk would have compared is among those, so this is
+ * wider than the walk, never narrower.
  *
  * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
  * inherited method runs. Unlike the walk it tracks the nodes it has seen, so a shared or cyclic node is
  * read once and the scan ends; it only runs past the budget, where that cost is no longer the common case.
  */
-function keyNamesMayHold(root, paths) {
+function keyNamesMayHold(root, spec) {
+  const { paths, keyPattern } = spec;
   const wanted = [...new Set(paths.flat())];
   const found = new Set();
   const seen = new Set([root]);
@@ -587,17 +590,53 @@ function keyNamesMayHold(root, paths) {
       continue;
     }
     for (const name of Object.keys(node)) {
-      const text = name.replace(BRACKET_QUOTING, '');
-      let grew = false;
-      for (const segment of wanted) {
-        if (!found.has(segment) && (text.includes(segment) || name.includes(segment))) {
-          found.add(segment);
-          grew = true;
+      if (keyPattern !== null && keyNameMatches(keyPattern, name)) return true;
+      if (wanted.length > 0) {
+        const text = name.replace(BRACKET_QUOTING, '');
+        let grew = false;
+        for (const segment of wanted) {
+          if (!found.has(segment) && (text.includes(segment) || name.includes(segment))) {
+            found.add(segment);
+            grew = true;
+          }
         }
+        if (grew && paths.some((path) => path.every((segment) => found.has(segment)))) return true;
       }
-      if (grew && paths.some((path) => path.every((segment) => found.has(segment)))) return true;
       push(ownDataValue(node, name));
     }
+  }
+  return false;
+}
+
+/** Does `pattern` match the key name as written, or any of its bracket or dot segments? */
+function keyNameMatches(pattern, name) {
+  if (pattern.test(name)) return true;
+  const segments = keySegments(name);
+  return segments !== null && segments.some((segment) => pattern.test(segment));
+}
+
+/**
+ * Does a nested match accept the value found at a key? It is tried on the value when that is a scalar,
+ * and on every scalar inside arrays the value holds, at any array depth: a property-key coercion reads
+ * `["__proto__"]` and `[["__proto__"]]` as `"__proto__"`. An object never matches (it coerces to
+ * `"[object Object]"`), and objects are not entered, so each array is read under one key at most and the
+ * walk stays linear. Elements are read as own data; every one read is charged to the walk's budget.
+ */
+function valueAccepts(value, sub, budget) {
+  const values = [value];
+  while (values.length > 0) {
+    const current = values.pop();
+    if (current === null || current === undefined) continue;
+    if (Array.isArray(current)) {
+      const length = ownDataValue(current, 'length');
+      for (let index = 0; index < length; index++) {
+        if (--budget.entries < 0) return false;
+        values.push(ownDataValue(current, index));
+      }
+      continue;
+    }
+    if (typeof current === 'object' || typeof current === 'function') continue;
+    if (matchValue(sub.type, current, sub.value, sub)) return true;
   }
   return false;
 }
@@ -610,34 +649,42 @@ function keyNamesMayHold(root, paths) {
  * path; an array between two segments is not that path. Bounded by the path's length, at most
  * `maxDeepKeySegments`, and by the budget shared with the walk.
  */
-function pathContinues(value, path, j, budget) {
+function pathContinues(value, path, j, budget, accept) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   for (const name of Object.keys(value)) {
     if (--budget.entries < 0) return false;
-    if (segmentsMatchFrom(keySegments(name) ?? [name], 0, path, j, () => ownDataValue(value, name), budget)) return true;
+    if (segmentsMatchFrom(keySegments(name) ?? [name], 0, path, j, () => ownDataValue(value, name), budget, accept)) return true;
   }
   return false;
 }
 
-function segmentsMatchFrom(segments, i, path, j, valueOf, budget) {
+/**
+ * `accept`, when given, is the nested value match. It needs the value AT the path's last segment, so the
+ * path has to end where the field name ends: for `data[type][x]` the value at `data.type` is a container,
+ * not the string the field holds.
+ */
+function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null) {
   while (i < segments.length && j < path.length) {
     if (segments[i] !== path[j]) return false;
     i++;
     j++;
   }
-  if (j === path.length) return true;
+  if (j === path.length) return accept === null || (i === segments.length && accept(valueOf()));
   // The name ended before the path did: the rest of the path has to be spelled by the value's own keys.
-  return i === segments.length && pathContinues(valueOf(), path, j, budget);
+  return i === segments.length && pathContinues(valueOf(), path, j, budget, accept);
 }
 
 /**
- * `deep_key`: does the value contain, at any depth, an own key whose name spells one of `paths`?
+ * `deep_key`: does the value contain, at any depth, an own key the spec names?
  *
- * Each path is a list of segments, and matches where consecutive segments appear in the structure —
- * across nesting levels, within one bracket- or dot-notation field name, or both. So
- * `constructor.prototype` matches `{"constructor":{"prototype":{}}}`, a form field named
- * `constructor[prototype][x]`, and a key `a.constructor.prototype.x`; it does not match a field named
- * `constructor` that holds a string or an object without a `prototype`.
+ * `spec` is `{ paths, keyPattern, valueMatch }`, or a bare list of paths. Each path is a list of segments,
+ * and matches where consecutive segments appear in the structure — across nesting levels, within one
+ * bracket- or dot-notation field name, or both. So `constructor.prototype` matches
+ * `{"constructor":{"prototype":{}}}`, a form field named `constructor[prototype][x]`, and a key
+ * `a.constructor.prototype.x`; it does not match a field named `constructor` that holds a string or an
+ * object without a `prototype`. `keyPattern`, a RegExp without `g` or `y`, matches a key by its name as
+ * written or by any one of its segments. `valueMatch`, a scalar match object, must also accept the value
+ * at the key (`valueAccepts`).
  *
  * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
  * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
@@ -646,11 +693,19 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget) {
  *
  * @returns {{ matched: boolean, truncated: boolean }}
  */
-export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
-  if (root === null || typeof root !== 'object' || paths.length === 0) return { matched: false, truncated: false };
+export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES) {
+  if (Array.isArray(spec)) spec = { paths: spec, keyPattern: null, valueMatch: null };
+  const paths = spec.paths ?? [];
+  const keyPattern = spec.keyPattern ?? null;
+  const valueMatch = spec.valueMatch ?? null;
+  if (root === null || typeof root !== 'object' || (paths.length === 0 && keyPattern === null)) {
+    return { matched: false, truncated: false };
+  }
   const firsts = new Set(paths.map((path) => path[0]));
   const budget = { entries: maxEntries };
-  const pastBudget = () => ({ matched: keyNamesMayHold(root, paths), truncated: true });
+  const accept = valueMatch === null ? null : (value) => valueAccepts(value, valueMatch, budget);
+  const pastBudget = () => ({ matched: keyNamesMayHold(root, { paths, keyPattern }), truncated: true });
+  const MATCHED = { matched: true, truncated: false };
   // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
   // the walk together. A shared or cyclic node, which only a host-built object can contain, is bounded
   // by the entry budget, and reaching it is reported.
@@ -676,10 +731,22 @@ export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
       if (--budget.entries < 0) return pastBudget();
       const child = ownDataValue(node, name);
       const segments = keySegments(name);
+      if (keyPattern !== null) {
+        // The name as written, then each segment. With a nested match only the whole name and the last
+        // segment hold the value the field carries.
+        if (keyPattern.test(name)) {
+          if (accept === null || accept(child)) return MATCHED;
+        } else if (segments !== null) {
+          for (let i = 0; i < segments.length; i++) {
+            if (!keyPattern.test(segments[i])) continue;
+            if (accept === null || (i === segments.length - 1 && accept(child))) return MATCHED;
+          }
+        }
+      }
       if (segments === null) {
         if (firsts.has(name)) {
           for (const path of paths) {
-            if (segmentsMatchFrom([name], 0, path, 0, () => child, budget)) return { matched: true, truncated: false };
+            if (segmentsMatchFrom([name], 0, path, 0, () => child, budget, accept)) return MATCHED;
           }
         }
       } else {
@@ -687,7 +754,7 @@ export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
           if (!firsts.has(segments[i])) continue;
           for (const path of paths) {
             if (path[0] !== segments[i]) continue;
-            if (segmentsMatchFrom(segments, i, path, 0, () => child, budget)) return { matched: true, truncated: false };
+            if (segmentsMatchFrom(segments, i, path, 0, () => child, budget, accept)) return MATCHED;
           }
         }
       }
@@ -695,21 +762,48 @@ export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
     }
   }
 
-  // A path continuation only runs on an object child, which is then walked: a budget it spent is caught
-  // by that walk.
+  // A path continuation or a nested match reads only containers the walk then reads itself, so a budget
+  // either spent is normally caught there. Checked once more so a read at the very end is reported too.
+  if (budget.entries < 0) return pastBudget();
   return { matched: false, truncated: false };
 }
 
 // Parsed once per match object: rules are immutable once loaded, and this runs on every request.
-const deepKeyPathCache = new WeakMap();
-function deepKeyPathsOf(matchObj) {
-  let paths = deepKeyPathCache.get(matchObj);
-  if (paths === undefined) {
-    paths = deepKeyPaths(matchObj);
-    deepKeyPathCache.set(matchObj, paths);
+const deepKeySpecCache = new WeakMap();
+function deepKeySpecOf(matchObj) {
+  let spec = deepKeySpecCache.get(matchObj);
+  if (spec === undefined) {
+    spec = deepKeySpec(matchObj);
+    deepKeySpecCache.set(matchObj, spec);
   }
-  return paths;
+  return spec;
 }
+
+/** A `deep_key` match object as the walk reads it: its paths, key pattern and nested value match. */
+function deepKeySpec(matchObj) {
+  let keyPattern = null;
+  if (matchObj?.key_regex !== undefined) {
+    const compiled = safeRegExp(matchObj.key_regex);
+    if (compiled === null) warnRejectedPatternOnce(matchObj.key_regex);
+    // One instance serves every key, so `g` and `y` are dropped: either would carry `lastIndex` from one
+    // key name to the next.
+    else keyPattern = new RegExp(compiled.source, compiled.flags.replace(/[gy]/g, ''));
+  }
+  const sub = matchObj?.match;
+  const valueMatch = sub !== null && typeof sub === 'object' && !Array.isArray(sub) && typeof sub.type === 'string'
+    && !DEEP_KEY_UNNESTABLE.has(sub.type)
+    ? sub
+    : null;
+  // A nested match the engine cannot run leaves nothing to match: never the bare key, which is wider.
+  const unusable = sub !== undefined && valueMatch === null;
+  return { paths: unusable ? [] : deepKeyPaths(matchObj), keyPattern: unusable ? null : keyPattern, valueMatch };
+}
+
+// Match types a `deep_key` value match cannot be: the structural and whole-request ones. Mirrors the
+// contract's `nested_match_types`.
+const DEEP_KEY_UNNESTABLE = new Set([
+  'isset', 'array_in_array', 'array_key_value', 'deep_key', 'cross_origin', 'off_origin', 'cors_reflected',
+]);
 
 /** The segment lists a `deep_key` match names, from its `key` operand. */
 function deepKeyPaths(matchObj) {
@@ -1407,7 +1501,7 @@ export function matchValue(type, value, matchVal, matchObj) {
     case 'deep_key':
       // A key path anywhere in a structured value — the prototype-pollution shape. A string has no keys;
       // a rule that wants one parsed says so with `json_decode`.
-      return deepKeyMatch(value, deepKeyPaths(matchObj)).matched;
+      return deepKeyMatch(value, deepKeySpecOf(matchObj)).matched;
 
     // file_contains (uploaded-file content scanning) is NOT WordPress-specific, but is
     // not yet implemented in the JS engine (needs multipart body access). Kept as an
@@ -1599,7 +1693,7 @@ export class RuleEngine {
       // deep_key searches the structure itself. Handled here rather than in `matchValue` so a bound it
       // reached is reported, and so a large container is never coerced to a string first.
       if (match.type === 'deep_key') {
-        const { matched, truncated } = deepKeyMatch(value, deepKeyPathsOf(match));
+        const { matched, truncated } = deepKeyMatch(value, deepKeySpecOf(match));
         if (truncated) resolver.noteSkip('container-cap');
         if (matched) return true;
         continue;

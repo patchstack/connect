@@ -183,12 +183,38 @@
       }
     },
     "deep_key": {
-      "required": [
-        "key"
+      "required": [],
+      "one_of": [
+        "key",
+        "key_regex"
       ],
       "shapes": {
-        "key": "string-or-string-list"
-      }
+        "key": "string-or-string-list",
+        "key_regex": "regex-literal",
+        "match": "object"
+      },
+      "nested_match_types": [
+        "contains",
+        "ctype_alnum",
+        "ctype_digit",
+        "ctype_special",
+        "equals",
+        "equals_strict",
+        "hostname",
+        "in_array",
+        "inline_js_xss",
+        "inline_xss",
+        "internal_host",
+        "is_numeric",
+        "jwt_claim_equals",
+        "less_than",
+        "more_than",
+        "not_contains",
+        "not_in_array",
+        "quotes",
+        "regex",
+        "stripos"
+      ]
     },
     "regex": {
       "required": [
