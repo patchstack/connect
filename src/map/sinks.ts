@@ -312,6 +312,31 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
    * traced factory; a name that merely matches is app code. One sink per call: a call an earlier
    * recognizer already reported under the same kind is left to it.
    */
+  /**
+   * The `new` expression a receiver was made by: the receiver itself (`new VM().run`), or the initializer
+   * of the variable it names (`const vm = new VM(); vm.run`). Anything reached through a member, a call
+   * or an element access is a value the instance handed back, and has none.
+   */
+  const constructorOfReceiver = (receiver: any): any | undefined => {
+    const unwrap = (e: any) => { while (e && ts.isParenthesizedExpression(e)) e = e.expression; return e; };
+    const r = unwrap(receiver);
+    if (ts.isNewExpression(r)) return r;
+    if (!ts.isIdentifier(r)) return undefined;
+    const decl = declarationOf(r, ts)?.parent;
+    const init = decl && ts.isVariableDeclaration(decl) && decl.name === declarationOf(r, ts) ? unwrap(decl.initializer) : undefined;
+    return init && ts.isNewExpression(init) ? init : undefined;
+  };
+  /** Whether `made` constructs one of `exports` of `pkg`, through this file's direct import of it. */
+  const constructedExportOf = (made: any, pkg: string, exports: readonly string[]): boolean => {
+    if (!made) return false;
+    const names: string[] = [];
+    let cur = made.expression;
+    while (ts.isPropertyAccessExpression(cur)) { names.unshift(cur.name.text); cur = cur.expression; }
+    if (!ts.isIdentifier(cur) || isShadowedByEnclosingBinding(made, cur.text, ts)) return false;
+    if (npmPackageOf(bindings.resolve(cur.text)) !== pkg || bindings.originOf(cur.text) !== 'direct') return false;
+    const prefix = bindings.isPackageMember(cur.text) ? [bindings.exportNameOf(cur.text) ?? cur.text] : [];
+    return exports.includes([...prefix, ...names].join('.'));
+  };
   const modeledSink = (n: any, constructing: boolean) => {
     const callee = n.expression;
     const names: string[] = [];
@@ -335,14 +360,15 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
     }
     if (!found && !constructing && ts.isPropertyAccessExpression(callee)) {
       const b = baseOf(callee.expression);
-      // `new VM().run(code)`: the receiver is constructed in place from an export the file imported.
-      let made: any = callee.expression;
-      while (ts.isParenthesizedExpression(made)) made = made.expression;
-      const constructed = ts.isNewExpression(made) && bindings.originOf(b.root ?? '') === 'direct';
-      const model = b.pkg && (b.factory || constructed) && !isShadowedByEnclosingBinding(n, b.root!, ts)
+      const model = b.pkg && !isShadowedByEnclosingBinding(n, b.root!, ts)
         ? receiverModel(b.pkg, 'instance', callee.name.text)
         : undefined;
-      if (model) found = { model, pkg: b.pkg! };
+      // A record naming `constructedFrom` takes only a receiver constructed from those exports; any other
+      // traced value of the package (what the sandbox handed back) is not that API's receiver.
+      const accepted = model === undefined ? false
+        : model.constructedFrom !== undefined ? constructedExportOf(constructorOfReceiver(callee.expression), b.pkg!, model.constructedFrom)
+        : b.factory === true;
+      if (accepted) found = { model: model!, pkg: b.pkg! };
     }
     if (!found) return;
     const span = spanOf(n);

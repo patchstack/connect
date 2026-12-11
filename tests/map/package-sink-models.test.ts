@@ -110,6 +110,10 @@ describe('the table', () => {
     }
   });
 
+  it('gives every package with instance models a way to make the instance in the tests', () => {
+    for (const m of RECEIVER_MODELS.filter((r) => r.receiver === 'instance')) expect(INSTANCES[m.package], m.package).toBeDefined();
+  });
+
   it('models nothing twice', () => {
     const keys = MODELS.map((m) => `${m.package}|${m.receiver ?? ''}|${m.api}`);
     expect(new Set(keys).size).toBe(keys.length);
@@ -192,6 +196,18 @@ describe('a name that only matches', () => {
     expect(map.endpoints[0]!.sinks.filter((s) => s.package === 'tar')).toEqual([]);
   });
 
+  for (const [label, setup, call] of [
+    ['a Schema', "const mongoose = require('mongoose');", 'new mongoose.Schema({}).find(req.body.v)'],
+    ['a Mongoose instance', "const mongoose = require('mongoose');", 'new mongoose.Mongoose().find(req.body.v)'],
+    ['a destructured Schema', "const { Schema } = require('mongoose');", 'new Schema({}).exists(req.body.v)'],
+  ] as const) {
+    it(`is not a model query on ${label} constructed in the call`, async () => {
+      const map = await mapOf({ 'server.js': server(setup, call) }, { mongoose: '8.0.0' });
+
+      expect(map.endpoints[0]!.sinks.filter((s) => s.kind === 'db')).toEqual([]);
+    });
+  }
+
   it('is not an export call when the receiver is a value the package returned', async () => {
     // `connect` is modeled on the module; a model has no such method, and its value is not the module.
     const map = await mapOf({
@@ -257,7 +273,9 @@ describe('vm2', () => {
   it('gives the filename and options of a run no code role', async () => {
     const map = await mapOf({ 'server.js': server("const { NodeVM } = require('vm2');", "NodeVM.code('1', req.body.v)") }, { vm2: '3.9.19' });
 
-    expect(evalFlow(map)?.argumentRole).not.toBe('code');
+    const flow = evalFlow(map)!;
+    expect(flow, 'flow').toBeDefined();
+    expect(flow.argumentRole).toBe('unknown');
   });
 
   for (const [label, setup, call] of [
@@ -267,11 +285,21 @@ describe('vm2', () => {
     ['a file path', "const { NodeVM } = require('vm2');\nconst vm = new NodeVM();", 'Promise.all([NodeVM.file(req.body.v), vm.runFile(req.body.v)])'],
     ['a run on another package\'s VM', "const { VM } = require('other-sandbox');", 'new VM().run(req.body.v)'],
     ['a run on a local VM', 'class VM { run(c) { return c; } }', 'new VM().run(req.body.v)'],
+    // Values a VM hands back are the sandboxed code's own objects: a request value passed to their `run`
+    // is an argument to that code, not code.
+    ['a run on what a VM ran', "const { VM } = require('vm2');\nconst vm = new VM();\nconst plugin = vm.run('({ run: (x) => x })');", 'plugin.run(req.body.v)'],
+    ['a run on a module a NodeVM required', "const { NodeVM } = require('vm2');\nconst vm = new NodeVM();\nconst m = vm.require('x');", 'm.run(req.body.v)'],
+    ['a run on a module required in the call', "const { NodeVM } = require('vm2');\nconst vm = new NodeVM();", "vm.require('task').run(req.body.v)"],
+    ['a run on a sandbox global', "const { VM } = require('vm2');\nconst vm = new VM();", "Promise.all([vm.getGlobal('job').run(req.body.v), vm.sandbox.job.run(req.body.v)])"],
+    ['a run on what NodeVM.code returned', "const { NodeVM } = require('vm2');\nconst mod = NodeVM.code('module.exports = {}');", 'mod.run(req.body.v)'],
+    ['a run on a VMScript', "const { VMScript } = require('vm2');", "new VMScript('1').run(req.body.v)"],
+    ['a run on the constructed module object', "const vm2 = require('vm2');", 'new vm2().run(req.body.v)'],
   ] as const) {
     it(`does not treat ${label} as a vm2 sink`, async () => {
       const map = await mapOf({ 'server.js': server(setup, call) }, { vm2: '3.9.19', 'other-sandbox': '1.0.0' });
 
-      expect(map.endpoints[0]!.sinks.filter((s) => s.package === 'vm2' || s.kind === 'eval')).toEqual([]);
+      // A literal `new VMScript('1')` is its own sink; what is checked is that nothing is read as `run`.
+      expect(map.endpoints[0]!.sinks.filter((s) => (s.package === 'vm2' || s.kind === 'eval') && s.op !== 'VMScript')).toEqual([]);
     });
   }
 });

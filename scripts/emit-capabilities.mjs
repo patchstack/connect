@@ -45,12 +45,14 @@ const packageSinkModels = () => {
     };
     const index = /\bargumentIndex: (\d+)/.exec(entry[1])?.[1];
     const receiver = optional('receiver');
+    const constructedFrom = /\bconstructedFrom: \[([^\]]*)\]/.exec(entry[1])?.[1];
     const candidateFamily = optional('candidateFamily');
     // Key order is the contract's: a record without the optional fields serializes as it always has.
     return {
       package: field('package'),
       api: field('api'),
       ...(receiver !== undefined ? { receiver } : {}),
+      ...(constructedFrom !== undefined ? { constructedFrom: [...constructedFrom.matchAll(/'([^']+)'/g)].map((x) => x[1]) } : {}),
       sinkKind: field('sinkKind'),
       argumentRole: field('argumentRole'),
       ...(index !== undefined ? { argumentIndex: Number(index) } : {}),

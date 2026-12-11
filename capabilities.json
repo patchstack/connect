@@ -377,6 +377,10 @@
       "package": "vm2",
       "api": "run",
       "receiver": "instance",
+      "constructedFrom": [
+        "VM",
+        "NodeVM"
+      ],
       "sinkKind": "eval",
       "argumentRole": "code",
       "argumentIndex": 0,

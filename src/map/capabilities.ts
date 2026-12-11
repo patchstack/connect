@@ -104,8 +104,10 @@ export const INPUT_SOURCES = [
  *                `api` is the name the package documents for that call.
  *   constructor  an export constructed with `new` (`new Client(url)`).
  *   instance     a method on a value the package returned through a traced factory
- *                (`const User = mongoose.model(...); User.find(filter)`) or constructed from one of its
- *                exports (`const vm = new VM(); vm.run(code)`, `new VM().run(code)`).
+ *                (`const User = mongoose.model(...); User.find(filter)`). A record with `constructedFrom`
+ *                instead requires the receiver to be constructed from one of those exports, in place
+ *                (`new VM().run(code)`) or as the initializer of the name it is called on
+ *                (`const vm = new VM(); vm.run(code)`); any other value the package returned does not count.
  *
  * A record without `receiver` is reached as an export, an export's member, or a destructured import.
  */
@@ -181,7 +183,9 @@ export const PACKAGE_SINK_MODELS = [
   // the `VMScript` it compiles from source, and the static `NodeVM.code(script)`, which builds a NodeVM and
   // runs it. A request value here is code the app executes, and vm2's sandbox escapes turn that into host
   // code. `NodeVM.file` and `runFile` take a path, not code, and `VM` has no static `code`.
-  { package: 'vm2', api: 'run', receiver: 'instance', sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
+  // `run` is held to a constructed VM or NodeVM: values the sandbox hands back (`vm.require(...)`, a
+  // global, what `run` returned) are the sandboxed code's objects, and their `run` takes its arguments.
+  { package: 'vm2', api: 'run', receiver: 'instance', constructedFrom: ['VM', 'NodeVM'], sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
   { package: 'vm2', api: 'VMScript', receiver: 'constructor', sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
   { package: 'vm2', api: 'NodeVM.code', receiver: 'export', sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
 ] as const satisfies readonly PackageSinkModel[];
@@ -190,6 +194,8 @@ export interface PackageSinkModel {
   package: string;
   api: string;
   receiver?: (typeof SINK_MODEL_RECEIVERS)[number];
+  /** For an `instance` record: the exports its receiver must be constructed from (see `receiver`). */
+  constructedFrom?: readonly string[];
   sinkKind: (typeof SINK_KINDS)[number];
   argumentRole: (typeof ARGUMENT_ROLES)[number];
   argumentIndex?: number;
