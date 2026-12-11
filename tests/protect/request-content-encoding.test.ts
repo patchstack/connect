@@ -5,6 +5,7 @@ import { brotliCompressSync, deflateRawSync, deflateSync, gzipSync } from 'node:
 import express from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createProtection } from '../../src/protect/runtime.js';
+import { createNodeMiddleware } from '../../src/protect/engine/node.js';
 
 /**
  * A request body sent under a `Content-Encoding` is screened as the application reads it: decoded.
@@ -154,11 +155,27 @@ describe.each(READERS)('codings the %s adapter reads itself', (mount) => {
     expect((await post(url, stacked, 'gzip, br')).status).toBe(403);
   });
 
-  it('decodes x-gzip, and deflate sent without its zlib wrapper', async () => {
+  it('decodes x-gzip', async () => {
     const { protection } = await guard();
     const url = await MOUNTS[mount](protection);
     expect((await post(url, gzipSync(matching), 'x-gzip')).status).toBe(403);
-    expect((await post(url, deflateRawSync(matching), 'deflate')).status).toBe(403);
+  });
+
+  it('reports deflate data without its zlib wrapper as failing to decode, as a body parser refuses it', async () => {
+    const { protection, skips } = await guard();
+    const url = await MOUNTS[mount](protection);
+    expect((await post(url, deflateRawSync(benign), 'deflate')).status).toBe(200);
+    expect(skips).toContainEqual(expect.objectContaining({ phase: 'request', reason: 'decode-failed' }));
+  });
+
+  it('reports an encoded body that ends before its stream does', async () => {
+    const { protection, skips } = await guard();
+    const url = await MOUNTS[mount](protection);
+    const whole = gzipSync(benign);
+    const reply = await post(url, whole.subarray(0, whole.length - 4), 'gzip');
+    expect(reply.status).toBe(200);
+    if (mount === 'node()') expect(JSON.parse(reply.body).body).toBeNull();
+    expect(skips).toContainEqual(expect.objectContaining({ phase: 'request', reason: 'decode-failed' }));
   });
 
   it('reports more stacked codings than it decodes', async () => {
@@ -224,6 +241,31 @@ describe.each(READERS)('codings the %s adapter reads itself', (mount) => {
     const reply = await post(url, bomb, 'gzip');
     expect(reply.status).toBe(200);
     expect(skips).toContainEqual(expect.objectContaining({ phase: 'request', reason: 'decode-ratio' }));
+  });
+});
+
+describe('the Fetch adapter', () => {
+  it('also screens the body as received, which is what a Fetch handler reads', async () => {
+    const rawRules = { ...rules, firewall: [{ id: 'raw-marker', title: 'raw marker', rule_v2: [{ parameter: 'raw', match: { type: 'contains', value: MARKER } }] }] };
+    const { protection } = await guard({ rules: rawRules });
+    const url = await MOUNTS['fetch()'](protection);
+    // Data after the end of a deflate stream is not part of its decoded text.
+    const withTrailer = Buffer.concat([deflateSync(benign), Buffer.from(` ${MARKER}`)]);
+    expect((await post(url, withTrailer, 'deflate')).status).toBe(403);
+    expect((await post(url, deflateSync(benign), 'deflate')).status).toBe(200);
+  });
+});
+
+describe('createNodeMiddleware', () => {
+  it('screens the decoded body and reports what it cannot decode', async () => {
+    const skips: Skip[] = [];
+    const mw = createNodeMiddleware(rules, { onSkip: (s: Skip) => skips.push(s) });
+    const url = await listen((req, res) => mw(req, res, () => echo(res, (req as any).body)));
+    expect((await post(url, gzipSync(matching), 'gzip')).status).toBe(403);
+    const reply = await post(url, brotliCompressSync(benign), 'br');
+    expect(JSON.parse(reply.body).body).toEqual({ title: 'hello' });
+    await post(url, benign, 'x-unknown');
+    expect(skips).toEqual([{ phase: 'request', reason: 'encoded-body' }]);
   });
 });
 

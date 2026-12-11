@@ -41,30 +41,37 @@ function loadZlib() {
   return zlibModule;
 }
 
-/** The format a gzip or deflate body is actually framed in, read from its first bytes. */
+/**
+ * The format a gzip or deflate body is framed in, read from its first bytes the way Node's `createUnzip`
+ * reads it, or null when it is neither: a body parser refuses such a body rather than decoding it.
+ */
 function sniffDeflateFamily(bytes) {
   if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return 'gzip';
   // A zlib header: compression method 8 and a header checksum that is a multiple of 31.
   if (bytes.length >= 2 && (bytes[0] & 0x0f) === 8 && ((bytes[0] << 8) | bytes[1]) % 31 === 0) return 'deflate';
-  return 'deflate-raw';
+  return null;
 }
 
-function zlibDecoder(zlib, coding, input) {
+const NOT_FRAMED = Symbol('not framed');
+
+function zlibDecoder(zlib, coding, input, truncated) {
   if (GZIP_CODINGS.has(coding) || coding === 'deflate') {
-    // Synchronous flush on finish: a stream cut off by the received-byte cap still yields what it holds.
-    const flush = { finishFlush: zlib.constants.Z_SYNC_FLUSH };
     const format = sniffDeflateFamily(input);
-    if (format === 'gzip') return zlib.createGunzip(flush);
-    if (format === 'deflate') return zlib.createInflate(flush);
-    return zlib.createInflateRaw(flush);
+    if (format === null) return NOT_FRAMED;
+    // A stream cut off at the received-byte cap still yields what it holds; a complete one has to end
+    // properly, as a body parser requires.
+    const flush = truncated ? { finishFlush: zlib.constants.Z_SYNC_FLUSH } : {};
+    return format === 'gzip' ? zlib.createGunzip(flush) : zlib.createInflate(flush);
   }
-  if (coding === 'br') return zlib.createBrotliDecompress({ finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH });
+  if (coding === 'br') {
+    return zlib.createBrotliDecompress(truncated ? { finishFlush: zlib.constants.BROTLI_OPERATION_FLUSH } : {});
+  }
   if (coding === 'zstd' && typeof zlib.createZstdDecompress === 'function') return zlib.createZstdDecompress();
   return null;
 }
 
 function webFormat(coding, input) {
-  if (GZIP_CODINGS.has(coding) || coding === 'deflate') return sniffDeflateFamily(input);
+  if (GZIP_CODINGS.has(coding) || coding === 'deflate') return sniffDeflateFamily(input) ?? NOT_FRAMED;
   if (coding === 'br') return 'brotli';
   return null;
 }
@@ -119,7 +126,15 @@ function decodeWithZlib(stream, input, limit) {
   });
 }
 
-/** One coding through a `DecompressionStream`: as `decodeWithZlib`. */
+/** Input is handed to a `DecompressionStream` in slices this size, so output is checked between them. */
+const WEB_SLICE_BYTES = 16 * 1024;
+
+/**
+ * One coding through a `DecompressionStream`: as `decodeWithZlib`.
+ *
+ * The input is written a slice at a time, each write awaited, while the output is read. A runtime that
+ * decompresses a whole write before returning then expands at most one slice past the limit.
+ */
 async function decodeWithWebStream(format, input, limit) {
   let stream;
   try {
@@ -128,9 +143,16 @@ async function decodeWithWebStream(format, input, limit) {
     return null;
   }
   const writer = stream.writable.getWriter();
-  // Rejections here repeat the reader's error, which is what is acted on.
-  writer.write(input).catch(() => {});
-  writer.close().catch(() => {});
+  let stopped = false;
+  const pump = (async () => {
+    for (let offset = 0; offset < input.byteLength && !stopped; offset += WEB_SLICE_BYTES) {
+      await writer.write(input.subarray(offset, offset + WEB_SLICE_BYTES));
+    }
+    if (!stopped) await writer.close();
+  })();
+  // A rejection here repeats the reader's error, or follows the cancel below; the reader's outcome is
+  // what is acted on.
+  pump.catch(() => {});
   const reader = stream.readable.getReader();
   const out = collector(limit);
   try {
@@ -138,25 +160,29 @@ async function decodeWithWebStream(format, input, limit) {
       const { done, value } = await reader.read();
       if (done) return { bytes: out.bytes(), status: 'ok' };
       if (!out.add(value)) {
+        stopped = true;
         void reader.cancel().catch(() => {});
         return { bytes: out.bytes(), status: 'limit' };
       }
     }
   } catch {
+    stopped = true;
     return { bytes: out.bytes(), status: 'error' };
   } finally {
     reader.releaseLock();
   }
 }
 
-async function decodeOne(coding, input, limit) {
+async function decodeOne(coding, input, limit, truncated) {
   const zlib = await loadZlib();
   if (zlib) {
-    const stream = zlibDecoder(zlib, coding, input);
+    const stream = zlibDecoder(zlib, coding, input, truncated);
+    if (stream === NOT_FRAMED) return { bytes: new Uint8Array(0), status: 'error' };
     return stream ? decodeWithZlib(stream, input, limit) : null;
   }
   if (typeof DecompressionStream !== 'function') return null;
   const format = webFormat(coding, input);
+  if (format === NOT_FRAMED) return { bytes: new Uint8Array(0), status: 'error' };
   return format ? decodeWithWebStream(format, input, limit) : null;
 }
 
@@ -172,8 +198,8 @@ async function decodeOne(coding, input, limit) {
  * - `decode-ratio`: decoding reached the ratio bound; `bytes` is the decoded beginning.
  * - `encoded-body`: a coding this runtime cannot decode, or more than `MAX_CODINGS`; `bytes` is the body
  *   as received.
- * - `decode-failed`: the data is not valid in its declared coding; `bytes` is what decoded before the
- *   error, or the body as received when nothing did.
+ * - `decode-failed`: the data is not valid in its declared coding, or ends before its stream does;
+ *   `bytes` is what decoded before the error, or the body as received when nothing did.
  */
 export async function decodeRequestBody(bytes, codings, { maxBytes, truncated = false }) {
   if (codings.length > MAX_CODINGS) return { bytes, skip: 'encoded-body' };
@@ -186,7 +212,7 @@ export async function decodeRequestBody(bytes, codings, { maxBytes, truncated = 
   for (let i = codings.length - 1; i >= 0; i--) {
     let decoded;
     try {
-      decoded = await decodeOne(codings[i], current, limit);
+      decoded = await decodeOne(codings[i], current, limit, skip !== null);
     } catch {
       decoded = { bytes: new Uint8Array(0), status: 'error' };
     }

@@ -90,7 +90,6 @@ describe('edge bundle', () => {
     const post = (body: Uint8Array | string, encoding: string) =>
       new Request('https://app.test/x', { method: 'POST', headers: { 'content-type': 'text/plain', 'content-encoding': encoding }, body });
 
-    expect((await app(post(deflateRawSync('sample-marker'), 'deflate'))).status).toBe(403);
     expect((await app(post(gzipSync(gzipSync('sample-marker')), 'gzip, gzip'))).status).toBe(403);
 
     expect((await app(post(gzipSync(Buffer.alloc(4 * 1024 * 1024, 0x20)), 'gzip'))).status).toBe(200);
@@ -99,7 +98,8 @@ describe('edge bundle', () => {
     const corrupt = gzipSync('plain text');
     corrupt[corrupt.length - 6] ^= 0xff;
     await app(post(corrupt, 'gzip'));
-    expect(skips.map((s) => s.reason)).toEqual(['decode-ratio', 'decode-failed']);
+    await app(post(deflateRawSync('plain text'), 'deflate'));
+    expect(skips.map((s) => s.reason)).toEqual(['decode-ratio', 'decode-failed', 'decode-failed']);
   }, 60_000);
 
   it('still enforces rules when imported (no filesystem, cacheDir ignored)', async () => {

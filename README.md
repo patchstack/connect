@@ -731,8 +731,9 @@ Authenticated rules requests advertise `X-Patchstack-Response-Body-Framing: 1`.
 The adapters that read the request stream themselves (`node()` and the Fetch adapters `fetch()` and
 `fetchGuard()`) decode a body sent under `Content-Encoding` before rules match, so rules see the same
 text a body parser such as Express's `express.json()` hands the application. They decode `gzip`
-(and `x-gzip`), `deflate` (with or without its zlib wrapper), `br`, and `zstd` where the running Node
-has it, including up to three codings applied one over another. On Node this uses `node:zlib`; the edge
+(and `x-gzip`), `deflate`, `br`, and `zstd` where the running Node has it, including up to three codings
+applied one over another. The Fetch adapters also screen the body as received, since a Fetch handler
+reads the bytes as they were sent. On Node this uses `node:zlib`; the edge
 build uses `DecompressionStream`, which decodes the formats that runtime supports. `express()`, and
 `node()` registered after a body parser, screen the body the parser already decoded.
 

@@ -38,21 +38,17 @@ export async function fromFetchRequest(request, options = {}) {
   let rawBody = '';
   let bodyInspectionSkip = null;
   let bodyEncoding = null;
+  let receivedBody = null;
   if (method !== 'GET' && method !== 'HEAD') {
     const read = await readCappedText(request, maxBodyBytes, requestCodings(headers['content-encoding']));
     rawBody = read.text;
     bodyInspectionSkip = read.skip;
     bodyEncoding = read.encoding ?? null;
+    if (read.received !== undefined && read.received !== rawBody) receivedBody = read.received;
   }
 
   const contentType = headers['content-type'] || '';
-  let body = {};
-  let files;
-  if (rawBody) {
-    const parsed = parseBody(rawBody, contentType);
-    body = parsed.body;
-    files = parsed.files;
-  }
+  const { body, files } = rawBody ? parseBody(rawBody, contentType) : { body: {}, files: undefined };
 
   const uri = url.pathname + url.search;
   // `request.url` has already been through the URL parser, which resolves `.` and `..` segments that a
@@ -63,7 +59,7 @@ export async function fromFetchRequest(request, options = {}) {
   // the deployment declared a trust policy this runtime can satisfy.
   const client = resolveClientIp({ peer: options.peer, headers, trustedProxy: options.trustedProxy });
 
-  return {
+  const shaped = {
     ...(typeof target === 'string' ? { [REQUEST_TARGET]: target } : {}),
     method,
     url: uri,
@@ -83,6 +79,31 @@ export async function fromFetchRequest(request, options = {}) {
     ...(bodyInspectionSkip === null ? {} : { _bodyInspectionSkip: bodyInspectionSkip }),
     ...(bodyInspectionSkip === null || bodyEncoding === null ? {} : { _bodyEncoding: bodyEncoding })
   };
+  if (receivedBody !== null) {
+    // A Fetch handler reads the bytes as they were sent, not decoded, so those are screened as well.
+    const received = receivedBody ? parseBody(receivedBody, contentType) : { body: {}, files: undefined };
+    Object.defineProperty(shaped, AS_RECEIVED, {
+      value: { ...shaped, body: received.body, files: received.files, _rawBody: receivedBody },
+    });
+  }
+  return shaped;
+}
+
+/** The shape of a decoded request's body as it was received, when that differs from the decoded one. */
+export const AS_RECEIVED = Symbol('patchstack.asReceived');
+
+/**
+ * Evaluate a shaped Fetch request: as decoded, then, unless that matched, as received. The skips both
+ * evaluations reached are reported together.
+ */
+export function evaluateFetchRequest(engine, shaped) {
+  const decoded = engine.evaluate(shaped);
+  const received = shaped?.[AS_RECEIVED];
+  if (decoded.blocked || !received) return decoded;
+  const asReceived = engine.evaluate(received);
+  const skips = [...new Set([...(decoded.skips ?? []), ...(asReceived.skips ?? [])])];
+  const result = asReceived.blocked ? asReceived : decoded;
+  return skips.length > 0 ? { ...result, skips } : result;
 }
 
 // Read a bounded request-body prefix for inspection. The clone is cancelled as soon as the cap is
@@ -135,7 +156,12 @@ async function readCappedText(request, max, codings = []) {
 async function decodeContent(bytes, codings, maxBytes, truncated) {
   const decoded = await decodeRequestBody(bytes, codings, { maxBytes, truncated });
   // `TextDecoder` replaces a character cut off at the end of a partial body rather than throwing.
-  return { text: decodeChunks([decoded.bytes], decoded.bytes.byteLength), skip: decoded.skip, encoding: codings.join(', ') };
+  return {
+    text: decodeChunks([decoded.bytes], decoded.bytes.byteLength),
+    received: decoded.bytes === bytes ? undefined : decodeChunks([bytes], bytes.byteLength),
+    skip: decoded.skip,
+    encoding: codings.join(', '),
+  };
 }
 
 function decodeChunks(chunks, total) {
@@ -385,7 +411,7 @@ export function createFetchMiddleware(rulesData, options = {}) {
       if (req._bodyInspectionSkip) {
         notify(options.onSkip, { phase: 'request', reason: req._bodyInspectionSkip }, 'onSkip');
       }
-      result = engine.evaluate(req);
+      result = evaluateFetchRequest(engine, req);
       for (const reason of result.skips ?? []) {
         notify(options.onSkip, { phase: 'request', reason }, 'onSkip');
       }

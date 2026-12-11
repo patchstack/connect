@@ -23,7 +23,7 @@ import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engi
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
-import { fromFetchRequest } from './engine/fetch.js';
+import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
 import { fromNodeRequest, readRequestBody } from './engine/node.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
@@ -964,7 +964,7 @@ export async function createProtection(options = {}) {
           ...(shaped._bodyEncoding ? { encoding: shaped._bodyEncoding } : {}),
         });
       }
-      result = engine.evaluate(shaped);
+      result = evaluateFetchRequest(engine, shaped);
       recordEvaluationSkips(result);
     } catch (err) {
       notify(onError, err, 'onError');
