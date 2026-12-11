@@ -234,3 +234,17 @@ describe('a routing bypass, replayed over a socket', () => {
     expect(validateBundle({ firewall: [BYPASS_RULE] }).rejected).toEqual([]);
   });
 });
+
+describe('raw header lists a host supplies', () => {
+  it('answers with each value of a header a parsed object holds as a list', () => {
+    const req = { method: 'GET', url: '/', headers: { 'x-a': ['1', '2'], host: 'app.test' } };
+    expect(resolve(req, 'server.RAW_HTTP_X_A')).toEqual(['1', '2']);
+    expect(resolve(req, 'server.RAW_HEADER_NAMES')).toEqual(['x-a\nx-a\nhost']);
+  });
+
+  it('skips an entry of a raw header list that is not text', () => {
+    const req = { method: 'GET', url: '/', headers: {}, rawHeaders: ['X-A', '1', 7, 'x', 'X-B', null, 'X-A', '2'] };
+    expect(resolve(req, 'server.RAW_HTTP_X_A')).toEqual(['1', '2']);
+    expect(resolve(req, 'server.RAW_HEADER_NAMES')).toEqual(['X-A\nX-A']);
+  });
+});
