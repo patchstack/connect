@@ -353,7 +353,16 @@ function streamUpdates(updates) {
   const encoder = new TextEncoder();
   const body = updates.pipeThrough(new TransformStream({
     transform(frame, controller) {
-      controller.enqueue(encoder.encode(serialize(frame)));
+      let text;
+      try {
+        text = serialize(frame);
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        // Skip an oversized event instead of ending the stream, and keep its id so a
+        // reconnecting client resumes after it rather than replaying it forever.
+        text = serialize({ event: 'skipped', id: frame.id, data: '' });
+      }
+      controller.enqueue(encoder.encode(text));
     },
   }));
   return new Response(body, {
@@ -365,8 +374,13 @@ function streamUpdates(updates) {
 }
 ```
 
-In this Fetch example, `updates` is the application's readable stream of frame objects. In Node HTTP,
-write the returned string using UTF-8 and follow the response's backpressure signals. Wire the
+In this Fetch example, `updates` is the application's readable stream of frame objects. Produce it
+with a pull-based `ReadableStream`, or check `controller.desiredSize` before enqueuing, so a slow client
+doesn't make frames pile up in memory. An oversized frame throws a `RangeError`. If that escapes, the
+response ends and the client reconnects, so catch it as shown. While the stream is idle, send a
+comment frame such as `serialize({ comment: '' })` every 15 to 30 seconds, or proxies may close the
+connection. In Node HTTP, write the returned string using UTF-8 and follow the response's backpressure
+signals. Wire the
 serializer before each frame reaches the response. The framework and application own the stream,
 including backpressure, disconnects, and any upstream buffering.
 

@@ -64,4 +64,46 @@ describe('SSE serialization', () => {
   it.each([0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1])('rejects invalid frame limit %s', maxFrameBytes => {
     expect(() => createSseSerializer({ maxFrameBytes })).toThrow(TypeError);
   });
+
+  it('counts UTF-8 bytes exactly at every encoding boundary', () => {
+    for (const value of ['\u007f', '\u0080', '\u07ff', '\u0800', '\uffff', '\u{10000}', '\ud800', '\udc00', 'a\ud800b']) {
+      const frame = { data: value };
+      const exact = utf8.encode(serialize(frame)).byteLength;
+      expect(() => createSseSerializer({ maxFrameBytes: exact })(frame)).not.toThrow();
+      expect(() => createSseSerializer({ maxFrameBytes: exact - 1 })(frame)).toThrow(RangeError);
+    }
+  });
+
+  it('allows a frame of exactly the default 64 KiB and rejects one byte more', () => {
+    const overhead = utf8.encode(serialize({ data: '' })).byteLength;
+    expect(utf8.encode(serialize({ data: 'x'.repeat(64 * 1024 - overhead) })).byteLength).toBe(64 * 1024);
+    expect(() => serialize({ data: 'x'.repeat(64 * 1024 - overhead + 1) })).toThrow(RangeError);
+  });
+
+  it('rejects null fields and a frame without any field', () => {
+    expect(() => serialize({ data: null, event: 'update' })).toThrow(new TypeError('SSE data must be a string'));
+    expect(() => serialize({})).toThrow(new TypeError('SSE frame must set at least one field'));
+    expect(() => serialize({ data: undefined })).toThrow(TypeError);
+  });
+
+  it('keeps the README stream going past an oversized frame and keeps its id', async () => {
+    const limited = createSseSerializer({ maxFrameBytes: 64 });
+    const frames = [{ id: '1', data: 'hello' }, { id: '2', data: 'x'.repeat(1_000) }, { id: '3', data: 'later' }];
+    const body = new ReadableStream({ start(controller) { frames.forEach(frame => controller.enqueue(frame)); controller.close(); } })
+      .pipeThrough(new TransformStream<Record<string, string>, string>({
+        transform(frame, controller) {
+          let text;
+          try {
+            text = limited(frame);
+          } catch (error) {
+            if (!(error instanceof RangeError)) throw error;
+            text = limited({ event: 'skipped', id: frame.id, data: '' });
+          }
+          controller.enqueue(text);
+        },
+      }));
+    let output = '';
+    for await (const chunk of body) output += chunk;
+    expect(output).toBe('id: 1\ndata: hello\n\nevent: skipped\nid: 2\ndata: \n\nid: 3\ndata: later\n\n');
+  });
 });
