@@ -33,8 +33,9 @@ export interface WirePackage {
    */
   dev?: true;
   /**
-   * Whether the project, or one of its workspaces, declares this package itself. Present on every package
-   * when the lockfile records its dependency graph, absent when it does not.
+   * Whether the project, or one of its workspaces, declares this package itself, or this package is one
+   * of its workspaces. Present on every package when the lockfile records its dependency graph, absent
+   * when it does not.
    */
   direct?: boolean;
   /**
