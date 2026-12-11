@@ -527,7 +527,8 @@ const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_v
 // is as much a match as one above it. The budget is above what any 1 MiB body can produce (the densest
 // is `[[[…]]]`, one container per byte at two entries each), so a body the adapters accept is searched
 // whole. A larger one from a host parser with a raised limit, or a shared or cyclic node only a host can
-// build, reaches it; the value is then searched as serialised text instead, and the bound is reported.
+// build, reaches it; the value's key names are then scanned instead (`keyNamesMayHold`), and the bound
+// is reported.
 const DEEP_KEY_MAX_ENTRIES = 4_000_000;
 
 // The characters that split one field name into segments the way path-setting parsers read it:
@@ -550,23 +551,54 @@ function keySegments(name) {
   return out;
 }
 
-/**
- * Past the walk's budget: could the serialised value hold one of `paths`? Every segment of a path has to
- * appear in the text, which every own key the walk would have read does. Wider than the walk, never
- * narrower. A value with no text form (a cycle, or nesting the serialiser refuses) cannot be read this
- * way, and is not a match.
- */
-function serialisedMayHold(root, paths) {
-  const serialised = serialisedValue(root);
-  if (serialised === undefined) return false;
-  const text = serialised.replace(BRACKET_QUOTING, '');
-  return paths.some((path) => path.every((segment) => text.includes(segment)));
-}
-
 /** The own value at `key`, without running a getter or reading through a prototype. */
 function ownDataValue(node, key) {
   const descriptor = Object.getOwnPropertyDescriptor(node, key);
   return descriptor !== undefined && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+}
+
+/**
+ * Past the walk's budget: could the value hold one of `paths`? A path qualifies when each of its segments
+ * appears in some own key name, read with bracket quoting dropped. Every name the walk would have
+ * compared is among those, so this is wider than the walk, never narrower.
+ *
+ * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
+ * inherited method runs. Unlike the walk it tracks the nodes it has seen, so a shared or cyclic node is
+ * read once and the scan ends; it only runs past the budget, where that cost is no longer the common case.
+ */
+function keyNamesMayHold(root, paths) {
+  const wanted = [...new Set(paths.flat())];
+  const found = new Set();
+  const seen = new Set([root]);
+  const nodes = [root];
+  const push = (child) => {
+    if (child !== null && typeof child === 'object' && !seen.has(child)) {
+      seen.add(child);
+      nodes.push(child);
+    }
+  };
+
+  while (nodes.length > 0) {
+    const node = nodes.pop();
+    if (Array.isArray(node)) {
+      const length = ownDataValue(node, 'length');
+      for (let index = 0; index < length; index++) push(ownDataValue(node, index));
+      continue;
+    }
+    for (const name of Object.keys(node)) {
+      const text = name.replace(BRACKET_QUOTING, '');
+      let grew = false;
+      for (const segment of wanted) {
+        if (!found.has(segment) && text.includes(segment)) {
+          found.add(segment);
+          grew = true;
+        }
+      }
+      if (grew && paths.some((path) => path.every((segment) => found.has(segment)))) return true;
+      push(ownDataValue(node, name));
+    }
+  }
+  return false;
 }
 
 /**
@@ -608,8 +640,8 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget) {
  *
  * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
  * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
- * key). Iterative and unbounded in depth, with an entry budget. Past the budget the value is searched as
- * serialised text (`serialisedMayHold`); `truncated` says that happened.
+ * key). Iterative and unbounded in depth, with an entry budget. Past the budget the value's key names are
+ * scanned instead (`keyNamesMayHold`); `truncated` says that happened.
  *
  * @returns {{ matched: boolean, truncated: boolean }}
  */
@@ -617,7 +649,7 @@ export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
   if (root === null || typeof root !== 'object' || paths.length === 0) return { matched: false, truncated: false };
   const firsts = new Set(paths.map((path) => path[0]));
   const budget = { entries: maxEntries };
-  const pastBudget = () => ({ matched: serialisedMayHold(root, paths), truncated: true });
+  const pastBudget = () => ({ matched: keyNamesMayHold(root, paths), truncated: true });
   // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
   // the walk together. A shared or cyclic node, which only a host-built object can contain, is bounded
   // by the entry budget, and reaching it is reported.
@@ -628,12 +660,12 @@ export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
     if (--budget.entries < 0) return pastBudget();
 
     if (Array.isArray(node)) {
-      // Indices are not field names, so an array only contributes the containers inside it. A hole is
-      // skipped rather than read, since reading one consults the prototype.
-      for (let index = 0; index < node.length; index++) {
+      // Indices are not field names, so an array only contributes the containers inside it. Elements are
+      // read as own data, like keys: a hole or an accessor reads as nothing.
+      const length = ownDataValue(node, 'length');
+      for (let index = 0; index < length; index++) {
         if (--budget.entries < 0) return pastBudget();
-        if (!Object.hasOwn(node, index)) continue;
-        const child = node[index];
+        const child = ownDataValue(node, index);
         if (child !== null && typeof child === 'object') nodes.push(child);
       }
       continue;

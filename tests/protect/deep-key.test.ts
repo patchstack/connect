@@ -107,7 +107,7 @@ describe('deepKeyMatch', () => {
     expect(match(shallow, '__proto__')).toEqual({ matched: true, truncated: false });
   });
 
-  it('searches the serialised value past its budget, and says so', () => {
+  it('scans the key names past its budget, and says so', () => {
     const body = JSON.parse('[{"a":{"__proto__":{"x":1}}},{},{},{},{}]');
     expect(deepKeyMatch(body, paths('__proto__'), 3)).toEqual({ matched: true, truncated: true });
     expect(deepKeyMatch(JSON.parse('[{"a":{"constructor":{"prototype":1}}},{},{}]'), paths('constructor.prototype'), 2)).toEqual({ matched: true, truncated: true });
@@ -117,6 +117,41 @@ describe('deepKeyMatch', () => {
     expect(deepKeyMatch([{ 'a["__pro\\to__"]': 1 }, {}, {}], paths('__proto__'), 2)).toEqual({ matched: true, truncated: true });
     // The budget a path continuation spends counts as well.
     expect(deepKeyMatch({ constructor: { a: 1, b: 2, c: 3 } }, paths('constructor.prototype'), 3).truncated).toBe(true);
+  });
+
+  it('runs no getter in an array', () => {
+    let ran = false;
+    const list: any[] = [{}, {}];
+    Object.defineProperty(list, 0, { enumerable: true, get() { ran = true; return { __proto__x: 1 }; } });
+    expect(match(list, '__proto__')).toEqual({ matched: false, truncated: false });
+    expect(ran).toBe(false);
+  });
+
+  it('runs no getter, toJSON or inherited method past its budget, and still finds the key', () => {
+    const calls: string[] = [];
+    const inherited = Object.create({ toJSON() { calls.push('inherited toJSON'); return {}; } });
+    inherited.__proto__x = 1;
+    const own: any = { b: 1 };
+    Object.defineProperty(own, 'toJSON', { enumerable: false, value() { calls.push('toJSON'); return {}; } });
+    Object.defineProperty(own, 'c', { enumerable: true, get() { calls.push('getter'); return { __proto__: 1 }; } });
+    const list: any[] = [{}, {}, {}];
+    Object.defineProperty(list, 1, { enumerable: true, get() { calls.push('element getter'); return {}; } });
+    const body = [JSON.parse('{"a":{"__proto__":{"x":1}}}'), own, inherited, list, {}, {}];
+    expect(deepKeyMatch(body, paths('__proto__'), 3)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([own, inherited, list, {}, {}, {}], paths('constructor.prototype'), 3)).toEqual({ matched: false, truncated: true });
+    expect(calls).toEqual([]);
+  });
+
+  it('reads a Proxy past its budget through descriptors only', () => {
+    const traps: string[] = [];
+    const target = JSON.parse('{"a":{"__proto__":{"x":1}}}');
+    const proxy = new Proxy(target, {
+      get(t, key, receiver) { traps.push(`get ${String(key)}`); return Reflect.get(t, key, receiver); },
+      has(t, key) { traps.push(`has ${String(key)}`); return Reflect.has(t, key); },
+      getPrototypeOf(t) { traps.push('getPrototypeOf'); return Reflect.getPrototypeOf(t); },
+    });
+    expect(deepKeyMatch([proxy, {}, {}, {}], paths('__proto__'), 2)).toEqual({ matched: true, truncated: true });
+    expect(traps).toEqual([]);
   });
 
   it('stops on a cycle a host-built object can contain, and says so', () => {

@@ -765,7 +765,8 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   `{"constructor":{"prototype":{}}}`, a form field `a[constructor][prototype][x]`, and a key
   `a.constructor.prototype`. It does not match a field named `constructor` that holds a string or an
   object without a `prototype`. Names are compared exactly. Only own keys count: a key reached through
-  a prototype is never a match, and getters are not run. JSON escapes are decoded before the key exists,
+  a prototype is never a match. Keys and array elements are read as own data properties, so no getter,
+  `toJSON` or inherited method runs. JSON escapes are decoded before the key exists,
   so `"__proto__"` matches like `"__proto__"`. A string value has no keys; add `json_decode` to read
   a JSON field.
 - Inside a bracket segment, quotes and backslashes are dropped before the comparison, as a path parser
@@ -776,8 +777,9 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   names hold no values, so a scalar matcher on `body` or `query` sees nothing extra.
 - The search is iterative and has no depth bound. It reads up to 4,000,000 containers and keys, more than
   any body under the 1 MiB adapter cap holds. Past that (a larger body from a host parser, or a shared or
-  cyclic object a host built), the value is searched as serialised text instead: a path matches if each
-  of its segments appears in it. Reaching the budget is reported as the `container-cap` skip.
+  cyclic object a host built), the value's key names are scanned instead, each shared node once: a path
+  matches if each of its segments appears in some key name. The scan reads the value the same way and
+  is never narrower than the search. Reaching the budget is reported as the `container-cap` skip.
 - `deep_key` reads key names only. A path carried as a value, such as a JSON Patch `path` or a field
   holding `__proto__.x`, needs a value matcher on that field.
 
