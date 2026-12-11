@@ -51,13 +51,21 @@ export async function parsePnpmLockfile(
     );
   }
 
-  if (graph) readPnpmGraph(lines, major, graph);
+  const tree = yamlTree(lines);
+  const located = locatedVersions(tree);
+  if (graph) readPnpmGraph(tree, major, located, graph);
 
   const entries: PackageEntry[] = [];
   for (const key of packageKeys) {
-    const parsed = parsePackageKey(key);
+    const parsed = inventoryKey(key, located);
     if (parsed === null) {
       recordUnreadable(report, key);
+      continue;
+    }
+    if (parsed === 'unrecorded') {
+      // The key holds the URL the package came from, which can carry a registry credential: the sample
+      // names the package only.
+      recordUnreadable(report, `${parsePackageKey(key)!.name}@<url>`);
       continue;
     }
     entries.push({
@@ -76,6 +84,42 @@ export async function parsePnpmLockfile(
 interface ParsedKey {
   name: string;
   version: string;
+}
+
+/**
+ * Whether a key's version is where the package came from rather than its version: a tarball URL, a git
+ * remote, a `file:` path. Such a locator can name a private registry, carry its credential
+ * (`https://user:token@…`), or a path on this machine, and no advisory is written against it.
+ */
+const isLocator = (version: string): boolean => version.includes('://') || /^[a-z][a-z0-9+.-]*:/i.test(version);
+
+/**
+ * For each `packages:` entry whose key holds a locator, the version pnpm recorded beside it (`version:`),
+ * or null when it recorded none. Keyed by the parsed `name@locator`, so a snapshot key with a peer suffix
+ * finds its package too.
+ */
+function locatedVersions(tree: YamlNode): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  const block = tree.children.get('packages');
+  for (const [key, entry] of block?.children ?? []) {
+    const parsed = parsePackageKey(key);
+    if (parsed === null || !isLocator(parsed.version)) continue;
+    const recorded = entry.children.get('version')?.value;
+    const version = recorded === undefined ? null : unquote(recorded.trim());
+    out.set(`${parsed.name}@${parsed.version}`, version !== null && version !== '' && !isLocator(version) ? version : null);
+  }
+  return out;
+}
+
+/**
+ * A key as the inventory reports it: the recorded version in place of a locator, `unrecorded` when there
+ * is none to report, null when the key does not parse.
+ */
+function inventoryKey(key: string, located: Map<string, string | null>): ParsedKey | 'unrecorded' | null {
+  const parsed = parsePackageKey(key);
+  if (parsed === null || !isLocator(parsed.version)) return parsed;
+  const version = located.get(`${parsed.name}@${parsed.version}`);
+  return version === undefined || version === null ? 'unrecorded' : { name: parsed.name, version };
 }
 
 export function parsePackageKey(rawKey: string): ParsedKey | null {
@@ -420,7 +464,8 @@ function keyValue(trimmed: string): [string, string] | null {
 function snapshotKey(name: string, version: string): string | null {
   if (version.startsWith('link:')) return null;
   // An alias resolves to another package: `string-width-cjs: string-width@4.2.3`.
-  if (/^@?[^@()]+@[^@]/.test(version) && !/^\d/.test(version)) return version;
+  // A locator (`https://user@host/x.tgz`) holds an `@` too, and is this package's own key, not an alias.
+  if (/^@?[^@()]+@[^@]/.test(version) && !/^\d/.test(version) && !isLocator(version)) return version;
   return `${name}@${version}`;
 }
 
@@ -632,12 +677,16 @@ const IMPORTER_GROUPS = ['dependencies', 'optionalDependencies', 'devDependencie
  * `optionalDependencies`, keyed exactly as the edges name them once the format's prefix is applied.
  * A `link:` target is a workspace, whose dependencies are roots of their own, so it is not an edge.
  */
-function readPnpmGraph(lines: string[], major: number | null, graph: DependencyGraph): void {
+function readPnpmGraph(
+  tree: YamlNode,
+  major: number | null,
+  located: Map<string, string | null>,
+  graph: DependencyGraph,
+): void {
   if (major === null || major < 5 || major > 9) {
     graph.complete = false;
     return;
   }
-  const tree = yamlTree(lines);
   const block = tree.children.get(major >= 9 ? 'snapshots' : 'packages');
   if (block === undefined) {
     graph.complete = false;
@@ -652,8 +701,9 @@ function readPnpmGraph(lines: string[], major: number | null, graph: DependencyG
   };
 
   for (const key of block.children.keys()) {
-    const parsed = parsePackageKey(key);
-    if (parsed === null) {
+    // Named as the inventory names it, so each node meets its package entry.
+    const parsed = inventoryKey(key, located);
+    if (parsed === null || parsed === 'unrecorded') {
       graph.complete = false;
       continue;
     }
