@@ -525,8 +525,10 @@ built from the parsed URL, never copied from the input. Same-origin destinations
 and other destinations as an absolute URL. Each denial reason covers these cases:
 
 - `origin`: protocol-relative (`//evil`) and backslash forms (`/\evil`, `\/evil`, `https://evil\@good`),
-  scheme-relative `http:evil`, a different port, a homograph host (compared in its punycode form),
-  and a trailing-dot host.
+  a scheme-relative `http:evil` when the base is `https:` (or `https:evil` on an `http:` base), a
+  different port, a homograph host (compared in its punycode form), and a trailing-dot host. When
+  the scheme matches the base, the parser reads `https:evil` as the same-origin path `/evil`, and the
+  policy allows it and returns that path.
 - `control-character`: tab, CR, LF, any other C0 control, or DEL anywhere in the value. Browsers
   silently drop tab, CR and LF, which turns `/\t/evil` into `//evil`.
 - `scheme`: anything other than `http:` and `https:`, including `javascript:`, `data:`, `vbscript:`

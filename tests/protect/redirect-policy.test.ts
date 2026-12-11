@@ -205,6 +205,25 @@ describe('createRedirectPolicy: configuration', () => {
     const absolute = createRedirectPolicy({ publicOrigins: [PUBLIC, SECOND], fallback: `${PUBLIC}/home` });
     expect(absolute.check('//evil.example', { base: `${SECOND}/x` }).location).toBe(`${PUBLIC}/home`);
   });
+
+  it.each([
+    ['http://cms.example.com', 'http:evil.example/login'],
+    ['https://cms.example.com', 'https:evil.example/login'],
+    ['https://cms.example.com', 'HTTPS:evil.example'],
+  ])('keeps a scheme-relative fallback on %s', (origin, fallback) => {
+    // The fallback is checked as a path on the public origin, so the location sent for a denial must
+    // resolve there too, not to the host a base-less parse would read from it.
+    const configured = createRedirectPolicy({ publicOrigins: origin, fallback });
+    const { location } = configured.check('//evil.example');
+    for (const page of ['http://cms.example.com/x', 'https://cms.example.com/x']) {
+      expect(new URL(location, page).hostname).toBe('cms.example.com');
+    }
+  });
+
+  it('rejects a configured origin that carries a control character', () => {
+    expect(() => createRedirectPolicy({ publicOrigins: 'https://cms.example.com\t' })).toThrow(TypeError);
+    expect(() => createRedirectPolicy({ publicOrigins: PUBLIC, externalOrigins: ['https://x.exa\nmple'] })).toThrow(TypeError);
+  });
 });
 
 describe('createRedirectPolicy: Fetch responses', () => {

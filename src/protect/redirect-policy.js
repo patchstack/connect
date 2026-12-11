@@ -135,8 +135,10 @@ export function createRedirectPolicy(options) {
 
   const fallbackDecision = check(typeof fallback === 'string' ? fallback : undefined);
   if (!fallbackDecision.allowed) throw new TypeError('fallback must be a destination the policy allows');
-  // A relative fallback stays on the request's origin. An absolute one names a fixed destination.
-  fallbackLocation = URL.canParse(fallback) ? new URL(fallback).href : fallbackDecision.location;
+  // A relative fallback stays on the request's origin. One with a scheme names a fixed destination,
+  // serialized as it was checked: resolved against the default base, so a scheme-relative `http:x`
+  // stays a path on the public origin rather than becoming the host `x`.
+  fallbackLocation = URL.canParse(fallback) ? new URL(fallback, defaultBase).href : fallbackDecision.location;
 
   function redirect(target, init) {
     const status = ownValue(init, 'status') ?? 302;
