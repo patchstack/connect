@@ -139,7 +139,11 @@ export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFA
   for (const targets of roots.values()) for (const at of targets.keys()) direct[identityOfNode[at]!] = 1;
 
   const edgeCount = adjacency.reduce((n, list) => n + list.length, 0);
-  if (roots.size * (ids.length + edgeCount) > (limits.maxWork ?? Infinity)) {
+  // A name with both production and dev-only nodes walks twice, and its dev walk may revisit what the
+  // production walk reached (below), so it counts twice.
+  let walks = 0;
+  for (const targets of roots.values()) walks += new Set(targets.values()).size;
+  if (walks * (ids.length + edgeCount) > (limits.maxWork ?? Infinity)) {
     const byIdentity = new Map<string, PackageChains>();
     identities.forEach((key, i) => byIdentity.set(key, { direct: direct[i] === 1, chains: [], roots: null }));
     return { byIdentity, complete: false };
@@ -147,15 +151,18 @@ export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFA
 
   const rootCount = new Int32Array(identities.length);
   const lastRoot = new Int32Array(identities.length).fill(-1);
+  const chainedRoot = new Int32Array(identities.length).fill(-1);
   const best: Array<Array<{ depth: number; dev: boolean; root: string; path: string[] }> | undefined> = new Array(identities.length);
   const reached = new Uint8Array(ids.length);
   const parent = new Int32Array(ids.length);
   const depth = new Int32Array(ids.length);
   const seenIn = new Int32Array(ids.length).fill(-1);
 
-  // Each name is walked twice: from its production nodes, then from its dev-only nodes. The second walk
-  // skips every node the first one reached, so a chain is dev only when no production node of the same
-  // name reaches the package, and the two walks together still visit each node once per name.
+  // Each name is walked twice: from its production nodes, then from its dev-only nodes. A package takes a
+  // dev chain from a name only when that name's production walk gave it none: it never got there, or got
+  // there only past `maxDepth`. So the dev walk re-enters a node the production walk reached only when it
+  // gets there in fewer steps — every node on a dev chain shorter than the production one does — and each
+  // node is visited at most twice per name, and twice only by a name with nodes in both scopes.
   const names = [...roots.keys()].sort();
   names.forEach((rootName, r) => {
     const targets = roots.get(rootName)!;
@@ -163,7 +170,8 @@ export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFA
       const walk = 2 * r + (dev ? 1 : 0);
       const queue: number[] = [];
       for (const [at, targetDev] of targets) {
-        if (targetDev !== dev || seenIn[at]! >= 2 * r) continue;
+        // A node has one scope per name, so a root is never queued twice by the same walk.
+        if (targetDev !== dev) continue;
         seenIn[at] = walk;
         parent[at] = -1;
         depth[at] = 0;
@@ -174,16 +182,20 @@ export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFA
         reached[node] = 1;
         const identity = identityOfNode[node]!;
         if (lastRoot[identity] !== r) {
-          // The first visit of this identity in a breadth-first walk is its shortest chain from this root.
           lastRoot[identity] = r;
           rootCount[identity]!++;
-          const d = depth[node]!;
-          if (direct[identity] === 0 && d >= 1 && d <= limits.maxDepth) {
-            offer(best, identity, { depth: d, dev, root: rootName }, () => pathTo(node, parent, ids, graph), limits.maxChains);
-          }
+        }
+        // A breadth-first walk reaches an identity first by its shortest chain from that walk's roots. The
+        // name keeps the first chain within `maxDepth`: production's if it has one, else the dev walk's.
+        const d = depth[node]!;
+        if (chainedRoot[identity] !== r && direct[identity] === 0 && d >= 1 && d <= limits.maxDepth) {
+          chainedRoot[identity] = r;
+          offer(best, identity, { depth: d, dev, root: rootName }, () => pathTo(node, parent, ids, graph), limits.maxChains);
         }
         for (const next of adjacency[node]!) {
-          if (seenIn[next]! >= 2 * r) continue;
+          if (seenIn[next]! === walk) continue;
+          // Reached by this name's production walk: re-enter only by a shorter way.
+          if (seenIn[next]! >= 2 * r && depth[next]! <= depth[node]! + 1) continue;
           seenIn[next] = walk;
           parent[next] = node;
           depth[next] = depth[node]! + 1;

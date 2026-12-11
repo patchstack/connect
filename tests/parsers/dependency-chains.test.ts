@@ -297,6 +297,43 @@ describe('computeChains', () => {
     expect(computeChains(graph).byIdentity.get('leaf@1.0.0')).toEqual({ direct: false, chains: [{ path: ['a'] }], roots: 1 });
   });
 
+  it('shows the dev copy\'s chain when the production copy reaches the package only past the depth limit', () => {
+    const graph = newGraph();
+    graph.nodes.set('a-dev', { name: 'a', version: '1.0.0' });
+    graph.nodes.set('a-prod', { name: 'a', version: '2.0.0' });
+    for (const name of ['m1', 'm2', 'leaf']) graph.nodes.set(name, { name, version: '1.0.0' });
+    addEdge(graph, 'a-prod', 'm1');
+    addEdge(graph, 'm1', 'm2');
+    addEdge(graph, 'm2', 'leaf');
+    addEdge(graph, 'a-dev', 'm2');
+    graph.roots.push({ name: 'a', id: 'a-dev', dev: true }, { name: 'a', id: 'a-prod', dev: false });
+
+    const result = computeChains(graph, { maxChains: 3, maxDepth: 2 });
+
+    // Production reaches `leaf` in three steps, past the limit; the dev copy in two, through a node the
+    // production walk already visited. One root, and its chain is shown.
+    expect(result.byIdentity.get('leaf@1.0.0')).toEqual({ direct: false, chains: [{ path: ['a', 'm2'], dev: true }], roots: 1 });
+    // A package production reaches within the limit keeps its production chain, even where dev is shorter.
+    expect(result.byIdentity.get('m2@1.0.0')).toEqual({ direct: false, chains: [{ path: ['a', 'm1'] }], roots: 1 });
+  });
+
+  it('shows the dev chain to a second install of a package production reaches only past the limit', () => {
+    const graph = newGraph();
+    graph.nodes.set('a-dev', { name: 'a', version: '1.0.0' });
+    graph.nodes.set('a-prod', { name: 'a', version: '2.0.0' });
+    for (const name of ['m1', 'm2']) graph.nodes.set(name, { name, version: '1.0.0' });
+    graph.nodes.set('leaf-1', { name: 'leaf', version: '1.0.0' });
+    graph.nodes.set('leaf-2', { name: 'leaf', version: '1.0.0' });
+    addEdge(graph, 'a-prod', 'm1');
+    addEdge(graph, 'm1', 'm2');
+    addEdge(graph, 'm2', 'leaf-1');
+    addEdge(graph, 'a-dev', 'leaf-2');
+    graph.roots.push({ name: 'a', id: 'a-dev', dev: true }, { name: 'a', id: 'a-prod', dev: false });
+
+    expect(computeChains(graph, { maxChains: 3, maxDepth: 2 }).byIdentity.get('leaf@1.0.0'))
+      .toEqual({ direct: false, chains: [{ path: ['a'], dev: true }], roots: 1 });
+  });
+
   it('terminates on a cycle', () => {
     const graph = newGraph();
     for (const name of ['a', 'b', 'c']) graph.nodes.set(name, { name, version: '1.0.0' });
