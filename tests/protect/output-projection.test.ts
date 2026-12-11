@@ -430,3 +430,31 @@ describe('createOutputProjection: output construction', () => {
     expect(structuredClone(result)).toEqual({ id: 1, list: [1, 2], extra: 'e' });
   });
 });
+
+describe('createOutputProjection: role check cost', () => {
+  it('checks each gated field without rescanning the recipient roles', () => {
+    const rows = 20_000;
+    const project = createOutputProjection({ items: { fields: { id: true, secret: { roles: ['admin'] } } } });
+    const input = Array.from({ length: rows }, (_, id) => ({ id, secret: SECRET }));
+    const roles = Array.from({ length: 20_000 }, (_, index) => `role-${index}`);
+    const started = performance.now();
+    const result = project(input, { recipient: { roles } }) as Array<Record<string, unknown>>;
+    const elapsed = performance.now() - started;
+    expect(result).toHaveLength(rows);
+    expect(result[0]).toEqual({ id: 0 });
+    // A rescan per field is 4e8 comparisons, several seconds; one lookup per field is a few milliseconds.
+    expect(elapsed).toBeLessThan(500);
+    roles.push('admin');
+    expect((project(input, { recipient: { roles } }) as unknown[])[rows - 1]).toEqual({ id: rows - 1, secret: SECRET });
+  });
+
+  it('reads the recipient roles once per call', () => {
+    const reads = vi.fn();
+    const roles = new Proxy(['viewer', 'admin'], {
+      getOwnPropertyDescriptor: (target, key) => { reads(key); return Reflect.getOwnPropertyDescriptor(target, key); },
+    });
+    const project = createOutputProjection({ items: { fields: { a: { roles: ['admin'] }, b: { roles: ['auditor', 'admin'] } } } });
+    expect(project([{ a: 1, b: 2 }, { a: 3, b: 4 }], { recipient: { roles } })).toEqual([{ a: 1, b: 2 }, { a: 3, b: 4 }]);
+    expect(reads.mock.calls.map(([key]) => key)).toEqual(['length', '0', '1']);
+  });
+});

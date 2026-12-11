@@ -87,9 +87,17 @@ function compile(spec, path, depth, state) {
     if (!isArray(roles) || roles.length === 0 || !roles.every(role => typeof role === 'string' && role !== '')) {
       throw new TypeError(`${path}.roles must be a non-empty array of role names`);
     }
-    // A prototype-free lookup table: neither a polluted prototype nor a patched Set method decides it.
-    node.roles = { __proto__: null };
-    for (const role of roles) node.roles[role] = true;
+    // The distinct names, in a list the projection walks by index. Each check costs at most this
+    // many lookups in the recipient's table, however many roles the recipient holds.
+    const seen = { __proto__: null };
+    node.roles = [];
+    for (let index = 0; index < roles.length; index++) {
+      const role = roles[index];
+      if (seen[role] === true) continue;
+      seen[role] = true;
+      defineProperty(node.roles, node.roles.length, { __proto__: null, value: role, enumerable: true });
+    }
+    Object.freeze(node.roles);
   }
   if (allow !== undefined) {
     if (typeof allow !== 'function') throw new TypeError(`${path}.allow must be a function`);
@@ -134,15 +142,17 @@ export function createOutputProjection(spec, options) {
     let nodes = 0;
     let chars = 0;
     let held;
+    let heldCount = 0;
     const countNode = () => {
       if (++nodes > maxNodes) throw new OutputProjectionError('nodes');
     };
 
-    // The recipient's roles, read once per call from own data properties by index. No method of the
-    // roles array or of a prototype runs, and the entries count toward maxNodes.
+    // The recipient's roles as a prototype-free lookup table, built on the first role check of a
+    // call. Entries are read from own data properties by index: no method of the roles array or of
+    // a prototype runs, and each entry counts toward maxNodes.
     function heldRoles() {
       if (held !== undefined) return held;
-      held = [];
+      held = { __proto__: null };
       const roles = ownValue(recipient, 'roles');
       if (!isArray(roles)) return held;
       const length = ownValue(roles, 'length');
@@ -150,15 +160,20 @@ export function createOutputProjection(spec, options) {
       for (let index = 0; index < length; index++) {
         countNode();
         const role = ownValue(roles, index);
-        if (typeof role === 'string') held.push(role);
+        if (typeof role === 'string' && held[role] !== true) {
+          held[role] = true;
+          heldCount++;
+        }
       }
       return held;
     }
 
+    // Bounded by the field's own role list, not by how many roles the recipient holds.
     function holdsRole(wanted) {
-      const roles = heldRoles();
-      for (let index = 0; index < roles.length; index++) {
-        if (wanted[roles[index]] === true) return true;
+      const table = heldRoles();
+      if (heldCount === 0) return false;
+      for (let index = 0; index < wanted.length; index++) {
+        if (table[wanted[index]] === true) return true;
       }
       return false;
     }
