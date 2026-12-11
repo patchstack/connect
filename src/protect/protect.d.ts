@@ -553,7 +553,7 @@ export class JsonBodyError extends Error {
 }
 
 /** The default reader interface shared by Fetch bodies and Node's Readable.toWeb(). */
-export interface JsonBodyStream {
+export interface BodyByteStream {
   getReader(): {
     read(): Promise<{ done: false; value: Uint8Array } | { done: true; value?: unknown }>;
     cancel(): Promise<void>;
@@ -561,8 +561,53 @@ export interface JsonBodyStream {
   };
 }
 
+export interface JsonBodyStream extends BodyByteStream {}
+
+export interface BodyReadLimits {
+  /** Maximum bytes emitted by the supplied stream across all chunks. */
+  maxBytes: number;
+  /** Optional deadline for the entire read, from 1 to 2,147,483,647 ms. */
+  timeoutMs?: number;
+}
+
+export class BodyReadError extends Error {
+  constructor(reason: 'bytes' | 'timeout');
+  readonly reason: 'bytes' | 'timeout';
+  readonly status: 408 | 413;
+}
+
+/** Consumes a byte stream and returns its original bytes in a Uint8Array view. */
+export function readBoundedBody(body: BodyByteStream | null, limits: BodyReadLimits): Promise<Uint8Array>;
+
 /** Consumes a byte stream and returns bounded UTF-8 text for the caller's JSON decoder. */
 export function readBoundedJsonBody(
   body: JsonBodyStream | null,
   limits: JsonBodyLimits,
 ): Promise<string>;
+
+export interface GraphQLBudgetOptions {
+  /** Total estimated cost across all operations in a request. */
+  maxCost: number;
+  /** Maximum number of nested fields. A root field counts as depth 1. */
+  maxDepth: number;
+  /** Maximum number of operations in a request, including requests that permit batching. */
+  maxOperations: number;
+  /** Maximum document definitions and visited selections, including fragment expansion. Defaults to 10,000. */
+  maxAnalysisNodes?: number;
+  /** Weights keyed by schema field name. Each weight defaults to 1. */
+  fieldWeights?: Readonly<Record<string, { readonly cost?: number; readonly childMultiplier?: number }>>;
+}
+
+export interface GraphQLBudgetOperation {
+  /** The parsed executable document from the server, including any resolved persisted operation. */
+  document: { readonly kind: 'Document'; readonly definitions: readonly { readonly kind: string }[] };
+  operationName?: string | null;
+}
+
+export type GraphQLBudgetDecision =
+  | { allowed: true; cost: number; depth: number; operations: number }
+  | { allowed: false; reason: 'operations' | 'cost' | 'depth' | 'analysis-nodes' | 'invalid-document' };
+
+/** Creates a local pre-execution budget for whole GraphQL requests. */
+export function createGraphQLBudget(options: GraphQLBudgetOptions):
+  (operations: readonly GraphQLBudgetOperation[]) => GraphQLBudgetDecision;

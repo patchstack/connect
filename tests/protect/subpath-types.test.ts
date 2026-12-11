@@ -27,15 +27,17 @@ it.each([ts.ModuleResolutionKind.Node10, ts.ModuleResolutionKind.Bundler])(
 );
 
 
-it('typechecks the JSON body guard with Fetch and native Node streams through both package exports', () => {
+it('typechecks admission guards through both package exports', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ps-body-types-'));
   dirs.push(dir);
   const root = fileURLToPath(new URL('../../', import.meta.url));
   mkdirSync(join(dir, 'node_modules', '@patchstack'), { recursive: true });
   symlinkSync(root, join(dir, 'node_modules', '@patchstack', 'connect'), 'junction');
+  symlinkSync(join(root, 'node_modules', 'graphql'), join(dir, 'node_modules', 'graphql'), 'junction');
   const source = `
     import { Readable } from 'node:stream';
-    import { readBoundedJsonBody } from '@patchstack/connect/protect';
+    import { parse } from 'graphql';
+    import { createGraphQLBudget, readBoundedBody, readBoundedJsonBody } from '@patchstack/connect/protect';
 
     const limits = { maxBytes: 100, maxDepth: 2, maxTokens: 16 };
     export function fromFetch(request: Request) {
@@ -44,6 +46,11 @@ it('typechecks the JSON body guard with Fetch and native Node streams through bo
     export function fromNode(request: Readable) {
       return readBoundedJsonBody(Readable.toWeb(request), limits);
     }
+    export function rawBody(request: Request) {
+      return readBoundedBody(request.body, { maxBytes: 16, timeoutMs: 50 });
+    }
+    const inspect = createGraphQLBudget({ maxCost: 4, maxDepth: 2, maxOperations: 1 });
+    export const verdict = inspect([{ document: parse('{ title }') }]);
     // @ts-expect-error The guard expects wire bytes.
     export const fromStrings = (body: ReadableStream<string>) => readBoundedJsonBody(body, limits);
   `;

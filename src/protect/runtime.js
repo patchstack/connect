@@ -48,7 +48,9 @@ import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
+export { BodyReadError, readBoundedBody } from './bounded-body.js';
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
+export { createGraphQLBudget } from './graphql-budget.js';
 // The seam side of `protect --check --runtime`. Exported because a scaffolded guard is a file in the
 // app, and it has to be able to answer a verification request without carrying the logic itself.
 export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';

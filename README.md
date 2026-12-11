@@ -361,6 +361,63 @@ Catch `JsonBodyError` at the route boundary and use its `status` for the respons
 
 Call the helper before any body parser or framework decoder reads the stream. On Node HTTP, adapt the untouched request with `Readable.toWeb(request)`. Adapt the request itself, not a `Readable` you built from it: on Node 20, cancelling a `Readable.toWeb` stream made with `Readable.from` or a hand-written `Readable` throws an uncaught error when the helper stops early. Give the helper the identity-encoded JSON stream. For compressed inputs, enforce a decompression budget upstream and hand it the bounded, decompressed stream. Routes opt in at the call site and the runtime inspection cap is a separate setting. Size `maxBytes` for memory too: while reading, a request can hold up to about three times `maxBytes` (the byte buffer as it grows, then the decoded text).
 
+### Bound raw request bodies before parsing or verification
+
+Use `readBoundedBody` in a route that owns the request stream, including signed webhooks and other
+non-JSON inputs. It returns the original bytes and can enforce a deadline for the entire read.
+
+```js
+import { BodyReadError, readBoundedBody } from '@patchstack/connect/protect';
+
+async function handleWebhook(request) {
+  try {
+    const bytes = await readBoundedBody(request.body, { maxBytes: 64 * 1024, timeoutMs: 2_000 });
+    return await verifyAndProcessWebhook(bytes, request.headers);
+  } catch (error) {
+    if (error instanceof BodyReadError) return new Response(null, { status: error.status });
+    throw error;
+  }
+}
+```
+
+Call it before a parser or body-consuming middleware. The limit applies to the supplied stream. If
+that stream is compressed, apply a separate decoded-size limit while decompressing it. Use the bytes
+in the returned view for signature checks. Choose a byte limit and deadline for each route from normal
+traffic. On a native Node HTTP route, adapt the untouched request with `Readable.toWeb(request)`.
+Early cancellation can close that connection before an HTTP error response is sent.
+
+### Budget GraphQL work before execution
+
+Create a budget for one schema or endpoint. After the server parses and validates the documents,
+checks access, and resolves any persisted queries, inspect the **whole request** before executing any
+operation. Supply the actual operation name and document that will be passed to the executor.
+
+```js
+import { createGraphQLBudget } from '@patchstack/connect/protect';
+
+const inspect = createGraphQLBudget({
+  maxOperations: 2,
+  maxDepth: 8,
+  maxCost: 150,
+  fieldWeights: { catalog: { cost: 5, childMultiplier: 20 } },
+});
+
+// Inside the server's pre-execution hook, after validation and persisted-query lookup:
+const decision = inspect(resolvedOperations); // [{ document, operationName }]
+if (!decision.allowed) return rejectGraphQLRequest(decision.reason);
+```
+
+Each expanded field costs one unit by default. Aliases use the underlying field's configured cost,
+and fragment spreads count each time they are traversed. `childMultiplier` estimates list fan-out
+and applies to all nested selections. Choose it from the maximum list size the application actually
+enforces. The estimate includes conditional selections and fields the executor may merge. The
+separate `maxAnalysisNodes` limit bounds document definitions and selection visits during inspection.
+
+Keep the server's own parser, validation, payload, response-size, and execution-time limits. To tune
+the budget, record the verdict without enforcing it on normal traffic, then reject at the hook once
+the limits are set. A subscription budget checks operation admission. The application still owns
+limits on subsequent events and the connection.
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a

@@ -1,6 +1,4 @@
-const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
-const arrayKind = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
-const arrayByteLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteLength').get;
+import { BodyReadError, readBoundedBody } from './bounded-body.js';
 
 function positiveLimit(name, value) {
   if (!Number.isSafeInteger(value) || value < 1) {
@@ -69,38 +67,14 @@ export async function readBoundedJsonBody(body, limits) {
   const maxBytes = positiveLimit('maxBytes', limits?.maxBytes);
   const maxDepth = positiveLimit('maxDepth', limits?.maxDepth);
   const maxTokens = positiveLimit('maxTokens', limits?.maxTokens);
-  if (body === null) return '';
-
-  const reader = body.getReader();
-  let buffer = new Uint8Array(0);
-  let bytes = 0;
-  let finished = false;
+  let bytes;
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
-        finished = true;
-        break;
-      }
-      if (arrayKind.call(value) !== 'Uint8Array') throw new TypeError('JSON body must produce Uint8Array chunks');
-      const chunkBytes = arrayByteLength.call(value);
-      if (chunkBytes > maxBytes - bytes) throw new JsonBodyError('bytes');
-      const required = bytes + chunkBytes;
-      if (required > buffer.byteLength) {
-        const expanded = new Uint8Array(Math.min(maxBytes, Math.max(4_096, required, 2 * buffer.byteLength)));
-        expanded.set(buffer.subarray(0, bytes));
-        buffer = expanded;
-      }
-      buffer.set(value, bytes);
-      bytes = required;
-    }
-  } finally {
-    // Cancellation may wait on another branch of a tee. Admission cannot wait for that branch.
-    if (!finished) void reader.cancel().catch(() => {});
-    reader.releaseLock();
+    bytes = await readBoundedBody(body, { maxBytes });
+  } catch (error) {
+    if (error instanceof BodyReadError && error.reason === 'bytes') throw new JsonBodyError('bytes');
+    throw error;
   }
-
-  const text = decode(buffer.subarray(0, bytes));
+  const text = decode(bytes);
   checkStructure(text, maxDepth, maxTokens);
   return text;
 }
