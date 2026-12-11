@@ -522,23 +522,45 @@ function arrayKeyValue(value, matchObj) {
 // that must fan out over the leaves of an object/array value.
 const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_value', 'deep_key']);
 
-// Bounds for the `deep_key` walk. The depth is the normalizer's, so every level it normalized is
-// searched. The entry budget counts containers and keys together, and is above what any 1 MiB body can
-// produce (a container costs at least two bytes of JSON and a distinct key at least four), so a body the
-// adapters accept is searched whole; only a larger one supplied by a host parser can reach it.
-const DEEP_KEY_MAX_DEPTH = 1000;
-const DEEP_KEY_MAX_ENTRIES = 1_000_000;
+// The `deep_key` walk's budget, counting containers and keys together. There is no depth bound: the walk
+// is iterative, and a recursive merge follows a parsed value to any depth, so a key below a fixed depth
+// is as much a match as one above it. The budget is above what any 1 MiB body can produce (the densest
+// is `[[[…]]]`, one container per byte at two entries each), so a body the adapters accept is searched
+// whole. A larger one from a host parser with a raised limit, or a shared or cyclic node only a host can
+// build, reaches it; the value is then searched as serialised text instead, and the bound is reported.
+const DEEP_KEY_MAX_ENTRIES = 4_000_000;
 
 // The characters that split one field name into segments the way path-setting parsers read it:
 // `a[__proto__][x]` (bracket notation, kept as one literal key by a flat form parser) and
 // `a.__proto__.x` (dot paths, read by unflatten and set-by-path helpers).
 const KEY_SEGMENT_SEPARATOR = /[[\].]/;
+// Quotes and escapes in a bracket segment: a path parser that unquotes bracket segments reads
+// `a["__proto__"]` and `a['__pro\to__']` as `__proto__`.
+const BRACKET_QUOTING = /["'\\]/g;
 
+/** A field name's segments, or null for a name that is one plain segment (most names; nothing allocated). */
 function keySegments(name) {
-  if (!KEY_SEGMENT_SEPARATOR.test(name)) return [name];
+  if (!KEY_SEGMENT_SEPARATOR.test(name)) return null;
+  const unquote = name.includes('[');
   const out = [];
-  for (const part of name.split(KEY_SEGMENT_SEPARATOR)) if (part !== '') out.push(part);
+  for (let part of name.split(KEY_SEGMENT_SEPARATOR)) {
+    if (unquote) part = part.replace(BRACKET_QUOTING, '');
+    if (part !== '') out.push(part);
+  }
   return out;
+}
+
+/**
+ * Past the walk's budget: could the serialised value hold one of `paths`? Every segment of a path has to
+ * appear in the text, which every own key the walk would have read does. Wider than the walk, never
+ * narrower. A value with no text form (a cycle, or nesting the serialiser refuses) cannot be read this
+ * way, and is not a match.
+ */
+function serialisedMayHold(root, paths) {
+  const serialised = serialisedValue(root);
+  if (serialised === undefined) return false;
+  const text = serialised.replace(BRACKET_QUOTING, '');
+  return paths.some((path) => path.every((segment) => text.includes(segment)));
 }
 
 /** The own value at `key`, without running a getter or reading through a prototype. */
@@ -559,7 +581,7 @@ function pathContinues(value, path, j, budget) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   for (const name of Object.keys(value)) {
     if (--budget.entries < 0) return false;
-    if (segmentsMatchFrom(keySegments(name), 0, path, j, () => ownDataValue(value, name), budget)) return true;
+    if (segmentsMatchFrom(keySegments(name) ?? [name], 0, path, j, () => ownDataValue(value, name), budget)) return true;
   }
   return false;
 }
@@ -586,70 +608,63 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget) {
  *
  * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
  * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
- * key). Iterative, with a depth bound and an entry budget; `truncated` says a bound was reached and
- * part of the value was not searched.
+ * key). Iterative and unbounded in depth, with an entry budget. Past the budget the value is searched as
+ * serialised text (`serialisedMayHold`); `truncated` says that happened.
  *
  * @returns {{ matched: boolean, truncated: boolean }}
  */
-export function deepKeyMatch(root, paths) {
+export function deepKeyMatch(root, paths, maxEntries = DEEP_KEY_MAX_ENTRIES) {
   if (root === null || typeof root !== 'object' || paths.length === 0) return { matched: false, truncated: false };
   const firsts = new Set(paths.map((path) => path[0]));
-  const budget = { entries: DEEP_KEY_MAX_ENTRIES };
-  // Two parallel stacks rather than a pair per node: a 1 MiB body can hold a third of a million
-  // containers, and an allocation for each is most of the walk's cost.
-  //
+  const budget = { entries: maxEntries };
+  const pastBudget = () => ({ matched: serialisedMayHold(root, paths), truncated: true });
   // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
   // the walk together. A shared or cyclic node, which only a host-built object can contain, is bounded
-  // by the depth bound and the entry budget, and reaching either is reported.
+  // by the entry budget, and reaching it is reported.
   const nodes = [root];
-  const depths = [0];
-  let truncated = false;
 
   while (nodes.length > 0) {
     const node = nodes.pop();
-    const childDepth = depths.pop() + 1;
-    if (--budget.entries < 0) return { matched: false, truncated: true };
+    if (--budget.entries < 0) return pastBudget();
 
     if (Array.isArray(node)) {
       // Indices are not field names, so an array only contributes the containers inside it. A hole is
       // skipped rather than read, since reading one consults the prototype.
       for (let index = 0; index < node.length; index++) {
-        if (--budget.entries < 0) return { matched: false, truncated: true };
+        if (--budget.entries < 0) return pastBudget();
         if (!Object.hasOwn(node, index)) continue;
         const child = node[index];
-        if (child === null || typeof child !== 'object') continue;
-        if (childDepth >= DEEP_KEY_MAX_DEPTH) {
-          truncated = true;
-          continue;
-        }
-        nodes.push(child);
-        depths.push(childDepth);
+        if (child !== null && typeof child === 'object') nodes.push(child);
       }
       continue;
     }
 
     for (const name of Object.keys(node)) {
-      if (--budget.entries < 0) return { matched: false, truncated: true };
+      if (--budget.entries < 0) return pastBudget();
       const child = ownDataValue(node, name);
       const segments = keySegments(name);
-      for (let i = 0; i < segments.length; i++) {
-        if (!firsts.has(segments[i])) continue;
-        for (const path of paths) {
-          if (path[0] !== segments[i]) continue;
-          if (segmentsMatchFrom(segments, i, path, 0, () => child, budget)) return { matched: true, truncated: false };
+      if (segments === null) {
+        if (firsts.has(name)) {
+          for (const path of paths) {
+            if (segmentsMatchFrom([name], 0, path, 0, () => child, budget)) return { matched: true, truncated: false };
+          }
+        }
+      } else {
+        for (let i = 0; i < segments.length; i++) {
+          if (!firsts.has(segments[i])) continue;
+          for (const path of paths) {
+            if (path[0] !== segments[i]) continue;
+            if (segmentsMatchFrom(segments, i, path, 0, () => child, budget)) return { matched: true, truncated: false };
+          }
         }
       }
-      if (child === null || typeof child !== 'object') continue;
-      if (childDepth >= DEEP_KEY_MAX_DEPTH) {
-        truncated = true;
-        continue;
-      }
-      nodes.push(child);
-      depths.push(childDepth);
+      if (child !== null && typeof child === 'object') nodes.push(child);
     }
   }
 
-  return { matched: false, truncated };
+  // A path continuation only runs on an object child, which is then walked: a budget it spent is caught
+  // by that walk.
+  return { matched: false, truncated: false };
 }
 
 // Parsed once per match object: rules are immutable once loaded, and this runs on every request.

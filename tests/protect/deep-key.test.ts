@@ -72,6 +72,13 @@ describe('deepKeyMatch', () => {
     expect(match({ nested: Object.create(proto) }, '__proto__').matched).toBe(false);
   });
 
+  it('does not read an array hole through its prototype', () => {
+    const holey: any[] = [, {}];
+    Object.setPrototypeOf(holey, Object.assign(Object.create(Array.prototype), { 0: JSON.parse('{"__proto__":{"x":1}}') }));
+    expect(Array.isArray(holey)).toBe(true);
+    expect(match(holey, '__proto__').matched).toBe(false);
+  });
+
   it('does not run a getter', () => {
     let ran = false;
     const value = {};
@@ -80,7 +87,7 @@ describe('deepKeyMatch', () => {
     expect(ran).toBe(false);
   });
 
-  it('stops at its depth bound and says so', () => {
+  it('has no depth bound', () => {
     let deep: any = { __proto__x: 0 };
     let tail = deep;
     for (let i = 0; i < 1500; i++) {
@@ -88,8 +95,7 @@ describe('deepKeyMatch', () => {
       tail = tail.n;
     }
     Object.defineProperty(tail, '__proto__', { value: 1, enumerable: true });
-    const result = match(deep, '__proto__');
-    expect(result).toEqual({ matched: false, truncated: true });
+    expect(match(deep, '__proto__')).toEqual({ matched: true, truncated: false });
 
     let shallow: any = {};
     let at = shallow;
@@ -99,6 +105,18 @@ describe('deepKeyMatch', () => {
     }
     Object.defineProperty(at, '__proto__', { value: 1, enumerable: true });
     expect(match(shallow, '__proto__')).toEqual({ matched: true, truncated: false });
+  });
+
+  it('searches the serialised value past its budget, and says so', () => {
+    const body = JSON.parse('[{"a":{"__proto__":{"x":1}}},{},{},{},{}]');
+    expect(deepKeyMatch(body, paths('__proto__'), 3)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch(JSON.parse('[{"a":{"constructor":{"prototype":1}}},{},{}]'), paths('constructor.prototype'), 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch(JSON.parse('[{"a":{"b":"__proto"}},{},{},{}]'), paths('__proto__'), 3)).toEqual({ matched: false, truncated: true });
+    // Every segment has to appear, read as a bracket-quoting path parser reads it.
+    expect(deepKeyMatch(JSON.parse('[{"a":{"b":"constructor"}},{},{}]'), paths('constructor.prototype'), 2).matched).toBe(false);
+    expect(deepKeyMatch([{ 'a["__pro\\to__"]': 1 }, {}, {}], paths('__proto__'), 2)).toEqual({ matched: true, truncated: true });
+    // The budget a path continuation spends counts as well.
+    expect(deepKeyMatch({ constructor: { a: 1, b: 2, c: 3 } }, paths('constructor.prototype'), 3).truncated).toBe(true);
   });
 
   it('stops on a cycle a host-built object can contain, and says so', () => {
@@ -214,5 +232,89 @@ describe('deep_key in the contract', () => {
     [{ type: 'deep_key', key: 'a.b.c.d.e.f.g.h.i' }, /more than 8 path segments/],
   ])('refuses %j', (m, reason) => {
     expect(matchProblem(m, 'body')).toMatch(reason);
+  });
+});
+
+describe('deep_key reaches every spelling a key-path parser reads', () => {
+  const engine = new RuleEngine({ firewall: [POLLUTION_RULE] });
+  const nodeRequest = (body: string, contentType: string, url = '/api/settings') =>
+    fromNodeRequest({ method: 'POST', url, headers: { 'content-type': contentType } }, body);
+
+  it('finds a key nested deeper than the normalizer reaches', async () => {
+    // A recursive merge follows the parsed value to any depth, so the search has to as well.
+    const text = '{"a":'.repeat(1500) + '{"__proto__":{"x":1}}' + '}'.repeat(1500);
+    expect(engine.evaluate(nodeRequest(text, 'application/json')).blocked).toBe(true);
+    const fetched = await fromFetchRequest(new Request('https://app.test/api', { method: 'POST', headers: { 'content-type': 'application/json' }, body: text }));
+    expect(engine.evaluate(fetched).blocked).toBe(true);
+  });
+
+  it('searches every container a body under the adapter cap can hold', () => {
+    // One byte per nesting level is the densest structure JSON can spell.
+    const n = 524_000;
+    const text = '['.repeat(n) + '{"__proto__":{"x":1}}' + ']'.repeat(n);
+    expect(text.length).toBeLessThan(1024 * 1024);
+    const result = engine.evaluate(nodeRequest(text, 'application/json'));
+    expect(result.blocked).toBe(true);
+  });
+
+  it('still finds a key in a host-parsed body larger than the walk budget', () => {
+    // A host parser with a raised size limit hands over more containers than the walk reads one by one.
+    const body = JSON.parse(`[{"__proto__":{"x":1}},${'{},'.repeat(2_100_000)}{}]`);
+    const result = engine.evaluate({ method: 'POST', url: '/x', headers: {}, body });
+    expect(result.blocked).toBe(true);
+    expect(result.skips).toContain('container-cap');
+    const benign = JSON.parse(`[${'{"a":1},'.repeat(1_100_000)}{"constructor":"x"}]`);
+    expect(engine.evaluate({ method: 'POST', url: '/x', headers: {}, body: benign }).blocked).toBe(false);
+  }, 60_000);
+
+  it.each([
+    'a["__proto__"][x]=1',
+    "a['__proto__'][x]=1",
+    'a["constructor"]["prototype"][x]=1',
+    "a['constructor'].prototype[x]=1",
+    'a["__pro\\to__"][x]=1',
+  ])('reads a quoted bracket segment: %s', (body) => {
+    expect(engine.evaluate(nodeRequest(body, 'application/x-www-form-urlencoded')).blocked).toBe(true);
+  });
+
+  it('leaves quoted names that spell nothing alone', () => {
+    for (const body of ['a["name"]=1', "a['proto']=1", 'a["constructor"]=1', 'q="__proto"']) {
+      expect(engine.evaluate(nodeRequest(body, 'application/x-www-form-urlencoded')).blocked, body).toBe(false);
+    }
+  });
+
+  it('reads the field name of an uploaded file part', async () => {
+    const body = '--b\r\ncontent-disposition: form-data; name="__proto__[x]"; filename="a.txt"\r\ncontent-type: text/plain\r\n\r\nhi\r\n--b--\r\n';
+    const contentType = 'multipart/form-data; boundary=b';
+    expect(engine.evaluate(nodeRequest(body, contentType)).blocked).toBe(true);
+    const fetched = await fromFetchRequest(new Request('https://app.test/upload', { method: 'POST', headers: { 'content-type': contentType }, body }));
+    expect(engine.evaluate(fetched).blocked).toBe(true);
+    // A host upload parser's own shapes: keyed by field name, or a list of parts naming theirs.
+    for (const files of [{ 'a[__proto__][x]': { name: 'a.txt' } }, [{ fieldname: 'constructor[prototype][x]', originalname: 'a.txt' }]]) {
+      expect(engine.evaluate({ method: 'POST', url: '/upload', headers: {}, body: {}, files }).blocked).toBe(true);
+    }
+    const benign = '--b\r\ncontent-disposition: form-data; name="avatar"; filename="__proto__.png"\r\ncontent-type: image/png\r\n\r\nconstructor.prototype\r\n--b--\r\n';
+    expect(engine.evaluate(nodeRequest(benign, contentType)).blocked).toBe(false);
+  });
+
+  it('reads the query string as sent when a host parser dropped a key from its object', () => {
+    // An extended query parser leaves prototype keys out of `req.query`; another parser in the same app
+    // can still read the string.
+    for (const url of ['/x?a[__proto__][x]=1', '/x?a%5Bconstructor%5D%5Bprototype%5D%5Bx%5D=1']) {
+      const req = { method: 'GET', url, originalUrl: url, headers: {}, query: {}, rawHeaders: ['Host', 'app.test'] };
+      expect(engine.evaluate(req).blocked, url).toBe(true);
+    }
+    // A fragment is not part of the query string.
+    const fragment = '/x?q=1#&__proto__[x]=1';
+    expect(engine.evaluate({ method: 'GET', url: fragment, originalUrl: fragment, headers: {}, query: { q: '1' }, rawHeaders: [] }).blocked).toBe(false);
+    const benign = { method: 'GET', url: '/x?constructor=Volvo&q=__proto', originalUrl: '/x?constructor=Volvo&q=__proto', headers: {}, query: { constructor: 'Volvo', q: '__proto' } };
+    expect(engine.evaluate(benign).blocked).toBe(false);
+  });
+
+  it('adds no leaves for a scalar matcher to read', () => {
+    const rule = { id: 'leaf', rule_v2: [{ parameter: ['body', 'query'], match: { type: 'equals', value: '' } }] };
+    const leafEngine = new RuleEngine({ firewall: [rule] });
+    const req = { method: 'POST', url: '/x?a=b', originalUrl: '/x?a=b', headers: {}, query: { a: 'b' }, body: { c: 'd' }, files: { upload: { name: 'f' } } };
+    expect(leafEngine.evaluate(req).blocked).toBe(false);
   });
 });

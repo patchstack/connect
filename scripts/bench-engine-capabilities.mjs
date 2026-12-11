@@ -44,7 +44,7 @@ const CASES = [
   [`wide JSON (${(wide.length / 1024).toFixed(0)} KiB, 62k keys)`, wide],
   ['1 MiB of empty containers', `[${'{},'.repeat(340_000)}{}]`],
   ['nesting depth 900', nested(900)],
-  ['nesting depth 5000 (past the bound)', nested(5000)],
+  ['nesting depth 5000 (past the normalizer bound)', nested(5000)],
 ];
 
 function median(values) {

@@ -768,9 +768,18 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   a prototype is never a match, and getters are not run. JSON escapes are decoded before the key exists,
   so `"__proto__"` matches like `"__proto__"`. A string value has no keys; add `json_decode` to read
   a JSON field.
-- The search is iterative. It stops at depth 1000, the normalizer's bound, and after 1,000,000 containers
-  and keys. No body under the 1 MiB adapter cap reaches the second. Reaching either bound is reported as
-  the `container-cap` skip.
+- Inside a bracket segment, quotes and backslashes are dropped before the comparison, as a path parser
+  that unquotes them reads the name: `a["__proto__"]` and `a['constructor']['prototype']` match.
+- `body` also carries the field names of uploaded file parts, and `query` the field names of the query
+  string as sent, read by a flat parser. A host parser can file uploads apart from the body, or leave
+  prototype keys out of its query object while another parser in the same app still reads them. These
+  names hold no values, so a scalar matcher on `body` or `query` sees nothing extra.
+- The search is iterative and has no depth bound. It reads up to 4,000,000 containers and keys, more than
+  any body under the 1 MiB adapter cap holds. Past that (a larger body from a host parser, or a shared or
+  cyclic object a host built), the value is searched as serialised text instead: a path matches if each
+  of its segments appears in it. Reaching the budget is reported as the `container-cap` skip.
+- `deep_key` reads key names only. A path carried as a value, such as a JSON Patch `path` or a field
+  holding `__proto__.x`, needs a value matcher on that field.
 
 One rule covers the prototype-pollution class in JSON, urlencoded and multipart bodies and the query
 string:

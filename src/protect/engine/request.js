@@ -94,10 +94,24 @@ function mapStringLeaves(root, fn, onLimit) {
   return top;
 }
 
+/** `names` as the own keys of an object, each holding an empty object; null when there are none. */
+function namesAsKeys(names) {
+  let out = null;
+  for (const name of names) {
+    if (typeof name !== 'string') continue;
+    out ??= {};
+    setOwn(out, name, {});
+  }
+  return out;
+}
+
 export class RequestResolver {
   #req;
   #cookies;
   #skips = new Set();
+  // Built on first use and kept for the evaluation: every rule reading `body` or `query` shares them.
+  #fileNames;
+  #sentQueryNames;
 
   constructor(req) {
     this.#req = req;
@@ -133,12 +147,24 @@ export class RequestResolver {
 
     // The whole parsed body and query string, as structures. A key-shape matcher (`deep_key`) needs the
     // field NAMES, and every keyed form gives them away: `post.*` answers with values only.
+    //
+    // Each also answers with the field names a host parser may have read and left out of that structure,
+    // as keys holding empty objects, so they add names for a key matcher and no leaves for a scalar one:
+    // the names of uploaded file parts, which an upload parser files apart from the body, and the query
+    // string as sent, which an extended parser stripped of prototype keys while another parser in the
+    // same application can still read them.
     if (parameter === 'body') {
-      return this.#wholeContainer(this.#req.body);
+      const values = this.#wholeContainer(this.#req.body);
+      const fileNames = (this.#fileNames ??= { value: this.#fileFieldNames() }).value;
+      if (fileNames !== null) values.push(fileNames);
+      return values;
     }
 
     if (parameter === 'query') {
-      return this.#wholeContainer(this.#req.query);
+      const values = this.#wholeContainer(this.#req.query);
+      const sentNames = (this.#sentQueryNames ??= { value: this.#querySentNames() }).value;
+      if (sentNames !== null) values.push(sentNames);
+      return values;
     }
 
     const dotIndex = parameter.indexOf('.');
@@ -351,6 +377,31 @@ export class RequestResolver {
 
   #wholeContainer(value) {
     return value !== null && typeof value === 'object' ? [value] : [];
+  }
+
+  /** The field names of the uploaded file parts, as keys, or null when there are none. */
+  #fileFieldNames() {
+    const files = this.#req.files;
+    if (files === null || typeof files !== 'object') return null;
+    // Keyed by field name (this engine's adapters and most upload parsers), or a list of parts each
+    // naming its field (`fieldname`, as a list-producing upload parser records it).
+    const names = Array.isArray(files)
+      ? files.map((part) => (part !== null && typeof part === 'object' && Object.hasOwn(part, 'fieldname') ? part.fieldname : undefined))
+      : Object.keys(files);
+    return namesAsKeys(names);
+  }
+
+  /** The field names of the query string as sent, read by a flat parser, or null when it has none. */
+  #querySentNames() {
+    const raw = this.#rawRequest();
+    const target = raw?.target;
+    if (typeof target !== 'string') return null;
+    const start = target.indexOf('?');
+    if (start === -1) return null;
+    const end = target.indexOf('#', start);
+    const names = [];
+    for (const [name] of new URLSearchParams(target.slice(start + 1, end === -1 ? undefined : end))) names.push(name);
+    return namesAsKeys(names);
   }
 
   #rawRequest() {
