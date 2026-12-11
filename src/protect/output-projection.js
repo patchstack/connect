@@ -2,6 +2,9 @@
 const ownDescriptor = Object.getOwnPropertyDescriptor;
 const hasOwn = Object.hasOwn;
 const defineProperty = Object.defineProperty;
+const setPrototypeOf = Object.setPrototypeOf;
+const ObjectPrototype = Object.prototype;
+const ArrayPrototype = Array.prototype;
 const isArray = Array.isArray;
 const dateTime = Date.prototype.getTime;
 const dateISOString = Date.prototype.toISOString;
@@ -14,20 +17,28 @@ const BIGINT_MODES = new Set(['omit', 'string']);
 
 // Output containers carry this as an own, non-enumerable toJSON. JSON.stringify finds it before any
 // toJSON a prototype supplies, and serializes the container's own enumerable fields as they stand.
-const serializeOwnFields = Object.freeze(function toJSON() {
-  return this;
-});
+// The descriptor has no prototype, so a polluted `get` or `set` cannot join it.
+const serializeHook = {
+  __proto__: null,
+  value: Object.freeze(function toJSON() {
+    return this;
+  }),
+  writable: true,
+  enumerable: false,
+  configurable: true,
+};
 
-// Defines a field as assignment would, but without consulting the prototype chain, so an inherited
-// setter never runs. The descriptor has no prototype, so a polluted `get` or `set` cannot join it.
-function defineField(target, key, value) {
-  defineProperty(target, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+// Output containers are filled while they have no prototype, so writing a field is a plain own
+// write: no inherited setter can run, whatever Object.prototype or Array.prototype holds. Their
+// usual prototype is restored once they are complete.
+function openContainer(container) {
+  setPrototypeOf(container, null);
+  return container;
 }
 
-function newContainer(container) {
-  defineProperty(container, 'toJSON', {
-    __proto__: null, value: serializeOwnFields, writable: true, enumerable: false, configurable: true,
-  });
+function closeContainer(container, prototype) {
+  if (!hasOwn(container, 'toJSON')) defineProperty(container, 'toJSON', serializeHook);
+  setPrototypeOf(container, prototype);
   return container;
 }
 
@@ -223,7 +234,7 @@ export function createOutputProjection(spec, options) {
 
       if (node.kind === 'array') {
         if (!isArray(input)) return SKIP;
-        const output = newContainer([]);
+        const output = openContainer([]);
         let count = 0;
         // An array's length is an own data property; reading the descriptor keeps a Proxy's get
         // trap out of it as well.
@@ -239,13 +250,13 @@ export function createOutputProjection(spec, options) {
           }
           // An element that is projected is counted once, by project.
           const projected = project(node.items, descriptor.value);
-          if (projected !== SKIP) defineField(output, count++, projected);
+          if (projected !== SKIP) output[count++] = projected;
         }
-        return output;
+        return closeContainer(output, ArrayPrototype);
       }
 
       if (isArray(input)) return SKIP;
-      const output = newContainer({});
+      const output = openContainer({});
       const { entries } = node;
       // Indexed, so a replaced array iterator cannot change which fields are visited.
       for (let index = 0; index < entries.length; index++) {
@@ -259,10 +270,10 @@ export function createOutputProjection(spec, options) {
         const projected = project(child, descriptor.value);
         if (projected === SKIP) continue;
         countChars(key.length);
-        // A declared toJSON field replaces the hook, and JSON.stringify serializes it as data.
-        defineField(output, key, projected);
+        // A declared toJSON field takes the hook's place, and JSON.stringify serializes it as data.
+        output[key] = projected;
       }
-      return output;
+      return closeContainer(output, ObjectPrototype);
     }
 
     const projected = project(root, value);
