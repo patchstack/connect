@@ -107,9 +107,11 @@ describe('the bounds', () => {
 
   it('sends fewer chains per package when they would not fit the byte budget', async () => {
     const full = await payloadOf(copyOf('npm'));
-    const chainBytes = (payload: WirePayload) => payload.packages
-      .flatMap((pkg) => [...(pkg.chains ?? []), ...(pkg.devChains ?? [])])
-      .reduce((n, chain) => n + JSON.stringify(chain).length + 1, 0);
+    // Every byte the chain fields add to the body, their keys and brackets included.
+    const chainBytes = (payload: WirePayload) => JSON.stringify(payload).length - JSON.stringify({
+      ...payload,
+      packages: payload.packages.map(({ chains: _c, devChains: _d, ...rest }) => rest),
+    }).length;
     const budget = chainBytes(full) - 1;
 
     const fitted = await payloadOf(copyOf('npm'), { chainByteBudget: budget });

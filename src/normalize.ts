@@ -225,7 +225,11 @@ function fitChainBudget(chains: ChainResult, maxChains: number, budget: number):
   for (let keep = maxChains; keep >= 1; keep--) {
     let bytes = 0;
     for (const entry of chains.byIdentity.values()) {
-      for (const chain of entry.chains.slice(0, keep)) bytes += JSON.stringify(chain.path).length + 1;
+      const kept = entry.chains.slice(0, keep);
+      for (const chain of kept) bytes += JSON.stringify(chain.path).length + 1;
+      // Each field that carries a chain also costs its key and brackets: `,"chains":[…]`, `,"devChains":[…]`.
+      if (kept.some((chain) => chain.dev !== true)) bytes += ',"chains":[]'.length;
+      if (kept.some((chain) => chain.dev === true)) bytes += ',"devChains":[]'.length;
     }
     if (bytes <= budget) return keep;
   }
