@@ -214,11 +214,56 @@ describe('multipart spellings a busboy-family parser accepts', () => {
     expect(multipartBoundaries('multipart/form-data')).toEqual([]);
   });
 
+  it('decodes `boundary*=` charsets as @fastify/busboy does', () => {
+    expect(multipartBoundaries("multipart/form-data; boundary*=base64''QUJD")).toEqual(['UVVKRA==']);
+    expect(multipartBoundaries("multipart/form-data; boundary*=utf16le''AB")).toEqual(['\u4241']);
+    expect(multipartBoundaries("multipart/form-data; boundary*=foo''%C3%A9")).toEqual(['\u00e9']);
+    expect(multipartBoundaries("multipart/form-data; boundary*=windows-1252''%80B")).toEqual(['\x80B']);
+    expect(multipartBoundaries("multipart/form-data; boundary*=utf-16''AB")).toEqual(['AB']);
+  });
+
+  it('keeps an empty boundary, which busboy and @fastify/busboy accept', async () => {
+    const body = '--\r\ncontent-disposition: form-data; name="empty"\r\n__proto__: x\r\n\r\n1\r\n----\r\n';
+    await expectSeen('multipart/form-data; boundary=""', body, 'empty', 'content-disposition\n__proto__');
+    await expectSeen('multipart/form-data; boundary=; boundary=C', body, 'empty', 'content-disposition\n__proto__');
+  });
+
+  it('reads every Content-Disposition header of a part, wherever it is and however it is spaced', () => {
+    const CT2 = 'multipart/form-data; boundary=B';
+    const decoy = '--B\r\nX-A: content-disposition: form-data; name="decoy"\r\nContent-Disposition: form-data; name="real"\r\n\r\n1\r\n--B--\r\n';
+    expect(Object.keys(parseBody(decoy, CT2).body)).toEqual(['real']);
+    const spaced = '--B\r\nContent-Disposition : form-data; name="spaced"\r\n\r\n1\r\n--B--\r\n';
+    expect(Object.keys(parseBody(spaced, CT2).body)).toEqual(['spaced']);
+    // busboy reads the first, Request.formData() the last.
+    const twice = '--B\r\nContent-Disposition: form-data; name="first"\r\nContent-Disposition: form-data; name="second"\r\n\r\n1\r\n--B--\r\n';
+    expect(Object.keys(parseBody(twice, CT2).body)).toEqual(['first', 'second']);
+    // Disagreeing on a filename, the part is filed both ways.
+    const mixed = '--B\r\nContent-Disposition: form-data; name="f"; filename="a.txt"\r\nContent-Disposition: form-data; name="f"\r\n\r\nhi\r\n--B--\r\n';
+    const parsed = parseBody(mixed, CT2);
+    expect(parsed.body).toEqual({ f: 'hi' });
+    expect(parsed.files).toMatchObject({ f: { filename: 'a.txt', content: 'hi' } });
+  });
+
   it('files a body every parser reads alike once, and never reads the preamble as a part', () => {
     const body = '--B\r\ncontent-disposition: form-data; name="a"\r\n\r\n1\r\n--B--\r\n';
     // `B` and `A` both name boundaries; the body uses only `B`, and `--A` appears nowhere.
-    const parsed = parseBody(body, 'multipart/form-data; boundary =A; boundary=B');
-    expect(parsed.body).toEqual({ a: '1' });
+    expect(parseBody(body, 'multipart/form-data; boundary =A; boundary=B').body).toEqual({ a: '1' });
+    // `boundary=B\t` is `B` to busboy and `B\t` to formidable; both split this body into the same part,
+    // which is filed once.
+    const both = '--B\t\r\ncontent-disposition: form-data; name="a"\r\n\r\n1\r\n--B\t--\r\n';
+    expect(multipartBoundaries('multipart/form-data; boundary=B\t')).toEqual(['B', 'B\t']);
+    expect(parseBody(both, 'multipart/form-data; boundary=B\t').body).toEqual({ a: '1' });
+    // A part written before the first delimiter is preamble.
+    const preamble = 'content-disposition: form-data; name="pre"\r\n\r\n0\r\n--B\r\ncontent-disposition: form-data; name="a"\r\n\r\n1\r\n--B--\r\n';
+    expect(parseBody(preamble, 'multipart/form-data; boundary=B').body).toEqual({ a: '1' });
+  });
+
+  it('merges readings in linear time however often a name repeats', () => {
+    const body = Array.from({ length: 20_000 }, (_, i) => `--a\r\ncontent-disposition: form-data; name="x"\r\n\r\n${i}\r\n`).join('') + '--a--\r\n';
+    const started = performance.now();
+    const parsed = parseBody(body, 'multipart/form-data; boundary=a\t').body as Record<string, unknown[]>;
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(parsed.x).toHaveLength(20_000);
   });
 });
 

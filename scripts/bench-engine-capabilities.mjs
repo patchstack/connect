@@ -113,11 +113,13 @@ const MULTIPART_CASES = [
   ['boundary text throughout content', part('a', 'x\r\n--bX'.repeat(150_000)) + '--b--\r\n'],
   ['folded dispositions, 20k parts', Array.from({ length: 20_000 }, (_, i) => `--b\r\ncontent-disposition: form-data;\r\n name="f${i}"\r\n\r\nv\r\n`).join('') + '--b--\r\n'],
 ];
+// A Content-Type two parsers read differently (`b` and `b\t`), so the body is read twice and merged.
+MULTIPART_CASES.push(['20k parts named x, two boundaries', Array.from({ length: 20_000 }, (_, i) => part('x', `v${i}`)).join('') + '--b--\r\n', 'multipart/form-data; boundary=b\t']);
 console.log('');
 console.log('multipart, ms per body');
 console.log(['case', 'body parse', 'part-header record'].join(' | '));
-for (const [label, body] of MULTIPART_CASES) {
-  const parse = measure(() => parseBody(body, MULTIPART_CT));
+for (const [label, body, contentType = MULTIPART_CT] of MULTIPART_CASES) {
+  const parse = measure(() => parseBody(body, contentType));
   const headers = measure(() => multipartPartHeaders(body, 'b'));
   console.log([`${label} (${(body.length / 1024).toFixed(0)} KiB)`, parse.toFixed(3), headers.toFixed(3)].join(' | '));
 }

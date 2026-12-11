@@ -116,6 +116,17 @@ describe('deep_key key_regex', () => {
     // Within the bound, the scan answers as before.
     expect(deepKeyMatch(wide, spec, 2, 1000)).toMatchObject({ matched: true, truncated: true });
     expect(deepKeyMatch(wide, spec, 2, 1000).incomplete).toBeUndefined();
+    // An array holding more elements than the bound ends the scan as incomplete.
+    const dense = [Array.from({ length: 5000 }, () => 0), {}, {}, {}];
+    expect(deepKeyMatch(dense, spec, 2, 1000)).toEqual({ matched: false, truncated: true, incomplete: true });
+  });
+
+  it('reads an array whose length fits the bound slot by slot, as the walk does', () => {
+    // A host-built Proxy that lists no elements still has its slots read.
+    const proxy = new Proxy([{ ['__proto__']: { x: 1 } }], { ownKeys: () => ['length'] });
+    const spec = { paths: [['__proto__']], keyPattern: null, valueMatch: null };
+    expect(deepKeyMatch([proxy], spec)).toEqual({ matched: true, truncated: false });
+    expect(deepKeyMatch([proxy, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
   });
 });
 

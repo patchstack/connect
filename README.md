@@ -780,8 +780,9 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   cyclic object a host built), the value's key names are scanned instead, each shared node once: a path
   matches if each of its segments appears in some key name. The scan reads the value the same way and
   is never narrower than the search. Reaching the budget is reported as the `container-cap` skip.
-- The scan reads an array's elements from its own index properties, so a sparse array costs the elements
-  it holds, not its `length`. The scan has its own bound of 4,000,000 key names and elements. Reaching it ends the
+- The scan reads an array slot by slot, as the search does, when its `length` fits the scan's remaining
+  bound. Past that, it reads the array's own index properties, so a sparse array costs the elements it
+  holds, not its `length`. The scan has its own bound of 4,000,000 key names and elements. Reaching it ends the
   scan and is reported as the `key-scan-cap` skip: the value was not read whole, so no match is not a miss.
 - `deep_key` reads key names only. A path carried as a value, such as a JSON Patch `path` or a field
   holding `__proto__.x`, needs a value matcher on that field.
@@ -888,10 +889,14 @@ Two more sources read each multipart part's headers as sent:
   each reading are merged. `Request.formData()` and busboy 1.x take the first `boundary` parameter whose
   name is a plain token. The dicer-based parsers drop whitespace outside quotes, so `boundary =B` is `B`,
   and read `boundary*=` as an RFC 2231 extended value: `boundary*=utf-8''B` is `B`, and `boundary*=B` is
-  `=B`. formidable takes the first `boundary=` anywhere in the value. This applies to the field names
-  `body`, `post.*` and `files.*` read, too.
+  `=B`, with the charset decoded as `@fastify/busboy` decodes it. formidable takes the first `boundary=`
+  anywhere in the value. An empty boundary (`boundary=""`) is kept, as busboy accepts it. A value filed by
+  an earlier reading is not filed again. This applies to the field names `body`, `post.*` and `files.*`
+  read, too. The text before the first delimiter is preamble and is not read as a part.
 - A Content-Disposition folded onto a second line is unfolded for its field name and filename, as busboy
-  does. The names its first line gives alone are kept as well.
+  does. The names its first line gives alone are kept as well. Every Content-Disposition header of a part
+  is read, at the start of a header line and with whitespace allowed before the colon: busboy reads the
+  first and `Request.formData()` the last. A part they disagree on as file or field is filed as both.
 - Every part and header is read. The work is linear in the body, which the adapters already cap. A count
   cap is not used, because cheap empty parts or headers could fill it and hide the part after it.
 - The record is built the first time a rule reads it. A request no rule asks about pays nothing.

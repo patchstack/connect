@@ -571,9 +571,10 @@ function ownDataValue(node, key) {
  * wider than the walk, never narrower.
  *
  * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
- * inherited method runs. An array's elements are its own index properties, read from its property list,
- * so a sparse array costs the elements it holds, not its `length`; they are the slots the walk reads that
- * hold anything. Unlike the walk it tracks the nodes it has seen, so a shared or cyclic node is read once.
+ * inherited method runs. An array whose `length` fits the remaining bound is read slot by slot, as the
+ * walk reads it. One whose `length` does not is read from its own index properties, so a sparse array
+ * costs the elements it holds, not its `length`. Unlike the walk it tracks the nodes it has seen, so a
+ * shared or cyclic node is read once.
  *
  * The scan has its own bound, `maxEntries` key names and array elements. Reaching it returns `null`: the value was not
  * read whole, and the caller reports that rather than a miss.
@@ -598,7 +599,25 @@ function keyNamesMayHold(root, spec, maxEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
   while (nodes.length > 0) {
     const node = nodes.pop();
     if (Array.isArray(node)) {
-      for (const name of Object.getOwnPropertyNames(node)) {
+      const length = ownDataValue(node, 'length');
+      if (typeof length === 'number' && length <= entries) {
+        // Slot by slot, as the walk reads it, holes included: what the array claims to hold is read.
+        for (let index = 0; index < length; index++) {
+          entries--;
+          push(ownDataValue(node, index));
+        }
+        continue;
+      }
+      // A `length` past the bound: only the index properties the array holds are read, so a sparse array
+      // costs its elements. One that really holds more than the bound, or more than can be listed at all,
+      // ends the scan as incomplete.
+      let names;
+      try {
+        names = Object.getOwnPropertyNames(node);
+      } catch {
+        return null;
+      }
+      for (const name of names) {
         if (!ARRAY_INDEX.test(name)) continue;
         if (--entries < 0) return null;
         push(ownDataValue(node, name));
