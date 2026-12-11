@@ -28,13 +28,13 @@ describe('SSE serialization', () => {
     }
   });
 
-  it.each([-1, 0.1, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '100'])('rejects invalid retry %s', retry => {
-    expect(() => serialize({ retry })).toThrow(/non-negative safe integer/);
+  it.each([-1, 0.1, NaN, Infinity, 2_147_483_648, Number.MAX_SAFE_INTEGER, '100'])('rejects invalid retry %s', retry => {
+    expect(() => serialize({ retry })).toThrow(/0 to 2147483647 ms/);
   });
 
   it('keeps retry in decimal and preserves a leading space in event text', () => {
-    expect(serialize({ event: ' custom', retry: Number.MAX_SAFE_INTEGER, data: ' leading space' }))
-      .toBe('event:  custom\nretry: 9007199254740991\ndata:  leading space\n\n');
+    expect(serialize({ event: ' custom', retry: 2_147_483_647, data: ' leading space' }))
+      .toBe('event:  custom\nretry: 2147483647\ndata:  leading space\n\n');
   });
 
   it('uses only recognized own fields', () => {

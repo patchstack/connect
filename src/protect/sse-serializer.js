@@ -1,4 +1,6 @@
 const DEFAULT_MAX_FRAME_BYTES = 64 * 1024;
+// Timer-based EventSource clients can shorten out-of-range delays to one millisecond.
+const MAX_RETRY_MS = 2_147_483_647;
 
 function utf8ByteLength(value) {
   let bytes = 0;
@@ -64,8 +66,8 @@ export function createSseSerializer({ maxFrameBytes = DEFAULT_MAX_FRAME_BYTES } 
     appendField('id');
     const retry = ownField(frame, 'retry');
     if (retry !== undefined) {
-      if (!Number.isSafeInteger(retry) || retry < 0) {
-        throw new TypeError('SSE retry must be a non-negative safe integer');
+      if (!Number.isInteger(retry) || retry < 0 || retry > MAX_RETRY_MS) {
+        throw new TypeError(`SSE retry must be an integer from 0 to ${MAX_RETRY_MS} ms`);
       }
       appendLine('retry: ', String(retry));
     }

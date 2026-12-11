@@ -340,8 +340,9 @@ actually received and screened.
 Use `createSseSerializer` from `@patchstack/connect/protect` where an application emits structured
 Server-Sent Events. It returns one complete event-stream frame. `data` and `comment` accept multiline
 strings and normalize CRLF, CR, and LF into SSE lines. `event` and `id` accept single-line strings
-without NUL. An empty `id` clears the client's last event ID. Use a comment for a heartbeat and a
-non-negative integer `retry` to set the client's reconnection delay in milliseconds.
+without NUL. An empty `id` clears the client's last event ID. Use a comment for a heartbeat and an
+integer `retry` from 0 to 2,147,483,647 ms for the reconnection delay. Choose control fields in the
+application and carry untrusted event content in `data`.
 
 ```js
 import { createSseSerializer } from '@patchstack/connect/protect';

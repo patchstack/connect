@@ -9,16 +9,32 @@ import { describe, expect, it, vi } from 'vitest';
 import { createSseSerializer, type SseFrame } from '@patchstack/connect/protect';
 
 const headers = { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache' };
-type BodyFactory = () => ReadableStream<Uint8Array>;
+type BodyFactory = (lastEventId: string | string[] | undefined) => ReadableStream<Uint8Array>;
+const encoder = new TextEncoder();
+const serialize = createSseSerializer();
+
+function createFeed() {
+  const cancel = vi.fn();
+  let publisher!: ReadableStreamDefaultController<SseFrame>;
+  const frames = new ReadableStream<SseFrame>({
+    start(controller) { publisher = controller; },
+    cancel,
+  });
+  const body = frames.pipeThrough(new TransformStream<SseFrame, Uint8Array>({
+    transform(frame, controller) { controller.enqueue(encoder.encode(serialize(frame))); },
+  }));
+  return { body, publish: (frame: SseFrame) => publisher.enqueue(frame), cancel };
+}
 
 async function startExpress(body: BodyFactory) {
   const app = express();
-  app.get('/events', async (_request, response) => {
+  app.get('/events', async (request, response) => {
     response.set(headers);
     try {
-      await pipeline(Readable.fromWeb(body()), response);
+      await pipeline(Readable.fromWeb(body(request.get('last-event-id'))), response);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE') throw error;
+      // Once delivery has failed and the socket is closed, there is no response to replace.
+      if (!response.destroyed) throw error;
     }
   });
   const server = createServer(app);
@@ -37,7 +53,7 @@ async function startExpress(body: BodyFactory) {
 
 async function startFastify(body: BodyFactory) {
   const app = fastify({ forceCloseConnections: true });
-  app.get('/events', (_request, reply) => reply.send(new Response(body(), { headers })));
+  app.get('/events', (request, reply) => reply.send(new Response(body(request.headers['last-event-id']), { headers })));
   const origin = await app.listen({ host: '127.0.0.1', port: 0 });
   return { url: `${origin}/events`, close: () => app.close() };
 }
@@ -57,39 +73,83 @@ function nextMessage(client: EventSource, name: string) {
   });
 }
 
-describe('SSE over HTTP through the built package', () => {
-  it.each([
-    ['Express with a Node stream', startExpress],
-    ['Fastify with a Fetch response', startFastify],
-  ] as const)('streams normal events and cancels the producer on disconnect in %s', async (_name, start) => {
-    const serialize = createSseSerializer();
-    const encoder = new TextEncoder();
-    const cancel = vi.fn();
-    let publish!: ReadableStreamDefaultController<SseFrame>;
-    const updates = new ReadableStream<SseFrame>({
-      start(controller) { publish = controller; },
-      cancel,
-    });
-    const server = await start(() => updates.pipeThrough(new TransformStream({
-      transform(frame, controller) { controller.enqueue(encoder.encode(serialize(frame))); },
-    })));
+describe.each([
+  ['Express with a Node stream', startExpress],
+  ['Fastify with a Fetch response', startFastify],
+] as const)('SSE over HTTP through %s', (_name, start) => {
+  it('streams normal events and cancels the producer on disconnect', async () => {
+    const feed = createFeed();
+    const server = await start(() => feed.body);
     const client = new EventSource(server.url);
     const onMessage = vi.fn();
     client.addEventListener('message', onMessage);
     try {
       const first = nextMessage(client, 'update');
-      publish.enqueue({ comment: 'heartbeat\r\nready' });
-      publish.enqueue({ event: 'update', id: 'item-1', data: 'café\r\nstatus: ready\r\n' });
+      feed.publish({ comment: 'heartbeat\r\nready' });
+      feed.publish({ event: 'update', id: 'item-1', data: 'café\r\nstatus: ready\r\n' });
       await expect(first).resolves.toMatchObject({ data: 'café\nstatus: ready\n', lastEventId: 'item-1' });
       expect(onMessage).not.toHaveBeenCalled();
 
       const second = nextMessage(client, 'message');
-      publish.enqueue({ id: '', data: '{"status":"complete"}' });
+      feed.publish({ id: '', data: '{"status":"complete"}' });
       await expect(second).resolves.toMatchObject({ data: '{"status":"complete"}', lastEventId: '' });
       expect(onMessage).toHaveBeenCalledOnce();
 
       client.close();
-      await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(feed.cancel).toHaveBeenCalledOnce());
+    } finally {
+      client.close();
+      await server.close();
+    }
+  });
+
+  it('resumes with Last-Event-ID and clears that header after an empty ID', async () => {
+    const frames = [
+      { data: 'first', id: 'item-1', retry: 25 },
+      { data: 'second', id: '' },
+      { data: 'third' },
+    ];
+    const resumeIds: (string | string[] | undefined)[] = [];
+    const server = await start(lastEventId => {
+      const frame = frames[resumeIds.length]!;
+      resumeIds.push(lastEventId);
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(serialize(frame)));
+          if (resumeIds.length < frames.length) controller.close();
+        },
+      });
+    });
+    const client = new EventSource(server.url);
+    const received: string[] = [];
+    client.addEventListener('message', event => { received.push(event.data); });
+    try {
+      await vi.waitFor(() => expect(received).toEqual(['first', 'second', 'third']));
+      expect(resumeIds).toEqual([undefined, 'item-1', undefined]);
+    } finally {
+      client.close();
+      await server.close();
+    }
+  });
+
+  it('cancels the producer when an invalid frame ends an open response', async () => {
+    const feed = createFeed();
+    const server = await start(() => feed.body);
+    const client = new EventSource(server.url);
+    const onMessage = vi.fn();
+    client.addEventListener('message', onMessage);
+    try {
+      const first = nextMessage(client, 'message');
+      feed.publish({ data: 'first' });
+      await expect(first).resolves.toMatchObject({ data: 'first' });
+      const disconnected = vi.fn();
+      client.addEventListener('error', disconnected, { once: true });
+      feed.publish({ data: 'outside the frame limit'.repeat(4_000) });
+      await vi.waitFor(() => {
+        expect(disconnected).toHaveBeenCalledOnce();
+        expect(feed.cancel).toHaveBeenCalledExactlyOnceWith(expect.any(RangeError));
+      });
+      expect(onMessage).toHaveBeenCalledOnce();
     } finally {
       client.close();
       await server.close();

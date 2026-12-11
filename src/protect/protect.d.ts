@@ -543,7 +543,7 @@ export interface SseFrame {
   event?: string;
   /** Single-line event ID without NUL. The empty string resets EventSource's last event ID. */
   id?: string;
-  /** Reconnection delay in milliseconds, as a non-negative safe integer. */
+  /** Reconnection delay as an integer from 0 to 2,147,483,647 ms. */
   retry?: number;
   /** Optional comment text for a heartbeat or stream annotation. */
   comment?: string;
