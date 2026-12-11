@@ -1,6 +1,6 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { computeManifestChecksum } from '../../src/checksum.js';
 import { buildWirePayload, type WirePackage, type WirePayload } from '../../src/normalize.js';
@@ -282,5 +282,97 @@ describe('yarn berry keys that resolve several descriptors', () => {
 
     expect(payload.packages.map((pkg) => pkg.name)).toContain('path-key');
     expect(payload.packages.every((pkg) => /^(?:@[^/]+\/)?[^/@\s,^]+$/.test(pkg.name))).toBe(true);
+  });
+});
+
+describe('a project with workspaces', () => {
+  /** A fresh project from a file map, for lockfile shapes the generated fixtures do not cover. */
+  function projectOf(files: Record<string, string>): string {
+    const dir = mkdtempSync(join(tmpdir(), 'ps-chains-ws-'));
+    scratch.push(dir);
+    for (const [rel, body] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      writeFileSync(join(dir, rel), body);
+    }
+    return dir;
+  }
+
+  it('npm: marks each workspace package direct and keeps the chains complete', async () => {
+    const dir = projectOf({
+      'package.json': JSON.stringify({ name: 'root', workspaces: ['packages/a'], dependencies: { debug: '^4.3.4' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { lodash: '^4.17.21' } }),
+      'package-lock.json': JSON.stringify({
+        name: 'root',
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          '': { name: 'root', workspaces: ['packages/a'], dependencies: { debug: '^4.3.4' } },
+          'node_modules/a': { resolved: 'packages/a', link: true },
+          'node_modules/debug': { version: '4.3.4', dependencies: { ms: '2.1.2' } },
+          'node_modules/lodash': { version: '4.17.21' },
+          'node_modules/ms': { version: '2.1.2' },
+          'packages/a': { name: 'a', version: '1.0.0', dependencies: { lodash: '^4.17.21' } },
+        },
+      }),
+    });
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(true);
+    expect(entry(payload, 'a@1.0.0').direct).toBe(true);
+    expect(entry(payload, 'lodash@4.17.21').direct).toBe(true);
+    expect(entry(payload, 'ms@2.1.2').chains).toEqual([['debug']]);
+    // The workspace's own dependencies are roots; the workspace is not a parent of them.
+    expect(entry(payload, 'lodash@4.17.21')).not.toHaveProperty('chains');
+  });
+
+  const YARN_V1_LOCK = [
+    '# yarn lockfile v1',
+    '',
+    '',
+    'debug@^4.3.4:',
+    '  version "4.3.4"',
+    '  resolved "https://registry.yarnpkg.com/debug/-/debug-4.3.4.tgz#a"',
+    '  dependencies:',
+    '    ms "2.1.2"',
+    '',
+    'lodash@^4.17.21:',
+    '  version "4.17.21"',
+    '  resolved "https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz#b"',
+    '',
+    'ms@2.1.2:',
+    '  version "2.1.2"',
+    '  resolved "https://registry.yarnpkg.com/ms/-/ms-2.1.2.tgz#c"',
+    '',
+  ].join('\n');
+
+  it('yarn v1: a dependency only a workspace declares is direct', async () => {
+    const dir = projectOf({
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'], dependencies: { debug: '^4.3.4' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', devDependencies: { lodash: '^4.17.21' } }),
+      // A member depending on another resolves to the workspace, which v1 leaves out of the lockfile.
+      'packages/b/package.json': JSON.stringify({ name: 'b', version: '1.0.0', dependencies: { a: '1.0.0' } }),
+      'packages/notes/README.md': 'not a package',
+      'yarn.lock': YARN_V1_LOCK,
+    });
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(true);
+    expect(entry(payload, 'lodash@4.17.21').direct).toBe(true);
+    expect(entry(payload, 'ms@2.1.2').chains).toEqual([['debug']]);
+  });
+
+  it('yarn v1: claims nothing about `direct` when a workspace pattern cannot be read', async () => {
+    const dir = projectOf({
+      'package.json': JSON.stringify({ name: 'root', private: true, workspaces: ['packages/**'], dependencies: { debug: '^4.3.4' } }),
+      'packages/a/package.json': JSON.stringify({ name: 'a', version: '1.0.0', dependencies: { lodash: '^4.17.21' } }),
+      'yarn.lock': YARN_V1_LOCK,
+    });
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(false);
+    expect(payload.packages.some((p) => 'direct' in p)).toBe(false);
   });
 });

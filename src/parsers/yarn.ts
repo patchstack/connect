@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
@@ -470,12 +470,90 @@ async function readYarnGraph(raw: string, dir: string, graph: DependencyGraph): 
     graph.complete = false;
     return;
   }
-  for (const [name, range] of groups.ranges) declare(name, range, groups.dev.has(name) && !groups.prod.has(name));
+  // yarn v1 records no workspace blocks: each member's declarations are in its own package.json, found
+  // through the root's `workspaces` patterns. A member left unread would make what only it declares look
+  // transitive, so a pattern this reader cannot expand withholds the graph instead.
+  const members = await classicWorkspaceDirs(dir);
+  if (members === null) {
+    graph.nodes.clear();
+    graph.edges.clear();
+    graph.roots.length = 0;
+    graph.complete = false;
+    return;
+  }
+  const declarations = [groups];
+  const memberNames = new Set<string>();
+  for (const member of members) {
+    const own = await readDependencyGroups(path.join(dir, member));
+    if (own === null) {
+      graph.complete = false;
+      continue;
+    }
+    declarations.push(own);
+    if (own.name !== null) memberNames.add(own.name);
+  }
+  for (const declared of declarations) {
+    for (const [name, range] of declared.ranges) {
+      // One member depending on another resolves to the workspace, which v1 does not write to the lockfile.
+      if (memberNames.has(name)) continue;
+      declare(name, range, declared.dev.has(name) && !declared.prod.has(name));
+    }
+  }
+}
+
+/**
+ * The member directories a yarn v1 root's `workspaces` field names, relative to the root: literal paths
+ * and `dir/*` patterns, which are what nearly every project writes. Null for any other pattern (`**`, a
+ * negation, a brace list, a path out of the project), since a member it missed would be silently absent.
+ * A matched directory is a member only when it holds a package.json.
+ */
+async function classicWorkspaceDirs(dir: string): Promise<string[] | null> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  const field = (parsed as { workspaces?: unknown } | null)?.workspaces;
+  if (field === undefined) return [];
+  const patterns = Array.isArray(field) ? field : (field as { packages?: unknown } | null)?.packages;
+  if (!Array.isArray(patterns)) return null;
+  const candidates = new Set<string>();
+  for (const raw of patterns) {
+    if (typeof raw !== 'string') return null;
+    const pattern = raw.replace(/^\.\//, '').replace(/\/+$/, '');
+    if (pattern === '' || path.isAbsolute(pattern) || pattern.split('/').includes('..')) return null;
+    if (!/[*?[\]{}!\\]/.test(pattern)) {
+      candidates.add(pattern);
+      continue;
+    }
+    const star = /^([^*?[\]{}!\\]+)\/\*$/.exec(pattern);
+    if (star === null) return null;
+    let entries;
+    try {
+      entries = await readdir(path.join(dir, star[1]!), { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory() && !entry.name.startsWith('.')) candidates.add(`${star[1]}/${entry.name}`);
+    }
+  }
+  const members: string[] = [];
+  for (const member of [...candidates].sort()) {
+    try {
+      await readFile(path.join(dir, member, 'package.json'));
+      members.push(member);
+    } catch {
+      // Not a package: a pattern's match without a package.json is no workspace.
+    }
+  }
+  return members;
 }
 
 async function readDependencyGroups(
   dir: string,
-): Promise<{ prod: Set<string>; dev: Set<string>; ranges: Map<string, string> } | null> {
+): Promise<{ name: string | null; prod: Set<string>; dev: Set<string>; ranges: Map<string, string> } | null> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
@@ -483,6 +561,8 @@ async function readDependencyGroups(
     return null;
   }
   if (typeof parsed !== 'object' || parsed === null) return null;
+  const own = (parsed as { name?: unknown }).name;
+  const name = typeof own === 'string' ? own : null;
   const prod = new Set<string>();
   const dev = new Set<string>();
   const ranges = new Map<string, string>();
@@ -495,5 +575,5 @@ async function readDependencyGroups(
       if (!ranges.has(name)) ranges.set(name, range);
     }
   }
-  return { prod, dev, ranges };
+  return { name, prod, dev, ranges };
 }

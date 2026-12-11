@@ -181,11 +181,14 @@ function readV2Graph(packages: Record<string, LockfileV2Package>, graph: Depende
   const group = (value: unknown): Record<string, unknown> => (isObject(value) ? value : {});
 
   for (const [key, pkg] of Object.entries(packages)) {
-    if (!isObject(pkg) || isImporter(key) || pkg.link === true) continue;
+    if (!isObject(pkg) || key === '' || pkg.link === true) continue;
     if (typeof pkg.version !== 'string' || pkg.version.length === 0) continue;
     const name = typeof pkg.name === 'string' ? pkg.name : extractNameFromPath(key);
     if (name === null) continue;
     graph.nodes.set(key, { name, version: pkg.version });
+    // A workspace (or local folder) is listed in the inventory like any package, and it is the project's
+    // own: a root with no edges, so it reads as direct without becoming the parent of what it declares.
+    if (isImporter(key)) graph.roots.push({ name, id: key, dev: false });
   }
 
   const target = (from: string, dir: string, name: string, required: boolean): string | null => {
