@@ -33,7 +33,6 @@ describe('multipartPartHeaders', () => {
     const parts = multipartPartHeaders(body, 'b');
     expect(parts.headerNames).toEqual(['Content-Disposition\nX-Extra', 'content-disposition\nContent-Type']);
     expect(parts.dispositions).toEqual([' form-data; name="a"', ' form-data; name="f"; filename="f.txt"']);
-    expect(parts.truncated).toBe(false);
   });
 
   it('keeps a bare CR or LF inside a header line, as a CRLF-only parser does', () => {
@@ -57,16 +56,35 @@ describe('multipartPartHeaders', () => {
     expect(multipartPartHeaders(body, 'b').headerNames).toEqual(['content-disposition']);
   });
 
-  it('is bounded, and says when it stopped', () => {
-    const many = Array.from({ length: 1200 }, (_, i) => `--b\r\ncontent-disposition: form-data; name="f${i}"\r\n\r\n1\r\n`).join('') + '--b--\r\n';
-    const parts = multipartPartHeaders(many, 'b');
-    expect(parts.headerNames.length).toBe(1000);
-    expect(parts.truncated).toBe(true);
-    const headers = Array.from({ length: 300 }, (_, i) => `x-h${i}: 1`).join('\r\n');
-    const wide = multipartPartHeaders(`--b\r\ncontent-disposition: form-data; name="a"\r\n${headers}\r\n\r\n1\r\n--b--\r\n`, 'b');
-    expect(wide.headerNames[0].split('\n').length).toBe(100);
-    expect(wide.truncated).toBe(true);
+  it('splits only on a boundary at the start of a line, as a multipart parser does', () => {
+    // The boundary text inside a header value or inside content is not a delimiter.
+    const inHeader = '--XYZ\r\nContent-Disposition: form-data; name="--XYZ"; filename="a\nb.php"\r\n\r\nx\r\n--XYZ--\r\n';
+    expect(multipartPartHeaders(inHeader, 'XYZ').dispositions).toContain(' form-data; name="--XYZ"; filename="a\nb.php"');
+    const inContent = `--b\r\ncontent-disposition: form-data; name="a"\r\n\r\n${'A--b'.repeat(2000)}\r\n--b\r\ncontent-disposition: form-data; name="z"\r\n__proto__: 1\r\n\r\n1\r\n--b--\r\n`;
+    const parts = multipartPartHeaders(inContent, 'b');
+    expect(parts.headerNames).toEqual(['content-disposition', 'content-disposition\n__proto__']);
+    // A longer boundary that merely starts with this one is not this one.
+    const longer = '--b\r\ncontent-disposition: form-data; name="a"\r\n\r\n--bX\r\nconstructor: 1\r\n\r\n\r\n--b--\r\n';
+    expect(multipartPartHeaders(longer, 'b').headerNames).toEqual(['content-disposition']);
   });
+
+  it('reads every part and header a body can hold: nothing is cut short to be filled', () => {
+    const empties = '--b\r\n\r\n\r\n'.repeat(5000);
+    const last = '--b\r\ncontent-disposition: form-data; name="z\nx"\r\n\r\n1\r\n--b--\r\n';
+    // The strict reading keeps the LF inside the value; the loose one ends the line there.
+    expect(multipartPartHeaders(empties + last, 'b').dispositions).toEqual([' form-data; name="z\nx"', ' form-data; name="z']);
+    const headers = Array.from({ length: 3000 }, (_, i) => `x${i}: y`).join('\r\n');
+    const wide = multipartPartHeaders(`--b\r\n${headers}\r\ncontent-disposition: form-data; name="a\rb"\r\n\r\n1\r\n--b--\r\n`, 'b');
+    expect(wide.dispositions).toEqual([' form-data; name="a\rb"']);
+  });
+
+  it('keeps a folded continuation with its header, and every Content-Disposition of a part', () => {
+    const folded = '--b\r\ncontent-disposition: form-data;\r\n name="a"\r\nContent-Disposition: form-data; name="b"\r\n\r\n1\r\n--b--\r\n';
+    const parts = multipartPartHeaders(folded, 'b');
+    expect(parts.headerNames).toEqual(['content-disposition\nContent-Disposition']);
+    expect(parts.dispositions).toEqual([' form-data;\r\n name="a"', ' form-data; name="b"']);
+  });
+
 });
 
 describe('multipart sources through the adapters', () => {
@@ -109,11 +127,6 @@ describe('multipart sources through the adapters', () => {
     const result = headerRule.evaluate(host);
     expect(result.blocked).toBe(false);
     expect(result.skips).toContain('multipart-headers-unavailable');
-  });
-
-  it('reports the bound', () => {
-    const many = Array.from({ length: 1001 }, (_, i) => `--b\r\ncontent-disposition: form-data; name="f${i}"\r\n\r\n1\r\n`).join('') + '--b--\r\n';
-    expect(headerRule.evaluate(node(many)).skips).toContain('container-cap');
   });
 
   it('cannot be supplied by the request object itself', () => {

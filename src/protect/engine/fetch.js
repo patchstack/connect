@@ -274,12 +274,6 @@ export function parseMultipart(rawBody, boundary) {
   return { body, files };
 }
 
-// Bounds on the part-header record. Past them the rest is not read, and the record says so.
-const MAX_RECORDED_PARTS = 1000;
-const MAX_PART_HEADERS = 100;
-// A header block longer than this is refused by the common multipart parsers (busboy's 80 KiB default).
-const MAX_PART_HEADER_BYTES = 81920;
-
 /**
  * The part-header record a request carries: read from the body text on first use, so a request no rule
  * asks about pays nothing beyond this object.
@@ -294,47 +288,59 @@ function partHeadersRecord(rawBody, boundary) {
   };
 }
 
+const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /**
  * Each part's header names and Content-Disposition values, exactly as sent.
  *
- * Read two ways, and both readings kept: as a parser that ends a header line only on CRLF reads it (a bare
- * CR or LF stays inside the line it is in), and as this module's own LF-tolerant parser reads it (a bare
- * LF ends a line, and a bare LF pair ends the header block). A rule then sees whichever reading the
- * application's parser makes.
+ * Read two ways, and both readings kept. The strict reading is a parser that knows only CRLF: a delimiter
+ * is the boundary at the start of a CRLF line, a header line ends at CRLF, and a bare CR or LF stays inside
+ * the line it is in. The loose reading also takes a bare LF as a line end, as this module's own parser
+ * does. Either way the boundary counts only at the start of a line and followed by optional whitespace and
+ * a line end, or by `--`: the same text inside a header value, inside content, or as the start of a
+ * longer boundary is not a delimiter.
  *
- * `headerNames` has one entry per part and reading: the names in order, one per line, each the text
+ * `headerNames` has one entry per distinct header list: the names in order, one per line, each the text
  * before its line's first `:` (the whole line when there is none). A line starting with a space or a tab
- * continues the header above it and names nothing. `dispositions` has every Content-Disposition value, the
- * text after the colon, continuation lines included and nothing trimmed. Duplicates within a part are
- * listed once. The preamble and the epilogue are not parts.
+ * continues the header above it and names nothing. `dispositions` has every distinct Content-Disposition
+ * value: the text after the colon, continuation lines included, nothing trimmed. The preamble and the
+ * epilogue are not parts.
  *
- * @returns {{ headerNames: string[], dispositions: string[], truncated: boolean }}
+ * Nothing is capped: the work and the record are linear in the body, which the adapters already bound. A
+ * count cap could be filled with cheap empty parts or headers to hide the one after it.
+ *
+ * @returns {{ headerNames: string[], dispositions: string[] }}
  */
 export function multipartPartHeaders(rawBody, boundary) {
+  const text = String(rawBody);
+  const escaped = escapeRegExp(boundary);
+  const readings = [
+    { delimiter: new RegExp(`\r\n--${escaped}(?=[ \t]*\r\n|--)`), lineEnd: '\r\n', blockEnd: '\r\n\r\n' },
+    { delimiter: new RegExp(`\r?\n--${escaped}(?=[ \t]*\r?\n|--)`), lineEnd: /\r?\n/, blockEnd: /\r?\n\r?\n/ },
+  ];
   const headerNames = [];
   const dispositions = [];
-  let truncated = false;
-  const chunks = String(rawBody).split('--' + boundary);
-  let recorded = 0;
-  for (let index = 1; index < chunks.length; index++) {
-    const part = chunks[index];
-    if (part.startsWith('--')) continue;
-    if (recorded === MAX_RECORDED_PARTS) {
-      truncated = true;
-      break;
-    }
-    recorded++;
-    const readings = [];
-    const crlf = part.indexOf('\r\n\r\n');
-    if (crlf !== -1) readings.push(part.slice(0, crlf).split('\r\n'));
-    const loose = /\r?\n\r?\n/.exec(part);
-    if (loose) readings.push(part.slice(0, loose.index).split(/\r?\n/));
-    const seenNames = new Set();
-    const seenValues = new Set();
-    for (const lines of readings) {
+  const seenNames = new Set();
+  const seenValues = new Set();
+
+  for (const { delimiter, lineEnd, blockEnd } of readings) {
+    // A leading line end makes a delimiter at the very start of the body look like any other.
+    const chunks = ('\r\n' + text).split(delimiter);
+    for (let index = 1; index < chunks.length; index++) {
+      const chunk = chunks[index];
+      if (chunk.startsWith('--')) continue;
+      // The rest of the delimiter line (transport padding) is not a header.
+      const lineBreak = typeof lineEnd === 'string' ? chunk.indexOf(lineEnd) : (lineEnd.exec(chunk)?.index ?? -1);
+      if (lineBreak === -1) continue;
+      const rest = chunk.slice(lineBreak + (chunk[lineBreak] === '\r' ? 2 : 1));
+      let end = typeof blockEnd === 'string' ? rest.indexOf(blockEnd) : (blockEnd.exec(rest)?.index ?? -1);
+      // A line end straight after the delimiter line is an empty header block.
+      if (typeof blockEnd === 'string' ? rest.startsWith('\r\n') : /^\r?\n/.test(rest)) end = 0;
+      const block = end === -1 ? rest : rest.slice(0, end);
+      if (block === '') continue;
+
       const names = [];
       let value = null;
-      let size = 0;
       const flush = () => {
         if (value !== null && !seenValues.has(value)) {
           seenValues.add(value);
@@ -342,22 +348,13 @@ export function multipartPartHeaders(rawBody, boundary) {
         }
         value = null;
       };
-      for (const line of lines) {
-        size += line.length + 2;
-        if (size > MAX_PART_HEADER_BYTES) {
-          truncated = true;
-          break;
-        }
+      for (const line of block.split(lineEnd)) {
         if (line === '') continue;
         if (line[0] === ' ' || line[0] === '\t') {
           if (value !== null) value += '\r\n' + line;
           continue;
         }
         flush();
-        if (names.length === MAX_PART_HEADERS) {
-          truncated = true;
-          break;
-        }
         const colon = line.indexOf(':');
         const name = colon === -1 ? line : line.slice(0, colon);
         names.push(name);
@@ -371,7 +368,7 @@ export function multipartPartHeaders(rawBody, boundary) {
       }
     }
   }
-  return { headerNames, dispositions, truncated };
+  return { headerNames, dispositions };
 }
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;

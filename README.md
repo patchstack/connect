@@ -793,9 +793,11 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   matchers are refused. The nested match runs on a scalar value and on every scalar inside arrays the
   value holds, because a property-key coercion reads `["__proto__"]` as `"__proto__"`. It does not
   match an object. With a path, the value is the one at the path's last segment, so the path has to end
-  where the field name ends: for `key: "data.type"`, `data[type]=__proto__` matches and
-  `data[type][x]=__proto__` does not. With `key_regex`, the value counts when the pattern matched the
-  whole name or its last segment.
+  where the field name ends. Array positions after it are allowed, because a path-setting parser reads
+  `role[0]=admin` as `role: ["admin"]`. For `key: "data.type"`, `data[type]=__proto__` and
+  `data[type][0]=__proto__` match, and `data[type][x]=__proto__` does not. With `key_regex`, the value
+  counts when the pattern matched the whole name as written, or a segment followed only by array
+  positions. A nested `regex` is compiled once per rule.
 - Values the nested match reads count toward the search's budget. Past the budget, the key-name scan
   uses `key` or `key_regex` and skips `match`, so it stays wider than the search.
 
@@ -872,8 +874,11 @@ Two more sources read each multipart part's headers as sent:
   keeps a bare CR or LF inside the line. An LF-tolerant parser ends the line there. A rule sees the reading
   the application's parser makes, so `/[\r\n]/` on `multipart.content_disposition` finds a control
   character in a field name or filename.
-- Bounds: 1,000 parts, 100 headers per part, and 80 KiB of header text per part. Past them the rest is not
-  read, and the `container-cap` skip is reported.
+- A boundary counts only at the start of a line, followed by optional whitespace and a line end, or by
+  `--`. The same text inside a header value, inside content, or at the start of a longer boundary is not a
+  delimiter.
+- Every part and header is read. The work is linear in the body, which the adapters already cap. A count
+  cap is not used, because cheap empty parts or headers could fill it and hide the part after it.
 - The record is built the first time a rule reads it. A request no rule asks about pays nothing.
 - Only the adapters that read the body bytes have it: Node, Fetch and edge, and the Fastify plugin.
   Express's `.express()` reads the body a parser already produced, so a part's headers are gone. There, a

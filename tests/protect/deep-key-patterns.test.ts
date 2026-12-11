@@ -125,6 +125,36 @@ describe('deep_key with a nested match on the value', () => {
     expect(nested.evaluate(json({ data: { kind: '__proto__' }, type: '__proto__' })).blocked).toBe(false);
   });
 
+  it('reads an explicit array index after the key as a position in the value, as qs and unflatten do', () => {
+    const role = engineFor({ type: 'deep_key', key: 'role', match: { type: 'equals', value: 'admin' } });
+    for (const body of ['role[0]=admin', 'role.0=admin', 'role[]=admin', 'u[role][1][0]=admin']) {
+      expect(role.evaluate(form(body)).blocked, body).toBe(true);
+    }
+    expect(role.evaluate(form('role[x]=admin')).blocked).toBe(false);
+    const pattern = engineFor({ type: 'deep_key', key_regex: '/^role$/', match: { type: 'equals', value: 'admin' } });
+    expect(pattern.evaluate(form('role[0]=admin')).blocked).toBe(true);
+    expect(pattern.evaluate(form('role[x]=admin')).blocked).toBe(false);
+  });
+
+  it('compiles a nested regex once, not per value', () => {
+    const spec = (sub: Record<string, unknown>) => ({ paths: [['a']], keyPattern: null, valueMatch: sub });
+    const body = { a: Array(300_000).fill('zzzz') };
+    const timed = (sub: Record<string, unknown>) => {
+      const started = performance.now();
+      expect(deepKeyMatch(body, spec(sub)).matched).toBe(false);
+      return performance.now() - started;
+    };
+    timed({ type: 'regex', value: '/^x/' });
+    const regex = timed({ type: 'regex', value: '/^x/' });
+    const equals = timed({ type: 'equals', value: 'x' });
+    expect(regex).toBeLessThan(equals * 3 + 20);
+  });
+
+  it('never matches with a nested match the engine cannot run', () => {
+    const unnestable = engineFor({ type: 'deep_key', key: 'type', match: { type: 'isset' } });
+    expect(unnestable.evaluate(json({ type: '__proto__' })).blocked).toBe(false);
+  });
+
   it('compares numbers, for a declared length far beyond the body', () => {
     const length = engineFor({ type: 'deep_key', key: 'l', match: { type: 'more_than', value: 1_000_000 } });
     expect(length.evaluate(json({ t: 15, i: 0, l: 4294967295, a: [], f: 0 })).blocked).toBe(true);
@@ -209,6 +239,15 @@ describe('deep_key patterns in the contract', () => {
   it('refuses an unsafe pattern in the nested match at the gate', () => {
     const { rejected } = validateBundle({ firewall: [{ id: 'r', rule_v2: [{ parameter: 'body', match: { type: 'deep_key', key: 'a', match: { type: 'regex', value: '/(a+)+$/' } } }] }] });
     expect(rejected[0]?.reason).toMatch(/unsafe/);
+  });
+
+  it('leaves no match type unclassified between what may nest and what the engine refuses to nest', async () => {
+    const { MATCH_TYPES, MATCH_OPERANDS } = await import('../../src/protect/rules/contract.js');
+    const engine = readFileSync(new URL('../../src/protect/engine/engine.js', import.meta.url), 'utf8');
+    const refused = /const DEEP_KEY_UNNESTABLE = new Set\(\[([^\]]*)\]/.exec(engine)?.[1] ?? '';
+    const refusedTypes = [...refused.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+    const nestable = (MATCH_OPERANDS.deep_key as { nested_match_types: string[] }).nested_match_types;
+    expect([...nestable, ...refusedTypes].sort()).toEqual([...MATCH_TYPES].sort());
   });
 
   it('publishes the operands and what may nest', () => {

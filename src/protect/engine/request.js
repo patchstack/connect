@@ -218,7 +218,6 @@ export class RequestResolver {
       return [];
     }
     const parts = record.read();
-    if (parts.truncated) this.noteSkip('container-cap');
     if (key === 'header_names') return [...parts.headerNames];
     if (key === 'content_disposition') return [...parts.dispositions];
     return [];

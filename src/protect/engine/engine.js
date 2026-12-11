@@ -622,7 +622,7 @@ function keyNameMatches(pattern, name) {
  * `"[object Object]"`), and objects are not entered, so each array is read under one key at most and the
  * walk stays linear. Elements are read as own data; every one read is charged to the walk's budget.
  */
-function valueAccepts(value, sub, budget) {
+function valueAccepts(value, test, budget) {
   const values = [value];
   while (values.length > 0) {
     const current = values.pop();
@@ -636,7 +636,7 @@ function valueAccepts(value, sub, budget) {
       continue;
     }
     if (typeof current === 'object' || typeof current === 'function') continue;
-    if (matchValue(sub.type, current, sub.value, sub)) return true;
+    if (test(current)) return true;
   }
   return false;
 }
@@ -659,9 +659,20 @@ function pathContinues(value, path, j, budget, accept) {
 }
 
 /**
+ * Are the segments from `i` on all array positions? A path-setting parser (qs, unflatten) reads
+ * `role[0]=admin` and `role.0=admin` as `role: ["admin"]`, so the value a field holds after only index
+ * segments is still an element of the value at the key. (`role[]` has no segment after `role` at all.)
+ */
+function onlyIndexesFrom(segments, i) {
+  for (; i < segments.length; i++) if (!ARRAY_INDEX.test(segments[i])) return false;
+  return true;
+}
+const ARRAY_INDEX = /^\d+$/;
+
+/**
  * `accept`, when given, is the nested value match. It needs the value AT the path's last segment, so the
- * path has to end where the field name ends: for `data[type][x]` the value at `data.type` is a container,
- * not the string the field holds.
+ * path has to end where the field name ends, apart from array positions: for `data[type][x]` the value at
+ * `data.type` is a container, not the string the field holds, while `data[type][0]` holds an element of it.
  */
 function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null) {
   while (i < segments.length && j < path.length) {
@@ -669,7 +680,7 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null)
     i++;
     j++;
   }
-  if (j === path.length) return accept === null || (i === segments.length && accept(valueOf()));
+  if (j === path.length) return accept === null || (onlyIndexesFrom(segments, i) && accept(valueOf()));
   // The name ended before the path did: the rest of the path has to be spelled by the value's own keys.
   return i === segments.length && pathContinues(valueOf(), path, j, budget, accept);
 }
@@ -703,7 +714,8 @@ export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES) {
   }
   const firsts = new Set(paths.map((path) => path[0]));
   const budget = { entries: maxEntries };
-  const accept = valueMatch === null ? null : (value) => valueAccepts(value, valueMatch, budget);
+  const valueTest = valueMatch === null ? null : (spec.valueTest ?? valueTestOf(valueMatch));
+  const accept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, budget);
   const pastBudget = () => ({ matched: keyNamesMayHold(root, { paths, keyPattern }), truncated: true });
   const MATCHED = { matched: true, truncated: false };
   // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
@@ -732,14 +744,14 @@ export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES) {
       const child = ownDataValue(node, name);
       const segments = keySegments(name);
       if (keyPattern !== null) {
-        // The name as written, then each segment. With a nested match only the whole name and the last
-        // segment hold the value the field carries.
+        // The name as written, then each segment. With a nested match, the field's value counts for the name
+        // as written (it is that flat key's value) and for a segment followed only by array positions.
         if (keyPattern.test(name)) {
           if (accept === null || accept(child)) return MATCHED;
         } else if (segments !== null) {
           for (let i = 0; i < segments.length; i++) {
             if (!keyPattern.test(segments[i])) continue;
-            if (accept === null || (i === segments.length - 1 && accept(child))) return MATCHED;
+            if (accept === null || (onlyIndexesFrom(segments, i + 1) && accept(child))) return MATCHED;
           }
         }
       }
@@ -796,7 +808,30 @@ function deepKeySpec(matchObj) {
     : null;
   // A nested match the engine cannot run leaves nothing to match: never the bare key, which is wider.
   const unusable = sub !== undefined && valueMatch === null;
-  return { paths: unusable ? [] : deepKeyPaths(matchObj), keyPattern: unusable ? null : keyPattern, valueMatch };
+  return {
+    paths: unusable ? [] : deepKeyPaths(matchObj),
+    keyPattern: unusable ? null : keyPattern,
+    valueMatch,
+    valueTest: valueMatch === null ? null : valueTestOf(valueMatch),
+  };
+}
+
+/**
+ * The nested match as a test on one scalar. A regex is compiled once here rather than once per value, as
+ * `matchValue` would, since one key can hold a large array; `g` and `y` are dropped for the same reason
+ * as on the key pattern. Every other type goes through `matchValue`.
+ */
+function valueTestOf(sub) {
+  if (sub.type === 'regex') {
+    const compiled = safeRegExp(sub.value);
+    if (compiled === null) {
+      warnRejectedPatternOnce(sub.value);
+      return () => false;
+    }
+    const regex = new RegExp(compiled.source, compiled.flags.replace(/[gy]/g, ''));
+    return (value) => regex.test(typeof value === 'string' ? value : String(value));
+  }
+  return (value) => matchValue(sub.type, value, sub.value, sub);
 }
 
 // Match types a `deep_key` value match cannot be: the structural and whole-request ones. Mirrors the
