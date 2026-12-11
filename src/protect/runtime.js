@@ -343,6 +343,7 @@ export async function createProtection(options = {}) {
     pulseAuth: rulesAuth,
     baseUrl: options.pulseRulesUrl,
     fetchImpl: options.fetchImpl,
+    buildId: localBuildId,
   });
   let synchronization = bundle.synchronization ?? null;
   let lastCheckedAt = bundle.source?.ok ? Date.now() : null;

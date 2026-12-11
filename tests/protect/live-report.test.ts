@@ -51,6 +51,27 @@ describe('createLiveReporter', () => {
     expect(posts[0].body).toEqual({ origin: 'https://my-app.example.com', checksum: '42a12620d1ab' });
   });
 
+  it('sends the guard\'s build id, in canonical form, alongside the existing fields', async () => {
+    const { fetchImpl, posts } = transport();
+    await reporter(fetchImpl, { buildId: ` ${'AB'.repeat(32)} ` }).note('https://my-app.example.com', '42a12620d1ab');
+    expect(posts[0].body).toEqual({ origin: 'https://my-app.example.com', checksum: '42a12620d1ab', build_id: 'ab'.repeat(32) });
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['null', null],
+    ['empty', ''],
+    ['short', 'ab'.repeat(31)],
+    ['long', 'ab'.repeat(33)],
+    ['not hex', 'zz'.repeat(32)],
+    ['not a string', 42],
+    ['carrying a line break', `${'ab'.repeat(32)}\nX-Injected: 1`],
+  ])('omits a %s build id and leaves the report otherwise unchanged', async (_label, buildId) => {
+    const { fetchImpl, posts } = transport();
+    await reporter(fetchImpl, { buildId }).note('https://my-app.example.com', '42a12620d1ab');
+    expect(posts[0].body).toEqual({ origin: 'https://my-app.example.com', checksum: '42a12620d1ab' });
+  });
+
   it('does nothing without a credential or a site', async () => {
     const { fetchImpl, posts } = transport();
     await createLiveReporter({ siteUuid: '', pulseAuth: 'x', fetchImpl: fetchImpl as typeof fetch }).note('https://a.test');

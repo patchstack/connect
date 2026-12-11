@@ -1,3 +1,4 @@
+import { canonicalBuildId } from '../build-id.js';
 import { pulseFetch } from '../pulse-token.js';
 import { isSafeOrigin } from './safe-origin.js';
 
@@ -90,7 +91,11 @@ export function publicOriginOf(request) {
  * is not reachable from every framework seam. One request paying for one short POST, once per process, is
  * the price of not depending on it. Best-effort and fail-open throughout.
  *
- * @param {{ siteUuid?: string, pulseAuth?: string, baseUrl?: string, fetchImpl?: typeof fetch }} opts
+ * `buildId` is the map identity stamped into this guard — the one it already presents on the rules fetch —
+ * so the service can tie an uploaded map to the build actually serving traffic. Validated the same way the
+ * rules fetch validates it, and left out of the report when it is absent or malformed.
+ *
+ * @param {{ siteUuid?: string, pulseAuth?: string, baseUrl?: string, fetchImpl?: typeof fetch, buildId?: string | null }} opts
  */
 export function createLiveReporter(opts) {
   const siteUuid = opts.siteUuid;
@@ -103,6 +108,7 @@ export function createLiveReporter(opts) {
   const baseUrl = (typeof configured === 'string' && isSafeOrigin(configured) ? configured : DEFAULT_BASE_URL).replace(/\/$/, '');
   const url = `${baseUrl}/live/${encodeURIComponent(siteUuid)}`;
   const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : undefined;
+  const buildId = canonicalBuildId(opts.buildId);
 
   const reported = new Set();
   let nextAttemptAt = 0;
@@ -142,7 +148,11 @@ export function createLiveReporter(opts) {
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': '@patchstack/connect' },
-            body: JSON.stringify({ origin, ...(typeof checksum === 'string' && checksum !== '' ? { checksum } : {}) }),
+            body: JSON.stringify({
+              origin,
+              ...(typeof checksum === 'string' && checksum !== '' ? { checksum } : {}),
+              ...(buildId !== null ? { build_id: buildId } : {}),
+            }),
           },
           fetchImpl,
         );
