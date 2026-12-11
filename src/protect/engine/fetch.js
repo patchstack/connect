@@ -11,7 +11,7 @@ import { RuleEngine } from './engine.js';
 import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
-import { REQUEST_TARGET, requestField } from './normalizer.js';
+import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
@@ -48,7 +48,15 @@ export async function fromFetchRequest(request, options = {}) {
   }
 
   const contentType = headers['content-type'] || '';
-  const { body, files } = rawBody ? parseBody(rawBody, contentType) : { body: {}, files: undefined };
+  let body = {};
+  let files;
+  let parts;
+  if (rawBody) {
+    const parsed = parseBody(rawBody, contentType);
+    body = parsed.body;
+    files = parsed.files;
+    parts = parsed.parts;
+  }
 
   const uri = url.pathname + url.search;
   // `request.url` has already been through the URL parser, which resolves `.` and `..` segments that a
@@ -61,6 +69,7 @@ export async function fromFetchRequest(request, options = {}) {
 
   const shaped = {
     ...(typeof target === 'string' ? { [REQUEST_TARGET]: target } : {}),
+    ...(parts === undefined ? {} : { [MULTIPART_PARTS]: parts }),
     method,
     url: uri,
     originalUrl: uri,
@@ -207,7 +216,7 @@ export function parseBody(rawBody, contentType) {
     let parsed = { body: {}, files: undefined };
     if (isMultipart) {
       const boundary = contentTypeParameters(contentType).get('boundary');
-      if (boundary) parsed = parseMultipart(rawBody, boundary);
+      if (boundary) parsed = { ...parseMultipart(rawBody, boundary), parts: partHeadersRecord(rawBody, boundary) };
     } else {
       for (const [k, v] of new URLSearchParams(rawBody)) appendOwn(parsed.body, k, v);
     }
@@ -263,6 +272,106 @@ export function parseMultipart(rawBody, boundary) {
     }
   }
   return { body, files };
+}
+
+// Bounds on the part-header record. Past them the rest is not read, and the record says so.
+const MAX_RECORDED_PARTS = 1000;
+const MAX_PART_HEADERS = 100;
+// A header block longer than this is refused by the common multipart parsers (busboy's 80 KiB default).
+const MAX_PART_HEADER_BYTES = 81920;
+
+/**
+ * The part-header record a request carries: read from the body text on first use, so a request no rule
+ * asks about pays nothing beyond this object.
+ */
+function partHeadersRecord(rawBody, boundary) {
+  return {
+    parsed: null,
+    read() {
+      this.parsed ??= multipartPartHeaders(rawBody, boundary);
+      return this.parsed;
+    },
+  };
+}
+
+/**
+ * Each part's header names and Content-Disposition values, exactly as sent.
+ *
+ * Read two ways, and both readings kept: as a parser that ends a header line only on CRLF reads it (a bare
+ * CR or LF stays inside the line it is in), and as this module's own LF-tolerant parser reads it (a bare
+ * LF ends a line, and a bare LF pair ends the header block). A rule then sees whichever reading the
+ * application's parser makes.
+ *
+ * `headerNames` has one entry per part and reading: the names in order, one per line, each the text
+ * before its line's first `:` (the whole line when there is none). A line starting with a space or a tab
+ * continues the header above it and names nothing. `dispositions` has every Content-Disposition value, the
+ * text after the colon, continuation lines included and nothing trimmed. Duplicates within a part are
+ * listed once. The preamble and the epilogue are not parts.
+ *
+ * @returns {{ headerNames: string[], dispositions: string[], truncated: boolean }}
+ */
+export function multipartPartHeaders(rawBody, boundary) {
+  const headerNames = [];
+  const dispositions = [];
+  let truncated = false;
+  const chunks = String(rawBody).split('--' + boundary);
+  let recorded = 0;
+  for (let index = 1; index < chunks.length; index++) {
+    const part = chunks[index];
+    if (part.startsWith('--')) continue;
+    if (recorded === MAX_RECORDED_PARTS) {
+      truncated = true;
+      break;
+    }
+    recorded++;
+    const readings = [];
+    const crlf = part.indexOf('\r\n\r\n');
+    if (crlf !== -1) readings.push(part.slice(0, crlf).split('\r\n'));
+    const loose = /\r?\n\r?\n/.exec(part);
+    if (loose) readings.push(part.slice(0, loose.index).split(/\r?\n/));
+    const seenNames = new Set();
+    const seenValues = new Set();
+    for (const lines of readings) {
+      const names = [];
+      let value = null;
+      let size = 0;
+      const flush = () => {
+        if (value !== null && !seenValues.has(value)) {
+          seenValues.add(value);
+          dispositions.push(value);
+        }
+        value = null;
+      };
+      for (const line of lines) {
+        size += line.length + 2;
+        if (size > MAX_PART_HEADER_BYTES) {
+          truncated = true;
+          break;
+        }
+        if (line === '') continue;
+        if (line[0] === ' ' || line[0] === '\t') {
+          if (value !== null) value += '\r\n' + line;
+          continue;
+        }
+        flush();
+        if (names.length === MAX_PART_HEADERS) {
+          truncated = true;
+          break;
+        }
+        const colon = line.indexOf(':');
+        const name = colon === -1 ? line : line.slice(0, colon);
+        names.push(name);
+        if (colon !== -1 && name.trim().toLowerCase() === 'content-disposition') value = line.slice(colon + 1);
+      }
+      flush();
+      const joined = names.join('\n');
+      if (names.length > 0 && !seenNames.has(joined)) {
+        seenNames.add(joined);
+        headerNames.push(joined);
+      }
+    }
+  }
+  return { headerNames, dispositions, truncated };
 }
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;

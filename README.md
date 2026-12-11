@@ -859,8 +859,31 @@ Where the bytes come from depends on the adapter:
   `server.REQUEST_TARGET_SOURCE` to equal `transport` in rules whose payload a URL parser would rewrite,
   so they cannot match on a different reading of the request.
 
+#### Multipart part headers
+
+Two more sources read each multipart part's headers as sent:
+
+| Source | Value |
+| --- | --- |
+| `multipart.header_names` | One value per part: its header names in order, one per line. A name is the text before its line's first `:`. A line that starts with a space or tab continues the header above it. |
+| `multipart.content_disposition` | Every `Content-Disposition` value, the text after the colon, verbatim. |
+
+- Each part is read two ways, and both readings are kept. A parser that ends header lines only on CRLF
+  keeps a bare CR or LF inside the line. An LF-tolerant parser ends the line there. A rule sees the reading
+  the application's parser makes, so `/[\r\n]/` on `multipart.content_disposition` finds a control
+  character in a field name or filename.
+- Bounds: 1,000 parts, 100 headers per part, and 80 KiB of header text per part. Past them the rest is not
+  read, and the `container-cap` skip is reported.
+- The record is built the first time a rule reads it. A request no rule asks about pays nothing.
+- Only the adapters that read the body bytes have it: Node, Fetch and edge, and the Fastify plugin.
+  Express's `.express()` reads the body a parser already produced, so a part's headers are gone. There, a
+  multipart request records the `multipart-headers-unavailable` skip instead of reading as one without
+  headers.
+
+These sources are part of the raw request capability below.
+
 Authenticated rules requests advertise `X-Patchstack-Raw-Request: 1`. The rules service must withhold rules
-naming any of these sources from clients without this capability, and vary its response and ETag
+naming any of these sources, `multipart.*` included, from clients without this capability, and vary its response and ETag
 accordingly. The raw header prefix is `RAW_HTTP_`, not `HTTP_RAW_`, so an earlier guard refuses these rules
 instead of reading them as a header nobody sends.
 

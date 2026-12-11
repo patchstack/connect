@@ -1,5 +1,5 @@
 import { parseCookieHeader } from './cookies.js';
-import { decodeHtmlEntities, safeUrlDecode, RAW_REQUEST, REQUEST_PATH } from './normalizer.js';
+import { decodeHtmlEntities, safeUrlDecode, MULTIPART_PARTS, RAW_REQUEST, REQUEST_PATH } from './normalizer.js';
 import { setOwn } from './own.js';
 
 // Resolvable DATA attributes of an uploaded file part (files.<name>.<attr>). The engine only exposes
@@ -199,9 +199,29 @@ export class RequestResolver {
         return this.#resolveResponse(key);
       case 'egress':
         return this.#resolveEgress(key);
+      case 'multipart':
+        return this.#resolveMultipart(key);
       default:
         return [];
     }
+  }
+
+  // Each multipart part's headers as sent: `header_names` (one value per part, the names one per line)
+  // and `content_disposition` (every Content-Disposition value, verbatim). Only the adapters that read
+  // the body bytes keep them; where a host parser consumed the stream first, a multipart request is
+  // reported as unseen rather than passed as if it had no headers.
+  #resolveMultipart(key) {
+    const record = Object.hasOwn(this.#req, MULTIPART_PARTS) ? this.#req[MULTIPART_PARTS] : undefined;
+    if (record === null || typeof record !== 'object' || typeof record.read !== 'function') {
+      const contentType = this.#req.headers?.['content-type'];
+      if (typeof contentType === 'string' && /^\s*multipart\//i.test(contentType)) this.noteSkip('multipart-headers-unavailable');
+      return [];
+    }
+    const parts = record.read();
+    if (parts.truncated) this.noteSkip('container-cap');
+    if (key === 'header_names') return [...parts.headerNames];
+    if (key === 'content_disposition') return [...parts.dispositions];
+    return [];
   }
 
   // Response-phase sources (req._response = { status, headers, body }). Lets rules inspect

@@ -35,6 +35,8 @@ const ADDED_PARAMETERS = [
   'server.RAW_HEADER_NAMES',
   'server.RAW_HTTP_X_ORIGINAL_URL',
   'server.RAW_HTTP_HOST',
+  'multipart.header_names',
+  'multipart.content_disposition',
 ];
 
 describe('vocabulary added in contract 2.14', () => {

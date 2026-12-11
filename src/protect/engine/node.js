@@ -12,7 +12,7 @@ import { parseBody } from './fetch.js';
 import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
-import { REQUEST_TARGET, requestField } from './normalizer.js';
+import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
 
 /**
@@ -139,12 +139,14 @@ export function fromNodeRequest(req, rawBody = '', options = {}) {
   const contentType = headers['content-type'] || '';
   let body = {};
   let files;
+  let parts;
   if (rawBody) {
     // Same permissive content-type handling as the fetch adapter (+json / text/plain / no-CT bodies
     // still populate post.<field>; multipart exposes field + file metadata) on a raw-Node server too.
     const parsed = parseBody(rawBody, contentType);
     body = parsed.body;
     files = parsed.files;
+    parts = parsed.parts;
   }
 
   const uri = url.pathname + url.search;
@@ -158,6 +160,8 @@ export function fromNodeRequest(req, rawBody = '', options = {}) {
 
   return {
     [REQUEST_TARGET]: requestField(req, 'originalUrl') ?? requestField(req, 'url'),
+    // Each multipart part's headers as sent, read on first use.
+    ...(parts === undefined ? {} : { [MULTIPART_PARTS]: parts }),
     // The header list as received: names in their sent case and order, duplicates kept apart.
     ...(Array.isArray(requestField(req, 'rawHeaders')) ? { rawHeaders: requestField(req, 'rawHeaders') } : {}),
     method,

@@ -73,6 +73,13 @@
         "RAW_HTTP_"
       ]
     },
+    "multipart": {
+      "keyed": true,
+      "keys": [
+        "header_names",
+        "content_disposition"
+      ]
+    },
     "response": {
       "keyed": true,
       "keys": [

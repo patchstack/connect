@@ -16,6 +16,9 @@ export const REQUEST_PATH = Symbol('requestPath');
 // The request as the transport delivered it, beside the normalized copy rules usually read. Keyed by a
 // private symbol so no request field, and nothing a client sends, can stand in for it.
 export const RAW_REQUEST = Symbol('rawRequest');
+// Each multipart part's headers as sent, kept by the adapters that read the body bytes themselves. A
+// private symbol for the same reason: a host field of any name cannot stand in for it.
+export const MULTIPART_PARTS = Symbol('multipartParts');
 
 // Node's default `maxHeadersCount`. A header list longer than this is not one Node itself would accept,
 // so the rest is not read.

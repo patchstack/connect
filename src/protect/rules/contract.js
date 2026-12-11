@@ -62,6 +62,13 @@ export const SOURCES = Object.freeze({
     key_prefixes: Object.freeze(['HTTP_', 'RAW_HTTP_']),
   }),
 
+  // Each multipart part's headers as sent, before any parser reads them: `header_names`, one value per
+  // part with the names one per line, and `content_disposition`, every Content-Disposition value verbatim.
+  multipart: Object.freeze({
+    keyed: true,
+    keys: Object.freeze(['header_names', 'content_disposition']),
+  }),
+
   response: Object.freeze({
     keyed: true,
     keys: Object.freeze(['status', 'body', 'headers', 'body_framing']),
