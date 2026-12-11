@@ -20,7 +20,7 @@
  * member is breaking and bumps the MAJOR, because a consumer pinned to the old list will keep emitting a
  * value that can no longer match.
  */
-export const CAPABILITY_VERSION = '1.4.0';
+export const CAPABILITY_VERSION = '1.5.0';
 
 /** Sink families the extractor recognizes. A dangerous OPERATION, not a package. */
 export const SINK_KINDS = ['db', 'fs', 'http', 'exec', 'eval'] as const;
@@ -104,7 +104,8 @@ export const INPUT_SOURCES = [
  *                `api` is the name the package documents for that call.
  *   constructor  an export constructed with `new` (`new Client(url)`).
  *   instance     a method on a value the package returned through a traced factory
- *                (`const User = mongoose.model(...); User.find(filter)`).
+ *                (`const User = mongoose.model(...); User.find(filter)`) or constructed from one of its
+ *                exports (`const vm = new VM(); vm.run(code)`, `new VM().run(code)`).
  *
  * A record without `receiver` is reached as an export, an export's member, or a destructured import.
  */
@@ -176,6 +177,13 @@ export const PACKAGE_SINK_MODELS = [
   { package: 'mongoose', api: 'replaceOne', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
   { package: 'mongoose', api: 'countDocuments', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
   { package: 'mongoose', api: 'exists', receiver: 'instance', sinkKind: 'db', argumentRole: 'values', argumentIndex: 0 },
+  // vm2 runs its first argument as JavaScript in a sandbox: `run(code | VMScript)` on a `VM` or `NodeVM`,
+  // the `VMScript` it compiles from source, and the static `NodeVM.code(script)`, which builds a NodeVM and
+  // runs it. A request value here is code the app executes, and vm2's sandbox escapes turn that into host
+  // code. `NodeVM.file` and `runFile` take a path, not code, and `VM` has no static `code`.
+  { package: 'vm2', api: 'run', receiver: 'instance', sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
+  { package: 'vm2', api: 'VMScript', receiver: 'constructor', sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
+  { package: 'vm2', api: 'NodeVM.code', receiver: 'export', sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' },
 ] as const satisfies readonly PackageSinkModel[];
 
 export interface PackageSinkModel {

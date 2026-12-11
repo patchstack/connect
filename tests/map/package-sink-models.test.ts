@@ -39,6 +39,12 @@ const server = (setup: string, call: string) => [
   'module.exports = app;',
 ].join('\n');
 
+/** How each package hands back the value an `instance` model's method is called on. */
+const INSTANCES: Record<string, string[]> = {
+  mongoose: ["lib.model('Thing', new lib.Schema({}))"],
+  vm2: ['new lib.VM({ timeout: 100 })', 'new lib.NodeVM()'],
+};
+
 /** The ways a model's receiver can be written, as [setup, call] pairs with `req.body.v` in its argument. */
 function forms(m: PackageSinkModel): Array<[string, string]> {
   const arg = m.argumentRole === 'options' ? '{ file: req.body.v }' : 'req.body.v';
@@ -59,10 +65,10 @@ function forms(m: PackageSinkModel): Array<[string, string]> {
         [`const { ${m.api} } = require('${m.package}');`, `new ${m.api}(${arg})`],
       ];
     case 'instance':
-      return [[
-        `const lib = require('${m.package}');\nconst Model = lib.model('Thing', new lib.Schema({}));`,
-        `Model.${m.api}(${arg})`,
-      ]];
+      return (INSTANCES[m.package] ?? []).map((make) => [
+        `const lib = require('${m.package}');\nconst made = ${make};`,
+        `made.${m.api}(${arg})`,
+      ]);
     default:
       return [];
   }
@@ -200,4 +206,72 @@ describe('a name that only matches', () => {
 
     expect(map.endpoints[0]!.sinks.filter((s) => s.package === 'undici')).toEqual([]);
   });
+});
+
+describe('vm2', () => {
+  const esm = (setup: string, call: string) => server(setup, call).replace("const express = require('express');", "import express from 'express';");
+  const evalFlow = (map: Awaited<ReturnType<typeof mapOf>>) =>
+    map.endpoints[0]!.flows!.find((f) => f.input === 'v' && f.sink.kind === 'eval' && f.sink.package === 'vm2');
+
+  it('models the APIs that take sandboxed code, and no other', () => {
+    const apis = MODELS.filter((m) => m.package === 'vm2').map((m) => `${m.receiver} ${m.api}`).sort();
+    expect(apis).toEqual(['constructor VMScript', 'export NodeVM.code', 'instance run']);
+    for (const m of MODELS.filter((m) => m.package === 'vm2')) {
+      expect(m).toMatchObject({ sinkKind: 'eval', argumentRole: 'code', argumentIndex: 0, candidateFamily: 'code-injection' });
+    }
+    expect(recognizedSinkKinds('vm2')).toEqual(['eval']);
+  });
+
+  for (const [label, setup, call] of [
+    ['a VM constructed in the call', "const { VM } = require('vm2');", 'new VM({ timeout: 100 }).run(req.body.v)'],
+    ['a NodeVM constructed in the call', "const { NodeVM } = require('vm2');", '(new NodeVM()).run(req.body.v)'],
+    ['a VMScript run on a VM', "const { VM, VMScript } = require('vm2');\nconst vm = new VM();", 'vm.run(new VMScript(req.body.v))'],
+  ] as const) {
+    it(`runs request data in ${label}`, async () => {
+      const map = await mapOf({ 'server.js': server(setup, call) }, { vm2: '3.9.19' });
+
+      const flow = evalFlow(map)!;
+      expect(flow, 'flow').toBeDefined();
+      expect(flow.argumentRole).toBe('code');
+      expect(flow.candidateFamily).toBe('code-injection');
+    });
+  }
+
+  for (const [label, setup, call, op] of [
+    ['a named import', "import { VM } from 'vm2';\nconst vm = new VM();", 'vm.run(req.body.v)', 'run'],
+    ['a namespace import', "import * as vm2 from 'vm2';", 'new vm2.NodeVM().run(req.body.v)', 'run'],
+    ['a default import', "import vm2 from 'vm2';", 'vm2.NodeVM.code(req.body.v)', 'NodeVM.code'],
+    ['an aliased import', "import { VMScript as Script } from 'vm2';", 'new Script(req.body.v)', 'VMScript'],
+  ] as const) {
+    it(`reads ${label} as vm2`, async () => {
+      const map = await mapOf({ 'server.ts': esm(setup, call) }, { vm2: '3.9.19' });
+
+      const flow = evalFlow(map)!;
+      expect(flow, 'flow').toBeDefined();
+      expect(flow.sink.op).toBe(op);
+      expect(flow.argumentRole).toBe('code');
+      expect(flow.candidateFamily).toBe('code-injection');
+    });
+  }
+
+  it('gives the filename and options of a run no code role', async () => {
+    const map = await mapOf({ 'server.js': server("const { NodeVM } = require('vm2');", "NodeVM.code('1', req.body.v)") }, { vm2: '3.9.19' });
+
+    expect(evalFlow(map)?.argumentRole).not.toBe('code');
+  });
+
+  for (const [label, setup, call] of [
+    ['a run on the module object', "const vm2 = require('vm2');", 'vm2.run(req.body.v)'],
+    ['a destructured run', "const { run } = require('vm2');", 'run(req.body.v)'],
+    ['a static code on VM, which vm2 does not have', "const { VM } = require('vm2');", 'VM.code(req.body.v)'],
+    ['a file path', "const { NodeVM } = require('vm2');\nconst vm = new NodeVM();", 'Promise.all([NodeVM.file(req.body.v), vm.runFile(req.body.v)])'],
+    ['a run on another package\'s VM', "const { VM } = require('other-sandbox');", 'new VM().run(req.body.v)'],
+    ['a run on a local VM', 'class VM { run(c) { return c; } }', 'new VM().run(req.body.v)'],
+  ] as const) {
+    it(`does not treat ${label} as a vm2 sink`, async () => {
+      const map = await mapOf({ 'server.js': server(setup, call) }, { vm2: '3.9.19', 'other-sandbox': '1.0.0' });
+
+      expect(map.endpoints[0]!.sinks.filter((s) => s.package === 'vm2' || s.kind === 'eval')).toEqual([]);
+    });
+  }
 });

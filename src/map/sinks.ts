@@ -56,10 +56,12 @@ const isExecPackage = (pkg: string) => pkg === 'node:child_process' || EXEC_PACK
 // a serializer like `serialize-javascript` has an output-side flaw, not this one. Recognizing a package
 // here is a claim that untrusted input reaching this call runs code, and a wrong claim aims a rule at
 // something that is not the vulnerability.
-const deserializeModel = (pkg: string, api?: string) => PACKAGE_SINK_MODELS.find(
-  (model) => model.sinkKind === 'eval' && model.package === pkg && (api === undefined || model.api === api),
+//
+// Only records without a `receiver`: those name how their API is reached (vm2's `run` is a method of a
+// constructed VM, never an export), and `modeledSink` holds them to it.
+const deserializeModel = (pkg: string, api: string) => PACKAGE_SINK_MODELS.find(
+  (model) => model.receiver === undefined && model.sinkKind === 'eval' && model.package === pkg && model.api === api,
 );
-const isDeserializePackage = (pkg: string) => deserializeModel(pkg) !== undefined;
 
 /**
  * Which sink families this package can produce, per the recognizer tables above — i.e. what the map is
@@ -76,7 +78,7 @@ export function recognizedSinkKinds(pkg: string): SinkKind[] {
   if (isFsPackage(pkg) || modeled('fs')) kinds.push('fs');
   if (isExecPackage(pkg) || modeled('exec')) kinds.push('exec');
   if (isHttpPackage(pkg) || modeled('http')) kinds.push('http');
-  if (isDeserializePackage(pkg)) kinds.push('eval');
+  if (modeled('eval')) kinds.push('eval');
   return kinds;
 }
 
@@ -333,7 +335,11 @@ function directSinks(node: any, ts: TsModule, bindings: Bindings, ctx?: SinkCont
     }
     if (!found && !constructing && ts.isPropertyAccessExpression(callee)) {
       const b = baseOf(callee.expression);
-      const model = b.pkg && b.factory && !isShadowedByEnclosingBinding(n, b.root!, ts)
+      // `new VM().run(code)`: the receiver is constructed in place from an export the file imported.
+      let made: any = callee.expression;
+      while (ts.isParenthesizedExpression(made)) made = made.expression;
+      const constructed = ts.isNewExpression(made) && bindings.originOf(b.root ?? '') === 'direct';
+      const model = b.pkg && (b.factory || constructed) && !isShadowedByEnclosingBinding(n, b.root!, ts)
         ? receiverModel(b.pkg, 'instance', callee.name.text)
         : undefined;
       if (model) found = { model, pkg: b.pkg! };

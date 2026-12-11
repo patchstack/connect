@@ -1,6 +1,6 @@
 {
   "$comment": "GENERATED from src/map/capabilities.ts by scripts/emit-capabilities.mjs — do not edit by hand. The single versioned definition of what the input-flow map can describe, vendored by the reachability recipe schema/validator and by the server that binds coordinates into rules.",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "sinkKinds": [
     "db",
     "fs",
@@ -372,6 +372,33 @@
       "sinkKind": "db",
       "argumentRole": "values",
       "argumentIndex": 0
+    },
+    {
+      "package": "vm2",
+      "api": "run",
+      "receiver": "instance",
+      "sinkKind": "eval",
+      "argumentRole": "code",
+      "argumentIndex": 0,
+      "candidateFamily": "code-injection"
+    },
+    {
+      "package": "vm2",
+      "api": "VMScript",
+      "receiver": "constructor",
+      "sinkKind": "eval",
+      "argumentRole": "code",
+      "argumentIndex": 0,
+      "candidateFamily": "code-injection"
+    },
+    {
+      "package": "vm2",
+      "api": "NodeVM.code",
+      "receiver": "export",
+      "sinkKind": "eval",
+      "argumentRole": "code",
+      "argumentIndex": 0,
+      "candidateFamily": "code-injection"
     }
   ]
 }
