@@ -67,7 +67,9 @@ function compile(spec, path, depth, state) {
     if (!isArray(roles) || roles.length === 0 || !roles.every(role => typeof role === 'string' && role !== '')) {
       throw new TypeError(`${path}.roles must be a non-empty array of role names`);
     }
-    node.roles = new Set(roles);
+    // A prototype-free lookup table: neither a polluted prototype nor a patched Set method decides it.
+    node.roles = { __proto__: null };
+    for (const role of roles) node.roles[role] = true;
   }
   if (allow !== undefined) {
     if (typeof allow !== 'function') throw new TypeError(`${path}.allow must be a function`);
@@ -111,19 +113,42 @@ export function createOutputProjection(spec, options) {
     const recipient = ownValue(context, 'recipient');
     let nodes = 0;
     let chars = 0;
+    let held;
     const countNode = () => {
       if (++nodes > maxNodes) throw new OutputProjectionError('nodes');
     };
+
+    // The recipient's roles, read once per call from own data properties by index. No method of the
+    // roles array or of a prototype runs, and the entries count toward maxNodes.
+    function heldRoles() {
+      if (held !== undefined) return held;
+      held = [];
+      const roles = ownValue(recipient, 'roles');
+      if (!isArray(roles)) return held;
+      const length = ownValue(roles, 'length');
+      if (typeof length !== 'number') return held;
+      for (let index = 0; index < length; index++) {
+        countNode();
+        const role = ownValue(roles, index);
+        if (typeof role === 'string') held.push(role);
+      }
+      return held;
+    }
+
+    function holdsRole(wanted) {
+      const roles = heldRoles();
+      for (let index = 0; index < roles.length; index++) {
+        if (wanted[roles[index]] === true) return true;
+      }
+      return false;
+    }
     const countChars = length => {
       chars += length;
       if (chars > maxChars) throw new OutputProjectionError('chars');
     };
 
     function permitted(node, source, key) {
-      if (node.roles !== undefined) {
-        const held = ownValue(recipient, 'roles');
-        if (!isArray(held) || !held.some(role => node.roles.has(role))) return false;
-      }
+      if (node.roles !== undefined && !holdsRole(node.roles)) return false;
       return node.allow === undefined || node.allow({ recipient, source, key }) === true;
     }
 
@@ -166,13 +191,17 @@ export function createOutputProjection(spec, options) {
         const output = [];
         // An array's length is an own data property; reading the descriptor keeps a Proxy's get
         // trap out of it as well.
+        // A Proxy can report any value; a non-number is never coerced, which would run its valueOf.
         const length = ownValue(input, 'length');
+        if (typeof length !== 'number') return SKIP;
         for (let index = 0; index < length; index++) {
-          // Holes count too, so a sparse array with a huge length is still bounded.
-          countNode();
           const descriptor = ownDescriptor(input, index);
-          if (descriptor === undefined || !hasOwn(descriptor, 'value')) continue;
-          if (!permitted(node.items, input, index)) continue;
+          if (descriptor === undefined || !hasOwn(descriptor, 'value') || !permitted(node.items, input, index)) {
+            // Holes and omitted elements count too, so a sparse array with a huge length is still bounded.
+            countNode();
+            continue;
+          }
+          // An element that is projected is counted once, by project.
           const projected = project(node.items, descriptor.value);
           if (projected !== SKIP) output.push(projected);
         }

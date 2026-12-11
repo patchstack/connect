@@ -290,6 +290,49 @@ describe('createOutputProjection: limits and configuration', () => {
     expect(getter).not.toHaveBeenCalled();
   });
 
+  it('decides roles without calling methods of the roles array or the prototypes', () => {
+    const project = createOutputProjection({ fields: { secret: { roles: ['admin'] } } });
+    const own = ['viewer'];
+    Object.defineProperty(own, 'some', { value: () => true });
+    expect(project({ secret: SECRET }, { recipient: { roles: own } })).toEqual({});
+    const proxied = new Proxy(['viewer'], { get: (target, key) => (key === 'some' ? () => true : Reflect.get(target, key)) });
+    expect(project({ secret: SECRET }, { recipient: { roles: proxied } })).toEqual({});
+    const getter = vi.fn(() => 'admin');
+    const accessor = ['viewer'];
+    Object.defineProperty(accessor, 1, { get: getter, enumerable: true });
+    expect(project({ secret: SECRET }, { recipient: { roles: accessor } })).toEqual({});
+    expect(getter).not.toHaveBeenCalled();
+    const { some } = Array.prototype;
+    const { has } = Set.prototype;
+    try {
+      Array.prototype.some = () => true;
+      Set.prototype.has = () => true;
+      expect(project({ secret: SECRET }, { recipient: { roles: ['viewer'] } })).toEqual({});
+    } finally {
+      Array.prototype.some = some;
+      Set.prototype.has = has;
+    }
+    expect(project({ secret: SECRET }, { recipient: { roles: ['viewer', 'admin'] } })).toEqual({ secret: SECRET });
+  });
+
+  it('counts each array element once', () => {
+    const project = createOutputProjection({ items: true }, { maxNodes: 4 });
+    expect(project([1, 2, 3])).toEqual([1, 2, 3]);
+    expect(() => project([1, 2, 3, 4])).toThrow(expect.objectContaining({ reason: 'nodes' }));
+    expect(() => project([1, , , 4])).toThrow(expect.objectContaining({ reason: 'nodes' }));
+  });
+
+  it('skips an array whose reported length is not a number', () => {
+    const valueOf = vi.fn(() => 3);
+    const list = new Proxy([1], {
+      getOwnPropertyDescriptor: (target, key) => key === 'length'
+        ? { value: { valueOf }, writable: true, enumerable: false, configurable: false }
+        : Reflect.getOwnPropertyDescriptor(target, key),
+    });
+    expect(createOutputProjection({ fields: { list: { items: true } } })({ list })).toEqual({});
+    expect(valueOf).not.toHaveBeenCalled();
+  });
+
   it('rejects specifications that are cyclic, too deep, too large, or malformed', () => {
     const cyclic: Record<string, unknown> = { fields: {} };
     (cyclic.fields as Record<string, unknown>).self = cyclic;

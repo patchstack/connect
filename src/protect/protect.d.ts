@@ -744,7 +744,7 @@ export type ProjectedOutput<Spec> =
 export interface OutputProjectionOptions {
   /** Deepest specification nesting accepted. Defaults to 32. */
   maxDepth?: number;
-  /** Most values visited in one projection, including array holes. Defaults to 200,000. */
+  /** Most values visited in one projection, including array holes and the recipient's roles. Defaults to 200,000. */
   maxNodes?: number;
   /** Most UTF-16 code units across projected strings and keys. Defaults to 16,777,216. */
   maxChars?: number;

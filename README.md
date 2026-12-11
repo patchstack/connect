@@ -619,8 +619,8 @@ The projection behaves as follows:
   a finite tree. Shared references are copied into each place they appear. A cyclic specification is
   rejected.
 - **Bounds:** `maxDepth` (default 32) limits specification nesting and is checked when the projection
-  is created. `maxNodes` (default 200,000) counts visited values, including array holes, so a sparse
-  array with a huge `length` is bounded. `maxChars` (default 16,777,216) counts projected string and key
+  is created. `maxNodes` (default 200,000) counts visited values, including array holes and omitted elements,
+  so a sparse array with a huge `length` is bounded, and the entries of the recipient's `roles`. `maxChars` (default 16,777,216) counts projected string and key
   code units. Exceeding either runtime bound throws `OutputProjectionError` (`reason: 'nodes'` or
   `'chars'`), and no partial result is returned.
 - **Embedded serialized data:** a string is opaque. A field holding serialized JSON, such as a
