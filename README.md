@@ -418,6 +418,42 @@ the budget, record the verdict without enforcing it on normal traffic, then reje
 the limits are set. A subscription budget checks operation admission. The application still owns
 limits on subsequent events and the connection.
 
+### Authorize the selected route or action
+
+Use `createResolvedRouteGuard` to bind an application-defined route ID to the handler your
+framework actually dispatches. Use a fixed ID from your application when registering the handler.
+Verify identity from the application's session or authentication layer before checking permission.
+This example uses a Fetch-style handler.
+
+```js
+import { createResolvedRouteGuard } from '@patchstack/connect/protect';
+
+const protectRoute = createResolvedRouteGuard({
+  async authorize({ routeId, args: [request] }) {
+    const principal = await sessions.verify(request);
+    return principal?.permissions.has(routeId) === true;
+  },
+  onDenied: () => new Response(null, { status: 403 }),
+});
+
+// Register this function as the framework's final handler for document creation.
+const createDocument = protectRoute('documents.create', handleCreateDocument);
+```
+
+The wrapper runs the handler only after authorization returns `true`. A denial calls `onDenied`,
+which must finish the response or return a response the framework will send. Authorization errors
+follow the host's error path without invoking the handler. Authorization runs on every invocation.
+
+Wrap every entry point to the protected operation. Give distinct methods or actions separate IDs when
+their policies differ. If the framework dispatches an alias to the same wrapped handler, that alias
+uses the same policy. Any side-effectful middleware that runs first needs its own check.
+
+The wrapper returns a promise and preserves the handler's arguments and receiver. Register it where the
+framework accepts promise-returning request handlers. With Express 4, forward promise rejections to
+`next`. In a Fastify denial callback, set the status and return the payload, or await `reply.send()`.
+With a delayed Fastify response, return or await `reply` so the framework waits for it. Keep route
+schemas and hooks on the normal framework registration.
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a

@@ -611,3 +611,33 @@ export type GraphQLBudgetDecision =
 /** Creates a local pre-execution budget for whole GraphQL requests. */
 export function createGraphQLBudget(options: GraphQLBudgetOptions):
   (operations: readonly GraphQLBudgetOperation[]) => GraphQLBudgetDecision;
+
+export interface ResolvedRouteAccess<Args extends readonly unknown[]> {
+  /** Application-defined identifier bound when the handler is registered. */
+  readonly routeId: string;
+  /** The selected handler's arguments, in their original order. */
+  readonly args: readonly [...Args];
+}
+
+export interface ResolvedRouteGuardOptions<
+  AuthArgs extends readonly unknown[],
+  Denied,
+  DeniedArgs extends readonly unknown[] = AuthArgs,
+> {
+  authorize: (access: ResolvedRouteAccess<AuthArgs>) => boolean | PromiseLike<boolean>;
+  onDenied: (access: ResolvedRouteAccess<DeniedArgs>) => Denied;
+}
+
+/** Creates an authorization wrapper for promise-aware request handlers. */
+export function createResolvedRouteGuard<
+  AuthArgs extends readonly unknown[],
+  Denied,
+  DeniedArgs extends readonly unknown[] = AuthArgs,
+>(options: ResolvedRouteGuardOptions<AuthArgs, Denied, DeniedArgs>): <
+  Receiver,
+  HandlerArgs extends [...AuthArgs, ...unknown[]] & [...DeniedArgs, ...unknown[]],
+  Result,
+>(
+  routeId: string,
+  handler: (this: Receiver, ...args: HandlerArgs) => Result,
+) => (this: Receiver, ...args: HandlerArgs) => Promise<Awaited<Result> | Awaited<Denied>>;

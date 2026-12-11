@@ -8,7 +8,7 @@
 //     deliberately passes mode: 'block' and only drops to dry-run when PATCHSTACK_MODE=dry-run — so an
 //     installed guard ENFORCES by default even though this constructor's default doesn't. Precedence:
 //     PATCHSTACK_MODE env > API `enforcement` > options.mode > dry-run.
-//   - fail-open everywhere: a rule/engine error never blocks (or crashes) a request. Where the guard
+//   - fail-open rule evaluation: a rule/engine error never blocks (or crashes) a request. Where the guard
 //     fails open *without* inspecting AND KNOWS IT (body caps, live streams, binary bodies, a resolver
 //     the fetch pre-screen could not use) it is counted and reported — see `protection.coverage()` /
 //     the `onSkip` option. It is not a measure of everything unscreened: an outbound call can miss the
@@ -51,6 +51,7 @@ export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
 export { BodyReadError, readBoundedBody } from './bounded-body.js';
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 export { createGraphQLBudget } from './graphql-budget.js';
+export { createResolvedRouteGuard } from './resolved-route.js';
 // The seam side of `protect --check --runtime`. Exported because a scaffolded guard is a file in the
 // app, and it has to be able to answer a verification request without carrying the logic itself.
 export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';

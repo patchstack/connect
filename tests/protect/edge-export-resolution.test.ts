@@ -50,7 +50,10 @@ describe('edge conditional-export resolution', () => {
     mkdirSync(join(dir, 'node_modules', '@patchstack'), { recursive: true });
     symlinkSync(repo, join(dir, 'node_modules', '@patchstack', 'connect'), 'dir');
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'fixture', private: true, type: 'module' }));
-    writeFileSync(join(dir, 'entry.js'), 'import { createProtection } from "@patchstack/connect/protect";\nexport { createProtection };\n');
+    writeFileSync(join(dir, 'entry.js'), `
+      export { createProtection, createResolvedRouteGuard, createGraphQLBudget, readBoundedBody }
+      from '@patchstack/connect/protect';
+    `);
   }, 300_000);
 
   it.each(['workerd', 'worker', 'edge-light', 'deno', 'browser'])(
