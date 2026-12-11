@@ -285,6 +285,60 @@ describe('a guard without the site credential, shipped with a rules reader', () 
   });
 });
 
+// A copy of the app registered a site of its own and kept that site's key beside this site's UUID: the key is
+// valid, and every request it makes for this site is refused.
+describe('a guard whose key this site refuses, shipped with a rules reader', () => {
+  async function guardWithKey(refusal: number) {
+    vi.stubEnv('PATCHSTACK_PULSE_AUTH', 'other-projects-secret-long-enough-0001-77');
+    const cwd = mkdtempSync(join(tmpdir(), 'ps-reader-'));
+    dirs.push(cwd);
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push({ url: String(url), init });
+      if (String(url).endsWith('/token')) {
+        const reader = String(JSON.parse(String(init.body)).client_secret).startsWith('rr_');
+        return new Response(JSON.stringify({ access_token: reader ? 'reader-token' : 'key-token', expires_in: 3600 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      const bearer = (init.headers as Record<string, string> | undefined)?.Authorization;
+      if (bearer === 'Bearer key-token') return new Response('{"error":"refused"}', { status: refusal });
+      if (String(url).includes('/rules/')) {
+        return new Response(JSON.stringify({ firewall: [{ id: 'live-rule', phase: 'request', action: 'block', rule_v2: [{ parameter: 'get.q', match: { type: 'contains', value: 'live-attack' } }] }], whitelists: [], whitelist_keys: {}, enforcement: 'block' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response('{}', { status: 202, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    warn.mockClear();
+    const protection: any = await createProtection({
+      siteUuid: '550e8400-e29b-41d4-a716-446655440000', pulseRulesUrl: 'https://x.test/monitor/pulse', cwd, cacheDir: join(cwd, '.patchstack'),
+      rules: { firewall: [], whitelists: [], whitelist_keys: {}, _patchstack: { rules_reader: READER } } as never,
+      reportDetections: true,
+    });
+    return { protection, calls, warn };
+  }
+
+  it.each([403, 401])('goes on with the reader when the key is refused with %i', async (refusal) => {
+    const { protection, calls, warn } = await guardWithKey(refusal);
+
+    expect(warn.mock.calls.flat().join(' ')).toContain('refused for site 550e8400-e29b-41d4-a716-446655440000');
+    const rules = calls.filter((c) => c.url.includes('/rules/')).at(-1);
+    expect((rules?.init.headers as Record<string, string>).Authorization).toBe('Bearer reader-token');
+    expect(protection.detectionReporting).toBe('on-unverified');
+    expect(await protection.fetchGuard()(new Request('https://my-live-app.example.com/?q=live-attack'))).toMatchObject({ status: 403 });
+
+    const live = calls.find((c) => c.url.includes('/live/'));
+    expect((live?.init.headers as Record<string, string>).Authorization).toBe('Bearer reader-token');
+    await protection.stop();
+  });
+
+  it('keeps the key through an outage, which says nothing about whose key it is', async () => {
+    const { protection, calls, warn } = await guardWithKey(503);
+
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('refused for site');
+    expect(calls.some((c) => (c.init.headers as Record<string, string> | undefined)?.Authorization === 'Bearer reader-token')).toBe(false);
+    await protection.stop();
+  });
+});
+
 // Nitro (and srvx) call the app's fetch with the request alone and put the host's `waitUntil` on the
 // request itself; a host can also offer none at all. The block report must reach Patchstack either way.
 describe('delivering a block report on a host that passes no execution context argument', () => {
