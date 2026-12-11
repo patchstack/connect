@@ -738,9 +738,16 @@ set **`trustLocalRuleScope: true`** to take responsibility for the match.
 Running `setup` authorizes this workflow, including its prebuild map uploads. Standalone mapping sends nothing without `--upload`. The identifier is a one-way
 digest of the map — never a message, an author, a diff, a branch name, source text, or environment value.
 
-## Opt-in JSON body limits
+## Opt-in handler controls
 
-The `/protect` entry point exports `readBoundedJsonBody` for route handlers that own their JSON decoder. It enforces host-configured byte, nesting, and token limits before decoding. Wire it on the original body stream before a parser consumes it. The host chooses the routes and limits and handles the error status. The helper processes the body locally.
+The `/protect` entry point exports helpers the application can wire at a boundary it owns:
+
+- `readBoundedJsonBody` applies byte, nesting, and token limits before JSON decoding.
+- `readBoundedBody` limits bytes and total read time while consuming a body, then returns its original bytes. On Node HTTP/1.1, send `Connection: close` after a `BodyReadError`.
+- `createGraphQLBudget` checks the cost, field depth, and operation count of a parsed and validated request before resolver execution. Set and verify the parser’s token limit first (`maxTokens` is supported from GraphQL.js 16.6.0 on the 16.x line), cap list arguments, and disable introspection in production.
+- `createResolvedRouteGuard` runs application authorization at a selected handler registered under a fixed route ID. The application supplies the verified identity, permission decision, and denial response. On Express 4, pass the wrapper's rejections to `next` (see the README); on Fastify, return or await `reply`. It preserves declared arity so routers can still distinguish request handlers from error middleware.
+
+These helpers run locally. The application chooses the routes and limits, registers the helpers, and handles their decisions. See the [runtime examples](README.md#bound-json-before-calling-a-decoder).
 
 ## Runtime guard reporting
 

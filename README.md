@@ -361,6 +361,123 @@ Catch `JsonBodyError` at the route boundary and use its `status` for the respons
 
 Call the helper before any body parser or framework decoder reads the stream. On Node HTTP, adapt the untouched request with `Readable.toWeb(request)`. Adapt the request itself, not a `Readable` you built from it: on Node 20, cancelling a `Readable.toWeb` stream made with `Readable.from` or a hand-written `Readable` throws an uncaught error when the helper stops early. Give the helper the identity-encoded JSON stream. For compressed inputs, enforce a decompression budget upstream and hand it the bounded, decompressed stream. Routes opt in at the call site and the runtime inspection cap is a separate setting. Size `maxBytes` for memory too: while reading, a request can hold up to about three times `maxBytes` (the byte buffer as it grows, then the decoded text).
 
+### Bound raw request bodies before parsing or verification
+
+Use `readBoundedBody` in a route that owns the request stream, including signed webhooks and other
+non-JSON inputs. It returns the original bytes and can enforce a deadline for the entire read.
+
+```js
+import { BodyReadError, readBoundedBody } from '@patchstack/connect/protect';
+
+async function handleWebhook(request) {
+  try {
+    const bytes = await readBoundedBody(request.body, { maxBytes: 64 * 1024, timeoutMs: 2_000 });
+    return await verifyAndProcessWebhook(bytes, request.headers);
+  } catch (error) {
+    if (error instanceof BodyReadError) {
+      // Node HTTP/1.1: close the connection, or a slow client keeps sending the rest of the body.
+      return new Response(null, { status: error.status, headers: { connection: 'close' } });
+    }
+    throw error;
+  }
+}
+```
+
+Call it before a parser or body-consuming middleware. The limit applies to the supplied stream. If
+that stream is compressed, apply a separate decoded-size limit while decompressing it. The result holds
+exactly the bytes received, in its own `ArrayBuffer`, so it can go straight to a signature check.
+Choose a byte limit and deadline for each route from normal traffic. While reading, a request can hold
+up to about twice `maxBytes`. On a native Node HTTP route, adapt the untouched request with
+`Readable.toWeb(request)`. After a `BodyReadError`, send `Connection: close` (or destroy `res.socket`;
+`request.socket` is already `null` by then). Otherwise Node keeps reading the rest of the body until its
+request timeout. HTTP/2 drops the header, and Bun keeps the connection open either way.
+
+### Budget GraphQL work before execution
+
+Create a budget for one schema or endpoint. After the server parses and validates the documents,
+checks access, and resolves any persisted queries, inspect the **whole request** before executing any
+operation. Supply the actual operation name and document that will be passed to the executor.
+
+```js
+import { createGraphQLBudget } from '@patchstack/connect/protect';
+
+const inspect = createGraphQLBudget({
+  maxOperations: 2,
+  maxDepth: 8,
+  maxCost: 150,
+  fieldWeights: { catalog: { cost: 5, childMultiplier: 20 } },
+});
+
+// Parse with a token limit: graphql-js has none by default, and parsing runs before the budget.
+// const document = parse(source, { maxTokens: 2_000 }); // Supported from GraphQL.js 16.6.0 on the 16.x line
+
+// Inside the server's pre-execution hook, after validation and persisted-query lookup:
+const decision = inspect(resolvedOperations); // [{ document, operationName }]
+if (!decision.allowed) return rejectGraphQLRequest(decision.reason);
+```
+
+Each expanded field costs one unit by default. Aliases use the underlying field's configured cost,
+and fragment spreads count each time they are traversed. `childMultiplier` estimates list fan-out
+and applies to all nested selections. Choose it from the maximum list size the application actually
+enforces. The estimate includes conditional selections and fields the executor may merge. The
+separate `maxAnalysisNodes` limit bounds document definitions and selection visits during inspection.
+
+Weights are static and keyed by field name. A list argument or variable, such as `nodes(ids: $ids)`,
+costs the same at any length, so cap list arguments in the schema or resolvers. Introspection fields
+(`types`, `fields`, `possibleTypes`) are not weighted either: disable introspection in production, or
+give those names a `childMultiplier`. An application field with the same name shares its weight.
+
+Keep the server's own validation, payload, response-size, and execution-time limits. Verify that your
+parser enforces the configured token limit before relying on it. To tune the execution budget, record
+the verdict during normal traffic, then reject at the hook once the limits are set. A subscription
+budget checks operation admission. The application still owns limits on subsequent events and the
+connection.
+
+### Authorize the selected route or action
+
+Use `createResolvedRouteGuard` to bind an application-defined route ID to the handler your
+framework actually dispatches. Use a fixed ID from your application when registering the handler.
+Verify identity from the application's session or authentication layer before checking permission.
+This example uses a Fetch-style handler.
+
+```js
+import { createResolvedRouteGuard } from '@patchstack/connect/protect';
+
+const protectRoute = createResolvedRouteGuard({
+  async authorize({ routeId, args: [request] }) {
+    const principal = await sessions.verify(request);
+    return principal?.permissions.has(routeId) === true;
+  },
+  onDenied: () => new Response(null, { status: 403 }),
+});
+
+// Register this function as the framework's final handler for document creation.
+const createDocument = protectRoute('documents.create', handleCreateDocument);
+```
+
+The wrapper runs the handler only after authorization returns `true`. A denial calls `onDenied`,
+which must finish the response or return a response the framework will send. Authorization errors
+follow the host's error path without invoking the handler. Authorization runs on every invocation.
+
+Wrap every entry point to the protected operation. Give distinct methods or actions separate IDs when
+their policies differ. If the framework dispatches an alias to the same wrapped handler, that alias
+uses the same policy. Any side-effectful middleware that runs first needs its own check.
+
+The wrapper returns a promise and preserves the handler's arguments, receiver, and declared arity.
+Register it where the framework accepts promise-returning request handlers. In Express, use it for
+request handlers and register error middleware separately. On Express 4, forward promise rejections
+to `next`:
+
+```js
+const forExpress4 = (route) => (req, res, next) =>
+  route(req, res, next).catch((error) => next(error || new Error('Rejected promise')));
+app.post('/documents', forExpress4(protectRoute('documents.create', handleCreateDocument)));
+```
+
+On Fastify, the wrapped handler and the denial callback must return the payload, or return or await
+`reply`. A handler that calls `reply.send()` later without returning `reply` sends an empty 200, and so
+does a denial that does. Keep route schemas and hooks on the normal framework registration.
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a

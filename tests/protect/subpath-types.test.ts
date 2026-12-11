@@ -27,15 +27,17 @@ it.each([ts.ModuleResolutionKind.Node10, ts.ModuleResolutionKind.Bundler])(
 );
 
 
-it('typechecks the JSON body guard with Fetch and native Node streams through both package exports', () => {
+it('typechecks admission guards through both package exports', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ps-body-types-'));
   dirs.push(dir);
   const root = fileURLToPath(new URL('../../', import.meta.url));
   mkdirSync(join(dir, 'node_modules', '@patchstack'), { recursive: true });
   symlinkSync(root, join(dir, 'node_modules', '@patchstack', 'connect'), 'junction');
+  symlinkSync(join(root, 'node_modules', 'graphql'), join(dir, 'node_modules', 'graphql'), 'junction');
   const source = `
     import { Readable } from 'node:stream';
-    import { readBoundedJsonBody } from '@patchstack/connect/protect';
+    import { parse } from 'graphql';
+    import { createGraphQLBudget, createResolvedRouteGuard, readBoundedBody, readBoundedJsonBody, type ResolvedRouteAccess } from '@patchstack/connect/protect';
 
     const limits = { maxBytes: 100, maxDepth: 2, maxTokens: 16 };
     export function fromFetch(request: Request) {
@@ -44,6 +46,39 @@ it('typechecks the JSON body guard with Fetch and native Node streams through bo
     export function fromNode(request: Readable) {
       return readBoundedJsonBody(Readable.toWeb(request), limits);
     }
+    export function rawBody(request: Request) {
+      return readBoundedBody(request.body, { maxBytes: 16, timeoutMs: 50 });
+    }
+    export async function verifySignature(request: Request, key: CryptoKey, signature: ArrayBuffer) {
+      return crypto.subtle.verify('HMAC', key, signature, await readBoundedBody(request.body, { maxBytes: 16 }));
+    }
+    export const exactBytes: (request: Request) => Promise<Uint8Array<ArrayBuffer>> = request =>
+      readBoundedBody(request.body, { maxBytes: 16 });
+    const inspect = createGraphQLBudget({ maxCost: 4, maxDepth: 2, maxOperations: 1 });
+    export const verdict = inspect([{ document: parse('{ title }') }]);
+    const protectRoute = createResolvedRouteGuard({
+      authorize: ({ routeId, args: [request] }: ResolvedRouteAccess<[Request]>) =>
+        routeId === 'document.read' && request.method === 'GET',
+      onDenied: () => new Response(null, { status: 403 }),
+    });
+    const readDocument = protectRoute('document.read', function (this: { prefix: string }, request: Request, id: number) {
+      return new Response(this.prefix + request.method + id);
+    });
+    export function guarded(request: Request): Promise<Response> {
+      return readDocument.call({ prefix: 'document: ' }, request, 1);
+    }
+    // @ts-expect-error The wrapped handler still requires its document ID.
+    export const missingId = (request: Request) => readDocument.call({ prefix: '' }, request);
+    // @ts-expect-error Authorization requires a Request as the first argument.
+    export const invalidPolicyInput = protectRoute('document.read', (_id: number) => new Response());
+    const protectWithContext = createResolvedRouteGuard({
+      authorize: ({ args: [request] }: { args: readonly [Request] }) => request.method === 'POST',
+      onDenied: ({ args: [, tenant] }: ResolvedRouteAccess<[Request, string]>) => new Response(tenant, { status: 403 }),
+    });
+    export const tenantRoute = protectWithContext('tenant.create', (_request, tenant: string, id: number) =>
+      new Response(tenant + id));
+    // @ts-expect-error The selected handler has to provide the denial callback's argument prefix.
+    export const missingTenant = protectWithContext('tenant.create', (_request: Request, id: number) => new Response(String(id)));
     // @ts-expect-error The guard expects wire bytes.
     export const fromStrings = (body: ReadableStream<string>) => readBoundedJsonBody(body, limits);
   `;
