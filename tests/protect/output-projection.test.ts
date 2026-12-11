@@ -415,6 +415,17 @@ describe('createOutputProjection: output construction', () => {
     expect(Array.isArray(result!.list)).toBe(true);
   });
 
+  it('shadows an inherited toJSON with nothing JSON.stringify has to call', () => {
+    // A callable own toJSON is one function call per container on every serialization, and it keeps
+    // V8 off its fast path: JSON.stringify of a large result took about twice as long.
+    const project = createOutputProjection({ fields: { nested: { fields: { id: true } }, list: { items: { fields: { id: true } } } } });
+    const result = project({ nested: { id: 1 }, list: [{ id: 2 }] }) as { nested: object; list: object[] };
+    for (const container of [result, result.nested, result.list, result.list[0]]) {
+      const descriptor = Object.getOwnPropertyDescriptor(container, 'toJSON');
+      expect(descriptor).toEqual({ value: undefined, writable: true, enumerable: false, configurable: true });
+    }
+  });
+
   it('serializes a declared toJSON field as data', () => {
     const project = createOutputProjection({ fields: { toJSON: true, nested: { fields: { toJSON: { fields: { a: true } } } } } });
     const result = project({ toJSON: 'x', nested: { toJSON: { a: 1 } } });

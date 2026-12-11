@@ -606,8 +606,8 @@ The projection behaves as follows:
 - **Output construction:** objects and arrays are filled before they receive their prototype, so a
   setter added to `Object.prototype` or `Array.prototype` never sees a projected value, and no
   `Array.prototype` method is called. Each output object and array carries an own, non-enumerable
-  `toJSON` that returns it unchanged, so `JSON.stringify` produces the same text even if a prototype
-  gains a `toJSON`. It does not appear in `Object.keys`, spread or `structuredClone`. A declared
+  `toJSON` set to `undefined`, which `JSON.stringify` skips, so it produces the same text even if a
+  prototype gains a `toJSON`. It does not appear in `Object.keys`, spread or `structuredClone`. A declared
   `toJSON` field replaces it and is serialized as data.
 - **Getters and setters** are never invoked. A field that is an accessor is omitted. ORM models that
   expose columns through accessors (Mongoose documents, Sequelize instances) must be converted to

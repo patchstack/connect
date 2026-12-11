@@ -15,14 +15,14 @@ const SPEC_KEYS = new Set(['fields', 'items', 'roles', 'allow']);
 const MAX_SPEC_NODES = 10_000;
 const BIGINT_MODES = new Set(['omit', 'string']);
 
-// Output containers carry this as an own, non-enumerable toJSON. JSON.stringify finds it before any
-// toJSON a prototype supplies, and serializes the container's own enumerable fields as they stand.
-// The descriptor has no prototype, so a polluted `get` or `set` cannot join it.
+// Output containers carry this as an own, non-enumerable toJSON holding `undefined`. JSON.stringify
+// finds it before any toJSON a prototype supplies and, since it is not callable, serializes the
+// container's own enumerable fields as they stand. Nothing is called per container, so serialization
+// costs what it costs for a plain object. The descriptor has no prototype, so a polluted `get` or
+// `set` cannot join it.
 const serializeHook = {
   __proto__: null,
-  value: Object.freeze(function toJSON() {
-    return this;
-  }),
+  value: undefined,
   writable: true,
   enumerable: false,
   configurable: true,
