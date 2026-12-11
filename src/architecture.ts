@@ -4,6 +4,8 @@ import path from 'node:path';
 import { detectDeploymentShapes } from './map/sources.js';
 import {
   CONDITIONAL_SERVER_DEPENDENCIES,
+  PLAIN_HTML_LABEL,
+  plainHtmlSite,
   SERVER_DEPENDENCIES,
   SSR_ADAPTERS,
   SSR_COMPANIONS,
@@ -20,7 +22,8 @@ import {
  * red check that teaches the reader to ignore the command.
  *
  * `none` is the dangerous answer, because it withholds protection, so it is only given on positive
- * static-only evidence: a static site GENERATOR is named, and nothing else in the project could serve. A
+ * static-only evidence: a static site GENERATOR is named, or the project is a hand-written HTML site whose
+ * every script file was read and none serves (`plainHtmlSite`), and nothing else in the project could serve. A
  * bundler is not a generator — `vite` and its kin build client apps and server apps alike — so a bundler
  * alone never supports `none`. And a generator beside a `server.mjs` that calls `createServer` is not a
  * static site, so the usual server entry files are read for the calls that serve. Any of these turns the
@@ -176,7 +179,7 @@ export function classifyArchitecture(cwd: string): ArchitectureVerdict {
 
   const deps = { ...manifest.dependencies, ...manifest.devDependencies };
   const servers = serverDependencies(deps);
-  const statics = staticGenerators(deps);
+  const statics = plainHtmlSite(cwd) ? [PLAIN_HTML_LABEL] : staticGenerators(deps);
 
   // Only a shape that SERVES counts towards `server`: a worker entry, or a provider function directory
   // with source in it. A platform config is not one (see the header); a bare root `api/` folder and a
