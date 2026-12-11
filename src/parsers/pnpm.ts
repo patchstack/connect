@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
+import { addEdge, type DependencyGraph } from './graph.js';
 
 /**
  * Parses pnpm-lock.yaml without pulling in a YAML library. We don't need full
@@ -14,7 +15,11 @@ import { recordUnreadable, type ParseReport } from './report.js';
  *   v6-v8: /pkg@1.0.0                /@scope/pkg@1.0.0     (optional `(peer@x)` suffix)
  *   v9:    pkg@1.0.0                 @scope/pkg@1.0.0      (optional `(peer@x)` suffix, may be quoted)
  */
-export async function parsePnpmLockfile(lockfilePath: string, report?: ParseReport): Promise<PackageEntry[]> {
+export async function parsePnpmLockfile(
+  lockfilePath: string,
+  report?: ParseReport,
+  graph?: DependencyGraph,
+): Promise<PackageEntry[]> {
   let raw: string;
   try {
     raw = await readFile(lockfilePath, 'utf8');
@@ -45,6 +50,8 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
       'LOCKFILE_PARSE_ERROR',
     );
   }
+
+  if (graph) readPnpmGraph(lines, major, graph);
 
   const entries: PackageEntry[] = [];
   for (const key of packageKeys) {
@@ -582,4 +589,119 @@ function extractLeafName(trimmed: string): string | null {
     name = name.slice(1, -1);
   }
   return name.length > 0 ? name : null;
+}
+
+interface YamlNode {
+  value?: string;
+  children: Map<string, YamlNode>;
+}
+
+/**
+ * The block mappings of a pnpm lockfile as a tree: `key:` opens a child, `key: value` is a leaf. Sequence
+ * items and flow collections other than `{}` are kept as leaf text, which is all the graph needs: every
+ * edge pnpm writes is a `name: version` line inside a block mapping.
+ */
+function yamlTree(lines: string[]): YamlNode {
+  const root: YamlNode = { children: new Map() };
+  const stack: Array<{ indent: number; node: YamlNode }> = [{ indent: -1, node: root }];
+  for (const line of lines) {
+    if (isBlankOrComment(line)) continue;
+    const indent = indentOf(line);
+    const trimmed = line.trim();
+    if (trimmed.startsWith('- ')) continue;
+    while (stack.length > 1 && stack[stack.length - 1]!.indent >= indent) stack.pop();
+    const parent = stack[stack.length - 1]!.node;
+    const opened = stripTrailingColon(trimmed);
+    if (opened !== null) {
+      const node: YamlNode = { children: new Map() };
+      parent.children.set(unquote(opened), node);
+      stack.push({ indent, node });
+      continue;
+    }
+    const kv = keyValue(trimmed);
+    if (kv !== null) parent.children.set(kv[0], { value: kv[1], children: new Map() });
+  }
+  return root;
+}
+
+const IMPORTER_GROUPS = ['dependencies', 'optionalDependencies', 'devDependencies'] as const;
+
+/**
+ * The graph pnpm records. Importers (the project and each workspace) declare the direct dependencies;
+ * `snapshots:` (v9) or `packages:` (v5 to v8) hold each resolved package's own `dependencies` and
+ * `optionalDependencies`, keyed exactly as the edges name them once the format's prefix is applied.
+ * A `link:` target is a workspace, whose dependencies are roots of their own, so it is not an edge.
+ */
+function readPnpmGraph(lines: string[], major: number | null, graph: DependencyGraph): void {
+  if (major === null || major < 5 || major > 9) {
+    graph.complete = false;
+    return;
+  }
+  const tree = yamlTree(lines);
+  const block = tree.children.get(major >= 9 ? 'snapshots' : 'packages');
+  if (block === undefined) {
+    graph.complete = false;
+    return;
+  }
+
+  const targetOf = (name: string, version: string): string | null => {
+    if (version.startsWith('link:')) return null;
+    if (major >= 9) return snapshotKey(name, version);
+    if (version.startsWith('/') || version.startsWith('file:')) return version;
+    return major === 5 ? `/${name}/${version}` : `/${name}@${version}`;
+  };
+
+  for (const key of block.children.keys()) {
+    const parsed = parsePackageKey(key);
+    if (parsed === null) {
+      graph.complete = false;
+      continue;
+    }
+    graph.nodes.set(key, parsed);
+  }
+
+  const link = (from: string | null, name: string, version: string, required: boolean): string | null => {
+    const target = targetOf(name, version);
+    if (target === null) return null;
+    if (!graph.nodes.has(target)) {
+      if (required) graph.complete = false;
+      return null;
+    }
+    if (from !== null) addEdge(graph, from, target);
+    return target;
+  };
+
+  for (const [key, entry] of block.children) {
+    if (!graph.nodes.has(key)) continue;
+    for (const group of ['dependencies', 'optionalDependencies'] as const) {
+      for (const [name, dep] of entry.children.get(group)?.children ?? []) {
+        if (dep.value !== undefined) link(key, name, dep.value, group === 'dependencies');
+      }
+    }
+  }
+
+  // v9 always, and workspaces before it, list importers; a single-project v5 to v8 lockfile puts the
+  // groups at the top level.
+  const importers = tree.children.get('importers');
+  const declarations = importers !== undefined ? [...importers.children.values()] : [tree];
+  for (const importer of declarations) {
+    const prod = new Set<string>();
+    const declared = new Map<string, string>();
+    for (const group of IMPORTER_GROUPS) {
+      for (const [name, dep] of importer.children.get(group)?.children ?? []) {
+        // `name: 1.0.0` (v5) or `name:` with `specifier:` and `version:` children (v6 and later).
+        const version = dep.value ?? dep.children.get('version')?.value;
+        if (version === undefined) {
+          graph.complete = false;
+          continue;
+        }
+        if (group !== 'devDependencies') prod.add(name);
+        if (!declared.has(name)) declared.set(name, version);
+      }
+    }
+    for (const [name, version] of declared) {
+      const id = link(null, name, version, true);
+      if (id !== null) graph.roots.push({ name, id, dev: !prod.has(name) });
+    }
+  }
 }

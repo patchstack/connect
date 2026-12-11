@@ -1,0 +1,227 @@
+/**
+ * The dependency graph a lockfile records, and the parent chains read from it.
+ *
+ * A vulnerable package is usually not one the app depends on itself: it arrives through a parent. Whether
+ * the app can reach it then depends on which of the app's own dependencies pull it in, so the inventory
+ * carries, for each package, whether it is a direct dependency and the shortest chains from a direct
+ * dependency down to it.
+ *
+ * Nodes are keyed the way each lockfile keys its entries (an install path, a snapshot key, a descriptor
+ * block), because that is what the lockfile's edges refer to. Chains are reported by package NAME: a
+ * consumer joins them against the app's imports, which are names too.
+ */
+
+export interface GraphNode {
+  name: string;
+  version: string;
+}
+
+export interface GraphRoot {
+  /** The dependency name as the project (or one of its workspaces) declares it. */
+  name: string;
+  /** The node that declaration resolves to. */
+  id: string;
+  /** Declared under `devDependencies` and nowhere else by this importer. */
+  dev: boolean;
+}
+
+export interface DependencyGraph {
+  nodes: Map<string, GraphNode>;
+  edges: Map<string, string[]>;
+  roots: GraphRoot[];
+  /**
+   * False when the lockfile could not be read as a whole graph: a required dependency that resolves to
+   * nothing, an entry in a shape the reader does not know. Chains read from such a graph are still true,
+   * but a package's list of parents may be short.
+   */
+  complete: boolean;
+}
+
+export function newGraph(): DependencyGraph {
+  return { nodes: new Map(), edges: new Map(), roots: [], complete: true };
+}
+
+export function addEdge(graph: DependencyGraph, from: string, to: string): void {
+  const list = graph.edges.get(from);
+  if (list === undefined) graph.edges.set(from, [to]);
+  else if (!list.includes(to)) list.push(to);
+}
+
+/** A chain from a direct dependency down to a package's parent, by name. */
+export interface DependencyChain {
+  /** Names from the direct dependency (first) to the package's immediate parent (last). */
+  path: string[];
+  /** Present, and true, when the direct dependency at the head of the chain is a devDependency only. */
+  dev?: true;
+}
+
+export interface PackageChains {
+  direct: boolean;
+  /** The shortest chains, one per direct dependency, at most `maxChains`, none longer than `maxDepth`. */
+  chains: DependencyChain[];
+  /** How many distinct direct dependencies reach this package, at any depth; null when not worked out. */
+  roots: number | null;
+}
+
+export interface ChainLimits {
+  maxChains: number;
+  maxDepth: number;
+  /**
+   * Steps the walks may take: one walk per direct dependency over the whole graph. A real app's graph
+   * needs a few million at most; past this the chains are not worked out and only `direct` is reported.
+   */
+  maxWork?: number;
+}
+
+/** The bound on what one package's entry can carry. Three parents and ten hops cover nearly every real chain. */
+export const DEFAULT_CHAIN_LIMITS: ChainLimits = { maxChains: 3, maxDepth: 10, maxWork: 25_000_000 };
+
+export interface ChainResult {
+  /** Keyed by `name@version`. */
+  byIdentity: Map<string, PackageChains>;
+  /**
+   * Whether every package's parents were all found: the graph read completely, and no package sits
+   * outside every chain. When false, a package's `roots` may undercount and a missing chain says nothing.
+   */
+  complete: boolean;
+}
+
+export const identityOf = (node: GraphNode): string => `${node.name}@${node.version}`;
+
+/**
+ * Shortest parent chains for every package in the graph.
+ *
+ * One breadth-first walk per direct-dependency NAME, from every node that name resolves to (a workspace
+ * may pin its own copy). The first time a walk reaches a package is its shortest chain from that root, so
+ * each package keeps its best chain per root and the `maxChains` shortest of those overall. The cost is
+ * roots × (nodes + edges), and memory stays linear in the graph: parents are kept for the current walk
+ * only.
+ */
+export function computeChains(graph: DependencyGraph, limits: ChainLimits = DEFAULT_CHAIN_LIMITS): ChainResult {
+  const ids = [...graph.nodes.keys()];
+  const index = new Map(ids.map((id, i) => [id, i]));
+  const identities: string[] = [];
+  const identityIndex = new Map<string, number>();
+  const identityOfNode = new Int32Array(ids.length);
+  ids.forEach((id, i) => {
+    const key = identityOf(graph.nodes.get(id)!);
+    let at = identityIndex.get(key);
+    if (at === undefined) {
+      at = identities.length;
+      identities.push(key);
+      identityIndex.set(key, at);
+    }
+    identityOfNode[i] = at;
+  });
+  const adjacency: number[][] = ids.map((id) => {
+    const out: number[] = [];
+    for (const target of graph.edges.get(id) ?? []) {
+      const at = index.get(target);
+      if (at !== undefined) out.push(at);
+    }
+    return out;
+  });
+
+  // A name declared by several importers is a dev root only if every importer declares it as dev.
+  const roots = new Map<string, { targets: number[]; dev: boolean }>();
+  for (const root of graph.roots) {
+    const at = index.get(root.id);
+    if (at === undefined) continue;
+    const entry = roots.get(root.name);
+    if (entry === undefined) roots.set(root.name, { targets: [at], dev: root.dev });
+    else {
+      if (!entry.targets.includes(at)) entry.targets.push(at);
+      entry.dev = entry.dev && root.dev;
+    }
+  }
+
+  const direct = new Uint8Array(identities.length);
+  for (const { targets } of roots.values()) for (const at of targets) direct[identityOfNode[at]!] = 1;
+
+  const edgeCount = adjacency.reduce((n, list) => n + list.length, 0);
+  if (roots.size * (ids.length + edgeCount) > (limits.maxWork ?? Infinity)) {
+    const byIdentity = new Map<string, PackageChains>();
+    identities.forEach((key, i) => byIdentity.set(key, { direct: direct[i] === 1, chains: [], roots: null }));
+    return { byIdentity, complete: false };
+  }
+
+  const rootCount = new Int32Array(identities.length);
+  const lastRoot = new Int32Array(identities.length).fill(-1);
+  const best: Array<Array<{ depth: number; dev: boolean; root: string; path: string[] }> | undefined> = new Array(identities.length);
+  const reached = new Uint8Array(ids.length);
+  const parent = new Int32Array(ids.length);
+  const depth = new Int32Array(ids.length);
+  const seenIn = new Int32Array(ids.length).fill(-1);
+
+  const names = [...roots.keys()].sort();
+  names.forEach((rootName, r) => {
+    const { targets, dev } = roots.get(rootName)!;
+    const queue: number[] = [];
+    for (const at of targets) {
+      if (seenIn[at] === r) continue;
+      seenIn[at] = r;
+      parent[at] = -1;
+      depth[at] = 0;
+      queue.push(at);
+    }
+    for (let head = 0; head < queue.length; head++) {
+      const node = queue[head]!;
+      reached[node] = 1;
+      const identity = identityOfNode[node]!;
+      if (lastRoot[identity] !== r) {
+        // The first visit of this identity in a breadth-first walk is its shortest chain from this root.
+        lastRoot[identity] = r;
+        rootCount[identity]!++;
+        const d = depth[node]!;
+        if (direct[identity] === 0 && d >= 1 && d <= limits.maxDepth) {
+          offer(best, identity, { depth: d, dev, root: rootName }, () => pathTo(node, parent, ids, graph), limits.maxChains);
+        }
+      }
+      for (const next of adjacency[node]!) {
+        if (seenIn[next] === r) continue;
+        seenIn[next] = r;
+        parent[next] = node;
+        depth[next] = depth[node]! + 1;
+        queue.push(next);
+      }
+    }
+  });
+
+  const byIdentity = new Map<string, PackageChains>();
+  identities.forEach((key, i) => {
+    const isDirect = direct[i] === 1;
+    byIdentity.set(key, {
+      direct: isDirect,
+      chains: isDirect ? [] : (best[i] ?? []).map(({ path, dev }) => (dev ? { path, dev: true as const } : { path })),
+      roots: isDirect ? 0 : rootCount[i]!,
+    });
+  });
+
+  return { byIdentity, complete: graph.complete && reached.every((value) => value === 1) };
+}
+
+/** Keep the `max` best candidates, ordered by length, then production before dev, then root name. */
+function offer(
+  best: Array<Array<{ depth: number; dev: boolean; root: string; path: string[] }> | undefined>,
+  identity: number,
+  candidate: { depth: number; dev: boolean; root: string },
+  path: () => string[],
+  max: number,
+): void {
+  if (max <= 0) return;
+  const list = (best[identity] ??= []);
+  const before = (a: { depth: number; dev: boolean; root: string }, b: { depth: number; dev: boolean; root: string }) =>
+    a.depth !== b.depth ? a.depth < b.depth : a.dev !== b.dev ? !a.dev : a.root < b.root;
+  if (list.length >= max && !before(candidate, list[list.length - 1]!)) return;
+  let at = list.length;
+  while (at > 0 && before(candidate, list[at - 1]!)) at--;
+  list.splice(at, 0, { ...candidate, path: path() });
+  if (list.length > max) list.pop();
+}
+
+/** Names from the walk's root to the node's parent. */
+function pathTo(node: number, parent: Int32Array, ids: string[], graph: DependencyGraph): string[] {
+  const out: string[] = [];
+  for (let at = parent[node]!; at !== -1; at = parent[at]!) out.push(graph.nodes.get(ids[at]!)!.name);
+  return out.reverse();
+}

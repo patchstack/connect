@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
+import { addEdge, type DependencyGraph } from './graph.js';
 
 interface LockfileV2Package {
   name?: string;
@@ -9,6 +10,10 @@ interface LockfileV2Package {
   resolved?: string;
   /** npm's own flag: reachable only through devDependencies, so `npm ci --omit=dev` leaves it out. */
   dev?: boolean;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+  peerDependencies?: Record<string, string>;
+  devDependencies?: Record<string, string>;
 }
 
 interface LockfileV2 {
@@ -23,7 +28,11 @@ interface LockfileV1Dependency {
   dependencies?: Record<string, LockfileV1Dependency>;
 }
 
-export async function parseNpmLockfile(lockfilePath: string): Promise<PackageEntry[]> {
+/**
+ * Read the lockfile's packages. With `graph`, also fill in the dependency graph it records: v2 and v3
+ * lockfiles only, since a v1 lockfile's nesting describes neither the installed tree nor every edge.
+ */
+export async function parseNpmLockfile(lockfilePath: string, graph?: DependencyGraph): Promise<PackageEntry[]> {
   let raw: string;
   try {
     raw = await readFile(lockfilePath, 'utf8');
@@ -39,10 +48,12 @@ export async function parseNpmLockfile(lockfilePath: string): Promise<PackageEnt
   }
 
   if (parsed.packages) {
+    if (graph) readV2Graph(parsed.packages, graph);
     return extractFromV2(parsed.packages);
   }
 
   if (parsed.dependencies) {
+    if (graph) graph.complete = false;
     return extractFromV1(parsed.dependencies);
   }
 
@@ -139,4 +150,81 @@ function isDirectV2(pkgPath: string): boolean {
   const parts = pkgPath.split('/');
   const nmCount = parts.filter((p) => p === 'node_modules').length;
   return nmCount === 1;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/**
+ * The v2/v3 graph. Every key is an install location, and a dependency of the package at `dir` resolves the
+ * way Node resolves it: `dir/node_modules/<name>`, then the same under each enclosing package directory,
+ * up to the project root.
+ *
+ * Importers are the root (`""`) and every workspace or local folder the lockfile lists outside
+ * `node_modules`: their declared dependencies are the direct ones. A link entry (`node_modules/<ws>` →
+ * `packages/<ws>`) points at such an importer, whose own dependencies are already roots, so an edge into
+ * a workspace adds nothing and is not followed.
+ */
+function readV2Graph(packages: Record<string, LockfileV2Package>, graph: DependencyGraph): void {
+  const has = (key: string) => Object.hasOwn(packages, key);
+  const resolve = (dir: string, name: string): string | null => {
+    const parts = dir === '' ? [] : dir.split('/');
+    for (let end = parts.length; end >= 0; end--) {
+      if (end > 0 && parts[end - 1] === 'node_modules') continue;
+      const base = parts.slice(0, end).join('/');
+      const key = `${base === '' ? '' : `${base}/`}node_modules/${name}`;
+      if (has(key)) return key;
+    }
+    return null;
+  };
+  const isImporter = (key: string) => key === '' || !key.split('/').includes('node_modules');
+  const group = (value: unknown): Record<string, unknown> => (isObject(value) ? value : {});
+
+  for (const [key, pkg] of Object.entries(packages)) {
+    if (!isObject(pkg) || isImporter(key) || pkg.link === true) continue;
+    if (typeof pkg.version !== 'string' || pkg.version.length === 0) continue;
+    const name = typeof pkg.name === 'string' ? pkg.name : extractNameFromPath(key);
+    if (name === null) continue;
+    graph.nodes.set(key, { name, version: pkg.version });
+  }
+
+  const target = (from: string, dir: string, name: string, required: boolean): string | null => {
+    const key = resolve(dir, name);
+    if (key === null) {
+      if (required) graph.complete = false;
+      return null;
+    }
+    const entry = packages[key];
+    // A link resolves to a workspace or local folder. Its declared dependencies are roots of their own.
+    if (isObject(entry) && entry.link === true) return null;
+    if (!graph.nodes.has(key)) {
+      if (required) graph.complete = false;
+      return null;
+    }
+    if (from !== '') addEdge(graph, from, key);
+    return key;
+  };
+
+  for (const [key, pkg] of Object.entries(packages)) {
+    if (!isObject(pkg) || pkg.link === true) continue;
+    if (isImporter(key)) {
+      const prod = new Set([
+        ...Object.keys(group(pkg.dependencies)),
+        ...Object.keys(group(pkg.optionalDependencies)),
+        ...Object.keys(group(pkg.peerDependencies)),
+      ]);
+      for (const name of new Set([...prod, ...Object.keys(group(pkg.devDependencies))])) {
+        const required = Object.hasOwn(group(pkg.dependencies), name) || !prod.has(name);
+        const id = target('', key, name, required);
+        if (id !== null) graph.roots.push({ name, id, dev: !prod.has(name) });
+      }
+      continue;
+    }
+    if (!graph.nodes.has(key)) continue;
+    for (const name of Object.keys(group(pkg.dependencies))) target(key, key, name, true);
+    // An optional dependency can be absent on this platform, and a peer is absent under
+    // `legacy-peer-deps`: neither one missing is a gap in the graph.
+    for (const name of Object.keys(group(pkg.optionalDependencies))) target(key, key, name, false);
+    for (const name of Object.keys(group(pkg.peerDependencies))) target(key, key, name, false);
+  }
 }

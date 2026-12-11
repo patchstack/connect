@@ -1,4 +1,5 @@
 import type { Manifest } from './types.js';
+import { computeChains, DEFAULT_CHAIN_LIMITS, type ChainLimits, type ChainResult } from './parsers/graph.js';
 
 export interface WirePackage {
   name: string;
@@ -31,6 +32,28 @@ export interface WirePackage {
    * payload's `devScope` is true; without it, absence says nothing.
    */
   dev?: true;
+  /**
+   * Whether the project, or one of its workspaces, declares this package itself. Present on every package
+   * when the lockfile records its dependency graph, absent when it does not.
+   */
+  direct?: boolean;
+  /**
+   * For a package the project does not declare itself: the shortest chains from a direct dependency down to
+   * this package's parent, by name — `["express", "body-parser"]` for `qs` — one per direct dependency,
+   * at most three across `chains` and `devChains` together, none longer than ten names.
+   *
+   * Package names only, the same names `packages` already lists: no path, no version range, nothing from
+   * the project's source.
+   */
+  chains?: string[][];
+  /** Chains like `chains` whose direct dependency is declared only under `devDependencies`. */
+  devChains?: string[][];
+  /**
+   * How many direct dependencies reach this package, at any depth. More than the chains shown means they
+   * are not all of them; equal means they are, provided `chainsComplete` is true. Absent, with no chains,
+   * for a graph too large to walk within the scan's bound.
+   */
+  chainRoots?: number;
 }
 
 export interface WirePayload {
@@ -56,6 +79,15 @@ export interface WirePayload {
    * Not part of the build checksum: the fingerprint stays the sorted name and version pairs.
    */
   devScope: boolean;
+  /**
+   * Whether `direct`, `chains` and `chainRoots` were decided from the whole dependency graph: every package
+   * has them, and every package's parents were found. False when the lockfile records no graph (a v1
+   * `package-lock.json`, the `node_modules` walk, a workspace member read through its root's lockfile) or
+   * could not be read as a whole. While false, a package without chains, or with fewer parents than it
+   * really has, is "not recorded" rather than an answer. Optional on the server: a reader that predates
+   * these fields ignores them, and the build checksum does not cover them.
+   */
+  chainsComplete: boolean;
 }
 
 export interface NormalizeStats {
@@ -75,6 +107,10 @@ export interface WireOptions {
    * `scan` transmits, so it is the caller's explicit choice, not a side effect of upgrading.
    */
   installPaths?: boolean;
+  /** Bounds on each package's chains. Defaults to three chains of at most ten names. */
+  chainLimits?: ChainLimits;
+  /** Bytes the chains may add across the whole payload. Defaults to `CHAIN_BYTE_BUDGET`. */
+  chainByteBudget?: number;
 }
 
 export function buildWirePayload(manifest: Manifest, options: WireOptions = {}): NormalizeResult {
@@ -126,6 +162,16 @@ export function buildWirePayload(manifest: Manifest, options: WireOptions = {}):
     }
   }
 
+  // Who depends on whom, per name and version. Computed over the lockfile's own graph, so two installs of
+  // the same version share one answer, as they share one entry.
+  let chainsComplete = false;
+  if (manifest.graph !== undefined && wirePackages.length > 0) {
+    const limits = options.chainLimits ?? DEFAULT_CHAIN_LIMITS;
+    const chains = computeChains(manifest.graph, limits);
+    const keep = fitChainBudget(chains, limits.maxChains, options.chainByteBudget ?? CHAIN_BYTE_BUDGET);
+    chainsComplete = attachChains(wirePackages, chains, keep) && chains.complete;
+  }
+
   wirePackages.sort((a, b) => {
     if (a.name === b.name) {
       return compareVersions(a.version, b.version);
@@ -153,6 +199,7 @@ export function buildWirePayload(manifest: Manifest, options: WireOptions = {}):
       // `withPaths &&` here was a guard no test could distinguish from its absence.
       installPathsComplete: entriesWithoutPath === 0 && manifest.packages.length > 0,
       devScope,
+      chainsComplete,
     },
     stats: {
       uniqueNames: seen.size,
@@ -160,6 +207,49 @@ export function buildWirePayload(manifest: Manifest, options: WireOptions = {}):
       totalEntries: manifest.packages.length,
     },
   };
+}
+
+/**
+ * Bytes the chain lists may add to one manifest. The payload without them is about 50 bytes a package and
+ * a thousand-package app's chains come to about 150 more, so this is reached only near the 5,000 packages
+ * the API accepts, where it keeps the whole body under a megabyte.
+ */
+export const CHAIN_BYTE_BUDGET = 384 * 1024;
+
+/**
+ * How many chains each package may carry and stay inside the budget: the configured number, or fewer for
+ * an app so large that it would not fit. Never below one, since the first chain is the one that explains
+ * the package; when even one each does not fit, none are sent and `chainRoots` still says how many there are.
+ */
+function fitChainBudget(chains: ChainResult, maxChains: number, budget: number): number {
+  for (let keep = maxChains; keep >= 1; keep--) {
+    let bytes = 0;
+    for (const entry of chains.byIdentity.values()) {
+      for (const chain of entry.chains.slice(0, keep)) bytes += JSON.stringify(chain.path).length + 1;
+    }
+    if (bytes <= budget) return keep;
+  }
+  return 0;
+}
+
+/** Set `direct`, `chains`, `devChains` and `chainRoots`. False when some package is not in the graph. */
+function attachChains(wirePackages: WirePackage[], chains: ChainResult, keep: number): boolean {
+  let everyPackage = true;
+  for (const wire of wirePackages) {
+    const found = chains.byIdentity.get(`${wire.name}@${wire.version}`);
+    if (found === undefined) {
+      everyPackage = false;
+      continue;
+    }
+    wire.direct = found.direct;
+    if (found.direct) continue;
+    for (const chain of found.chains.slice(0, keep)) {
+      if (chain.dev === true) (wire.devChains ??= []).push(chain.path);
+      else (wire.chains ??= []).push(chain.path);
+    }
+    if (found.roots !== null) wire.chainRoots = found.roots;
+  }
+  return everyPackage;
 }
 
 function addPath(wire: WirePackage, installPath: string): void {

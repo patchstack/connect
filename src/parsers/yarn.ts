@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
+import { addEdge, type DependencyGraph } from './graph.js';
 
 /**
  * Parses yarn.lock (yarn classic v1 and yarn berry v2+) without a YAML
@@ -14,7 +15,11 @@ import { recordUnreadable, type ParseReport } from './report.js';
  * record an importer manifest the way pnpm v9 does), so we cross-reference
  * the sibling `package.json` when present.
  */
-export async function parseYarnLockfile(lockfilePath: string, report?: ParseReport): Promise<PackageEntry[]> {
+export async function parseYarnLockfile(
+  lockfilePath: string,
+  report?: ParseReport,
+  graph?: DependencyGraph,
+): Promise<PackageEntry[]> {
   let raw: string;
   try {
     raw = await readFile(lockfilePath, 'utf8');
@@ -35,6 +40,7 @@ export async function parseYarnLockfile(lockfilePath: string, report?: ParseRepo
   }
 
   const directNames = await readDirectDepNames(path.dirname(lockfilePath));
+  if (graph) await readYarnGraph(raw, path.dirname(lockfilePath), graph);
 
   const entries: PackageEntry[] = [];
   const seen = new Set<string>();
@@ -178,7 +184,21 @@ export function splitDescriptors(keyLine: string): string[] {
   if (tail.length > 0) {
     parts.push(tail);
   }
-  return parts;
+  return parts.flatMap(splitQuotedList);
+}
+
+/**
+ * Berry quotes a block's whole key when it resolves several descriptors:
+ * `"path-key@npm:^3.0.0, path-key@npm:^3.1.0":`. Inside those quotes the commas separate descriptors, and
+ * read as one descriptor the key names a package `^3.0.0, path-key`. A quoted range can hold a comma too
+ * (`"weird@>=1, <2"`), so the piece is split only when every part is itself a descriptor.
+ */
+function splitQuotedList(piece: string): string[] {
+  if (!(piece.length >= 2 && piece.startsWith('"') && piece.endsWith('"'))) return [piece];
+  const inner = piece.slice(1, -1);
+  if (!inner.includes(',') || inner.includes('"')) return [piece];
+  const parts = inner.split(',').map((part) => part.trim());
+  return parts.every((part) => /^(?:@[^/@\s]+\/)?[^@\s,]+@\S/.test(part)) ? parts : [piece];
 }
 
 /**
@@ -321,4 +341,159 @@ async function readDirectDepNames(cwd: string): Promise<Set<string>> {
   }
 
   return names;
+}
+
+interface GraphBlock {
+  descriptors: string[];
+  version: string;
+  edges: Array<{ name: string; range: string; required: boolean }>;
+}
+
+const unquoteToken = (value: string): string => {
+  const t = value.trim();
+  return (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")) ? t.slice(1, -1) : t;
+};
+
+/** One dependency line: `name "range"` (v1) or `name: range` (berry), either side possibly quoted. */
+function dependencyLine(trimmed: string): { name: string; range: string } | null {
+  const berry = /^("[^"]+"|[^\s:"]+):\s+(.+)$/.exec(trimmed);
+  if (berry !== null) return { name: unquoteToken(berry[1]!), range: unquoteToken(berry[2]!) };
+  const classic = /^("[^"]+"|\S+)\s+(.+)$/.exec(trimmed);
+  return classic === null ? null : { name: unquoteToken(classic[1]!), range: unquoteToken(classic[2]!) };
+}
+
+function graphBlocks(raw: string): GraphBlock[] {
+  const blocks: GraphBlock[] = [];
+  let current: GraphBlock | null = null;
+  let group: 'dependencies' | 'optionalDependencies' | null = null;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+    const indent = countLeadingSpaces(line);
+    if (indent === 0) {
+      current = null;
+      group = null;
+      if (!trimmed.endsWith(':')) continue;
+      current = { descriptors: splitDescriptors(trimmed.slice(0, -1)).map(unquoteToken), version: '', edges: [] };
+      blocks.push(current);
+      continue;
+    }
+    if (current === null) continue;
+    if (indent === 2) {
+      const version = parseVersionField(trimmed);
+      if (version !== null) current.version = version;
+      group = trimmed === 'dependencies:' ? 'dependencies' : trimmed === 'optionalDependencies:' ? 'optionalDependencies' : null;
+      continue;
+    }
+    if (group !== null && indent === 4) {
+      const dep = dependencyLine(trimmed);
+      if (dep !== null) current.edges.push({ ...dep, required: group === 'dependencies' });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * The graph a yarn.lock records. Each block resolves one or more descriptors (`name@range`), and a block's
+ * `dependencies` name descriptors in turn, so an edge is a lookup by descriptor. Berry spells a registry
+ * range `npm:<range>` in keys, and in v6+ lockfiles in edges too; a `patch:` descriptor wraps the one it
+ * patches, which is the block the edge leads to.
+ *
+ * The direct dependencies come from Berry's workspace blocks when the lockfile has them, else from the
+ * project's package.json. Whether one is a devDependency is read from that workspace's package.json:
+ * Berry lists a workspace's dev and production dependencies together.
+ */
+async function readYarnGraph(raw: string, dir: string, graph: DependencyGraph): Promise<void> {
+  const byDescriptor = new Map<string, string>();
+  const blockOf = new Map<string, GraphBlock>();
+  const workspaces: Array<{ path: string; block: GraphBlock }> = [];
+  for (const block of graphBlocks(raw)) {
+    const first = block.descriptors[0];
+    if (first === undefined) continue;
+    const workspace = block.descriptors.map((d) => /@workspace:(.*)$/.exec(d)?.[1]).find((p) => p !== undefined);
+    if (workspace !== undefined) {
+      workspaces.push({ path: workspace, block });
+      continue;
+    }
+    const classified = classifyDescriptor(first);
+    if (classified.name === undefined || block.version === '') continue;
+    graph.nodes.set(first, { name: classified.name, version: block.version });
+    for (const descriptor of block.descriptors) byDescriptor.set(descriptor, first);
+    blockOf.set(first, block);
+  }
+
+  const lookup = (name: string, range: string): string | null | undefined => {
+    if (/^(?:workspace|link|portal|file|exec):/.test(range)) return null;
+    let descriptor = `${name}@${range}`;
+    const patched = /^patch:(.+?)#/.exec(range);
+    if (patched !== null) {
+      try {
+        descriptor = decodeURIComponent(patched[1]!);
+      } catch {
+        return undefined;
+      }
+    }
+    return byDescriptor.get(descriptor) ?? (/^[a-z]+:/i.test(range) ? undefined : byDescriptor.get(`${name}@npm:${range}`));
+  };
+
+  for (const [id, block] of blockOf) {
+    for (const edge of block.edges) {
+      const target = lookup(edge.name, edge.range);
+      if (target === undefined) {
+        if (edge.required) graph.complete = false;
+      } else if (target !== null) addEdge(graph, id, target);
+    }
+  }
+
+  const declare = (name: string, range: string, dev: boolean) => {
+    const target = lookup(name, range);
+    if (target === undefined) graph.complete = false;
+    else if (target !== null) graph.roots.push({ name, id: target, dev });
+  };
+
+  if (workspaces.length > 0) {
+    for (const { path: member, block } of workspaces) {
+      const groups = member.split('/').includes('..') || path.isAbsolute(member)
+        ? null
+        : await readDependencyGroups(path.join(dir, member));
+      for (const edge of block.edges) {
+        // Dev only when the workspace's own package.json says so; unknown is not dev.
+        const dev = groups !== null && groups.dev.has(edge.name) && !groups.prod.has(edge.name);
+        declare(edge.name, edge.range, dev);
+      }
+    }
+    return;
+  }
+
+  const groups = await readDependencyGroups(dir);
+  if (groups === null) {
+    graph.complete = false;
+    return;
+  }
+  for (const [name, range] of groups.ranges) declare(name, range, groups.dev.has(name) && !groups.prod.has(name));
+}
+
+async function readDependencyGroups(
+  dir: string,
+): Promise<{ prod: Set<string>; dev: Set<string>; ranges: Map<string, string> } | null> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readFile(path.join(dir, 'package.json'), 'utf8'));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const prod = new Set<string>();
+  const dev = new Set<string>();
+  const ranges = new Map<string, string>();
+  for (const field of ['dependencies', 'optionalDependencies', 'devDependencies']) {
+    const section = (parsed as Record<string, unknown>)[field];
+    if (typeof section !== 'object' || section === null || Array.isArray(section)) continue;
+    for (const [name, range] of Object.entries(section)) {
+      if (typeof range !== 'string') continue;
+      (field === 'devDependencies' ? dev : prod).add(name);
+      if (!ranges.has(name)) ranges.set(name, range);
+    }
+  }
+  return { prod, dev, ranges };
 }

@@ -1,0 +1,284 @@
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { computeManifestChecksum } from '../../src/checksum.js';
+import { buildWirePayload, type WirePackage, type WirePayload } from '../../src/normalize.js';
+import { computeChains, newGraph, addEdge } from '../../src/parsers/graph.js';
+import { scanLockfile } from '../../src/parsers/index.js';
+import { splitDescriptors } from '../../src/parsers/yarn.js';
+
+/**
+ * Parent chains: for every package, whether the project declares it, and the shortest chains from a
+ * direct dependency down to it.
+ *
+ * The fixtures are real lockfiles, written by npm 10, pnpm 9 and 8, yarn 4 and 1, and bun, for one small
+ * project: `cross-spawn` and `debug` in production, `execa` as a devDependency. `execa` depends on
+ * `cross-spawn` too, so the packages under `cross-spawn` are reached both ways, and yarn resolves execa's
+ * copy to a second version.
+ */
+
+const FIXTURES = join(import.meta.dirname, '..', 'fixtures', 'chains');
+const scratch: string[] = [];
+afterEach(() => {
+  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+/** A private copy, so nothing a scan or a test writes lands in the fixture. */
+function copyOf(fixture: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-chains-'));
+  scratch.push(dir);
+  cpSync(join(FIXTURES, fixture), dir, { recursive: true });
+  return dir;
+}
+
+async function payloadOf(dir: string, options: Parameters<typeof buildWirePayload>[1] = {}): Promise<WirePayload> {
+  return buildWirePayload(await scanLockfile(dir), options).payload;
+}
+
+const entry = (payload: WirePayload, identity: string): WirePackage => {
+  const found = payload.packages.find((pkg) => `${pkg.name}@${pkg.version}` === identity);
+  expect(found, identity).toBeDefined();
+  return found!;
+};
+
+describe.each(['npm', 'pnpm-v9', 'pnpm-v6', 'yarn-berry', 'yarn-v1', 'bun'])('a %s lockfile', (fixture) => {
+  it('marks the declared packages direct, and only those', async () => {
+    const payload = await payloadOf(copyOf(fixture));
+
+    expect(payload.chainsComplete).toBe(true);
+    const direct = payload.packages.filter((pkg) => pkg.direct === true).map((pkg) => pkg.name).sort();
+    expect(direct).toEqual(['cross-spawn', 'debug', 'execa']);
+    expect(payload.packages.every((pkg) => typeof pkg.direct === 'boolean')).toBe(true);
+    expect(entry(payload, 'cross-spawn@7.0.6')).not.toHaveProperty('chains');
+    expect(entry(payload, 'cross-spawn@7.0.6')).not.toHaveProperty('chainRoots');
+  });
+
+  it('gives a transitive package its shortest chain from each direct dependency', async () => {
+    const payload = await payloadOf(copyOf(fixture));
+
+    const isexe = entry(payload, 'isexe@2.0.0');
+    expect(isexe.direct).toBe(false);
+    expect(isexe.chains).toEqual([['cross-spawn', 'which']]);
+    expect(isexe.devChains).toEqual([['execa', 'cross-spawn', 'which']]);
+    expect(isexe.chainRoots).toBe(2);
+    expect(entry(payload, 'ms@2.1.3')).toMatchObject({ direct: false, chains: [['debug']], chainRoots: 1 });
+  });
+
+  it('marks a chain that only a devDependency starts as dev, and keeps it out of `chains`', async () => {
+    const payload = await payloadOf(copyOf(fixture));
+
+    const mimic = entry(payload, 'mimic-fn@2.1.0');
+    expect(mimic.devChains).toEqual([['execa', 'onetime']]);
+    expect(mimic).not.toHaveProperty('chains');
+    expect(mimic.chainRoots).toBe(1);
+  });
+});
+
+describe('a second version of a package', () => {
+  it('has its own chains: yarn resolves execa’s cross-spawn separately', async () => {
+    const payload = await payloadOf(copyOf('yarn-berry'));
+
+    expect(entry(payload, 'cross-spawn@7.1.2')).toMatchObject({ direct: false, devChains: [['execa']], chainRoots: 1 });
+    expect(entry(payload, 'cross-spawn@7.0.6').direct).toBe(true);
+  });
+});
+
+describe('the bounds', () => {
+  it('keeps at most `maxChains`, shortest first', async () => {
+    const payload = await payloadOf(copyOf('npm'), { chainLimits: { maxChains: 1, maxDepth: 10 } });
+
+    const isexe = entry(payload, 'isexe@2.0.0');
+    expect(isexe.chains).toEqual([['cross-spawn', 'which']]);
+    expect(isexe).not.toHaveProperty('devChains');
+    // Still says there are two, so a reader knows one is not shown.
+    expect(isexe.chainRoots).toBe(2);
+  });
+
+  it('leaves out a chain longer than `maxDepth`, and still counts its direct dependency', async () => {
+    const payload = await payloadOf(copyOf('npm'), { chainLimits: { maxChains: 3, maxDepth: 1 } });
+
+    const isexe = entry(payload, 'isexe@2.0.0');
+    expect(isexe).not.toHaveProperty('chains');
+    expect(isexe).not.toHaveProperty('devChains');
+    expect(isexe.chainRoots).toBe(2);
+    expect(entry(payload, 'which@2.0.2').chains).toEqual([['cross-spawn']]);
+  });
+
+  it('sends fewer chains per package when they would not fit the byte budget', async () => {
+    const full = await payloadOf(copyOf('npm'));
+    const chainBytes = (payload: WirePayload) => payload.packages
+      .flatMap((pkg) => [...(pkg.chains ?? []), ...(pkg.devChains ?? [])])
+      .reduce((n, chain) => n + JSON.stringify(chain).length + 1, 0);
+    const budget = chainBytes(full) - 1;
+
+    const fitted = await payloadOf(copyOf('npm'), { chainByteBudget: budget });
+
+    expect(chainBytes(fitted)).toBeLessThanOrEqual(budget);
+    expect(entry(fitted, 'isexe@2.0.0').chains).toEqual([['cross-spawn', 'which']]);
+    expect(entry(fitted, 'isexe@2.0.0')).not.toHaveProperty('devChains');
+    expect(entry(fitted, 'isexe@2.0.0').chainRoots).toBe(2);
+    expect(fitted.chainsComplete).toBe(true);
+  });
+
+  it('sends no chains at all when not even one each fits, and keeps the counts', async () => {
+    const payload = await payloadOf(copyOf('npm'), { chainByteBudget: 10 });
+
+    expect(payload.packages.some((pkg) => pkg.chains !== undefined || pkg.devChains !== undefined)).toBe(false);
+    expect(entry(payload, 'isexe@2.0.0').chainRoots).toBe(2);
+  });
+});
+
+describe('a graph too large to walk', () => {
+  it('reports only `direct`, and says the chains are not complete', async () => {
+    const payload = await payloadOf(copyOf('npm'), { chainLimits: { maxChains: 3, maxDepth: 10, maxWork: 10 } });
+
+    expect(payload.chainsComplete).toBe(false);
+    expect(entry(payload, 'cross-spawn@7.0.6').direct).toBe(true);
+    expect(entry(payload, 'isexe@2.0.0')).toEqual({ name: 'isexe', version: '2.0.0', direct: false });
+  });
+});
+
+describe('what the chains do not change', () => {
+  it('leaves the build checksum on names and versions alone', async () => {
+    const payload = await payloadOf(copyOf('npm'));
+    const bare = payload.packages.map(({ name, version }) => ({ name, version }));
+
+    expect(computeManifestChecksum(payload.packages)).toBe(computeManifestChecksum(bare));
+  });
+
+  it('carries package names only, never a path or a range', async () => {
+    const payload = await payloadOf(copyOf('npm'));
+    const names = new Set(payload.packages.map((pkg) => pkg.name));
+
+    for (const pkg of payload.packages) {
+      for (const chain of [...(pkg.chains ?? []), ...(pkg.devChains ?? [])]) {
+        for (const name of chain) expect(names.has(name), name).toBe(true);
+      }
+    }
+  });
+});
+
+describe('when the graph cannot be trusted whole', () => {
+  it('says so when a required dependency is missing, and keeps the chains it could read', async () => {
+    const dir = copyOf('npm');
+    const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+    delete lock.packages['node_modules/isexe'];
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(false);
+    expect(entry(payload, 'ms@2.1.3').chains).toEqual([['debug']]);
+  });
+
+  it('says so when a package sits outside every chain', async () => {
+    const dir = copyOf('npm');
+    const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf8'));
+    lock.packages['node_modules/orphan'] = { version: '1.0.0' };
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(false);
+    expect(entry(payload, 'orphan@1.0.0')).toMatchObject({ direct: false, chainRoots: 0 });
+  });
+
+  it('sends nothing about chains for a v1 package-lock.json', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ps-chains-v1-'));
+    scratch.push(dir);
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { debug: '4.3.7' } }));
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({
+      lockfileVersion: 1,
+      dependencies: { debug: { version: '4.3.7', requires: { ms: '^2.1.3' } }, ms: { version: '2.1.3' } },
+    }));
+
+    const payload = await payloadOf(dir);
+
+    expect(payload.chainsComplete).toBe(false);
+    expect(payload.packages.some((pkg) => 'direct' in pkg || 'chains' in pkg)).toBe(false);
+  });
+
+  it('marks no chain dev-only when the app is served by a devDependency', async () => {
+    const dir = copyOf('npm');
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    // A command this reader cannot settle counts as running dev tooling.
+    pkg.scripts = { start: 'eval "$START_COMMAND"' };
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(pkg));
+    const manifest = await scanLockfile(dir);
+    // The command runs a dev tool, so the scan withholds dev scope: no chain may claim it either.
+    expect(manifest.packages.every((entry) => entry.dev === undefined)).toBe(true);
+
+    const payload = buildWirePayload(manifest).payload;
+
+    expect(payload.packages.some((p) => p.devChains !== undefined)).toBe(false);
+    expect(entry(payload, 'isexe@2.0.0').chains).toEqual([['cross-spawn', 'which'], ['execa', 'cross-spawn', 'which']]);
+  });
+
+  it('drops the graph for a workspace member read through its root’s lockfile', async () => {
+    const root = copyOf('npm');
+    const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    pkg.workspaces = ['apps/*'];
+    writeFileSync(join(root, 'package.json'), JSON.stringify(pkg));
+    const member = join(root, 'apps', 'web');
+    cpSync(join(FIXTURES, 'npm', 'package.json'), join(member, 'package.json'));
+
+    const payload = await payloadOf(member);
+
+    expect(payload.chainsComplete).toBe(false);
+    expect(payload.packages.some((p) => 'direct' in p)).toBe(false);
+  });
+});
+
+describe('computeChains', () => {
+  it('prefers a production chain over a dev chain of the same length', () => {
+    const graph = newGraph();
+    for (const name of ['a', 'b', 'leaf']) graph.nodes.set(name, { name, version: '1.0.0' });
+    addEdge(graph, 'a', 'leaf');
+    addEdge(graph, 'b', 'leaf');
+    graph.roots.push({ name: 'a', id: 'a', dev: true }, { name: 'b', id: 'b', dev: false });
+
+    const result = computeChains(graph, { maxChains: 1, maxDepth: 10 });
+
+    expect(result.byIdentity.get('leaf@1.0.0')).toEqual({ direct: false, chains: [{ path: ['b'] }], roots: 2 });
+  });
+
+  it('treats a name a workspace declares as production unless every declaration is dev', () => {
+    const graph = newGraph();
+    for (const name of ['a', 'leaf']) graph.nodes.set(name, { name, version: '1.0.0' });
+    addEdge(graph, 'a', 'leaf');
+    graph.roots.push({ name: 'a', id: 'a', dev: true }, { name: 'a', id: 'a', dev: false });
+
+    expect(computeChains(graph).byIdentity.get('leaf@1.0.0')!.chains).toEqual([{ path: ['a'] }]);
+  });
+
+  it('terminates on a cycle', () => {
+    const graph = newGraph();
+    for (const name of ['a', 'b', 'c']) graph.nodes.set(name, { name, version: '1.0.0' });
+    addEdge(graph, 'a', 'b');
+    addEdge(graph, 'b', 'c');
+    addEdge(graph, 'c', 'b');
+    graph.roots.push({ name: 'a', id: 'a', dev: false });
+
+    const result = computeChains(graph);
+
+    expect(result.byIdentity.get('c@1.0.0')!.chains).toEqual([{ path: ['a', 'b'] }]);
+    expect(result.complete).toBe(true);
+  });
+});
+
+describe('yarn berry keys that resolve several descriptors', () => {
+  it('splits a quoted list into descriptors', () => {
+    expect(splitDescriptors('"path-key@npm:^3.0.0, path-key@npm:^3.1.0"')).toEqual([
+      'path-key@npm:^3.0.0',
+      'path-key@npm:^3.1.0',
+    ]);
+  });
+
+  it('names the package correctly in the inventory', async () => {
+    const payload = await payloadOf(copyOf('yarn-berry'));
+
+    expect(payload.packages.map((pkg) => pkg.name)).toContain('path-key');
+    expect(payload.packages.every((pkg) => /^(?:@[^/]+\/)?[^/@\s,^]+$/.test(pkg.name))).toBe(true);
+  });
+});
