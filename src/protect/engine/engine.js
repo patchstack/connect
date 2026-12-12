@@ -1219,6 +1219,21 @@ export function matchValue(type, value, matchVal, matchObj) {
   }
 }
 
+// These sources can be resolved before another middleware takes ownership of the body.
+const EARLY_REQUEST_SOURCES = new Set(['get', 'cookie', 'server', 'false']);
+
+function canScreenWithoutBody(conditions) {
+  return conditions.every((condition) => {
+    if (!condition || typeof condition !== 'object') return false;
+    const { parameter, match, rules } = condition;
+    if (parameter === 'rules' && Array.isArray(rules)) return canScreenWithoutBody(rules);
+    if (match?.type === 'cross_origin') return true;
+    const sources = Array.isArray(parameter) ? parameter : [parameter];
+    return sources.every((source) =>
+      typeof source === 'string' && EARLY_REQUEST_SOURCES.has(source.split('.', 1)[0]));
+  });
+}
+
 export class RuleEngine {
   #rules;
   #whitelists;
@@ -1265,7 +1280,7 @@ export class RuleEngine {
     console.error('[patchstack] rule evaluation error (rule skipped, request allowed):', err);
   }
 
-  evaluate(req) {
+  evaluate(req, { inspectBody = true } = {}) {
     let normalizedReq;
     let resolver;
     try {
@@ -1293,8 +1308,13 @@ export class RuleEngine {
           continue;
         }
 
+        if (!inspectBody && !canScreenWithoutBody(conditions)) {
+          resolver.noteSkip('body-inspection-disabled');
+          continue;
+        }
+
         if (this.#evaluateRule(conditions, resolver)) {
-          if (this.#isWhitelisted(normalizedReq, rule)) {
+          if (this.#isWhitelisted(normalizedReq, rule, inspectBody, resolver)) {
             continue;
           }
 
@@ -1430,11 +1450,12 @@ export class RuleEngine {
     return false;
   }
 
-  #isWhitelisted(req, rule) {
+  #isWhitelisted(req, rule, inspectBody, requestResolver) {
     if (!this.#whitelists || this.#whitelists.length === 0) {
       return false;
     }
 
+    let needsBody = false;
     for (const whitelist of this.#whitelists) {
       if (!Array.isArray(whitelist.rule_v2)) {
         continue;
@@ -1444,13 +1465,20 @@ export class RuleEngine {
         continue;
       }
 
+      if (!inspectBody && !canScreenWithoutBody(whitelist.rule_v2)) {
+        needsBody = true;
+        continue;
+      }
+
       const resolver = new RequestResolver(req);
       if (this.#evaluateRule(whitelist.rule_v2, resolver)) {
         return true;
       }
     }
 
-    return false;
+    // An exemption that could apply makes a metadata-only block decision incomplete.
+    if (needsBody) requestResolver.noteSkip('body-inspection-disabled');
+    return needsBody;
   }
 }
 

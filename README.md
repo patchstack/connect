@@ -335,6 +335,51 @@ the local credential file. Never expose it as a `NEXT_PUBLIC_*` variable. A pass
 proof of live protection: the running guard's `ruleSource`, `mode`, and coverage determine what it
 actually received and screened.
 
+### Screen a Node server before routing
+
+Use `protection.node({ inspectBody: false })` as early middleware on a Node HTTP listener
+whose downstream handlers read the original request stream. It screens the request method,
+target, query, cookies, headers and peer address. It passes the stream to the next handler
+without reading it or populating `req.body`. A rule that needs the body, or has a matching-scope
+exemption that needs it, is ineligible at this hook. The guard reports those skips in
+`coverage().skipped['request:body-inspection-disabled']`.
+
+For example, Vite's [`configureServer` hook](https://vite.dev/guide/api-plugin#configureserver)
+can register the middleware directly on the development listener, before Vite's internal
+middleware. This example uses a server-side rule bundle and disables delivery of request
+detections and firewall logs from the dev server.
+
+```js
+import { readFile } from 'node:fs/promises';
+import { createProtection } from '@patchstack/connect/protect';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  plugins: [{
+    name: 'patchstack-dev-http',
+    apply: 'serve',
+    enforce: 'pre',
+    async configureServer(server) {
+      const file = new URL('./patchstack-dev-rules.json', import.meta.url);
+      const protection = await createProtection({
+        rules: JSON.parse(await readFile(file, 'utf8')),
+        mode: 'block',
+        reportDetections: false,
+        reportFirewallLog: false,
+        activationCheck: false,
+      });
+      server.middlewares.use(protection.node({ inspectBody: false }));
+      server.httpServer?.once('close', () => protection.stop());
+    },
+  }],
+});
+```
+
+Mount early middleware on each listener that serves the application. This hook handles ordinary
+HTTP requests. Use private ingress or a trusted access proxy for development servers, including
+WebSocket upgrades, and prevent direct access to the listener. Continue to install upstream
+security updates.
+
 ### Bound JSON before calling a decoder
 
 On a handler that reads JSON itself, opt in to `readBoundedJsonBody` before calling your decoder. The helper consumes the original UTF-8 byte stream and enforces the configured byte, nesting, and token limits. Set those limits from valid traffic for the route. Every JSON string, scalar, bracket, brace, comma, and colon counts as one token.

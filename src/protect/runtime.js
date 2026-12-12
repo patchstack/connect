@@ -2055,8 +2055,15 @@ export async function createProtection(options = {}) {
     // also needed. (`.express()` is the other way round — it reads a body somebody else parsed.)
     // Pass { screenResponses: true } to also screen the outgoing response (buffers it).
     node(nodeOptions = {}) {
+      const inspectBody = nodeOptions.inspectBody !== false;
+      const evaluationOptions = inspectBody ? undefined : { inspectBody };
       const maxBytes = nodeOptions.maxBodyBytes ?? 1024 * 1024;
       return withRequestSync((req, res, next) => {
+        if (!inspectBody) {
+          screenNodeRequest(req, res, next, '');
+          return;
+        }
+
         // Registered after a body parser, the stream is already at its end: 'data' and 'end' will not fire
         // again, and waiting for them would hold the request open for as long as the client allows. Screen
         // the body the parser left instead — a guard that stops serving the app is a worse outcome than the
@@ -2089,7 +2096,7 @@ export async function createProtection(options = {}) {
         try {
           shaped = fromNodeRequest(req, rawBody, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
-          result = engine.evaluate(shaped);
+          result = engine.evaluate(shaped, evaluationOptions);
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2112,7 +2119,7 @@ export async function createProtection(options = {}) {
             // This guard consumed the request stream to screen it; re-expose the parsed
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
             // the cap is not re-exposed: what was parsed is only its beginning, not the request's body.
-            if (req.body === undefined && !truncated) req.body = shaped.body;
+            if (inspectBody && req.body === undefined && !truncated) req.body = shaped.body;
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
             next();

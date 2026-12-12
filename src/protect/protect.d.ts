@@ -66,7 +66,13 @@ export interface Protection {
    * A body longer than `maxBodyBytes` (default 1 MiB) has its first `maxBodyBytes` screened, is counted as
    * a `body-cap` skip in `coverage()` / `onSkip`, and is not exposed as `req.body`.
    */
-  node(options?: { maxBodyBytes?: number; screenResponses?: boolean }): (req: unknown, res: unknown, next: () => void) => void;
+  node(options?: {
+    maxBodyBytes?: number;
+    /** Leave the request stream to downstream middleware. Rules or exemptions that need the body
+     *  make the affected rule ineligible at this hook. Defaults to true. */
+    inspectBody?: boolean;
+    screenResponses?: boolean;
+  }): (req: unknown, res: unknown, next: () => void) => void;
   /** Present when `egress: true` — removes this protection's outbound screen. Outbound calls are
    *  screened by every protection that has one registered, and any one of them can refuse a call:
    *  a host in one protection's `allowHosts` is still refused when another protection refuses it.
