@@ -70,8 +70,8 @@ export interface Protection {
     maxBodyBytes?: number;
     /** Leave the request stream to downstream middleware. Rules or exemptions that need the body
      *  make the affected rule ineligible at this hook. Defaults to true. A later `node()` or `express()`
-     *  of the same protection on the same request skips the rules this pass decided from `server.*`
-     *  sources and `cross_origin` alone. */
+     *  of the same protection on the same request evaluates every rule again on the request as it is
+     *  then; it does not repeat a dry-run detection this pass reported for an unchanged request. */
     inspectBody?: boolean;
     screenResponses?: boolean;
   }): (req: unknown, res: unknown, next: () => void) => void;

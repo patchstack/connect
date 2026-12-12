@@ -1222,22 +1222,6 @@ export function matchValue(type, value, matchVal, matchObj) {
 // These sources can be resolved before another middleware takes ownership of the body.
 const EARLY_REQUEST_SOURCES = new Set(['get', 'cookie', 'server', 'false']);
 
-// Sources whose value does not depend on how a framework parses the request: a later pass, with
-// another query or cookie parser in front of it, reads exactly what the metadata-only pass read.
-const TRANSPORT_SOURCES = new Set(['server', 'false']);
-
-function readsOnlyTransport(conditions) {
-  return conditions.every((condition) => {
-    if (!condition || typeof condition !== 'object') return false;
-    const { parameter, match, rules } = condition;
-    if (parameter === 'rules' && Array.isArray(rules)) return readsOnlyTransport(rules);
-    if (match?.type === 'cross_origin') return true;
-    const sources = Array.isArray(parameter) ? parameter : [parameter];
-    return sources.every((source) =>
-      typeof source === 'string' && TRANSPORT_SOURCES.has(source.split('.', 1)[0]));
-  });
-}
-
 function canScreenWithoutBody(conditions) {
   return conditions.every((condition) => {
     if (!condition || typeof condition !== 'object') return false;
@@ -1256,7 +1240,6 @@ export class RuleEngine {
   #whitelistKeys;
   #onError;
   #reportedErrors = new Set();
-  #bodyFree = new WeakMap();
 
   constructor({ firewall = [], whitelists = [], whitelist_keys = {}, onError } = {}) {
     this.#rules = firewall;
@@ -1299,10 +1282,11 @@ export class RuleEngine {
 
   /**
    * `inspectBody: false` evaluates only what request metadata can decide (see canScreenWithoutBody).
-   * `metadataScreened: true` evaluates the complement: a metadata-only pass of this engine already
-   * decided the other rules for this request, and evaluating them again would report them twice.
+   * `passOver(rule)`, when given, names rules this evaluation steps past: the caller has already
+   * reported that rule for this same request and it would not block it, so returning it again would
+   * only repeat the report and hide the rules after it. Every other rule is evaluated as usual.
    */
-  evaluate(req, { inspectBody = true, metadataScreened = false } = {}) {
+  evaluate(req, { inspectBody = true, passOver } = {}) {
     let normalizedReq;
     let resolver;
     try {
@@ -1335,12 +1319,12 @@ export class RuleEngine {
           continue;
         }
 
-        if (metadataScreened && this.#decidedWithoutBody(rule)) {
-          continue;
-        }
-
         if (this.#evaluateRule(conditions, resolver)) {
           if (this.#isWhitelisted(normalizedReq, rule, inspectBody, resolver)) {
+            continue;
+          }
+
+          if (typeof passOver === 'function' && passOver(rule)) {
             continue;
           }
 
@@ -1474,23 +1458,6 @@ export class RuleEngine {
     }
 
     return false;
-  }
-
-  // Whether a metadata-only pass reached a decision on `rule` that a later pass would repeat: its
-  // conditions read only transport facts (a query or cookie can parse differently under the later
-  // pass's framework), and every exemption that can apply to it reads no body. A rule matched there whose
-  // exemption needs the body was left undecided, so a later pass still has to evaluate it.
-  #decidedWithoutBody(rule) {
-    let known = this.#bodyFree.get(rule);
-    if (known === undefined) {
-      const whitelists = Array.isArray(this.#whitelists) ? this.#whitelists : [];
-      known = readsOnlyTransport(rule.rule_v2) && whitelists.every((whitelist) =>
-        !Array.isArray(whitelist?.rule_v2)
-        || (whitelist.rule_id && whitelist.rule_id !== rule.id)
-        || canScreenWithoutBody(whitelist.rule_v2));
-      this.#bodyFree.set(rule, known);
-    }
-    return known;
   }
 
   #isWhitelisted(req, rule, inspectBody, requestResolver) {

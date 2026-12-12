@@ -356,6 +356,81 @@ describe('metadata-only pass followed by a full pass', () => {
     expect((await post('/?exempt=maybe', 'exempt=yes')).status).toBe(200);
     expect(detections).toEqual([]);
   });
+  // A route policy: requests to /internal from a client that says it is a guest are refused.
+  const routePolicy = { id: 'internal-route', when: { path: '/internal' }, rule_v2: [equals('server.HTTP_X_CLIENT', 'guest')] };
+
+  async function pipeline(mode: 'block' | 'dry-run', later: 'node' | 'metadata' | 'express', rewriteTo?: string) {
+    const detections: Array<{ id: string; path?: string }> = [];
+    const protection = await createProtection({
+      ...localOptions,
+      mode,
+      onDetect: (d: { rule?: { id?: string }; path?: string }) => detections.push({ id: String(d.rule?.id), path: d.path }),
+      rules: { firewall: [routePolicy] },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const second = later === 'express' ? protection.express() : protection.node(later === 'metadata' ? { inspectBody: false } : {});
+    let reached = 0;
+    const server = createServer((req, res) => {
+      const r = res as typeof res & { status(code: number): unknown; json(v: unknown): unknown; type(): unknown };
+      // Just enough of Express's response helpers for the express() guard.
+      r.status = (code: number) => { res.statusCode = code; return r; };
+      r.type = () => r;
+      r.json = (v: unknown) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(v)); return r; };
+      early(req, res, () => {
+        if (rewriteTo) req.url = rewriteTo;
+        second(req, res, () => { reached++; res.end('ok'); });
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    const { port } = server.address() as AddressInfo;
+    const send = async (path: string) => {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`, { headers: { 'x-client': 'guest' } });
+      await res.arrayBuffer();
+      return res.status;
+    };
+    return { send, detections, reached: () => reached };
+  }
+
+  for (const later of ['node', 'metadata', 'express'] as const) {
+    it(`enforces on the request as rewritten before a later ${later} pass`, async () => {
+      const p = await pipeline('block', later, '/internal');
+      expect(await p.send('/public')).toBe(403);
+      expect(p.reached()).toBe(0);
+      expect(p.detections.map((d) => d.id)).toEqual(['internal-route']);
+    });
+
+    it(`blocks and reports once when the early pass decides, before a later ${later} pass`, async () => {
+      const p = await pipeline('block', later);
+      expect(await p.send('/internal')).toBe(403);
+      expect(p.reached()).toBe(0);
+      expect(p.detections.map((d) => d.id)).toEqual(['internal-route']);
+    });
+
+    it(`reports a dry-run detection once across an early and a later ${later} pass`, async () => {
+      const p = await pipeline('dry-run', later);
+      expect(await p.send('/internal')).toBe(200);
+      expect(p.reached()).toBe(1);
+      expect(p.detections.map((d) => d.id)).toEqual(['internal-route']);
+    });
+
+    it(`allows an unchanged request the early pass allowed, through a later ${later} pass`, async () => {
+      const p = await pipeline('block', later);
+      expect(await p.send('/public')).toBe(200);
+      expect(p.reached()).toBe(1);
+      expect(p.detections).toEqual([]);
+    });
+  }
+
+  it('reports a dry-run detection again when the request was rewritten to another one that matches', async () => {
+    const p = await pipeline('dry-run', 'node', '/internal?moved=1');
+    expect(await p.send('/internal')).toBe(200);
+    expect(p.reached()).toBe(1);
+    expect(p.detections.map((d) => d.id)).toEqual(['internal-route', 'internal-route']);
+  });
+
   it('evaluates query rules again under a later pass whose parser reads the query differently', async () => {
     const protection = await createProtection({
       ...localOptions,

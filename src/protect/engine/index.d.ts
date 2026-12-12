@@ -50,7 +50,7 @@ export interface EvaluateResult {
 
 export declare class RuleEngine {
   constructor(rulesData?: { firewall?: FirewallRule[]; whitelists?: Whitelist[]; whitelist_keys?: Record<string, string[]> });
-  evaluate(req: any, options?: { inspectBody?: boolean; metadataScreened?: boolean }): EvaluateResult;
+  evaluate(req: any, options?: { inspectBody?: boolean; passOver?: (rule: FirewallRule) => boolean }): EvaluateResult;
 }
 
 // Request

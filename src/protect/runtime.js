@@ -1958,15 +1958,53 @@ export async function createProtection(options = {}) {
     }
   };
 
-  // Requests a metadata-only `node({ inspectBody: false })` pass allowed, keyed to the engine that
-  // screened them. A later pass of the same engine on the same request evaluates only the rules that
-  // pass could not decide, so a detection is reported once however many of this guard's hooks it meets.
-  const metadataScreened = new WeakMap();
-  const markMetadataScreened = (req, screenedBy) => {
-    if (req !== null && (typeof req === 'object' || typeof req === 'function')) metadataScreened.set(req, screenedBy);
+  // The detections a metadata-only `node({ inspectBody: false })` pass reported on a request and let
+  // through (dry-run), each with the rule, the mode it was handled under and what the request looked like
+  // when it was screened. A later pass of this protection on the same request evaluates every rule again,
+  // against the request as it is by then, and enforces what it finds. It steps past a rule only when that
+  // rule was already reported for an identical request under the same, non-blocking mode: the report
+  // would be a repeat, and the rule would not block.
+  const metadataReports = new WeakMap();
+
+  // What a rule can read of a request before its body: method, target, headers and peer. A middleware
+  // that rewrites any of them between two passes makes the second pass's request a different one.
+  const requestFingerprint = (req) => {
+    try {
+      return JSON.stringify([
+        requestField(req, 'method'),
+        requestField(req, 'url'),
+        requestField(req, 'originalUrl'),
+        requestField(req, 'headers'),
+        req?.socket?.remoteAddress,
+      ]);
+    } catch {
+      return null; // never equal to another fingerprint: the rule is evaluated and reported as usual
+    }
   };
-  const remainingFor = (req) => (req !== null && typeof req === 'object' && metadataScreened.get(req) === engine
-    ? { metadataScreened: true } : undefined);
+
+  const recordMetadataReport = (req, rule, reportedMode) => {
+    if (req === null || typeof req !== 'object' || !rule) return;
+    const fingerprint = requestFingerprint(req);
+    if (fingerprint === null) return;
+    const reports = metadataReports.get(req);
+    const entry = { rule, mode: reportedMode, fingerprint };
+    if (reports) reports.push(entry);
+    else metadataReports.set(req, [entry]);
+  };
+
+  // The `passOver` for a later evaluation of `req`, or undefined when there is nothing to step past.
+  const alreadyReportedFor = (req) => {
+    const reports = req !== null && typeof req === 'object' ? metadataReports.get(req) : undefined;
+    if (!reports) return undefined;
+    let fingerprint;
+    return (rule) => {
+      const effectiveMode = ruleMode(rule);
+      if (effectiveMode === 'block') return false;
+      fingerprint ??= requestFingerprint(req);
+      if (fingerprint === null) return false;
+      return reports.some((r) => r.rule === rule && r.mode === effectiveMode && r.fingerprint === fingerprint);
+    };
+  };
 
   // The `server.emit` wrapper installed by screenUpgrades, per server.
   const upgradeScreens = new WeakMap();
@@ -2133,7 +2171,7 @@ export async function createProtection(options = {}) {
         // three different addresses.
         const { shaped, client } = shapeExpressRequest(req);
         try {
-          result = engine.evaluate(shaped, remainingFor(req));
+          result = engine.evaluate(shaped, { passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2168,11 +2206,6 @@ export async function createProtection(options = {}) {
       const maxBytes = nodeOptions.maxBodyBytes ?? 1024 * 1024;
       return withRequestSync((req, res, next) => {
         if (!inspectBody) {
-          // Mounted twice, or on two routers the request passes through: decided once.
-          if (remainingFor(req)) {
-            next();
-            return;
-          }
           screenNodeRequest(req, res, next, '');
           return;
         }
@@ -2206,11 +2239,10 @@ export async function createProtection(options = {}) {
       function screenNodeRequest(req, res, next, rawBody, parsedBody, truncated = false) {
         let shaped;
         let result;
-        const screenedBy = engine;
         try {
           shaped = fromNodeRequest(req, rawBody, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
-          result = screenedBy.evaluate(shaped, inspectBody ? remainingFor(req) : { inspectBody });
+          result = engine.evaluate(shaped, { inspectBody, passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2234,7 +2266,8 @@ export async function createProtection(options = {}) {
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
             // the cap is not re-exposed: what was parsed is only its beginning, not the request's body.
             if (inspectBody && req.body === undefined && !truncated) req.body = shaped.body;
-            if (!inspectBody) markMetadataScreened(req, screenedBy);
+            // A detection let through here is not reported again by a later pass on the same request.
+            if (!inspectBody && result?.blocked) recordMetadataReport(req, result.rule, ruleMode(result.rule));
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
             next();

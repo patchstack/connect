@@ -343,9 +343,10 @@ target, query, cookies, headers and peer address. It passes the stream to the ne
 without reading it or populating `req.body`. A rule that needs the body, or has a matching-scope
 exemption that needs it, is ineligible at this hook. The guard reports those skips in
 `coverage().skipped['request:body-inspection-disabled']`. A later `node()` or `express()` of the
-same protection on the same request does not evaluate again the rules this hook already decided from
-the method, target, headers and peer address, so their detections are reported once. Rules on the
-query or cookies are evaluated again there, because a framework's parser can read them differently.
+same protection on the same request evaluates every rule again, against the request as it is by then,
+so a route or header that middleware rewrote in between is screened as rewritten. A detection this hook
+reported and let through (dry-run) is not reported again by the later pass while the request's method,
+target, headers and peer address are unchanged.
 
 `protection.screenUpgrades(server)` does the same for the WebSocket handshakes (`upgrade` requests)
 of a Node `http.Server`. It runs before every `upgrade` listener on that server, including ones added
