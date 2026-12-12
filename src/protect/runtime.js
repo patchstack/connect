@@ -139,6 +139,36 @@ const DETECTION_STALE_MS = 10_000;
  */
 const BACKGROUND_CHECK_MS = 30_000;
 
+/**
+ * A Vite plugin that screens the dev server (`vite`) and the preview server (`vite preview`).
+ *
+ * Each server gets its own protection, created from `options` when the server is configured and stopped
+ * when its HTTP server closes. Ordinary requests are screened by `node({ inspectBody: false })` placed at
+ * the front of the server's middleware stack; WebSocket upgrades by `screenUpgrades` on its HTTP server.
+ * `vite build` configures no server, so it creates nothing. Vite itself is never imported.
+ */
+export function createVitePlugin(options = {}) {
+  const attach = async (server) => {
+    const protection = await createProtection(options);
+    const guard = protection.node({ inspectBody: false });
+    const stack = server?.middlewares?.stack;
+    // Ahead of the middleware the server installs before plugins run (CORS and host validation among them).
+    if (Array.isArray(stack)) stack.unshift({ route: '', handle: guard });
+    else server.middlewares.use(guard);
+
+    // In middleware mode there is no HTTP server here: the host application owns it and its upgrades.
+    const httpServer = server?.httpServer;
+    if (httpServer) {
+      const removeUpgradeScreen = protection.screenUpgrades(httpServer);
+      httpServer.once('close', () => {
+        removeUpgradeScreen();
+        protection.stop().catch(() => {});
+      });
+    }
+  };
+  return { name: 'patchstack-protect', configureServer: attach, configurePreviewServer: attach };
+}
+
 export async function createProtection(options = {}) {
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
   if (options.rules && !Array.isArray(options.rules) && !Array.isArray(options.rules.firewall)
@@ -1918,6 +1948,75 @@ export async function createProtection(options = {}) {
     }
   };
 
+  // Requests a metadata-only `node({ inspectBody: false })` pass allowed, keyed to the engine that
+  // screened them. A later pass of the same engine on the same request evaluates only the rules that
+  // pass could not decide, so a detection is reported once however many of this guard's hooks it meets.
+  const metadataScreened = new WeakMap();
+  const markMetadataScreened = (req, screenedBy) => {
+    if (req !== null && (typeof req === 'object' || typeof req === 'function')) metadataScreened.set(req, screenedBy);
+  };
+  const remainingFor = (req) => (req !== null && typeof req === 'object' && metadataScreened.get(req) === engine
+    ? { metadataScreened: true } : undefined);
+
+  // The `server.emit` wrapper installed by screenUpgrades, per server.
+  const upgradeScreens = new WeakMap();
+
+  // A refused upgrade gets a complete HTTP response on the raw socket, which is then closed. Nothing
+  // else on the server sees the request.
+  const refuseUpgrade = (socket, result) => {
+    const body = JSON.stringify(blockBody(result));
+    try {
+      // A client that has already gone must not turn into an unhandled socket error in the host.
+      socket.on('error', () => {});
+      if (!socket.writable) {
+        socket.destroy();
+        return;
+      }
+      socket.once('finish', () => socket.destroy());
+      socket.end('HTTP/1.1 403 Forbidden\r\n'
+        + 'Connection: close\r\n'
+        + 'Content-Type: application/json\r\n'
+        + `Content-Length: ${new TextEncoder().encode(body).length}\r\n`
+        + '\r\n'
+        + body);
+    } catch (err) {
+      notify(onError, err, 'onError');
+      try { socket.destroy(); } catch { /* already gone */ }
+    }
+  };
+
+  // Screen one upgrade request. True when it was refused and the socket answered.
+  const screenUpgrade = (req, socket) => {
+    let shaped;
+    let result;
+    try {
+      // An upgrade request carries no body: whatever follows its headers belongs to the new protocol.
+      shaped = fromNodeRequest(req, '', { trustedProxy: options.trustedProxy });
+      result = engine.evaluate(shaped, { inspectBody: false });
+      recordEvaluationSkips(result);
+    } catch (err) {
+      notify(onError, err, 'onError');
+      return false;
+    }
+    let refused = false;
+    try {
+      decide(
+        'request',
+        result,
+        () => {
+          refused = true;
+          refuseUpgrade(socket, result);
+        },
+        () => {},
+        () => nodeRequestMeta(req, shaped?._clientIp),
+      );
+    } catch (err) {
+      // This runs inside the server's own event dispatch, where a throw would reach the HTTP parser.
+      notify(onError, err, 'onError');
+    }
+    return refused;
+  };
+
   const protection = {
     get mode() {
       return mode;
@@ -2024,7 +2123,7 @@ export async function createProtection(options = {}) {
         // three different addresses.
         const { shaped, client } = shapeExpressRequest(req);
         try {
-          result = engine.evaluate(shaped);
+          result = engine.evaluate(shaped, remainingFor(req));
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2056,10 +2155,14 @@ export async function createProtection(options = {}) {
     // Pass { screenResponses: true } to also screen the outgoing response (buffers it).
     node(nodeOptions = {}) {
       const inspectBody = nodeOptions.inspectBody !== false;
-      const evaluationOptions = inspectBody ? undefined : { inspectBody };
       const maxBytes = nodeOptions.maxBodyBytes ?? 1024 * 1024;
       return withRequestSync((req, res, next) => {
         if (!inspectBody) {
+          // Mounted twice, or on two routers the request passes through: decided once.
+          if (remainingFor(req)) {
+            next();
+            return;
+          }
           screenNodeRequest(req, res, next, '');
           return;
         }
@@ -2093,10 +2196,11 @@ export async function createProtection(options = {}) {
       function screenNodeRequest(req, res, next, rawBody, parsedBody, truncated = false) {
         let shaped;
         let result;
+        const screenedBy = engine;
         try {
           shaped = fromNodeRequest(req, rawBody, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
-          result = engine.evaluate(shaped, evaluationOptions);
+          result = screenedBy.evaluate(shaped, inspectBody ? remainingFor(req) : { inspectBody });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2120,6 +2224,7 @@ export async function createProtection(options = {}) {
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
             // the cap is not re-exposed: what was parsed is only its beginning, not the request's body.
             if (inspectBody && req.body === undefined && !truncated) req.body = shaped.body;
+            if (!inspectBody) markMetadataScreened(req, screenedBy);
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
             next();
@@ -2127,6 +2232,40 @@ export async function createProtection(options = {}) {
           () => nodeRequestMeta(req, shaped?._clientIp),
         );
       }
+    },
+
+    // Screen the `upgrade` requests of a Node HTTP server (WebSocket handshakes) before any of its
+    // `upgrade` listeners runs, including listeners added later. A refused request is answered with a
+    // 403 on the raw socket and none of those listeners sees it. Returns a function that removes the
+    // screen. Calling it again for the same server returns the same function.
+    screenUpgrades(server) {
+      if (!server || typeof server.emit !== 'function') {
+        throw new TypeError('patchstack: screenUpgrades() needs a Node HTTP server');
+      }
+      const existing = upgradeScreens.get(server);
+      if (existing) return existing;
+
+      // The listeners of one event cannot stop the others, so the screen sits in front of the dispatch.
+      const ownEmit = Object.hasOwn(server, 'emit');
+      const original = server.emit;
+      let active = true;
+      const emit = function (event, ...args) {
+        if (active && event === 'upgrade' && screenUpgrade(args[0], args[1])) return true;
+        return Reflect.apply(original, this, [event, ...args]);
+      };
+      server.emit = emit;
+
+      const remove = () => {
+        if (!active) return;
+        active = false;
+        upgradeScreens.delete(server);
+        // Something wrapped `emit` after this screen: leave the chain intact, with this link inert.
+        if (server.emit !== emit) return;
+        if (ownEmit) server.emit = original;
+        else delete server.emit;
+      };
+      upgradeScreens.set(server, remove);
+      return remove;
     },
   };
 

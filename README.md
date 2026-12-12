@@ -342,43 +342,62 @@ whose downstream handlers read the original request stream. It screens the reque
 target, query, cookies, headers and peer address. It passes the stream to the next handler
 without reading it or populating `req.body`. A rule that needs the body, or has a matching-scope
 exemption that needs it, is ineligible at this hook. The guard reports those skips in
-`coverage().skipped['request:body-inspection-disabled']`.
+`coverage().skipped['request:body-inspection-disabled']`. A later `node()` or `express()` of the
+same protection on the same request evaluates only the rules this hook could not decide, so each
+detection is reported once.
 
-For example, Vite's [`configureServer` hook](https://vite.dev/guide/api-plugin#configureserver)
-can register the middleware directly on the development listener, before Vite's internal
-middleware. This example uses a server-side rule bundle and disables delivery of request
-detections and firewall logs from the dev server.
+`protection.screenUpgrades(server)` does the same for the WebSocket handshakes (`upgrade` requests)
+of a Node `http.Server`. It runs before every `upgrade` listener on that server, including ones added
+later. A refused handshake gets a 403 and its socket is closed, and no listener sees it. Rules read the
+upgrade from the headers, for example `server.HTTP_UPGRADE`, `server.HTTP_ORIGIN`,
+`server.HTTP_SEC_WEBSOCKET_PROTOCOL`, or a parameterless `cross_origin` match. It returns a function
+that removes the screen.
+
+### Protect dev and preview servers
+
+Development servers have their own advisories: files outside the project served through special
+paths or query strings, a Host header the server was not started for (DNS rebinding), a WebSocket
+handshake from another site, and permissive CORS. Direct requests only matter when the server is
+reachable from other machines, for example with `--host`, inside a container, or behind a tunnel. The
+browser-driven cases (DNS rebinding, cross-site WebSocket, CORS) can also reach a server that listens
+only on `localhost`, through the developer's own browser.
+
+For Vite, add the plugin. It screens `vite` and `vite preview` before Vite's own middleware, and screens
+their WebSocket upgrades, including HMR. It takes the same options as `createProtection`:
 
 ```js
-import { readFile } from 'node:fs/promises';
-import { createProtection } from '@patchstack/connect/protect';
+import { readFileSync } from 'node:fs';
+import { createVitePlugin } from '@patchstack/connect/protect';
 import { defineConfig } from 'vite';
 
 export default defineConfig({
-  plugins: [{
-    name: 'patchstack-dev-http',
-    apply: 'serve',
-    enforce: 'pre',
-    async configureServer(server) {
-      const file = new URL('./patchstack-dev-rules.json', import.meta.url);
-      const protection = await createProtection({
-        rules: JSON.parse(await readFile(file, 'utf8')),
-        mode: 'block',
-        reportDetections: false,
-        reportFirewallLog: false,
-        activationCheck: false,
-      });
-      server.middlewares.use(protection.node({ inspectBody: false }));
-      server.httpServer?.once('close', () => protection.stop());
-    },
-  }],
+  plugins: [
+    createVitePlugin({
+      rules: JSON.parse(readFileSync(new URL('./patchstack-dev-rules.json', import.meta.url), 'utf8')),
+      mode: 'block',
+      reportDetections: false,
+      reportFirewallLog: false,
+      activationCheck: false,
+    }),
+  ],
 });
 ```
 
-Mount early middleware on each listener that serves the application. This hook handles ordinary
-HTTP requests. Use private ingress or a trusted access proxy for development servers, including
-WebSocket upgrades, and prevent direct access to the listener. Continue to install upstream
-security updates.
+For another Node dev server (webpack-dev-server, a custom Next.js server, a plain `http.Server`), mount
+`protection.node({ inspectBody: false })` as its first middleware and call
+`protection.screenUpgrades(server)` on its HTTP server.
+
+What this cannot cover:
+
+- A listener the guard is not running in: a dev server started in another process, or a separate
+  HMR port (Vite's `server.hmr.port`). Vite in middleware mode has no HTTP server of its own, so the
+  application that owns it calls `screenUpgrades`.
+- Dev servers that are not Node (for example Bun's or Deno's own servers).
+- What a rule cannot see: `server.REQUEST_URI` is the target after URL parsing, so dot segments are
+  resolved and a `#` fragment is dropped. `server.REQUEST_PATH` is the path as received, decoded.
+
+Keep private ingress or a trusted access proxy in front of dev servers where you can, and keep
+installing upstream security updates.
 
 ### Bound JSON before calling a decoder
 

@@ -1,0 +1,324 @@
+import { once } from 'node:events';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer, request, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer as createViteServer, preview as createPreviewServer } from 'vite';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createProtection, createVitePlugin } from '../../src/protect/runtime.js';
+
+const localOptions = {
+  mode: 'block' as const,
+  reportDetections: false,
+  reportFirewallLog: false,
+  activationCheck: false,
+};
+
+// Synthetic policies for the dev-server advisory class: file reads through `/@fs/` with an asset query,
+// a Host header the server was not started for, and a WebSocket handshake from another origin.
+const policies = [
+  {
+    id: 'dev-fs-asset-query',
+    rule_v2: [{ parameter: 'server.REQUEST_URI', match: { type: 'regex', value: '/^\\/@fs\\/[^?]*\\?(.*[&?])?(raw|url|inline)\\b/i' } }],
+  },
+  {
+    id: 'dev-unexpected-host',
+    rule_v2: [{ parameter: 'server.HTTP_HOST', match: { type: 'regex', value: '/rebind\\.example/i' } }],
+  },
+  {
+    id: 'dev-cross-site-websocket',
+    rule_v2: [
+      { parameter: 'server.HTTP_UPGRADE', match: { type: 'equals', value: 'websocket' }, inclusive: true },
+      { match: { type: 'cross_origin' }, inclusive: true },
+    ],
+  },
+];
+
+const cleanups: Array<() => Promise<unknown> | unknown> = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+async function tempRoot() {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'patchstack-dev-')));
+  cleanups.push(() => rm(root, { force: true, recursive: true }));
+  return root;
+}
+
+type Handshake = { status: number; body: string; protocol?: string };
+
+/** A raw WebSocket handshake: resolves with 101 and the agreed protocol, or with the refusal. */
+function handshake(port: number, path: string, headers: Record<string, string>): Promise<Handshake> {
+  return new Promise((resolve, reject) => {
+    const req = request({
+      host: '127.0.0.1',
+      port,
+      path,
+      headers: {
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-version': '13',
+        'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+        ...headers,
+      },
+    });
+    req.on('upgrade', (res: IncomingMessage, socket: Socket) => {
+      socket.destroy();
+      resolve({ status: res.statusCode ?? 0, body: '', protocol: res.headers['sec-websocket-protocol'] as string });
+    });
+    req.on('response', (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+function rawGet(port: number, path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port, path, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+describe('Vite dev server', () => {
+  async function startVite(withPlugin: boolean) {
+    const root = await tempRoot();
+    await writeFile(join(root, 'index.html'), '<script type="module" src="/main.js"></script>');
+    await writeFile(join(root, 'main.js'), 'export const message = "module body";\n');
+    await writeFile(join(root, 'note.txt'), 'note contents\n');
+    const server = await createViteServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      optimizeDeps: { noDiscovery: true },
+      // Host validation off, as on a dev server that predates it, so a Host refusal here is the rule's.
+      server: { host: '127.0.0.1', port: 0, allowedHosts: true },
+      plugins: withPlugin ? [createVitePlugin({ ...localOptions, rules: { firewall: policies } })] : [],
+    });
+    cleanups.push(() => server.close());
+    await server.listen(0);
+    const { port } = server.httpServer!.address() as AddressInfo;
+    return { root, server, port };
+  }
+
+  it('serves the asset query without a policy (control)', async () => {
+    const { root, port } = await startVite(false);
+    const raw = await rawGet(port, `/@fs${root}/note.txt?raw`);
+    expect(raw.status).toBe(200);
+    expect(raw.body).toContain('note contents');
+  });
+
+  it('refuses /@fs/ asset queries before Vite serves them, and serves everything else', async () => {
+    const { root, port } = await startVite(true);
+
+    for (const query of ['?raw', '?raw??', '?import&raw??', '?url']) {
+      const refused = await rawGet(port, `/@fs${root}/note.txt${query}`);
+      expect(refused.status, query).toBe(403);
+      expect(refused.body, query).not.toContain('note contents');
+      expect(JSON.parse(refused.body).rule, query).toBe('dev-fs-asset-query');
+    }
+
+    const page = await rawGet(port, '/');
+    expect(page.status).toBe(200);
+    expect(page.body).toContain('/main.js');
+    const module = await rawGet(port, '/main.js');
+    expect(module.status).toBe(200);
+    expect(module.body).toContain('module body');
+    const client = await rawGet(port, '/@vite/client');
+    expect(client.status).toBe(200);
+    expect(client.body.length).toBeGreaterThan(0);
+  });
+
+  it('refuses a request whose Host the server was not started for', async () => {
+    const { port } = await startVite(true);
+    const refused = await rawGet(port, '/main.js', { host: `rebind.example:${port}` });
+    expect(refused.status).toBe(403);
+    expect(JSON.parse(refused.body).rule).toBe('dev-unexpected-host');
+  });
+
+  it('connects same-origin HMR and refuses a cross-site WebSocket handshake', async () => {
+    const { server, port } = await startVite(true);
+    const token = encodeURIComponent(server.config.webSocketToken);
+    const origin = `http://127.0.0.1:${port}`;
+
+    const hmr = await handshake(port, `/?token=${token}`, { origin, host: `127.0.0.1:${port}`, 'sec-websocket-protocol': 'vite-hmr' });
+    expect(hmr).toMatchObject({ status: 101, protocol: 'vite-hmr' });
+
+    // A valid token, so the refusal below is the policy's and not Vite's own check.
+    const crossSite = await handshake(port, `/?token=${token}`, {
+      origin: 'http://other-site.example',
+      host: `127.0.0.1:${port}`,
+      'sec-websocket-protocol': 'vite-hmr',
+    });
+    expect(crossSite.status).toBe(403);
+    expect(JSON.parse(crossSite.body).rule).toBe('dev-cross-site-websocket');
+
+    const rebound = await handshake(port, `/?token=${token}`, {
+      host: `rebind.example:${port}`,
+      'sec-websocket-protocol': 'vite-hmr',
+    });
+    expect(rebound.status).toBe(403);
+    expect(JSON.parse(rebound.body).rule).toBe('dev-unexpected-host');
+  });
+
+  it('removes the upgrade screen when the server closes', async () => {
+    const { server } = await startVite(true);
+    const httpServer = server.httpServer as Server;
+    expect(Object.hasOwn(httpServer, 'emit')).toBe(true);
+    await server.close();
+    expect(Object.hasOwn(httpServer, 'emit')).toBe(false);
+  });
+});
+
+it('screens the Vite preview server', async () => {
+  const root = await tempRoot();
+  const outDir = join(root, 'dist');
+  await mkdir(outDir);
+  await writeFile(join(outDir, 'index.html'), '<p>preview page</p>');
+  const server = await createPreviewServer({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    build: { outDir },
+    preview: { host: '127.0.0.1', port: 0, allowedHosts: true },
+    plugins: [createVitePlugin({ ...localOptions, rules: { firewall: policies } })],
+  });
+  cleanups.push(() => server.close());
+  const { port } = server.httpServer.address() as AddressInfo;
+
+  const page = await rawGet(port, '/');
+  expect(page.status).toBe(200);
+  expect(page.body).toContain('preview page');
+  const refused = await rawGet(port, '/', { host: `rebind.example:${port}` });
+  expect(refused.status).toBe(403);
+  expect(JSON.parse(refused.body).rule).toBe('dev-unexpected-host');
+});
+
+describe('screenUpgrades on a plain Node server', () => {
+  async function plainServer(options: Record<string, unknown> = {}) {
+    const protection = await createProtection({ ...localOptions, rules: { firewall: policies }, ...options });
+    cleanups.push(() => protection.stop());
+    const server = createServer((_req, res) => res.end('ok'));
+    const upgrades: string[] = [];
+    server.on('upgrade', (req: IncomingMessage, socket: Socket) => {
+      upgrades.push(req.url ?? '');
+      socket.end('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    const { port } = server.address() as AddressInfo;
+    return { protection, server, port, upgrades };
+  }
+
+  it('runs before listeners added before and after it, and refuses without reaching them', async () => {
+    const { protection, server, port, upgrades } = await plainServer();
+    protection.screenUpgrades(server);
+    const late: string[] = [];
+    server.on('upgrade', (req: IncomingMessage) => late.push(req.url ?? ''));
+
+    const origin = `http://127.0.0.1:${port}`;
+    expect((await handshake(port, '/socket', { origin })).status).toBe(101);
+    const refused = await handshake(port, '/socket?refused', { origin: 'http://other-site.example' });
+    expect(refused.status).toBe(403);
+    expect(upgrades).toEqual(['/socket']);
+    expect(late).toEqual(['/socket']);
+  });
+
+  it('is installed once per server and can be removed', async () => {
+    const { protection, server, port } = await plainServer();
+    const remove = protection.screenUpgrades(server);
+    expect(protection.screenUpgrades(server)).toBe(remove);
+    remove();
+    remove();
+    expect(Object.hasOwn(server, 'emit')).toBe(false);
+    expect((await handshake(port, '/socket', { origin: 'http://other-site.example' })).status).toBe(101);
+  });
+
+  it('records a detection once and lets the handshake through in dry-run', async () => {
+    const detections: string[] = [];
+    const { protection, server, port, upgrades } = await plainServer({
+      mode: 'dry-run',
+      onDetect: (d: { rule?: { id?: string } }) => detections.push(String(d.rule?.id)),
+    });
+    protection.screenUpgrades(server);
+    protection.screenUpgrades(server);
+    expect((await handshake(port, '/socket', { origin: 'http://other-site.example' })).status).toBe(101);
+    expect(upgrades).toEqual(['/socket']);
+    expect(detections).toEqual(['dev-cross-site-websocket']);
+  });
+
+  it('lets the request through and reports when screening fails', async () => {
+    const errors: unknown[] = [];
+    const protection = await createProtection({ ...localOptions, rules: { firewall: policies }, onError: (e: unknown) => errors.push(e) });
+    cleanups.push(() => protection.stop());
+    const server = createServer();
+    const seen: unknown[] = [];
+    server.on('upgrade', (req) => seen.push(req));
+    protection.screenUpgrades(server);
+    const unreadable = { get headers(): never { throw new Error('unreadable headers'); } };
+    server.emit('upgrade', unreadable, { on() {}, destroy() {} }, Buffer.alloc(0));
+    expect(seen).toEqual([unreadable]);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('rejects something that is not an event emitter', async () => {
+    const protection = await createProtection({ ...localOptions, rules: { firewall: [] } });
+    cleanups.push(() => protection.stop());
+    expect(() => protection.screenUpgrades({} as never)).toThrow(TypeError);
+  });
+});
+
+describe('metadata-only pass followed by a full pass', () => {
+  const equals = (parameter: string, value: string) => ({ parameter, match: { type: 'equals', value } });
+
+  it('reports each rule once, and the full pass still decides what the first could not', async () => {
+    const detections: string[] = [];
+    const protection = await createProtection({
+      ...localOptions,
+      mode: 'dry-run',
+      onDetect: (d: { rule?: { id?: string } }) => detections.push(String(d.rule?.id)),
+      rules: {
+        firewall: [
+          { id: 'metadata', rule_v2: [equals('get.mode', 'check')] },
+          { id: 'body', rule_v2: [equals('post.mode', 'check')] },
+          { id: 'exempted-by-body', rule_v2: [equals('get.exempt', 'maybe')] },
+        ],
+        whitelists: [{ rule_id: 'exempted-by-body', rule_v2: [equals('post.exempt', 'yes')] }],
+      },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const full = protection.node();
+    const server = createServer((req, res) => early(req, res, () => early(req, res, () => full(req, res, () => res.end('ok')))));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    const { port } = server.address() as AddressInfo;
+    const post = (path: string, body: string) => fetch(`http://127.0.0.1:${port}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+
+    expect((await post('/?mode=check', 'mode=check')).status).toBe(200);
+    expect(detections).toEqual(['metadata', 'body']);
+
+    detections.length = 0;
+    expect((await post('/?exempt=maybe', 'exempt=no')).status).toBe(200);
+    expect(detections).toEqual(['exempted-by-body']);
+
+    detections.length = 0;
+    expect((await post('/?exempt=maybe', 'exempt=yes')).status).toBe(200);
+    expect(detections).toEqual([]);
+  });
+});

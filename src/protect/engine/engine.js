@@ -1240,6 +1240,7 @@ export class RuleEngine {
   #whitelistKeys;
   #onError;
   #reportedErrors = new Set();
+  #bodyFree = new WeakMap();
 
   constructor({ firewall = [], whitelists = [], whitelist_keys = {}, onError } = {}) {
     this.#rules = firewall;
@@ -1280,7 +1281,12 @@ export class RuleEngine {
     console.error('[patchstack] rule evaluation error (rule skipped, request allowed):', err);
   }
 
-  evaluate(req, { inspectBody = true } = {}) {
+  /**
+   * `inspectBody: false` evaluates only what request metadata can decide (see canScreenWithoutBody).
+   * `metadataScreened: true` evaluates the complement: a metadata-only pass of this engine already
+   * decided the other rules for this request, and evaluating them again would report them twice.
+   */
+  evaluate(req, { inspectBody = true, metadataScreened = false } = {}) {
     let normalizedReq;
     let resolver;
     try {
@@ -1310,6 +1316,10 @@ export class RuleEngine {
 
         if (!inspectBody && !canScreenWithoutBody(conditions)) {
           resolver.noteSkip('body-inspection-disabled');
+          continue;
+        }
+
+        if (metadataScreened && this.#decidedWithoutBody(rule)) {
           continue;
         }
 
@@ -1448,6 +1458,22 @@ export class RuleEngine {
     }
 
     return false;
+  }
+
+  // Whether a metadata-only pass reaches a final decision on `rule`: its conditions and every exemption
+  // that can apply to it read no body. A rule matched there whose exemption needs the body was left
+  // undecided, so a later pass with the body still has to evaluate it.
+  #decidedWithoutBody(rule) {
+    let known = this.#bodyFree.get(rule);
+    if (known === undefined) {
+      const whitelists = Array.isArray(this.#whitelists) ? this.#whitelists : [];
+      known = canScreenWithoutBody(rule.rule_v2) && whitelists.every((whitelist) =>
+        !Array.isArray(whitelist?.rule_v2)
+        || (whitelist.rule_id && whitelist.rule_id !== rule.id)
+        || canScreenWithoutBody(whitelist.rule_v2));
+      this.#bodyFree.set(rule, known);
+    }
+    return known;
   }
 
   #isWhitelisted(req, rule, inspectBody, requestResolver) {
