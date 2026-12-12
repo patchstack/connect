@@ -131,14 +131,17 @@ sparse.length = 1_000_000_000;
 sparse[7] = { a: 1 };
 sparse[999_999_999] = { b: 1 };
 const wideHost = Array.from({ length: 200_000 }, (_, i) => ({ [`k${i}`]: i }));
+// With a nested value match the scan checks the value at every key it finds.
+const typedHost = Array.from({ length: 200_000 }, (_, i) => ({ type: ['article', `t${i}`] }));
 console.log('');
 console.log('deep_key key-name scan past the walk budget, ms');
 console.log(['case', 'scan', 'result'].join(' | '));
-for (const [label, value, scanBound] of [
+for (const [label, value, scanBound, spec = PATHS] of [
   ['sparse array, length 1e9, 2 elements', sparse, undefined],
   ['200k host objects', wideHost, undefined],
   ['200k host objects, scan bound 100k', wideHost, 100_000],
+  ['200k host objects, value match at each key', typedHost, undefined, VALUE_MATCH],
 ]) {
-  const result = deepKeyMatch(value, PATHS, 0, scanBound);
-  console.log([label, measure(() => deepKeyMatch(value, PATHS, 0, scanBound)).toFixed(3), JSON.stringify(result)].join(' | '));
+  const result = deepKeyMatch(value, spec, 0, scanBound);
+  console.log([label, measure(() => deepKeyMatch(value, spec, 0, scanBound)).toFixed(3), JSON.stringify(result)].join(' | '));
 }

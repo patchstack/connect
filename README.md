@@ -779,11 +779,15 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   any body under the 1 MiB adapter cap holds. Past that (a larger body from a host parser, or a shared or
   cyclic object a host built), the value's key names are scanned instead, each shared node once: a path
   matches if each of its segments appears in some key name. The scan reads the value the same way and
-  is never narrower than the search. Reaching the budget is reported as the `container-cap` skip.
+  is never narrower than the search. With a nested `match`, a key name alone is never a match: the scan
+  tests each key as the search does and checks the value at it. Reaching the budget is reported as the
+  `container-cap` skip.
 - The scan reads an array slot by slot, as the search does, when its `length` fits the scan's remaining
   bound. Past that, it reads the array's own index properties, so a sparse array costs the elements it
-  holds, not its `length`. The scan has its own bound of 4,000,000 key names and elements. Reaching it ends the
-  scan and is reported as the `key-scan-cap` skip: the value was not read whole, so no match is not a miss.
+  holds, not its `length`. The scan has its own bound of 4,000,000 key names and elements, which reading the
+  values a nested `match` checks also spends. Reaching it ends the scan and is reported as the
+  `key-scan-cap` skip: the value was not read whole, or a value at a key was not checked, so no match is
+  not a miss.
 - `deep_key` reads key names only. A path carried as a value, such as a JSON Patch `path` or a field
   holding `__proto__.x`, needs a value matcher on that field.
 

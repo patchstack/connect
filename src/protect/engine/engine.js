@@ -530,10 +530,11 @@ const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_v
 // build, reaches it; the value's key names are then scanned instead (`keyNamesMayHold`), and the bound
 // is reported.
 const DEEP_KEY_MAX_ENTRIES = 4_000_000;
-// The key-name scan's own bound, counting the key names and array elements it reads. The walk's budget
-// counts containers and keys together, so a value the walk ran out on can still fit this bound, and the
-// scan then reads every name in it. Reaching the bound ends the scan, and the inspection is reported as
-// incomplete (`key-scan-cap`) rather than as no match, so the scan is never silently narrower than the walk.
+// The key-name scan's own bound, counting the key names and array elements it reads, and with a nested
+// value match the values it checks. The walk's budget counts containers and keys together, so a value the
+// walk ran out on can still fit this bound, and the scan then reads every name in it. Reaching the bound
+// ends the scan, and the inspection is reported as incomplete (`key-scan-cap`) rather than as no match or
+// as a match, so the scan is never silently narrower than the walk, nor wider than the rule.
 const DEEP_KEY_MAX_SCAN_ENTRIES = 4_000_000;
 
 // The characters that split one field name into segments the way path-setting parsers read it:
@@ -567,8 +568,11 @@ function ownDataValue(node, key) {
  * segments appears in some own key name, read as written or with bracket quoting dropped (the walk
  * unquotes only inside brackets, so a segment holding a quote can match a name as written). A key pattern
  * qualifies when it matches some own key name or one of its segments, the same candidates the walk tests.
- * A nested value match is not applied. Every name the walk would have compared is among those, so this is
- * wider than the walk, never narrower.
+ * Every name the walk would have compared is among those, so this is wider than the walk, never narrower.
+ *
+ * With a nested value match (`accept`) a key name alone is not enough: the rule asks for a value, so each
+ * key is tested exactly as the walk tests it (`keyHolds`), against the value at the key. Seeing each node
+ * once gives the walk's answer, since what a key holds does not depend on the route to it.
  *
  * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
  * inherited method runs. An array whose `length` fits the remaining bound is read slot by slot, as the
@@ -576,18 +580,19 @@ function ownDataValue(node, key) {
  * costs the elements it holds, not its `length`. Unlike the walk it tracks the nodes it has seen, so a
  * shared or cyclic node is read once.
  *
- * The scan has its own bound, `maxEntries` key names and array elements. Reaching it returns `null`: the value was not
- * read whole, and the caller reports that rather than a miss.
+ * The scan has its own bound, `budget.entries` key names and array elements, which a value check spends
+ * too. Reaching it returns `null`: the value was not read whole, or a value at a key was not checked, and
+ * the caller reports that rather than a miss or a match.
  *
  * @returns {boolean | null}
  */
-function keyNamesMayHold(root, spec, maxEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
+function keyNamesMayHold(root, spec, budget, accept = null) {
   const { paths, keyPattern } = spec;
   const wanted = [...new Set(paths.flat())];
+  const firsts = new Set(paths.map((path) => path[0]));
   const found = new Set();
   const seen = new Set([root]);
   const nodes = [root];
-  let entries = maxEntries;
   const push = (child) => {
     if (child !== null && typeof child === 'object' && !seen.has(child)) {
       seen.add(child);
@@ -600,10 +605,10 @@ function keyNamesMayHold(root, spec, maxEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
     const node = nodes.pop();
     if (Array.isArray(node)) {
       const length = ownDataValue(node, 'length');
-      if (typeof length === 'number' && length <= entries) {
+      if (typeof length === 'number' && length <= budget.entries) {
         // Slot by slot, as the walk reads it, holes included: what the array claims to hold is read.
         for (let index = 0; index < length; index++) {
-          entries--;
+          budget.entries--;
           push(ownDataValue(node, index));
         }
         continue;
@@ -619,13 +624,21 @@ function keyNamesMayHold(root, spec, maxEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
       }
       for (const name of names) {
         if (!ARRAY_INDEX.test(name)) continue;
-        if (--entries < 0) return null;
+        if (--budget.entries < 0) return null;
         push(ownDataValue(node, name));
       }
       continue;
     }
     for (const name of Object.keys(node)) {
-      if (--entries < 0) return null;
+      if (--budget.entries < 0) return null;
+      if (accept !== null) {
+        const child = ownDataValue(node, name);
+        if (keyHolds(name, child, keySegments(name), firsts, paths, keyPattern, budget, accept)) return true;
+        // A check that ran out of budget did not decide the key.
+        if (budget.entries < 0) return null;
+        push(child);
+        continue;
+      }
       if (keyPattern !== null && keyNameMatches(keyPattern, name)) return true;
       if (wanted.length > 0) {
         const text = name.replace(BRACKET_QUOTING, '');
@@ -722,6 +735,42 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null)
 }
 
 /**
+ * Does one own key, `name` holding `child`, satisfy the spec: by its name as written or a segment of it
+ * against the key pattern, or by a path that starts at one of its segments? With `accept`, the value at the
+ * key must pass too. Shared by the walk and, with a nested value match, by the scan past its budget.
+ */
+function keyHolds(name, child, segments, firsts, paths, keyPattern, budget, accept) {
+  if (keyPattern !== null) {
+    // The name as written, then each segment. With a nested match, the field's value counts for the name
+    // as written (it is that flat key's value) and for a segment followed only by array positions.
+    if (keyPattern.test(name)) {
+      if (accept === null || accept(child)) return true;
+    } else if (segments !== null) {
+      for (let i = 0; i < segments.length; i++) {
+        if (!keyPattern.test(segments[i])) continue;
+        if (accept === null || (onlyIndexesFrom(segments, i + 1) && accept(child))) return true;
+      }
+    }
+  }
+  if (segments === null) {
+    if (firsts.has(name)) {
+      for (const path of paths) {
+        if (segmentsMatchFrom([name], 0, path, 0, () => child, budget, accept)) return true;
+      }
+    }
+  } else {
+    for (let i = 0; i < segments.length; i++) {
+      if (!firsts.has(segments[i])) continue;
+      for (const path of paths) {
+        if (path[0] !== segments[i]) continue;
+        if (segmentsMatchFrom(segments, i, path, 0, () => child, budget, accept)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * `deep_key`: does the value contain, at any depth, an own key the spec names?
  *
  * `spec` is `{ paths, keyPattern, valueMatch }`, or a bare list of paths. Each path is a list of segments,
@@ -736,8 +785,10 @@ function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null)
  * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
  * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
  * key). Iterative and unbounded in depth, with an entry budget. Past the budget the value's key names are
- * scanned instead (`keyNamesMayHold`); `truncated` says that happened. The scan has its own bound;
- * `incomplete` says it reached that too, so the value was not read whole and `matched: false` is not a miss.
+ * scanned instead (`keyNamesMayHold`); `truncated` says that happened. With a nested value match the scan
+ * still checks the value at each key it finds, so a key alone never matches. The scan has its own bound;
+ * `incomplete` says it reached that too, so the value was not read whole (or a value at a key was not
+ * checked) and `matched: false` is not a miss.
  *
  * @returns {{ matched: boolean, truncated: boolean, incomplete?: true }}
  */
@@ -754,7 +805,10 @@ export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES, maxS
   const valueTest = valueMatch === null ? null : (spec.valueTest ?? valueTestOf(valueMatch));
   const accept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, budget);
   const pastBudget = () => {
-    const held = keyNamesMayHold(root, { paths, keyPattern }, maxScanEntries);
+    // A budget of its own: the walk's is spent. With a nested match the scan checks values against it too.
+    const scanBudget = { entries: maxScanEntries };
+    const scanAccept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, scanBudget);
+    const held = keyNamesMayHold(root, { paths, keyPattern }, scanBudget, scanAccept);
     return held === null ? { matched: false, truncated: true, incomplete: true } : { matched: held, truncated: true };
   };
   const MATCHED = { matched: true, truncated: false };
@@ -782,34 +836,7 @@ export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES, maxS
     for (const name of Object.keys(node)) {
       if (--budget.entries < 0) return pastBudget();
       const child = ownDataValue(node, name);
-      const segments = keySegments(name);
-      if (keyPattern !== null) {
-        // The name as written, then each segment. With a nested match, the field's value counts for the name
-        // as written (it is that flat key's value) and for a segment followed only by array positions.
-        if (keyPattern.test(name)) {
-          if (accept === null || accept(child)) return MATCHED;
-        } else if (segments !== null) {
-          for (let i = 0; i < segments.length; i++) {
-            if (!keyPattern.test(segments[i])) continue;
-            if (accept === null || (onlyIndexesFrom(segments, i + 1) && accept(child))) return MATCHED;
-          }
-        }
-      }
-      if (segments === null) {
-        if (firsts.has(name)) {
-          for (const path of paths) {
-            if (segmentsMatchFrom([name], 0, path, 0, () => child, budget, accept)) return MATCHED;
-          }
-        }
-      } else {
-        for (let i = 0; i < segments.length; i++) {
-          if (!firsts.has(segments[i])) continue;
-          for (const path of paths) {
-            if (path[0] !== segments[i]) continue;
-            if (segmentsMatchFrom(segments, i, path, 0, () => child, budget, accept)) return MATCHED;
-          }
-        }
-      }
+      if (keyHolds(name, child, keySegments(name), firsts, paths, keyPattern, budget, accept)) return MATCHED;
       if (child !== null && typeof child === 'object') nodes.push(child);
     }
   }

@@ -216,9 +216,48 @@ describe('deep_key with a nested match on the value', () => {
     expect(ran).toBe(false);
   });
 
-  it('past its budget falls back to the key names alone, which is wider', () => {
+  it('past its budget still checks the value at the key, never the key alone', () => {
     const spec = { paths: [['type']], keyPattern: null, valueMatch: { type: 'equals', value: '__proto__' } };
-    expect(deepKeyMatch([{ a: { type: 'article' } }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ a: { type: 'article' } }, {}, {}, {}], spec, 2)).toEqual({ matched: false, truncated: true });
+    expect(deepKeyMatch([{ a: { type: '__proto__' } }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    // The value is read as the walk reads it: in arrays at any depth, and as the field a bracket name holds.
+    expect(deepKeyMatch([{ a: { type: [['__proto__']] } }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ 'a[type][0]': '__proto__' }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ 'a[type][x]': '__proto__' }, {}, {}, {}], spec, 2)).toEqual({ matched: false, truncated: true });
+    // A path spelled across levels is followed to the value at its end.
+    const nested = { paths: [['data', 'type']], keyPattern: null, valueMatch: { type: 'equals', value: '__proto__' } };
+    expect(deepKeyMatch([{ data: { type: 'article' } }, {}, {}, {}], nested, 2)).toEqual({ matched: false, truncated: true });
+    expect(deepKeyMatch([{ data: { type: '__proto__' } }, {}, {}, {}], nested, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ data: { x: 1 }, type: '__proto__' }, {}, {}, {}], nested, 2)).toEqual({ matched: false, truncated: true });
+  });
+
+  it('past its budget checks the value at a key found by pattern', () => {
+    const spec = { paths: [], keyPattern: /^(type|kind)$/, valueMatch: { type: 'equals', value: 'prototype' } };
+    expect(deepKeyMatch([{ a: { kind: 'article' } }, {}, {}, {}], spec, 2)).toEqual({ matched: false, truncated: true });
+    expect(deepKeyMatch([{ a: { kind: 'article' }, b: { type: 'prototype' } }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ 'a[kind]': 'prototype' }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ 'a[kind][x]': 'prototype' }, {}, {}, {}], spec, 2)).toEqual({ matched: false, truncated: true });
+  });
+
+  it('reports a value it could not read within the scan bound as incomplete, not as a match', () => {
+    const spec = { paths: [['type']], keyPattern: null, valueMatch: { type: 'equals', value: '__proto__' } };
+    const value = [{ type: [...Array.from({ length: 50 }, () => 'x'), '__proto__'] }, {}, {}, {}];
+    expect(deepKeyMatch(value, spec, 2, 20)).toEqual({ matched: false, truncated: true, incomplete: true });
+    expect(deepKeyMatch(value, spec, 2, 1000)).toEqual({ matched: true, truncated: true });
+  });
+
+  it('decides a request that reaches the walk budget by the value at the key', () => {
+    const rule = engineFor({ type: 'deep_key', key: 'type', match: { type: 'equals', value: '__proto__' } }, 'body');
+    // A cyclic object, which only a host parser can hand over, reaches the walk's budget.
+    const cyclic = (type: string) => {
+      const body: any = { data: { type } };
+      body.data.back = body;
+      return { method: 'POST', url: '/x', headers: {}, body };
+    };
+    const ordinary = rule.evaluate(cyclic('article'));
+    expect(ordinary.blocked).toBe(false);
+    expect(ordinary.skips).toEqual(['container-cap']);
+    expect(rule.evaluate(cyclic('__proto__')).blocked).toBe(true);
   });
 
   it('spends the walk budget on the values it reads and reports reaching it', () => {
