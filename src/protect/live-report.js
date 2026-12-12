@@ -17,9 +17,9 @@ const MAX_ATTEMPTS = 12;
 // its attempts rests before it gets a fresh budget. The service keeps what a report stored for a limited
 // time, so a long-running process must renew it rather than report once for its whole life.
 const REFRESH_AFTER_MS = 24 * 60 * 60_000;
-// Origins tracked per process. Past this a new origin is not reported, which bounds each origin's reports at
-// MAX_ATTEMPTS per round (a round ends with an acknowledgement or a rest), and never more than one a minute
-// across all origins. Entries are not evicted: the real origin's entry must not be pushed out by headers a
+// Origins tracked per process. Past this a new origin is not reported, which bounds the process at
+// MAX_ORIGINS × MAX_ATTEMPTS reports per round (a round ends with an acknowledgement or a 24-hour rest), and
+// never more than one a minute across all origins. Entries are not evicted: the real origin's entry must not be pushed out by headers a
 // client can choose.
 const MAX_ORIGINS = 16;
 // An acknowledgement is a few dozen bytes; anything past this is not one.
@@ -189,14 +189,15 @@ export function createLiveReporter(opts) {
    */
   const due = (origin) => {
     if (typeof origin !== 'string' || origin === '') return false;
+    const now = Date.now();
     const state = origins.get(origin);
+    // A tracked origin passed the checks below when it was added, so the common case — the real origin on
+    // every request — needs no URL parse.
+    if (state !== undefined) return now >= nextAnyAttemptAt && now >= state.nextAttemptAt;
+    if (now < nextAnyAttemptAt || origins.size >= MAX_ORIGINS) return false;
     let host;
     try { host = new URL(origin).hostname; } catch { return false; }
-    if (host === '' || isLocalHost(host)) return false;
-
-    const now = Date.now();
-    if (now < nextAnyAttemptAt) return false;
-    return state === undefined ? origins.size < MAX_ORIGINS : now >= state.nextAttemptAt;
+    return host !== '' && !isLocalHost(host);
   };
 
   return {

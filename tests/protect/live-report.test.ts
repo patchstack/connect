@@ -430,6 +430,42 @@ describe('createLiveReporter: the service acknowledges the build it stored', () 
       expect(posts.map((p) => p.body.origin).slice(3)).toEqual(hosts);
     });
 
+    it('sends one refresh when overlapping requests find it due together', async () => {
+      const { fetchImpl, posts } = transport(202, echo);
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      now += DAY;
+      await Promise.all([r.note(ORIGIN), r.note(ORIGIN), r.note(ORIGIN)]);
+      expect(posts).toHaveLength(2);
+    });
+
+    it('keeps the real origin refreshing on time while forged hosts come back for more rounds', async () => {
+      const { fetchImpl, posts } = transport(202, (body) =>
+        body.origin === ORIGIN ? echo(body) : JSON.stringify({ build_id: null, retry: true }));
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      const forged = Array.from({ length: 15 }, (_, i) => `https://forged${i}.example.net`);
+      const realAt: number[] = [0];
+      const start = now;
+      // Three days: forged hosts on every minute, the real origin on every minute after them.
+      for (let i = 0; i < 3 * 24 * 60; i++) {
+        now += MINUTE;
+        for (const h of forged) await r.note(h);
+        const before = posts.length;
+        await r.note(ORIGIN);
+        if (posts.length > before) realAt.push((now - start) / MINUTE);
+      }
+      // The forged hosts got a second round each…
+      expect(posts.filter((p) => p.body.origin !== ORIGIN).length).toBeGreaterThan(15 * 12);
+      // …and the real origin still refreshed once a day, at most a few minutes late, its own cooldown untouched.
+      const gaps = realAt.slice(1).map((t, i) => t - realAt[i]!);
+      expect(gaps).toHaveLength(3);
+      for (const gap of gaps) {
+        expect(gap).toBeGreaterThanOrEqual(24 * 60);
+        expect(gap).toBeLessThanOrEqual(24 * 60 + 16);
+      }
+    });
+
     it('keeps tracking at most 16 origins after they are acknowledged', async () => {
       const { fetchImpl, posts } = transport(202, echo);
       const r = reporter(fetchImpl, { buildId: BUILD });
