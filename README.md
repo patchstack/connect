@@ -599,7 +599,8 @@ const protection = await createProtection({
 
 Connect combines the configured names across active guards before the first request. Use the same
 Connect version throughout a process with more than one guard: if an earlier Connect version installed
-the Fetch guard first, the configured names are not applied and the guard warns once. The setting
+the Fetch guard first, the configured names and the Host drop are not applied, and the guard warns
+once when names are configured. The setting
 also needs `egress: true`; without it the guard warns once and the setting has no effect. The initial request
 and same-origin redirects retain their headers. Once stripped, credentials stay out of
 later hops in that chain. This applies when the Fetch guard follows the redirect. Code
