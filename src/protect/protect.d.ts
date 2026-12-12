@@ -515,9 +515,19 @@ export interface CreateProtectionOptions {
 
 export function createProtection(options?: CreateProtectionOptions): Promise<Protection>;
 
-export interface WebSocketAdmissionOptions {
-  authorize(request: import('node:http').IncomingMessage, context: { signal: AbortSignal }): boolean | Promise<boolean>;
-  accept(request: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: import('node:buffer').Buffer): void;
+export interface WebSocketUpgradeRequest {
+  method?: string;
+  url?: string;
+  headers: Record<string, string | string[] | undefined>;
+}
+
+export interface WebSocketAdmissionOptions<
+  UpgradeRequest extends WebSocketUpgradeRequest = WebSocketUpgradeRequest,
+  UpgradeSocket = unknown,
+  UpgradeHead extends Uint8Array = Uint8Array,
+> {
+  authorize: (request: UpgradeRequest, context: { signal: AbortSignal }) => boolean | Promise<boolean>;
+  accept: (request: UpgradeRequest, socket: UpgradeSocket, head: UpgradeHead) => void;
   /** Reserved and connected sockets, counted together. Defaults to 256. */
   maxConnections?: number;
   /** Authorization callbacks still running. Defaults to 32. */
@@ -528,7 +538,13 @@ export interface WebSocketAdmissionOptions {
 }
 
 /** Make the sole upgrade listener for a Node HTTP server with an application-supplied authorization policy. */
-export function createWebSocketAdmission(options: WebSocketAdmissionOptions): WebSocketAdmissionOptions['accept'];
+export function createWebSocketAdmission<
+  UpgradeRequest extends WebSocketUpgradeRequest = WebSocketUpgradeRequest,
+  UpgradeSocket = unknown,
+  UpgradeHead extends Uint8Array = Uint8Array,
+>(
+  options: WebSocketAdmissionOptions<UpgradeRequest, UpgradeSocket, UpgradeHead>,
+): WebSocketAdmissionOptions<UpgradeRequest, UpgradeSocket, UpgradeHead>['accept'];
 
 
 export const GUARD_PATH: string;
