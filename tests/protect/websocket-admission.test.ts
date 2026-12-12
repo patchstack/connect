@@ -306,6 +306,7 @@ it.each([
       'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 0\r\n\r\n',
   );
   expect(response.startsWith('HTTP/1.1 400 Bad Request\r\n')).toBe(true);
+  expect(response).toContain('\r\nContent-Length: 0\r\n');
   expect(authorize).not.toHaveBeenCalled();
   expect(accept).not.toHaveBeenCalled();
 });

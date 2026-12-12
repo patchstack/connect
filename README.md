@@ -726,7 +726,7 @@ For Vite 8 in middleware mode, forward accepted upgrades to the unbound HTTP ser
 provided through `server.ws.server`. Keep Vite's normal HMR checks enabled.
 
 When using `protection.screenUpgrades(server)`, call it on the HTTP server the
-application owns, the same server this guard listens on. Screening runs before every
+application owns, the server the admission handler is registered on. Screening runs before every
 `upgrade` listener, so a handshake the screen refuses never reaches admission and never
 takes a connection or pending slot. In Vite middleware mode, Vite has no HTTP server of
 its own and a Vite plugin has no `httpServer` to screen, so the application calls
@@ -737,8 +737,9 @@ Limits are global to each guard, not per client: `maxConnections` and
 authorizing, whoever sent it. A pending slot and a connection slot are taken before
 `authorize` runs, so one client opening many handshakes can fill the pending limit and
 the server refuses everyone else with 503 until those authorizations settle. Enforce a
-per-client cap inside `authorize` (for example by session or account, counted until the
-socket closes) and return `false` when a client is over it. The authorizer receives an
+per-client cap inside `authorize`, counted until the socket closes. Do the cheap checks
+first (missing credentials, a per-address or per-session count) and return `false` before
+any slow lookup, so a refused handshake frees its pending slot at once. The authorizer receives an
 abort signal on timeout or socket closure. Its pending slot stays reserved until the
 callback settles, so it should honor the signal and enforce its own dependency
 deadline. Admission ends at handoff. The WebSocket transport and application own
