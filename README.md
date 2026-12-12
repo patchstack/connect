@@ -346,7 +346,9 @@ exemption that needs it, is ineligible at this hook. The guard reports those ski
 same protection on the same request evaluates every rule again, against the request as it is by then,
 so a route or header that middleware rewrote in between is screened as rewritten. A detection this hook
 reported and let through (dry-run) is not reported again by the later pass while the request's method,
-target, headers and peer address are unchanged.
+target, headers and peer address are unchanged. The later pass then goes on to the rules after it, so a
+chain of guards can block on a rule that sits behind a dry-run rule, where one guard on its own stops
+at the first rule that matches.
 
 `protection.screenUpgrades(server)` does the same for the WebSocket handshakes (`upgrade` requests)
 of a Node `http.Server`. It runs before every `upgrade` listener on that server, including ones added

@@ -1973,7 +1973,9 @@ export async function createProtection(options = {}) {
       return JSON.stringify([
         requestField(req, 'method'),
         requestField(req, 'url'),
-        requestField(req, 'originalUrl'),
+        // The target as received. Express fills in `originalUrl` from `url` when it first sees a request,
+        // which changes nothing a rule reads; a rewrite of either changes this or `url` above.
+        requestField(req, 'originalUrl') ?? requestField(req, 'url'),
         requestField(req, 'headers'),
         req?.socket?.remoteAddress,
       ]);

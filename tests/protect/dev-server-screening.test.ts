@@ -431,6 +431,104 @@ describe('metadata-only pass followed by a full pass', () => {
     expect(p.detections.map((d) => d.id)).toEqual(['internal-route', 'internal-route']);
   });
 
+  it('enforces a block rule behind a dry-run rule the early pass already reported', async () => {
+    const detections: string[] = [];
+    const protection = await createProtection({
+      ...localOptions,
+      onDetect: (d: { rule?: { id?: string }; mode?: string }) => detections.push(`${d.rule?.id}:${d.mode}`),
+      rules: { firewall: [
+        { id: 'observed', enforcement: 'dry-run', rule_v2: [equals('server.HTTP_X_CLIENT', 'guest')] },
+        { id: 'enforced', rule_v2: [equals('post.mode', 'check')] },
+      ] },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const full = protection.node();
+    let reached = 0;
+    const server = createServer((req, res) => early(req, res, () => full(req, res, () => { reached++; res.end('ok'); })));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    const { port } = server.address() as AddressInfo;
+    const res = await fetch(`http://127.0.0.1:${port}/`, {
+      method: 'POST',
+      headers: { 'x-client': 'guest', 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'mode=check',
+    });
+    await res.arrayBuffer();
+    expect(res.status).toBe(403);
+    expect(reached).toBe(0);
+    expect(detections).toEqual(['observed:dry-run', 'enforced:block']);
+  });
+
+  it('enforces on a header middleware changed between the passes', async () => {
+    const detections: string[] = [];
+    const protection = await createProtection({
+      ...localOptions,
+      onDetect: (d: { rule?: { id?: string } }) => detections.push(String(d.rule?.id)),
+      rules: { firewall: [{ id: 'role', rule_v2: [equals('server.HTTP_X_ROLE', 'guest')] }] },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const later = protection.node({ inspectBody: false });
+    const statuses: number[] = [];
+    const res = { statusCode: 200, setHeader() {}, end() { statuses.push(res.statusCode); } };
+    const req = { method: 'GET', url: '/', headers: { host: 'localhost', 'x-role': 'member' }, socket: {} } as Record<string, any>;
+    let reached = false;
+    early(req, res, () => {
+      req.headers['x-role'] = 'guest';
+      later(req, res, () => { reached = true; });
+    });
+    expect(reached).toBe(false);
+    expect(statuses).toEqual([403]);
+    expect(detections).toEqual(['role']);
+  });
+
+  it('does not repeat a dry-run report when Express only fills in originalUrl', async () => {
+    const detections: string[] = [];
+    const protection = await createProtection({
+      ...localOptions,
+      mode: 'dry-run',
+      onDetect: (d: { rule?: { id?: string } }) => detections.push(String(d.rule?.id)),
+      rules: { firewall: [routePolicy] },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const later = protection.express();
+    const res = { statusCode: 200, setHeader() {}, end() {}, status() { return res; }, json() { return res; }, type() { return res; }, send() { return res; } };
+    const req = { method: 'GET', url: '/internal', headers: { host: 'localhost', 'x-client': 'guest' }, socket: {} } as Record<string, unknown>;
+    let reached = false;
+    early(req, res, () => {
+      req.originalUrl = req.url;
+      req.query = {};
+      later(req, res, () => { reached = true; });
+    });
+    expect(reached).toBe(true);
+    expect(detections).toEqual(['internal-route']);
+  });
+
+  it('reports again when the request cannot be fingerprinted', async () => {
+    const detections: string[] = [];
+    const protection = await createProtection({
+      ...localOptions,
+      mode: 'dry-run',
+      onDetect: (d: { rule?: { id?: string } }) => detections.push(String(d.rule?.id)),
+      rules: { firewall: [routePolicy] },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const later = protection.node({ inspectBody: false });
+    const res = { statusCode: 200, setHeader() {}, end() {} };
+    const headers = { host: 'localhost', 'x-client': 'guest' };
+    // Invisible to the screening, which reads the enumerable headers; fatal to serialising them.
+    Object.defineProperty(headers, 'toJSON', { value() { throw new Error('not serialisable'); } });
+    const req = { method: 'GET', url: '/internal', headers, socket: {} } as Record<string, unknown>;
+    let reached = false;
+    early(req, res, () => later(req, res, () => { reached = true; }));
+    expect(reached).toBe(true);
+    expect(detections).toEqual(['internal-route', 'internal-route']);
+  });
+
   it('evaluates query rules again under a later pass whose parser reads the query differently', async () => {
     const protection = await createProtection({
       ...localOptions,
