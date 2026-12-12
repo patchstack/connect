@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { deflateSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { RuleEngine } from '../../src/protect/engine/engine.js';
-import { fromFetchRequest, multipartBoundaries, multipartPartHeaders, parseBody } from '../../src/protect/engine/fetch.js';
+import { AS_RECEIVED, evaluateFetchRequest, fromFetchRequest, multipartBoundaries, multipartPartHeaders, parseBody } from '../../src/protect/engine/fetch.js';
 import { fromNodeRequest } from '../../src/protect/engine/node.js';
 import { RequestResolver } from '../../src/protect/engine/request.js';
 import { validateBundle } from '../../src/protect/rules/validate.js';
@@ -113,6 +114,34 @@ describe('multipart sources through the adapters', () => {
       expect(engine.evaluate(node(benign)).blocked).toBe(false);
       expect(engine.evaluate(await fetched(benign)).blocked).toBe(false);
     }
+  });
+
+  it('reads the part headers of an encoded Fetch body from each body it screens', async () => {
+    const encoded = (body: Uint8Array, coding: string) => fromFetchRequest(new Request('https://app.test/upload', {
+      method: 'POST', headers: { 'content-type': CT, 'content-encoding': coding }, body,
+    }));
+    const names = (req: unknown) => resolve(req, 'multipart.header_names');
+    const sent = '--b\r\ncontent-disposition: form-data; name="a"\r\nX-Decoded: 1\r\n\r\n1\r\n--b--\r\n';
+
+    // An ordinary gzip upload: the decoded body has the part, the bytes as received are not multipart.
+    const gzipped = await encoded(gzipSync(sent), 'gzip');
+    expect(names(gzipped)).toEqual(['content-disposition\nX-Decoded']);
+    expect(names((gzipped as any)[AS_RECEIVED])).toEqual([]);
+
+    // Data after the end of a deflate stream: a Fetch handler reading the bytes as sent sees this part.
+    const trailer = '\r\n--b\r\ncontent-disposition: form-data; name="t"\r\nX-Received: 1\r\n\r\nv\r\n--b--\r\n';
+    const trailed = await encoded(Buffer.concat([deflateSync(sent), Buffer.from(trailer)]), 'deflate');
+    expect(names(trailed)).toEqual(['content-disposition\nX-Decoded']);
+    expect(names((trailed as any)[AS_RECEIVED])).toEqual(['content-disposition\nX-Received']);
+
+    const partHeader = (name: string) => new RuleEngine({ firewall: [{
+      id: `part-${name}`, phase: 'request', action: 'block',
+      rule_v2: [{ parameter: 'multipart.header_names', match: { type: 'regex', value: `/^${name}$/im` } }],
+    }] });
+    expect(evaluateFetchRequest(partHeader('X-Decoded'), gzipped).blocked).toBe(true);
+    expect(evaluateFetchRequest(partHeader('X-Decoded'), trailed).blocked).toBe(true);
+    expect(evaluateFetchRequest(partHeader('X-Received'), trailed).blocked).toBe(true);
+    expect(evaluateFetchRequest(partHeader('X-Received'), gzipped).blocked).toBe(false);
   });
 
   it('answers nothing for a body that is not multipart', () => {

@@ -90,10 +90,12 @@ export async function fromFetchRequest(request, options = {}) {
   };
   if (receivedBody !== null) {
     // A Fetch handler reads the bytes as they were sent, not decoded, so those are screened as well.
+    // Everything read from the body (fields, uploads, part headers) comes from those bytes, not the decoded ones.
     const received = receivedBody ? parseBody(receivedBody, contentType) : { body: {}, files: undefined };
-    Object.defineProperty(shaped, AS_RECEIVED, {
-      value: { ...shaped, body: received.body, files: received.files, _rawBody: receivedBody },
-    });
+    const asReceived = { ...shaped, body: received.body, files: received.files, _rawBody: receivedBody };
+    if (received.parts === undefined) delete asReceived[MULTIPART_PARTS];
+    else asReceived[MULTIPART_PARTS] = received.parts;
+    Object.defineProperty(shaped, AS_RECEIVED, { value: asReceived });
   }
   return shaped;
 }
