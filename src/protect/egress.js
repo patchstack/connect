@@ -13,6 +13,7 @@
  * @returns {Promise<() => void>} uninstall (removes this screen; the last one out restores the patched surfaces)
  */
 import { notify } from './notify.js';
+import { HEADER_NAME } from './rules/contract.js';
 
 // fetch and node:http(s) are process-wide, so the guard on them is too: one wrapper per surface, shared
 // by every protection in the process (including another copy of this package), each registering its own
@@ -72,8 +73,25 @@ function anyRefuses(screens, url, host, method) {
   return refused;
 }
 
-export async function installEgressGuard({ shouldBlock, onBlock, onSkip, dnsScreen = true, lookup, allowHosts } = {}) {
+const DEFAULT_REDIRECT_CREDENTIALS = ['authorization', 'cookie', 'proxy-authorization'];
+
+function credentialHeaderNames(names = []) {
+  if (!Array.isArray(names)) throw new TypeError('redirectSensitiveHeaders must be a list of HTTP header names');
+  const headers = new Set();
+  for (const name of names) {
+    if (typeof name !== 'string' || HEADER_NAME.exec(name)?.[0] !== name) {
+      throw new TypeError('redirectSensitiveHeaders must contain only HTTP header names');
+    }
+    headers.add(name.toLowerCase());
+  }
+  return headers;
+}
+
+export async function installEgressGuard({
+  shouldBlock, onBlock, onSkip, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
+} = {}) {
   if (typeof shouldBlock !== 'function') return () => {};
+  const sensitiveHeaders = credentialHeaderNames(redirectSensitiveHeaders);
   const exempt = new Set((allowHosts ?? []).map((h) => String(h).toLowerCase()));
 
   const block = (url, host, method) => {
@@ -147,7 +165,7 @@ export async function installEgressGuard({ shouldBlock, onBlock, onSkip, dnsScre
     });
 
   const registry = egressRegistry();
-  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip };
+  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders };
   registry.screens.add(own);
 
   // 1. global fetch — synchronous install, so it's active the instant this returns (no startup race).
@@ -284,6 +302,11 @@ export async function installEgressGuard({ shouldBlock, onBlock, onSkip, dnsScre
       // alongside the first request: most calls never redirect, so their first byte must not wait for a
       // complete request body.
       const headers = new Headers(cur.headers);
+      // A guard present at dispatch keeps its credential policy for this entire redirect chain.
+      const credentials = new Set(DEFAULT_REDIRECT_CREDENTIALS);
+      for (const screen of registry.screens) {
+        for (const name of screen.sensitiveHeaders ?? []) credentials.add(name);
+      }
       const signal = cur.signal;
       let retained;
       const replay = sendAsItCame
@@ -343,10 +366,8 @@ export async function installEgressGuard({ shouldBlock, onBlock, onSkip, dnsScre
           }
           body = captured.body;
         }
-        // Drop credentials on a cross-origin hop, mirroring the browser.
         if (new URL(next).origin !== new URL(url).origin) {
-          headers.delete('authorization');
-          headers.delete('cookie');
+          for (const name of credentials) headers.delete(name);
         }
         await screenUrl(next, method);
         url = next;

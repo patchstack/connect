@@ -2133,6 +2133,7 @@ export async function createProtection(options = {}) {
       onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
       dnsScreen: options.screenDns !== false,
       allowHosts,
+      redirectSensitiveHeaders: options.redirectSensitiveHeaders,
     });
   }
 

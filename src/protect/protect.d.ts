@@ -470,6 +470,9 @@ export interface CreateProtectionOptions {
   trustLocalRuleScope?: boolean;
   /** Opt in to wrapping global fetch to screen the app's outbound calls (SSRF). */
   egress?: boolean;
+  /** Additional credentials to strip from cross-origin redirects followed by the egress Fetch guard.
+   * Header names are case-insensitive. Active guards combine their configured names. */
+  redirectSensitiveHeaders?: readonly string[];
   /** Hosts exempt from egress screening. */
   allowHosts?: string[];
   /**

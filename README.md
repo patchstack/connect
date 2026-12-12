@@ -581,6 +581,28 @@ The Patchstack Connector is a floating control whose form follows the site's cla
 
 - **Turning the widget off:** run `npx @patchstack/connect widget --remove`, or set `"widget": false` in `.patchstackrc.json`. Only the widget tag stops; the production marker stays, because Patchstack needs it to recognise your live build. `setup` saves `"widget": false` itself when it sets up a new project without `--widget`.
 
+## Protect credentials on outbound redirects
+
+When Connect follows a Fetch redirect, a change in scheme, hostname or port strips
+`Authorization`, `Cookie` and `Proxy-Authorization` from the next request. Declare
+any additional credential headers as part of the egress policy.
+
+```js
+import { createProtection } from '@patchstack/connect/protect';
+
+const protection = await createProtection({
+  egress: true,
+  redirectSensitiveHeaders: ['X-API-Key', 'X-Service-Token'],
+});
+```
+
+Connect combines the configured names across active guards before the first request. Use the same
+Connect version throughout a process with more than one guard. The initial request
+and same-origin redirects retain their headers. Once stripped, credentials stay out of
+later hops in that chain. This applies when the Fetch guard follows the redirect. Code
+that selects the next request itself, including SDKs with their own redirect handler,
+must apply its own credential policy at that point.
+
 ## Host-managed Node applications
 
 For one Patchstack site per Node application process, provision a site and set
