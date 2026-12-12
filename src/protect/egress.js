@@ -8,6 +8,7 @@
 /**
  * @param {{ shouldBlock: (url:string, host:string|null, method:string)=>boolean,
  *           onBlock?: (info:{url:string,host:string|null,method:string})=>void,
+ *           onWarning?: (message:string)=>void,
  *           dnsScreen?: boolean,
  *           lookup?: Function }} opts
  * @returns {Promise<() => void>} uninstall (removes this screen; the last one out restores the patched surfaces)
@@ -88,7 +89,7 @@ function credentialHeaderNames(names = []) {
 }
 
 export async function installEgressGuard({
-  shouldBlock, onBlock, onSkip, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
+  shouldBlock, onBlock, onSkip, onWarning, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
 } = {}) {
   if (typeof shouldBlock !== 'function') return () => {};
   const sensitiveHeaders = credentialHeaderNames(redirectSensitiveHeaders);
@@ -170,6 +171,19 @@ export async function installEgressGuard({
 
   // 1. global fetch — synchronous install, so it's active the instant this returns (no startup race).
   const originalFetch = globalThis.fetch;
+  if (
+    sensitiveHeaders.size > 0 &&
+    typeof originalFetch === 'function' &&
+    originalFetch.__patchstackGuarded &&
+    !originalFetch.__patchstackRedirectCredentials &&
+    typeof onWarning === 'function'
+  ) {
+    onWarning(
+      '[patchstack] redirectSensitiveHeaders is not applied: an earlier copy of @patchstack/connect in this ' +
+        'process installed the Fetch guard, and it strips only its own fixed credential headers on ' +
+        'cross-origin redirects. Use one Connect version throughout the process.',
+    );
+  }
   if (typeof originalFetch === 'function' && !originalFetch.__patchstackGuarded) {
     const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
     const MAX_REDIRECTS = 20;
@@ -368,12 +382,18 @@ export async function installEgressGuard({
         }
         if (new URL(next).origin !== new URL(url).origin) {
           for (const name of credentials) headers.delete(name);
+          // A caller-set Host names the origin it was written for, so it is dropped as Node's fetch
+          // drops it; the next hop then carries the Host of its own URL.
+          headers.delete('host');
         }
         await screenUrl(next, method);
         url = next;
       }
     };
     guarded.__patchstackGuarded = true;
+    // Marks a wrapper that applies each registered screen's `sensitiveHeaders`. A wrapper installed by
+    // an earlier copy of this package without it strips only its own fixed credential headers.
+    guarded.__patchstackRedirectCredentials = true;
     globalThis.fetch = guarded;
     // Released only while it is still the global: a wrapper layered on top later (an APM agent, …)
     // keeps calling this one, which then stays registered and screens with whichever screens are
