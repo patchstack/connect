@@ -343,8 +343,9 @@ target, query, cookies, headers and peer address. It passes the stream to the ne
 without reading it or populating `req.body`. A rule that needs the body, or has a matching-scope
 exemption that needs it, is ineligible at this hook. The guard reports those skips in
 `coverage().skipped['request:body-inspection-disabled']`. A later `node()` or `express()` of the
-same protection on the same request evaluates only the rules this hook could not decide, so each
-detection is reported once.
+same protection on the same request does not evaluate again the rules this hook already decided from
+the method, target, headers and peer address, so their detections are reported once. Rules on the
+query or cookies are evaluated again there, because a framework's parser can read them differently.
 
 `protection.screenUpgrades(server)` does the same for the WebSocket handshakes (`upgrade` requests)
 of a Node `http.Server`. It runs before every `upgrade` listener on that server, including ones added
@@ -393,8 +394,13 @@ What this cannot cover:
   HMR port (Vite's `server.hmr.port`). Vite in middleware mode has no HTTP server of its own, so the
   application that owns it calls `screenUpgrades`.
 - Dev servers that are not Node (for example Bun's or Deno's own servers).
-- What a rule cannot see: `server.REQUEST_URI` is the target after URL parsing, so dot segments are
-  resolved and a `#` fragment is dropped. `server.REQUEST_PATH` is the path as received, decoded.
+- The request target exactly as received. `server.REQUEST_URI` is the path and query after URL
+  parsing and decoding: dot segments are resolved, `\` becomes `/`, and a `#` fragment is dropped.
+  `server.REQUEST_PATH` is the received path up to the first `?` or `#`, percent-decoded, with dot
+  segments left as they were.
+- A rule that reads the query or cookies and the body together (for example `["get.x", "post.x"]`) is
+  not applied by the metadata-only hook, even where the query alone would match. It is counted as
+  `request:body-inspection-disabled`.
 
 Keep private ingress or a trusted access proxy in front of dev servers where you can, and keep
 installing upstream security updates.

@@ -70,7 +70,8 @@ export interface Protection {
     maxBodyBytes?: number;
     /** Leave the request stream to downstream middleware. Rules or exemptions that need the body
      *  make the affected rule ineligible at this hook. Defaults to true. A later `node()` or `express()`
-     *  of the same protection on the same request evaluates only the rules this pass could not decide. */
+     *  of the same protection on the same request skips the rules this pass decided from `server.*`
+     *  sources and `cross_origin` alone. */
     inspectBody?: boolean;
     screenResponses?: boolean;
   }): (req: unknown, res: unknown, next: () => void) => void;
@@ -534,7 +535,7 @@ export function createProtection(options?: CreateProtectionOptions): Promise<Pro
 
 /**
  * A Vite plugin for the dev server (`vite`) and the preview server (`vite preview`). Each server gets a
- * protection created from `options`, stopped when the server closes. Ordinary requests are screened
+ * protection created from `options`, stopped when the server (or its HTTP server) closes. Ordinary requests are screened
  * before Vite's own middleware with `node({ inspectBody: false })`, and WebSocket upgrades with
  * `screenUpgrades`. Does not import Vite.
  */

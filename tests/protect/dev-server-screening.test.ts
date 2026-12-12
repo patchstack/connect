@@ -138,6 +138,41 @@ describe('Vite dev server', () => {
     expect(client.body.length).toBeGreaterThan(0);
   });
 
+  it('runs ahead of the middleware Vite installs before plugins', async () => {
+    const root = await tempRoot();
+    const server = await createViteServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      optimizeDeps: { noDiscovery: true },
+      server: { host: '127.0.0.1', port: 0 },
+      plugins: [createVitePlugin({ ...localOptions, rules: { firewall: policies } })],
+    });
+    cleanups.push(() => server.close());
+    await server.listen(0);
+    const { port } = server.httpServer!.address() as AddressInfo;
+    // Vite's own host validation would refuse this too; the rule's id shows the guard answered first.
+    const refused = await rawGet(port, '/', { host: `rebind.example:${port}` });
+    expect(refused.status).toBe(403);
+    expect(JSON.parse(refused.body).rule).toBe('dev-unexpected-host');
+  });
+
+  it('screens a middleware-mode server, which has no HTTP server, and closes it', async () => {
+    const root = await tempRoot();
+    const server = await createViteServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      optimizeDeps: { noDiscovery: true },
+      server: { middlewareMode: true, ws: false },
+      plugins: [createVitePlugin({ ...localOptions, rules: { firewall: policies } })],
+    });
+    expect(server.httpServer).toBeNull();
+    const stack = (server.middlewares as unknown as { stack: Array<{ handle: { name?: string } }> }).stack;
+    expect(stack.length).toBeGreaterThan(0);
+    await server.close();
+  });
+
   it('refuses a request whose Host the server was not started for', async () => {
     const { port } = await startVite(true);
     const refused = await rawGet(port, '/main.js', { host: `rebind.example:${port}` });
@@ -289,7 +324,7 @@ describe('metadata-only pass followed by a full pass', () => {
       onDetect: (d: { rule?: { id?: string } }) => detections.push(String(d.rule?.id)),
       rules: {
         firewall: [
-          { id: 'metadata', rule_v2: [equals('get.mode', 'check')] },
+          { id: 'metadata', rule_v2: [equals('server.HTTP_X_MODE', 'check')] },
           { id: 'body', rule_v2: [equals('post.mode', 'check')] },
           { id: 'exempted-by-body', rule_v2: [equals('get.exempt', 'maybe')] },
         ],
@@ -304,13 +339,13 @@ describe('metadata-only pass followed by a full pass', () => {
     await once(server, 'listening');
     cleanups.push(() => new Promise((resolve) => server.close(resolve)));
     const { port } = server.address() as AddressInfo;
-    const post = (path: string, body: string) => fetch(`http://127.0.0.1:${port}${path}`, {
+    const post = (path: string, body: string, headers: Record<string, string> = {}) => fetch(`http://127.0.0.1:${port}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
       body,
     });
 
-    expect((await post('/?mode=check', 'mode=check')).status).toBe(200);
+    expect((await post('/', 'mode=check', { 'x-mode': 'check' })).status).toBe(200);
     expect(detections).toEqual(['metadata', 'body']);
 
     detections.length = 0;
@@ -320,5 +355,29 @@ describe('metadata-only pass followed by a full pass', () => {
     detections.length = 0;
     expect((await post('/?exempt=maybe', 'exempt=yes')).status).toBe(200);
     expect(detections).toEqual([]);
+  });
+  it('evaluates query rules again under a later pass whose parser reads the query differently', async () => {
+    const protection = await createProtection({
+      ...localOptions,
+      rules: { firewall: [{ id: 'nested-query', rule_v2: [{ parameter: 'get.a', match: { type: 'contains', value: 'blocked-value' } }] }] },
+    });
+    cleanups.push(() => protection.stop());
+    const early = protection.node({ inspectBody: false });
+    const later = protection.express();
+    const statuses: number[] = [];
+    const res = () => {
+      const r = { statusCode: 200, status(code: number) { statuses.push(code); return r; }, json() { return r; }, type() { return r; }, send() { return r; }, setHeader() {}, end() {} };
+      return r;
+    };
+    const req = { method: 'GET', url: '/?a[b]=blocked-value', originalUrl: '/?a[b]=blocked-value', headers: { host: 'localhost' }, socket: {} } as Record<string, unknown>;
+    let reached = false;
+    await new Promise<void>((resolve) => early(req, res(), () => {
+      // An extended query parser reads `a[b]` as a nested object, which the first pass never saw.
+      req.query = { a: { b: 'blocked-value' } };
+      later(req, res(), () => { reached = true; });
+      resolve();
+    }));
+    expect(reached).toBe(false);
+    expect(statuses).toEqual([403]);
   });
 });

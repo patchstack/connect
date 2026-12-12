@@ -158,12 +158,22 @@ export function createVitePlugin(options = {}) {
 
     // In middleware mode there is no HTTP server here: the host application owns it and its upgrades.
     const httpServer = server?.httpServer;
-    if (httpServer) {
-      const removeUpgradeScreen = protection.screenUpgrades(httpServer);
-      httpServer.once('close', () => {
-        removeUpgradeScreen();
-        protection.stop().catch(() => {});
-      });
+    const removeUpgradeScreen = httpServer ? protection.screenUpgrades(httpServer) : () => {};
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      removeUpgradeScreen();
+      protection.stop().catch(() => {});
+    };
+    httpServer?.once('close', stop);
+    // The HTTP server does not close in middleware mode, or when the server never listened.
+    if (typeof server?.close === 'function') {
+      const close = server.close;
+      server.close = function () {
+        stop();
+        return Reflect.apply(close, this, arguments);
+      };
     }
   };
   return { name: 'patchstack-protect', configureServer: attach, configurePreviewServer: attach };
@@ -1964,8 +1974,8 @@ export async function createProtection(options = {}) {
   // A refused upgrade gets a complete HTTP response on the raw socket, which is then closed. Nothing
   // else on the server sees the request.
   const refuseUpgrade = (socket, result) => {
-    const body = JSON.stringify(blockBody(result));
     try {
+      const body = JSON.stringify(blockBody(result));
       // A client that has already gone must not turn into an unhandled socket error in the host.
       socket.on('error', () => {});
       if (!socket.writable) {
@@ -2249,9 +2259,9 @@ export async function createProtection(options = {}) {
       const ownEmit = Object.hasOwn(server, 'emit');
       const original = server.emit;
       let active = true;
-      const emit = function (event, ...args) {
-        if (active && event === 'upgrade' && screenUpgrade(args[0], args[1])) return true;
-        return Reflect.apply(original, this, [event, ...args]);
+      const emit = function (event, req, socket) {
+        if (active && event === 'upgrade' && screenUpgrade(req, socket)) return true;
+        return Reflect.apply(original, this, arguments);
       };
       server.emit = emit;
 

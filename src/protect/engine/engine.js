@@ -1222,6 +1222,22 @@ export function matchValue(type, value, matchVal, matchObj) {
 // These sources can be resolved before another middleware takes ownership of the body.
 const EARLY_REQUEST_SOURCES = new Set(['get', 'cookie', 'server', 'false']);
 
+// Sources whose value does not depend on how a framework parses the request: a later pass, with
+// another query or cookie parser in front of it, reads exactly what the metadata-only pass read.
+const TRANSPORT_SOURCES = new Set(['server', 'false']);
+
+function readsOnlyTransport(conditions) {
+  return conditions.every((condition) => {
+    if (!condition || typeof condition !== 'object') return false;
+    const { parameter, match, rules } = condition;
+    if (parameter === 'rules' && Array.isArray(rules)) return readsOnlyTransport(rules);
+    if (match?.type === 'cross_origin') return true;
+    const sources = Array.isArray(parameter) ? parameter : [parameter];
+    return sources.every((source) =>
+      typeof source === 'string' && TRANSPORT_SOURCES.has(source.split('.', 1)[0]));
+  });
+}
+
 function canScreenWithoutBody(conditions) {
   return conditions.every((condition) => {
     if (!condition || typeof condition !== 'object') return false;
@@ -1460,14 +1476,15 @@ export class RuleEngine {
     return false;
   }
 
-  // Whether a metadata-only pass reaches a final decision on `rule`: its conditions and every exemption
-  // that can apply to it read no body. A rule matched there whose exemption needs the body was left
-  // undecided, so a later pass with the body still has to evaluate it.
+  // Whether a metadata-only pass reached a decision on `rule` that a later pass would repeat: its
+  // conditions read only transport facts (a query or cookie can parse differently under the later
+  // pass's framework), and every exemption that can apply to it reads no body. A rule matched there whose
+  // exemption needs the body was left undecided, so a later pass still has to evaluate it.
   #decidedWithoutBody(rule) {
     let known = this.#bodyFree.get(rule);
     if (known === undefined) {
       const whitelists = Array.isArray(this.#whitelists) ? this.#whitelists : [];
-      known = canScreenWithoutBody(rule.rule_v2) && whitelists.every((whitelist) =>
+      known = readsOnlyTransport(rule.rule_v2) && whitelists.every((whitelist) =>
         !Array.isArray(whitelist?.rule_v2)
         || (whitelist.rule_id && whitelist.rule_id !== rule.id)
         || canScreenWithoutBody(whitelist.rule_v2));
