@@ -107,7 +107,7 @@ describe('the retained prefix', () => {
     const req: any = Readable.from([Buffer.from('{"note":"é"}')]);
     req.setEncoding('utf8');
     const read = await readPrefix(req, 64);
-    expect(read).toEqual({ text: '{"note":"é"}', overflow: false, size: 13, failed: false });
+    expect(read).toEqual({ text: '{"note":"é"}', overflow: false, size: 13, failed: false, bytes: Buffer.from('{"note":"é"}') });
   });
 });
 
