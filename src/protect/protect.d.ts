@@ -515,6 +515,19 @@ export interface CreateProtectionOptions {
 
 export function createProtection(options?: CreateProtectionOptions): Promise<Protection>;
 
+export const GUARD_PATH: string;
+
+/** Browser-tunnel guard: evaluate then forward to the app's own Supabase project (SSRF-pinned). */
+export function createSupabaseGuard(opts: {
+  protection: Protection;
+  supabaseUrl?: string | undefined;
+  fetchImpl?: typeof fetch;
+  /** Maximum tunneled request body size. Default 1 MiB. */
+  maxBodyBytes?: number;
+  /** Maximum upstream request duration. Default 30 seconds. */
+  timeoutMs?: number;
+}): (request: Request, ...hostArgs: unknown[]) => Promise<Response>;
+
 export interface WebSocketUpgradeRequest {
   method?: string;
   url?: string;
@@ -545,20 +558,6 @@ export function createWebSocketAdmission<
 >(
   options: WebSocketAdmissionOptions<UpgradeRequest, UpgradeSocket, UpgradeHead>,
 ): WebSocketAdmissionOptions<UpgradeRequest, UpgradeSocket, UpgradeHead>['accept'];
-
-
-export const GUARD_PATH: string;
-
-/** Browser-tunnel guard: evaluate then forward to the app's own Supabase project (SSRF-pinned). */
-export function createSupabaseGuard(opts: {
-  protection: Protection;
-  supabaseUrl?: string | undefined;
-  fetchImpl?: typeof fetch;
-  /** Maximum tunneled request body size. Default 1 MiB. */
-  maxBodyBytes?: number;
-  /** Maximum upstream request duration. Default 30 seconds. */
-  timeoutMs?: number;
-}): (request: Request, ...hostArgs: unknown[]) => Promise<Response>;
 
 /**
  * Server-function guard: inspect a TanStack server function's decoded args against the same
