@@ -1,5 +1,5 @@
 import { parseCookieHeader } from './cookies.js';
-import { decodeHtmlEntities, safeUrlDecode, REQUEST_PATH } from './normalizer.js';
+import { decodeHtmlEntities, safeUrlDecode, MULTIPART_PARTS, RAW_REQUEST, REQUEST_PATH } from './normalizer.js';
 import { setOwn } from './own.js';
 
 // Resolvable DATA attributes of an uploaded file part (files.<name>.<attr>). The engine only exposes
@@ -94,10 +94,25 @@ function mapStringLeaves(root, fn, onLimit) {
   return top;
 }
 
+/** `names` as the own keys of an object, each holding an empty object; null when there are none. */
+function namesAsKeys(names) {
+  let out = null;
+  for (const name of names) {
+    if (typeof name !== 'string') continue;
+    out ??= {};
+    setOwn(out, name, {});
+  }
+  return out;
+}
+
 export class RequestResolver {
   #req;
   #cookies;
   #skips = new Set();
+  // Built on first use and kept for the evaluation: every rule reading `body` or `query` shares them.
+  #fileNames;
+  #sentQueryNames;
+  #textBody;
 
   constructor(req) {
     this.#req = req;
@@ -131,6 +146,34 @@ export class RequestResolver {
       return this.#resolveAll();
     }
 
+    // The whole parsed body and query string, as structures. A key-shape matcher (`deep_key`) needs the
+    // field NAMES, and every keyed form gives them away: `post.*` answers with values only.
+    //
+    // Each also answers with the field names a host parser may have read and left out of that structure,
+    // as keys holding empty objects, so they add names for a key matcher and no leaves for a scalar one:
+    // the names of uploaded file parts, which an upload parser files apart from the body, and the query
+    // string as sent, which an extended parser stripped of prototype keys while another parser in the
+    // same application can still read them.
+    if (parameter === 'body') {
+      // A text parser in the host (express.text, bodyParser.text) leaves the body a string, which the
+      // handler then reads as JSON. The Node and Fetch adapters read such a body as JSON already, so a
+      // host-parsed string is read the same way: as its JSON object or array, when it is one.
+      const body = typeof this.#req.body === 'string'
+        ? (this.#textBody ??= { value: jsonContainer(this.#req.body) }).value
+        : this.#req.body;
+      const values = this.#wholeContainer(body);
+      const fileNames = (this.#fileNames ??= { value: this.#fileFieldNames() }).value;
+      if (fileNames !== null) values.push(fileNames);
+      return values;
+    }
+
+    if (parameter === 'query') {
+      const values = this.#wholeContainer(this.#req.query);
+      const sentNames = (this.#sentQueryNames ??= { value: this.#querySentNames() }).value;
+      if (sentNames !== null) values.push(sentNames);
+      return values;
+    }
+
     const dotIndex = parameter.indexOf('.');
     if (dotIndex === -1) {
       return [];
@@ -156,9 +199,28 @@ export class RequestResolver {
         return this.#resolveResponse(key);
       case 'egress':
         return this.#resolveEgress(key);
+      case 'multipart':
+        return this.#resolveMultipart(key);
       default:
         return [];
     }
+  }
+
+  // Each multipart part's headers as sent: `header_names` (one value per part, the names one per line)
+  // and `content_disposition` (every Content-Disposition value, verbatim). Only the adapters that read
+  // the body bytes keep them; where a host parser consumed the stream first, a multipart request is
+  // reported as unseen rather than passed as if it had no headers.
+  #resolveMultipart(key) {
+    const record = Object.hasOwn(this.#req, MULTIPART_PARTS) ? this.#req[MULTIPART_PARTS] : undefined;
+    if (record === null || typeof record !== 'object' || typeof record.read !== 'function') {
+      const contentType = this.#req.headers?.['content-type'];
+      if (typeof contentType === 'string' && /^\s*multipart\//i.test(contentType)) this.noteSkip('multipart-headers-unavailable');
+      return [];
+    }
+    const parts = record.read();
+    if (key === 'header_names') return [...parts.headerNames];
+    if (key === 'content_disposition') return [...parts.dispositions];
+    return [];
   }
 
   // Response-phase sources (req._response = { status, headers, body }). Lets rules inspect
@@ -339,10 +401,67 @@ export class RequestResolver {
     return Object.hasOwn(cookies, key) ? [cookies[key]] : [];
   }
 
+  #wholeContainer(value) {
+    return value !== null && typeof value === 'object' ? [value] : [];
+  }
+
+  /** The field names of the uploaded file parts, as keys, or null when there are none. */
+  #fileFieldNames() {
+    const files = this.#req.files;
+    if (files === null || typeof files !== 'object') return null;
+    // Keyed by field name (this engine's adapters and most upload parsers), or a list of parts each
+    // naming its field (`fieldname`, as a list-producing upload parser records it).
+    const names = Array.isArray(files)
+      ? files.map((part) => (part !== null && typeof part === 'object' && Object.hasOwn(part, 'fieldname') ? part.fieldname : undefined))
+      : Object.keys(files);
+    return namesAsKeys(names);
+  }
+
+  /** The field names of the query string as sent, read by a flat parser, or null when it has none. */
+  #querySentNames() {
+    const raw = this.#rawRequest();
+    const target = raw?.target;
+    if (typeof target !== 'string') return null;
+    const start = target.indexOf('?');
+    if (start === -1) return null;
+    const end = target.indexOf('#', start);
+    const names = [];
+    for (const [name] of new URLSearchParams(target.slice(start + 1, end === -1 ? undefined : end))) names.push(name);
+    return namesAsKeys(names);
+  }
+
+  #rawRequest() {
+    const raw = Object.hasOwn(this.#req, RAW_REQUEST) ? this.#req[RAW_REQUEST] : undefined;
+    return raw !== null && typeof raw === 'object' ? raw : null;
+  }
+
   #resolveServer(key) {
     const req = this.#req;
 
     switch (key) {
+      case 'REQUEST_URI_RAW': {
+        // Exactly the target the application was handed: no decoding, and no case, whitespace, slash or
+        // dot-segment handling. Where only a platform-parsed URL exists, that is what an app on the
+        // platform routes on; it is still answered, and the gap is reported, because the request line
+        // itself was never observed.
+        const raw = this.#rawRequest();
+        if (raw === null || typeof raw.target !== 'string') return [];
+        if (raw.targetSource !== 'transport') this.noteSkip('raw-target-unavailable');
+        return [raw.target];
+      }
+      case 'REQUEST_TARGET_SOURCE': {
+        const raw = this.#rawRequest();
+        return raw !== null && typeof raw.targetSource === 'string' ? [raw.targetSource] : [];
+      }
+      case 'RAW_HEADER_NAMES': {
+        // Names only, in arrival order and spelling, one per line: letter case and duplicates survive
+        // where the transport kept them. No values, so a rule naming this source permits capturing no
+        // header value.
+        const raw = this.#rawRequest();
+        if (raw === null) return [];
+        if (!raw.headerNamesPreserved) this.noteSkip('raw-headers-unavailable');
+        return [raw.headers.map(([name]) => name).join('\n')];
+      }
       case 'REQUEST_URI':
         return [req.originalUrl ?? req.url ?? '/'];
       case 'REQUEST_PATH':
@@ -367,6 +486,18 @@ export class RequestResolver {
       case 'CONTENT_LENGTH':
         return req.headers?.['content-length'] ? [req.headers['content-length']] : [];
       default: {
+        if (key.startsWith('RAW_HTTP_')) {
+          // Every occurrence of the header, each value exactly as received and not normalized. The name
+          // is compared without regard to case, as HTTP defines it.
+          const raw = this.#rawRequest();
+          if (raw === null) return [];
+          const wanted = key.substring(9).toLowerCase().replace(/_/g, '-');
+          const values = [];
+          for (const [name, value] of raw.headers) {
+            if (name.toLowerCase() === wanted) values.push(value);
+          }
+          return values;
+        }
         if (key.startsWith('HTTP_')) {
           const headerName = key.substring(5).toLowerCase().replace(/_/g, '-');
           const headers = req.headers;
@@ -556,5 +687,15 @@ export class RequestResolver {
 
     this.#cookies = parseCookieHeader(this.#req.headers?.cookie);
     return this.#cookies;
+  }
+}
+
+/** The text parsed as JSON when that yields an object or array; otherwise null. */
+function jsonContainer(text) {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed !== null && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
   }
 }

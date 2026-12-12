@@ -518,9 +518,417 @@ function arrayKeyValue(value, matchObj) {
 }
 
 // Match types that operate on the whole container (not per-leaf): `isset` (presence) and
-// `array_in_array` / `array_key_value` (structural). Everything else is a scalar matcher that must
-// fan out over the leaves of an object/array value.
-const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_value']);
+// `array_in_array` / `array_key_value` / `deep_key` (structural). Everything else is a scalar matcher
+// that must fan out over the leaves of an object/array value.
+const WHOLE_VALUE_MATCH_TYPES = new Set(['isset', 'array_in_array', 'array_key_value', 'deep_key']);
+
+// The `deep_key` walk's budget, counting containers and keys together. There is no depth bound: the walk
+// is iterative, and a recursive merge follows a parsed value to any depth, so a key below a fixed depth
+// is as much a match as one above it. The budget is above what any 1 MiB body can produce (the densest
+// is `[[[…]]]`, one container per byte at two entries each), so a body the adapters accept is searched
+// whole. A larger one from a host parser with a raised limit, or a shared or cyclic node only a host can
+// build, reaches it; the value's key names are then scanned instead (`keyNamesMayHold`), and the bound
+// is reported.
+const DEEP_KEY_MAX_ENTRIES = 4_000_000;
+// The key-name scan's own bound, counting the key names and array elements it reads, and with a nested
+// value match the values it checks. The walk's budget counts containers and keys together, so a value the
+// walk ran out on can still fit this bound, and the scan then reads every name in it. Reaching the bound
+// ends the scan, and the inspection is reported as incomplete (`key-scan-cap`) rather than as no match or
+// as a match, so the scan is never silently narrower than the walk, nor wider than the rule.
+const DEEP_KEY_MAX_SCAN_ENTRIES = 4_000_000;
+
+// The characters that split one field name into segments the way path-setting parsers read it:
+// `a[__proto__][x]` (bracket notation, kept as one literal key by a flat form parser) and
+// `a.__proto__.x` (dot paths, read by unflatten and set-by-path helpers).
+const KEY_SEGMENT_SEPARATOR = /[[\].]/;
+// Quotes and escapes in a bracket segment: a path parser that unquotes bracket segments reads
+// `a["__proto__"]` and `a['__pro\to__']` as `__proto__`.
+const BRACKET_QUOTING = /["'\\]/g;
+
+/** A field name's segments, or null for a name that is one plain segment (most names; nothing allocated). */
+function keySegments(name) {
+  if (!KEY_SEGMENT_SEPARATOR.test(name)) return null;
+  const unquote = name.includes('[');
+  const out = [];
+  for (let part of name.split(KEY_SEGMENT_SEPARATOR)) {
+    if (unquote) part = part.replace(BRACKET_QUOTING, '');
+    if (part !== '') out.push(part);
+  }
+  return out;
+}
+
+/** The own value at `key`, without running a getter or reading through a prototype. */
+function ownDataValue(node, key) {
+  const descriptor = Object.getOwnPropertyDescriptor(node, key);
+  return descriptor !== undefined && Object.hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+}
+
+/**
+ * Past the walk's budget: could the value hold a key the spec names? A path qualifies when each of its
+ * segments appears in some own key name, read as written or with bracket quoting dropped (the walk
+ * unquotes only inside brackets, so a segment holding a quote can match a name as written). A key pattern
+ * qualifies when it matches some own key name or one of its segments, the same candidates the walk tests.
+ * Every name the walk would have compared is among those, so this is wider than the walk, never narrower.
+ *
+ * With a nested value match (`accept`) a key name alone is not enough: the rule asks for a value, so each
+ * key is tested exactly as the walk tests it (`keyHolds`), against the value at the key. Seeing each node
+ * once gives the walk's answer, since what a key holds does not depend on the route to it.
+ *
+ * It reads the value the way the walk does, through own data descriptors only: no getter, `toJSON` or
+ * inherited method runs. An array whose `length` fits the remaining bound is read slot by slot, as the
+ * walk reads it. One whose `length` does not is read from its own index properties, so a sparse array
+ * costs the elements it holds, not its `length`. Unlike the walk it tracks the nodes it has seen, so a
+ * shared or cyclic node is read once.
+ *
+ * The scan has its own bound, `budget.entries` key names and array elements, which a value check spends
+ * too. Reaching it returns `null`: the value was not read whole, or a value at a key was not checked, and
+ * the caller reports that rather than a miss or a match.
+ *
+ * @returns {boolean | null}
+ */
+function keyNamesMayHold(root, spec, budget, accept = null) {
+  const { paths, keyPattern } = spec;
+  const wanted = [...new Set(paths.flat())];
+  const firsts = new Set(paths.map((path) => path[0]));
+  const found = new Set();
+  const seen = new Set([root]);
+  const nodes = [root];
+  const push = (child) => {
+    if (child !== null && typeof child === 'object' && !seen.has(child)) {
+      seen.add(child);
+      nodes.push(child);
+    }
+  };
+
+  // Names and array elements are counted: every node but the root is reached through one, and is read
+  // once. With a nested match, the values checked at keys and the containers a path continues into are
+  // counted too; an array checked once is not checked again (`checked`).
+  while (nodes.length > 0) {
+    const node = nodes.pop();
+    if (Array.isArray(node)) {
+      const length = ownDataValue(node, 'length');
+      if (typeof length === 'number' && length <= budget.entries) {
+        // Slot by slot, as the walk reads it, holes included: what the array claims to hold is read.
+        for (let index = 0; index < length; index++) {
+          budget.entries--;
+          push(ownDataValue(node, index));
+        }
+        continue;
+      }
+      // A `length` past the bound: only the index properties the array holds are read, so a sparse array
+      // costs its elements. One that really holds more than the bound, or more than can be listed at all,
+      // ends the scan as incomplete.
+      let names;
+      try {
+        names = Object.getOwnPropertyNames(node);
+      } catch {
+        return null;
+      }
+      for (const name of names) {
+        if (!ARRAY_INDEX.test(name)) continue;
+        if (--budget.entries < 0) return null;
+        push(ownDataValue(node, name));
+      }
+      continue;
+    }
+    for (const name of Object.keys(node)) {
+      if (--budget.entries < 0) return null;
+      if (accept !== null) {
+        const child = ownDataValue(node, name);
+        if (keyHolds(name, child, keySegments(name), firsts, paths, keyPattern, budget, accept)) return true;
+        // A check that ran out of budget did not decide the key.
+        if (budget.entries < 0) return null;
+        push(child);
+        continue;
+      }
+      if (keyPattern !== null && keyNameMatches(keyPattern, name)) return true;
+      if (wanted.length > 0) {
+        const text = name.replace(BRACKET_QUOTING, '');
+        let grew = false;
+        for (const segment of wanted) {
+          if (!found.has(segment) && (text.includes(segment) || name.includes(segment))) {
+            found.add(segment);
+            grew = true;
+          }
+        }
+        if (grew && paths.some((path) => path.every((segment) => found.has(segment)))) return true;
+      }
+      push(ownDataValue(node, name));
+    }
+  }
+  return false;
+}
+
+/** Does `pattern` match the key name as written, or any of its bracket or dot segments? */
+function keyNameMatches(pattern, name) {
+  if (pattern.test(name)) return true;
+  const segments = keySegments(name);
+  return segments !== null && segments.some((segment) => pattern.test(segment));
+}
+
+/**
+ * Does a nested match accept the value found at a key? It is tried on the value when that is a scalar,
+ * and on every scalar inside arrays the value holds, at any array depth: a property-key coercion reads
+ * `["__proto__"]` and `[["__proto__"]]` as `"__proto__"`. An object never matches (it coerces to
+ * `"[object Object]"`), and objects are not entered, so each array is read under one key at most and the
+ * walk stays linear. Elements are read as own data; every one read is charged to the walk's budget.
+ *
+ * `checked`, when given, holds the arrays already read: the answer for an array does not depend on the
+ * key above it, so one read without a match need not be repeated, and an array that holds itself (only a
+ * host can build one) is read once. The walk passes none, as it tracks no identities.
+ */
+function valueAccepts(value, test, budget, checked = null) {
+  const values = [value];
+  while (values.length > 0) {
+    const current = values.pop();
+    if (current === null || current === undefined) continue;
+    if (Array.isArray(current)) {
+      if (checked !== null) {
+        if (checked.has(current)) continue;
+        checked.add(current);
+      }
+      const length = ownDataValue(current, 'length');
+      for (let index = 0; index < length; index++) {
+        if (--budget.entries < 0) return false;
+        values.push(ownDataValue(current, index));
+      }
+      continue;
+    }
+    if (typeof current === 'object' || typeof current === 'function') continue;
+    if (test(current)) return true;
+  }
+  return false;
+}
+
+/**
+ * Does `path` (a list of segments) continue from position `j` inside `value`?
+ *
+ * Used once a field name's own segments are exhausted partway through a path: `{"constructor":
+ * {"prototype": …}}` spells `constructor.prototype` across two levels. Only plain objects continue a
+ * path; an array between two segments is not that path. Bounded by the path's length, at most
+ * `maxDeepKeySegments`, and by the budget shared with the walk.
+ */
+function pathContinues(value, path, j, budget, accept) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const name of Object.keys(value)) {
+    if (--budget.entries < 0) return false;
+    if (segmentsMatchFrom(keySegments(name) ?? [name], 0, path, j, () => ownDataValue(value, name), budget, accept)) return true;
+  }
+  return false;
+}
+
+/**
+ * Are the segments from `i` on all array positions? A path-setting parser (qs, unflatten) reads
+ * `role[0]=admin` and `role.0=admin` as `role: ["admin"]`, so the value a field holds after only index
+ * segments is still an element of the value at the key. (`role[]` has no segment after `role` at all.)
+ */
+function onlyIndexesFrom(segments, i) {
+  for (; i < segments.length; i++) if (!ARRAY_INDEX.test(segments[i])) return false;
+  return true;
+}
+const ARRAY_INDEX = /^\d+$/;
+
+/**
+ * `accept`, when given, is the nested value match. It needs the value AT the path's last segment, so the
+ * path has to end where the field name ends, apart from array positions: for `data[type][x]` the value at
+ * `data.type` is a container, not the string the field holds, while `data[type][0]` holds an element of it.
+ */
+function segmentsMatchFrom(segments, i, path, j, valueOf, budget, accept = null) {
+  while (i < segments.length && j < path.length) {
+    if (segments[i] !== path[j]) return false;
+    i++;
+    j++;
+  }
+  if (j === path.length) return accept === null || (onlyIndexesFrom(segments, i) && accept(valueOf()));
+  // The name ended before the path did: the rest of the path has to be spelled by the value's own keys.
+  return i === segments.length && pathContinues(valueOf(), path, j, budget, accept);
+}
+
+/**
+ * Does one own key, `name` holding `child`, satisfy the spec: by its name as written or a segment of it
+ * against the key pattern, or by a path that starts at one of its segments? With `accept`, the value at the
+ * key must pass too. Shared by the walk and, with a nested value match, by the scan past its budget.
+ */
+function keyHolds(name, child, segments, firsts, paths, keyPattern, budget, accept) {
+  if (keyPattern !== null) {
+    // The name as written, then each segment. With a nested match, the field's value counts for the name
+    // as written (it is that flat key's value) and for a segment followed only by array positions.
+    if (keyPattern.test(name)) {
+      if (accept === null || accept(child)) return true;
+    } else if (segments !== null) {
+      for (let i = 0; i < segments.length; i++) {
+        if (!keyPattern.test(segments[i])) continue;
+        if (accept === null || (onlyIndexesFrom(segments, i + 1) && accept(child))) return true;
+      }
+    }
+  }
+  if (segments === null) {
+    if (firsts.has(name)) {
+      for (const path of paths) {
+        if (segmentsMatchFrom([name], 0, path, 0, () => child, budget, accept)) return true;
+      }
+    }
+  } else {
+    for (let i = 0; i < segments.length; i++) {
+      if (!firsts.has(segments[i])) continue;
+      for (const path of paths) {
+        if (path[0] !== segments[i]) continue;
+        if (segmentsMatchFrom(segments, i, path, 0, () => child, budget, accept)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * `deep_key`: does the value contain, at any depth, an own key the spec names?
+ *
+ * `spec` is `{ paths, keyPattern, valueMatch }`, or a bare list of paths. Each path is a list of segments,
+ * and matches where consecutive segments appear in the structure — across nesting levels, within one
+ * bracket- or dot-notation field name, or both. So `constructor.prototype` matches
+ * `{"constructor":{"prototype":{}}}`, a form field named `constructor[prototype][x]`, and a key
+ * `a.constructor.prototype.x`; it does not match a field named `constructor` that holds a string or an
+ * object without a `prototype`. `keyPattern`, a RegExp without `g` or `y`, matches a key by its name as
+ * written or by any one of its segments. `valueMatch`, a scalar match object, must also accept the value
+ * at the key (`valueAccepts`).
+ *
+ * Own enumerable keys only, read without getters, and never through a prototype: `__proto__` is a match
+ * only where the request itself carried it as data (`JSON.parse` and the form parsers create it as an own
+ * key). Iterative and unbounded in depth, with an entry budget. Past the budget the value's key names are
+ * scanned instead (`keyNamesMayHold`); `truncated` says that happened. With a nested value match the scan
+ * still checks the value at each key it finds, so a key alone never matches. The scan has its own bound;
+ * `incomplete` says it reached that too, so the value was not read whole (or a value at a key was not
+ * checked) and `matched: false` is not a miss.
+ *
+ * @returns {{ matched: boolean, truncated: boolean, incomplete?: true }}
+ */
+export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES, maxScanEntries = DEEP_KEY_MAX_SCAN_ENTRIES) {
+  if (Array.isArray(spec)) spec = { paths: spec, keyPattern: null, valueMatch: null };
+  const paths = spec.paths ?? [];
+  const keyPattern = spec.keyPattern ?? null;
+  const valueMatch = spec.valueMatch ?? null;
+  if (root === null || typeof root !== 'object' || (paths.length === 0 && keyPattern === null)) {
+    return { matched: false, truncated: false };
+  }
+  const firsts = new Set(paths.map((path) => path[0]));
+  const budget = { entries: maxEntries };
+  const valueTest = valueMatch === null ? null : (spec.valueTest ?? valueTestOf(valueMatch));
+  const accept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, budget);
+  const pastBudget = () => {
+    // A budget of its own: the walk's is spent. With a nested match the scan checks values against it too.
+    const scanBudget = { entries: maxScanEntries };
+    const checked = new Set();
+    const scanAccept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, scanBudget, checked);
+    const held = keyNamesMayHold(root, { paths, keyPattern }, scanBudget, scanAccept);
+    return held === null ? { matched: false, truncated: true, incomplete: true } : { matched: held, truncated: true };
+  };
+  const MATCHED = { matched: true, truncated: false };
+  // No set of visited nodes: a parsed body is a tree, and tracking identity costs more than the rest of
+  // the walk together. A shared or cyclic node, which only a host-built object can contain, is bounded
+  // by the entry budget, and reaching it is reported.
+  const nodes = [root];
+
+  while (nodes.length > 0) {
+    const node = nodes.pop();
+    if (--budget.entries < 0) return pastBudget();
+
+    if (Array.isArray(node)) {
+      // Indices are not field names, so an array only contributes the containers inside it. Elements are
+      // read as own data, like keys: a hole or an accessor reads as nothing.
+      const length = ownDataValue(node, 'length');
+      for (let index = 0; index < length; index++) {
+        if (--budget.entries < 0) return pastBudget();
+        const child = ownDataValue(node, index);
+        if (child !== null && typeof child === 'object') nodes.push(child);
+      }
+      continue;
+    }
+
+    for (const name of Object.keys(node)) {
+      if (--budget.entries < 0) return pastBudget();
+      const child = ownDataValue(node, name);
+      if (keyHolds(name, child, keySegments(name), firsts, paths, keyPattern, budget, accept)) return MATCHED;
+      if (child !== null && typeof child === 'object') nodes.push(child);
+    }
+  }
+
+  // A path continuation or a nested match reads only containers the walk then reads itself, so a budget
+  // either spent is normally caught there. Checked once more so a read at the very end is reported too.
+  if (budget.entries < 0) return pastBudget();
+  return { matched: false, truncated: false };
+}
+
+// Parsed once per match object: rules are immutable once loaded, and this runs on every request.
+const deepKeySpecCache = new WeakMap();
+function deepKeySpecOf(matchObj) {
+  let spec = deepKeySpecCache.get(matchObj);
+  if (spec === undefined) {
+    spec = deepKeySpec(matchObj);
+    deepKeySpecCache.set(matchObj, spec);
+  }
+  return spec;
+}
+
+/** A `deep_key` match object as the walk reads it: its paths, key pattern and nested value match. */
+function deepKeySpec(matchObj) {
+  let keyPattern = null;
+  if (matchObj?.key_regex !== undefined) {
+    const compiled = safeRegExp(matchObj.key_regex);
+    if (compiled === null) warnRejectedPatternOnce(matchObj.key_regex);
+    // One instance serves every key, so `g` and `y` are dropped: either would carry `lastIndex` from one
+    // key name to the next.
+    else keyPattern = new RegExp(compiled.source, compiled.flags.replace(/[gy]/g, ''));
+  }
+  const sub = matchObj?.match;
+  const valueMatch = sub !== null && typeof sub === 'object' && !Array.isArray(sub) && typeof sub.type === 'string'
+    && !DEEP_KEY_UNNESTABLE.has(sub.type)
+    ? sub
+    : null;
+  // A nested match the engine cannot run leaves nothing to match: never the bare key, which is wider.
+  const unusable = sub !== undefined && valueMatch === null;
+  return {
+    paths: unusable ? [] : deepKeyPaths(matchObj),
+    keyPattern: unusable ? null : keyPattern,
+    valueMatch,
+    valueTest: valueMatch === null ? null : valueTestOf(valueMatch),
+  };
+}
+
+/**
+ * The nested match as a test on one scalar. A regex is compiled once here rather than once per value, as
+ * `matchValue` would, since one key can hold a large array; `g` and `y` are dropped for the same reason
+ * as on the key pattern. Every other type goes through `matchValue`.
+ */
+function valueTestOf(sub) {
+  if (sub.type === 'regex') {
+    const compiled = safeRegExp(sub.value);
+    if (compiled === null) {
+      warnRejectedPatternOnce(sub.value);
+      return () => false;
+    }
+    const regex = new RegExp(compiled.source, compiled.flags.replace(/[gy]/g, ''));
+    return (value) => regex.test(typeof value === 'string' ? value : String(value));
+  }
+  return (value) => matchValue(sub.type, value, sub.value, sub);
+}
+
+// Match types a `deep_key` value match cannot be: the structural and whole-request ones. Mirrors the
+// contract's `nested_match_types`.
+const DEEP_KEY_UNNESTABLE = new Set([
+  'isset', 'array_in_array', 'array_key_value', 'deep_key', 'cross_origin', 'off_origin', 'cors_reflected',
+]);
+
+/** The segment lists a `deep_key` match names, from its `key` operand. */
+function deepKeyPaths(matchObj) {
+  const keys = Array.isArray(matchObj?.key) ? matchObj.key : [matchObj?.key];
+  const paths = [];
+  for (const key of keys) {
+    if (typeof key !== 'string') continue;
+    const path = key.split('.').filter((segment) => segment !== '');
+    if (path.length > 0) paths.push(path);
+  }
+  return paths;
+}
 
 // Iteratively collect every scalar (non-object) leaf of a structured value. Iterative + bounded
 // (depth and node caps) so a pathologically deep/large attacker payload STOPS at the bound rather
@@ -1203,6 +1611,11 @@ export function matchValue(type, value, matchVal, matchObj) {
       // specific key must hold a specific value.
       return arrayKeyValue(value, matchObj);
 
+    case 'deep_key':
+      // A key path anywhere in a structured value — the prototype-pollution shape. A string has no keys;
+      // a rule that wants one parsed says so with `json_decode`.
+      return deepKeyMatch(value, deepKeySpecOf(matchObj)).matched;
+
     // file_contains (uploaded-file content scanning) is NOT WordPress-specific, but is
     // not yet implemented in the JS engine (needs multipart body access). Kept as an
     // explicit, documented no-match rather than silently hitting `default`.
@@ -1388,6 +1801,16 @@ export class RuleEngine {
     for (let value of values) {
       if (mutations) {
         value = resolver.applyMutations(mutations, value);
+      }
+
+      // deep_key searches the structure itself. Handled here rather than in `matchValue` so a bound it
+      // reached is reported, and so a large container is never coerced to a string first.
+      if (match.type === 'deep_key') {
+        const { matched, truncated, incomplete } = deepKeyMatch(value, deepKeySpecOf(match));
+        if (truncated) resolver.noteSkip('container-cap');
+        if (incomplete) resolver.noteSkip('key-scan-cap');
+        if (matched) return true;
+        continue;
       }
 
       // array_key_value inspects the object as a whole (it navigates a key path),

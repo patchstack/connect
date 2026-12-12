@@ -215,6 +215,12 @@ function conditionsProblem(conditions, depth = 0, ruleBudget = { count: 0 }, bun
     } else if (typeof m.value === 'string' && m.value.length > LIMITS.maxValueLength) {
       return `match.value longer than ${LIMITS.maxValueLength} chars`;
     }
+    if (m.type === 'deep_key' && m.key_regex !== undefined) {
+      // The key pattern runs on every key name of every request body, so it meets the same bounds as a
+      // regex match.
+      if (m.key_regex.length > LIMITS.maxRegexLength) return `deep_key key_regex longer than ${LIMITS.maxRegexLength} chars`;
+      if (safeRegExp(m.key_regex) === null) return 'deep_key key_regex is invalid or has an unsafe repetition shape';
+    }
     if (m.match) {
       // array_key_value nests a sub-match; count it toward depth so a chain can't be unbounded.
       //

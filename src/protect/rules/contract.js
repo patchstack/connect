@@ -12,7 +12,7 @@
 // `rule-contract.json` is the published form. `tests/protect/rule-contract.test.ts` reads the engine's own
 // source and asserts these descriptions match what it implements.
 
-export const CONTRACT_VERSION = '2.13';
+export const CONTRACT_VERSION = '2.14';
 
 /**
  * Every parameter source, and what it accepts after the dot.
@@ -29,6 +29,10 @@ export const SOURCES = Object.freeze({
   all: Object.freeze({ keyed: false }),
   false: Object.freeze({ keyed: false }),
   rules: Object.freeze({ keyed: false, group: true }),
+  // The whole parsed body and the whole parsed query string, as structures. They exist for matchers that
+  // read field NAMES (`deep_key`); a scalar matcher on them fans out over every leaf, as on any object.
+  body: Object.freeze({ keyed: false }),
+  query: Object.freeze({ keyed: false }),
 
   get: Object.freeze({ keyed: true, keys: 'any', wildcard: true }),
   post: Object.freeze({ keyed: true, keys: 'any', wildcard: true }),
@@ -44,13 +48,25 @@ export const SOURCES = Object.freeze({
     optional_key_suffixes: Object.freeze(['content', 'filename', 'type']),
   }),
 
+  // `REQUEST_URI_RAW`, `REQUEST_TARGET_SOURCE`, `RAW_HEADER_NAMES` and `RAW_HTTP_<NAME>` read the request
+  // as received, before any normalization. The raw prefix deliberately does not begin with `HTTP_`: a
+  // guard that predates it then refuses the rule, where an `HTTP_`-prefixed spelling would have been
+  // accepted as an ordinary header that is never sent, and the rule would ship and never match.
   server: Object.freeze({
     keyed: true,
     keys: Object.freeze([
       'REQUEST_URI', 'REQUEST_PATH', 'REQUEST_METHOD', 'HTTP_USER_AGENT', 'HTTP_REFERER', 'HTTP_HOST',
       'REMOTE_ADDR', 'ip', 'CONTENT_TYPE', 'CONTENT_LENGTH',
+      'REQUEST_URI_RAW', 'REQUEST_TARGET_SOURCE', 'RAW_HEADER_NAMES',
     ]),
-    key_prefixes: Object.freeze(['HTTP_']),
+    key_prefixes: Object.freeze(['HTTP_', 'RAW_HTTP_']),
+  }),
+
+  // Each multipart part's headers as sent, before any parser reads them: `header_names`, one value per
+  // part with the names one per line, and `content_disposition`, every Content-Disposition value verbatim.
+  multipart: Object.freeze({
+    keyed: true,
+    keys: Object.freeze(['header_names', 'content_disposition']),
   }),
 
   response: Object.freeze({
@@ -70,7 +86,7 @@ export const SOURCES = Object.freeze({
  */
 export const MATCH_TYPES = Object.freeze([
   'array_in_array', 'array_key_value', 'contains', 'cors_reflected', 'cross_origin',
-  'ctype_alnum', 'ctype_digit', 'ctype_special', 'equals', 'equals_strict',
+  'ctype_alnum', 'ctype_digit', 'ctype_special', 'deep_key', 'equals', 'equals_strict',
   'hostname', 'in_array', 'inline_js_xss', 'inline_xss', 'internal_host', 'is_numeric',
   'isset', 'jwt_claim_equals', 'less_than', 'more_than', 'not_contains', 'not_in_array', 'off_origin',
   'quotes', 'regex', 'stripos',
@@ -160,6 +176,22 @@ export const MATCH_OPERANDS = Object.freeze({
   jwt_claim_equals: Object.freeze({
     required: Object.freeze(['claim', 'value']),
     shapes: Object.freeze({ claim: 'non-empty-string', value: 'non-empty-string' }),
+  }),
+  // A key present anywhere in a structured value, at any depth: own keys only. Named by exactly one of
+  // `key`, one dot-separated path or a list of them (consecutive segments matched across nesting levels
+  // and inside bracket- or dot-notation field names, e.g. ["__proto__", "constructor.prototype"]), or
+  // `key_regex`, a pattern tested on each key name as written and on each of its segments. `match`, when
+  // given, must also accept the value at that key: a scalar match from `nested_match_types`, tried on a
+  // scalar value and on the scalars inside arrays it holds.
+  deep_key: Object.freeze({
+    required: Object.freeze([]),
+    one_of: Object.freeze(['key', 'key_regex']),
+    shapes: Object.freeze({ key: 'string-or-string-list', key_regex: 'regex-literal', match: 'object' }),
+    nested_match_types: Object.freeze([
+      'contains', 'ctype_alnum', 'ctype_digit', 'ctype_special', 'equals', 'equals_strict', 'hostname',
+      'in_array', 'inline_js_xss', 'inline_xss', 'internal_host', 'is_numeric', 'jwt_claim_equals',
+      'less_than', 'more_than', 'not_contains', 'not_in_array', 'quotes', 'regex', 'stripos',
+    ]),
   }),
   regex: Object.freeze({ required: Object.freeze(['value']), shapes: Object.freeze({ value: 'regex-literal' }) }),
   contains: Object.freeze({ required: Object.freeze(['value']), shapes: Object.freeze({ value: 'non-empty-string' }) }),
@@ -510,6 +542,7 @@ export const LIMITS = Object.freeze({
   maxOperandItems: 256,
   maxMapEntries: 128,
   maxPathSegments: 64,
+  maxDeepKeySegments: 8,
 });
 
 /** The shape of a condition group: this parameter, and a nested `rules` array. */
@@ -690,6 +723,40 @@ export function matchProblem(match, parameter) {
     }
   }
 
+  if (match.type === 'deep_key') {
+    const spec = MATCH_OPERANDS.deep_key;
+    const named = spec.one_of.filter((operand) => match[operand] !== undefined && match[operand] !== null);
+    if (named.length !== 1) return 'match type "deep_key" needs exactly one of "key" or "key_regex"';
+    if (match.match !== undefined) {
+      const sub = match.match;
+      if (sub === null || typeof sub !== 'object' || Array.isArray(sub)) {
+        return 'match type "deep_key" operand "match" must be a plain object';
+      }
+      // A structural or whole-request matcher reads no scalar, so nested here it would never match, or
+      // (another deep_key) would walk every value again under every key.
+      if (!spec.nested_match_types.includes(sub.type)) {
+        return `match type "deep_key" cannot nest ${JSON.stringify(sub.type)}; use one of: ${spec.nested_match_types.join(', ')}`;
+      }
+    }
+    const paths = match.key === undefined ? [] : Array.isArray(match.key) ? match.key : [match.key];
+    for (const path of paths) {
+      const segments = String(path).split('.');
+      // An empty segment is not a field name: `a..b` or a leading dot would be read as a shorter path
+      // than the one written, and match more than its author meant.
+      if (segments.some((segment) => segment === '')) {
+        return `match type "deep_key" key ${JSON.stringify(path)} has an empty path segment`;
+      }
+      // Field names are split at brackets before they are compared, so a segment holding one can never
+      // equal anything. The path is written with dots whatever notation the request uses.
+      if (segments.some((segment) => /[[\]]/.test(segment))) {
+        return `match type "deep_key" key ${JSON.stringify(path)} uses brackets; write the path with dots, as in "a.b"`;
+      }
+      if (segments.length > LIMITS.maxDeepKeySegments) {
+        return `match type "deep_key" key has more than ${LIMITS.maxDeepKeySegments} path segments`;
+      }
+    }
+  }
+
   return null;
 }
 
@@ -860,7 +927,12 @@ export function ruleContract() {
     operandless_match_types: [...OPERANDLESS_MATCH_TYPES],
     operand_shapes: [...OPERAND_SHAPES],
     match_operands: Object.fromEntries(
-      Object.entries(MATCH_OPERANDS).map(([k, v]) => [k, { required: [...v.required], shapes: { ...(v.shapes ?? {}) } }]),
+      Object.entries(MATCH_OPERANDS).map(([k, v]) => [k, {
+        required: [...v.required],
+        ...(v.one_of ? { one_of: [...v.one_of] } : {}),
+        shapes: { ...(v.shapes ?? {}) },
+        ...(v.nested_match_types ? { nested_match_types: [...v.nested_match_types] } : {}),
+      }]),
     ),
     mutations: [...MUTATIONS],
     phases: [...PHASES],

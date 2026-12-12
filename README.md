@@ -752,6 +752,173 @@ far is still screened, and the limit reached is reported through `onSkip` and `c
 withhold rules that name `response.body_framing` from clients without this capability and vary its
 response and ETag accordingly.
 
+### Key paths anywhere in a request body
+
+Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body` and `query`.
+
+- `body` is the whole parsed request body, and `query` the whole parsed query string, as structures.
+  The keyed forms give the field names away (`post.*` answers with values only). A scalar matcher on
+  either fans out over every leaf, as on any structured value.
+- `deep_key`'s `key` is one dot-separated path, or a list of them, of at most 8 segments. It matches
+  when the value contains the path at any depth. Consecutive segments match across nesting levels and
+  inside one field name written in bracket or dot notation. So `constructor.prototype` matches
+  `{"constructor":{"prototype":{}}}`, a form field `a[constructor][prototype][x]`, and a key
+  `a.constructor.prototype`. It does not match a field named `constructor` that holds a string or an
+  object without a `prototype`. Names are compared exactly. Only own keys count: a key reached through
+  a prototype is never a match. Keys and array elements are read as own data properties, so no getter,
+  `toJSON` or inherited method runs. JSON escapes are decoded before the key exists,
+  so `"__proto__"` matches like `"__proto__"`. A string value has no keys; add `json_decode` to read
+  a JSON field.
+- Inside a bracket segment, quotes and backslashes are dropped before the comparison, as a path parser
+  that unquotes them reads the name: `a["__proto__"]` and `a['constructor']['prototype']` match.
+- `body` also carries the field names of uploaded file parts, and `query` the field names of the query
+  string as sent, read by a flat parser. A host parser can file uploads apart from the body, or leave
+  prototype keys out of its query object while another parser in the same app still reads them. These
+  names hold no values, so a scalar matcher on `body` or `query` sees nothing extra.
+- The search is iterative and has no depth bound. It reads up to 4,000,000 containers and keys, more than
+  any body under the 1 MiB adapter cap holds. Past that (a larger body from a host parser, or a shared or
+  cyclic object a host built), the value's key names are scanned instead, each shared node once: a path
+  matches if each of its segments appears in some key name. The scan reads the value the same way and
+  is never narrower than the search. With a nested `match`, a key name alone is never a match: the scan
+  tests each key as the search does and checks the value at it, reading each array it checks once. Reaching the budget is reported as the
+  `container-cap` skip.
+- The scan reads an array slot by slot, as the search does, when its `length` fits the scan's remaining
+  bound. Past that, it reads the array's own index properties, so a sparse array costs the elements it
+  holds, not its `length`. The scan has its own bound of 4,000,000 key names and elements, which reading the
+  values a nested `match` checks also spends. Reaching it ends the scan and is reported as the
+  `key-scan-cap` skip: the value was not read whole, or a value at a key was not checked, so no match is
+  not a miss.
+- `deep_key` reads key names only. A path carried as a value, such as a JSON Patch `path` or a field
+  holding `__proto__.x`, needs a value matcher on that field.
+
+`deep_key` takes exactly one of `key` or `key_regex`, and optionally `match`:
+
+- `key_regex` is a `/pattern/flags` literal, held to the same length and repetition-safety limits as a
+  `regex` match. It is tested on each key name as written and on each of its bracket or dot segments, so
+  `/^\d{7,}$/` matches the index in `items[4294967294]`. `g` and `y` are ignored.
+- `match` is a nested match on the value at the key, such as `in_array`, `equals`, `regex` or
+  `more_than`. The contract lists the allowed types in `nested_match_types`. Structural and whole-request
+  matchers are refused. The nested match runs on a scalar value and on every scalar inside arrays the
+  value holds, because a property-key coercion reads `["__proto__"]` as `"__proto__"`. It does not
+  match an object. With a path, the value is the one at the path's last segment, so the path has to end
+  where the field name ends. Array positions after it are allowed, because a path-setting parser reads
+  `role[0]=admin` as `role: ["admin"]`. For `key: "data.type"`, `data[type]=__proto__` and
+  `data[type][0]=__proto__` match, and `data[type][x]=__proto__` does not. With `key_regex`, the value
+  counts when the pattern matched the whole name as written, or a segment followed only by array
+  positions. A nested `regex` is compiled once per rule.
+- Values the nested match reads count toward the search's budget. Past the budget, the key-name scan
+  uses `key` or `key_regex` and skips `match`, so it stays wider than the search.
+
+```json
+{ "parameter": ["body", "query"], "match": { "type": "deep_key", "key_regex": "/[^A-Za-z0-9_]/" } }
+```
+
+```json
+{ "parameter": "body", "match": { "type": "deep_key", "key": "type", "match": { "type": "in_array", "value": ["__proto__", "constructor", "prototype"] } } }
+```
+
+The first refuses a key name outside a column-name alphabet, for a query builder that writes keys out as
+column names. The second refuses a document `type` that names a prototype member, for a store that keys a
+lookup table by it.
+
+One rule covers the prototype-pollution class in JSON, urlencoded and multipart bodies and the query
+string:
+
+```json
+{
+  "phase": "request",
+  "action": "block",
+  "rule_v2": [{ "parameter": ["body", "query"], "match": { "type": "deep_key", "key": ["__proto__", "constructor.prototype"] } }]
+}
+```
+
+Authenticated rules requests advertise `X-Patchstack-Deep-Key: 1`. The rules service must withhold rules
+that use `deep_key` (with any of its operands), `body` or `query` from clients without this capability, and vary its response and
+ETag accordingly. A guard on an earlier contract refuses such a rule with a reported reason; it never runs
+it as something else.
+
+### The request as received
+
+Rule contract 2.14 also adds server sources that skip normalization entirely. They are not decoded,
+case-folded or whitespace-collapsed, and dot segments, backslashes and slash runs are kept as they came.
+
+| Source | Value |
+| --- | --- |
+| `server.REQUEST_URI_RAW` | The request target, path and query, exactly as the application received it. |
+| `server.REQUEST_TARGET_SOURCE` | `transport` when that target is the HTTP request line; `url` when it is the path and query of a URL the platform already parsed. |
+| `server.RAW_HTTP_<NAME>` | Each value of the named header, verbatim. One value per occurrence where the transport keeps duplicates apart. The name is compared without case; `_` stands for `-`. |
+| `server.RAW_HEADER_NAMES` | The header names as sent, one per line, in order and original letter case. Names only, never values. |
+
+Where the bytes come from depends on the adapter:
+
+- **Node** (`.node()`, `createNodeMiddleware`) and **Express** (`.express()`, `createMiddleware`) read
+  the request line and Node's `rawHeaders`. `REQUEST_TARGET_SOURCE` is `transport`. Express's
+  `originalUrl` is used, so a mounted router's rewrite of `url` does not apply.
+- The scaffolded **Fastify** plugin preserves the request line, so `REQUEST_TARGET_SOURCE` is
+  `transport`. It screens through the Fetch path, so headers behave as described next.
+- **Fetch and edge** runtimes (`.fetch()`, `fetchGuard`, Workers, Bun, Deno, and Next.js middleware) see
+  only the URL their platform built. Its parser has already resolved `.`, `..`, `%2e` and `%2e%2e` segments
+  and turned `\` into `/`. Percent-escapes, slash runs and the query survive. `REQUEST_URI_RAW` answers
+  with that path and query, which is what a router on the same platform reads. `REQUEST_TARGET_SOURCE` is
+  `url`, and each evaluation that reads `REQUEST_URI_RAW` records the `raw-target-unavailable` skip. A host
+  seam that preserved the request line (as the Fastify plugin does) makes it `transport` again. Header
+  names arrive lower-cased with duplicates merged. `RAW_HTTP_<NAME>` returns the merged value, and
+  `RAW_HEADER_NAMES` records the `raw-headers-unavailable` skip.
+- In Next.js middleware the router runs on the Node server's request line, which middleware never sees.
+  A payload that relies on dot segments or backslashes is invisible there. Require
+  `server.REQUEST_TARGET_SOURCE` to equal `transport` in rules whose payload a URL parser would rewrite,
+  so they cannot match on a different reading of the request.
+
+#### Multipart part headers
+
+Two more sources read each multipart part's headers as sent:
+
+| Source | Value |
+| --- | --- |
+| `multipart.header_names` | One value per part: its header names in order, one per line. A name is the text before its line's first `:`. A line that starts with a space or tab continues the header above it. |
+| `multipart.content_disposition` | Every `Content-Disposition` value, the text after the colon, verbatim. |
+
+- Each part is read two ways, and both readings are kept. A parser that ends header lines only on CRLF
+  keeps a bare CR or LF inside the line. An LF-tolerant parser ends the line there. A rule sees the reading
+  the application's parser makes, so `/[\r\n]/` on `multipart.content_disposition` finds a control
+  character in a field name or filename.
+- A boundary counts only at the start of a line, followed by optional whitespace and a line end, or by
+  `--`. The same text inside a header value, inside content, or at the start of a longer boundary is not a
+  delimiter.
+- Each part is also read the way the dicer-based parsers read it (`@fastify/busboy`, under
+  `@fastify/multipart`, and busboy 0.x). There, a boundary at the start of a CRLF line is a delimiter
+  whatever follows it, so a header written straight after the boundary, with no line end between, is the
+  part's first header. A line with no colon, or with a bare CR or LF, ends that parser's header list.
+- The body is split under every boundary a parser could take from the Content-Type, and the fields of
+  each reading are merged. `Request.formData()` and busboy 1.x take the first `boundary` parameter whose
+  name is a plain token. The dicer-based parsers drop whitespace outside quotes, so `boundary =B` is `B`,
+  and read `boundary*=` as an RFC 2231 extended value: `boundary*=utf-8''B` is `B`, and `boundary*=B` is
+  `=B`, with the charset decoded as `@fastify/busboy` decodes it. formidable takes the first `boundary=`
+  anywhere in the value. An empty boundary (`boundary=""`) is kept, as busboy accepts it. A value filed by
+  an earlier reading is not filed again. This applies to the field names `body`, `post.*` and `files.*`
+  read, too. The text before the first delimiter is preamble and is not read as a part.
+- A Content-Disposition folded onto a second line is unfolded for its field name and filename, as busboy
+  does. The names its first line gives alone are kept as well. Every Content-Disposition header of a part
+  is read, at the start of a header line and with whitespace allowed before the colon: busboy reads the
+  first and `Request.formData()` the last. A part they disagree on as file or field is filed as both.
+- Every part and header is read. The work is linear in the body, which the adapters already cap. A count
+  cap is not used, because cheap empty parts or headers could fill it and hide the part after it.
+- The record is built the first time a rule reads it. A request no rule asks about pays nothing.
+- Only the adapters that read the body bytes have it: Node, Fetch and edge, and the Fastify plugin.
+  Express's `.express()` reads the body a parser already produced, so a part's headers are gone. There, a
+  multipart request records the `multipart-headers-unavailable` skip instead of reading as one without
+  headers.
+
+These sources are part of the raw request capability below.
+
+Authenticated rules requests advertise `X-Patchstack-Raw-Request: 1`. The rules service must withhold rules
+naming any of these sources, `multipart.*` included, from clients without this capability, and vary its response and ETag
+accordingly. The raw header prefix is `RAW_HTTP_`, not `HTTP_RAW_`, so an earlier guard refuses these rules
+instead of reading them as a header nobody sends.
+
+`node --expose-gc scripts/bench-engine-capabilities.mjs` measures the per-request cost of both
+capabilities on small, 1 MiB and deeply nested bodies.
+
 ## What gets sent
 
 ```json
