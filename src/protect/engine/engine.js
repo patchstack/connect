@@ -600,7 +600,9 @@ function keyNamesMayHold(root, spec, budget, accept = null) {
     }
   };
 
-  // Only names are counted: every node but the root is reached through one, and is read once.
+  // Names and array elements are counted: every node but the root is reached through one, and is read
+  // once. With a nested match, the values checked at keys and the containers a path continues into are
+  // counted too; an array checked once is not checked again (`checked`).
   while (nodes.length > 0) {
     const node = nodes.pop();
     if (Array.isArray(node)) {
@@ -670,13 +672,21 @@ function keyNameMatches(pattern, name) {
  * `["__proto__"]` and `[["__proto__"]]` as `"__proto__"`. An object never matches (it coerces to
  * `"[object Object]"`), and objects are not entered, so each array is read under one key at most and the
  * walk stays linear. Elements are read as own data; every one read is charged to the walk's budget.
+ *
+ * `checked`, when given, holds the arrays already read: the answer for an array does not depend on the
+ * key above it, so one read without a match need not be repeated, and an array that holds itself (only a
+ * host can build one) is read once. The walk passes none, as it tracks no identities.
  */
-function valueAccepts(value, test, budget) {
+function valueAccepts(value, test, budget, checked = null) {
   const values = [value];
   while (values.length > 0) {
     const current = values.pop();
     if (current === null || current === undefined) continue;
     if (Array.isArray(current)) {
+      if (checked !== null) {
+        if (checked.has(current)) continue;
+        checked.add(current);
+      }
       const length = ownDataValue(current, 'length');
       for (let index = 0; index < length; index++) {
         if (--budget.entries < 0) return false;
@@ -807,7 +817,8 @@ export function deepKeyMatch(root, spec, maxEntries = DEEP_KEY_MAX_ENTRIES, maxS
   const pastBudget = () => {
     // A budget of its own: the walk's is spent. With a nested match the scan checks values against it too.
     const scanBudget = { entries: maxScanEntries };
-    const scanAccept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, scanBudget);
+    const checked = new Set();
+    const scanAccept = valueTest === null ? null : (value) => valueAccepts(value, valueTest, scanBudget, checked);
     const held = keyNamesMayHold(root, { paths, keyPattern }, scanBudget, scanAccept);
     return held === null ? { matched: false, truncated: true, incomplete: true } : { matched: held, truncated: true };
   };

@@ -780,7 +780,7 @@ Rule contract 2.14 adds the match type `deep_key` and the keyless sources `body`
   cyclic object a host built), the value's key names are scanned instead, each shared node once: a path
   matches if each of its segments appears in some key name. The scan reads the value the same way and
   is never narrower than the search. With a nested `match`, a key name alone is never a match: the scan
-  tests each key as the search does and checks the value at it. Reaching the budget is reported as the
+  tests each key as the search does and checks the value at it, reading each array it checks once. Reaching the budget is reported as the
   `container-cap` skip.
 - The scan reads an array slot by slot, as the search does, when its `length` fits the scan's remaining
   bound. Past that, it reads the array's own index properties, so a sparse array costs the elements it

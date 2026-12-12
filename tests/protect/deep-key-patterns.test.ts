@@ -246,6 +246,31 @@ describe('deep_key with a nested match on the value', () => {
     expect(deepKeyMatch(value, spec, 2, 1000)).toEqual({ matched: true, truncated: true });
   });
 
+  it('past its budget reads quoted bracket names and shared or cyclic values once', () => {
+    const spec = { paths: [['type']], keyPattern: null, valueMatch: { type: 'equals', value: '__proto__' } };
+    expect(deepKeyMatch([{ 'a["type"]': '__proto__' }, {}, {}, {}], spec, 2)).toEqual({ matched: true, truncated: true });
+    expect(deepKeyMatch([{ 'a["type"]': 'article' }, {}, {}, {}], spec, 2)).toEqual({ matched: false, truncated: true });
+    // An array that holds itself, which only a host can build, is read once and its value still found.
+    const cyclic: unknown[] = ['__proto__'];
+    cyclic.push(cyclic);
+    expect(deepKeyMatch({ type: cyclic }, spec, 2)).toEqual({ matched: true, truncated: true });
+    const loop: unknown[] = ['article'];
+    loop.push(loop);
+    expect(deepKeyMatch({ type: loop }, spec, 2)).toEqual({ matched: false, truncated: true });
+    // One array under many keys is checked once, not once per key.
+    const shared = Array.from({ length: 1000 }, () => 'article');
+    const many = Array.from({ length: 1000 }, () => ({ type: shared }));
+    expect(deepKeyMatch(many, spec, 2, 20_000)).toEqual({ matched: false, truncated: true });
+  });
+
+  it('reports a path continuation it could not finish within the scan bound as incomplete', () => {
+    const spec = { paths: [['data', 'type']], keyPattern: null, valueMatch: { type: 'equals', value: '__proto__' } };
+    const data: Record<string, unknown> = Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`k${i}`, 1]));
+    data.type = '__proto__';
+    expect(deepKeyMatch([{ data }, {}, {}, {}], spec, 2, 50)).toEqual({ matched: false, truncated: true, incomplete: true });
+    expect(deepKeyMatch([{ data }, {}, {}, {}], spec, 2, 1000)).toEqual({ matched: true, truncated: true });
+  });
+
   it('decides a request that reaches the walk budget by the value at the key', () => {
     const rule = engineFor({ type: 'deep_key', key: 'type', match: { type: 'equals', value: '__proto__' } }, 'body');
     // A cyclic object, which only a host parser can hand over, reaches the walk's budget.
