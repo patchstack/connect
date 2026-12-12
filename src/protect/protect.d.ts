@@ -515,6 +515,22 @@ export interface CreateProtectionOptions {
 
 export function createProtection(options?: CreateProtectionOptions): Promise<Protection>;
 
+export interface WebSocketAdmissionOptions {
+  authorize(request: import('node:http').IncomingMessage, context: { signal: AbortSignal }): boolean | Promise<boolean>;
+  accept(request: import('node:http').IncomingMessage, socket: import('node:stream').Duplex, head: import('node:buffer').Buffer): void;
+  /** Reserved and connected sockets, counted together. Defaults to 256. */
+  maxConnections?: number;
+  /** Authorization callbacks still running. Defaults to 32. */
+  maxPendingAuthorizations?: number;
+  /** Time allowed before refusing the upgrade. Defaults to 2,000 ms. */
+  authorizationTimeoutMs?: number;
+  onError?(error: unknown): void;
+}
+
+/** Make the sole upgrade listener for a Node HTTP server with an application-supplied authorization policy. */
+export function createWebSocketAdmission(options: WebSocketAdmissionOptions): WebSocketAdmissionOptions['accept'];
+
+
 export const GUARD_PATH: string;
 
 /** Browser-tunnel guard: evaluate then forward to the app's own Supabase project (SSRF-pinned). */

@@ -689,6 +689,48 @@ shared live URL could reach a different replica. Check each candidate the host
 will admit. The verifier checks the chosen route and the guard's loaded
 metadata. Use a separate enforcement test to prove specific rule behavior.
 
+### Admit WebSocket connections on a Node HTTP server
+
+Use `createWebSocketAdmission` on a server that owns its HTTP/1.1 upgrade event. Pass
+the application's real authorization check and hand an admitted socket to the chosen
+WebSocket library. Configure that library's native message byte limit so it can apply
+it during receive and reassembly.
+
+```js
+import { createServer } from 'node:http';
+import { WebSocketServer } from 'ws';
+import { createWebSocketAdmission } from '@patchstack/connect/protect';
+
+const socketServer = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+const server = createServer(handleHttp);
+server.on('upgrade', createWebSocketAdmission({
+  maxConnections: 256,
+  maxPendingAuthorizations: 32,
+  authorizationTimeoutMs: 2_000,
+  async authorize(request, { signal }) {
+    const session = await verifySocketSession(request, { signal });
+    return session?.mayConnect === true;
+  },
+  accept(request, socket, head) {
+    socketServer.handleUpgrade(request, socket, head, client => {
+      socketServer.emit('connection', client, request);
+    });
+  },
+}));
+```
+
+Register the guard as the only upgrade handler on the listening server. The application
+owns route selection, session verification, and any allowed-origin policy. The accept
+callback synchronously hands the socket and its initial bytes to the chosen transport.
+For Vite 8 in middleware mode, forward accepted upgrades to the unbound HTTP server
+provided through `server.ws.server`. Keep Vite's normal HMR checks enabled.
+
+Connection limits are per guard and include sockets awaiting authorization. The
+authorizer receives an abort signal on timeout or socket closure. Its pending slot
+stays reserved until the callback settles, so it should honor cancellation and enforce
+its own dependency deadline. Admission ends at handoff. The WebSocket transport and
+application own message processing, control frames, and connection idle policy.
+
 ## Programmatic API
 
 ```ts
