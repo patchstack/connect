@@ -135,10 +135,10 @@ const WEB_SLICE_BYTES = 16 * 1024;
  * The input is written a slice at a time, each write awaited, while the output is read. A runtime that
  * decompresses a whole write before returning then expands at most one slice past the limit.
  */
-async function decodeWithWebStream(format, input, limit) {
+async function decodeWithWebStream(Decompression, format, input, limit) {
   let stream;
   try {
-    stream = new DecompressionStream(format);
+    stream = new Decompression(format);
   } catch {
     return null;
   }
@@ -180,10 +180,13 @@ async function decodeOne(coding, input, limit, truncated) {
     if (stream === NOT_FRAMED) return { bytes: new Uint8Array(0), status: 'error' };
     return stream ? decodeWithZlib(stream, input, limit) : null;
   }
-  if (typeof DecompressionStream !== 'function') return null;
+  // Read off globalThis rather than named directly: Next.js warns, in the consumer's build, on any free
+  // reference to a global its Edge Runtime does not list, whether or not the reference is guarded.
+  const Decompression = globalThis.DecompressionStream;
+  if (typeof Decompression !== 'function') return null;
   const format = webFormat(coding, input);
   if (format === NOT_FRAMED) return { bytes: new Uint8Array(0), status: 'error' };
-  return format ? decodeWithWebStream(format, input, limit) : null;
+  return format ? decodeWithWebStream(Decompression, format, input, limit) : null;
 }
 
 /**
