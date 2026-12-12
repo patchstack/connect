@@ -8,12 +8,19 @@ const DEFAULT_BASE_URL = 'https://api.patchstack.com/monitor/pulse';
 // without one report attempt per request. Each unacknowledged attempt in a row doubles it, up to the cap.
 const RETRY_COOLDOWN_MS = 60_000;
 const MAX_RETRY_COOLDOWN_MS = 30 * 60_000;
-// Reports per origin: about four hours of backoff against a service that never acknowledges, then silence
-// for that origin until the next restart. Per origin, because the origin comes from request headers: a
-// forged host the service will not verify must not spend the real origin's attempts or raise its backoff.
+// Reports per origin in a row without an acknowledgement: about four hours of backoff against a service
+// that never acknowledges, then a rest of REFRESH_AFTER_MS before a fresh budget. Per origin, because the
+// origin comes from request headers: a forged host the service will not verify must not spend the real
+// origin's attempts or raise its backoff.
 const MAX_ATTEMPTS = 12;
-// Origins tracked per process. Past this a new origin is not reported, which bounds the process's reports
-// at MAX_ORIGINS × MAX_ATTEMPTS, and never more than one a minute across all origins.
+// How old an acknowledgement gets before the origin is reported again, and how long an origin that used up
+// its attempts rests before it gets a fresh budget. The service keeps what a report stored for a limited
+// time, so a long-running process must renew it rather than report once for its whole life.
+const REFRESH_AFTER_MS = 24 * 60 * 60_000;
+// Origins tracked per process. Past this a new origin is not reported, which bounds each origin's reports at
+// MAX_ATTEMPTS per round (a round ends with an acknowledgement or a rest), and never more than one a minute
+// across all origins. Entries are not evicted: the real origin's entry must not be pushed out by headers a
+// client can choose.
 const MAX_ORIGINS = 16;
 // An acknowledgement is a few dozen bytes; anything past this is not one.
 const MAX_REPLY_BYTES = 16 * 1024;
@@ -131,12 +138,12 @@ export function publicOriginOf(request) {
  * The browser widget only checks in when a real browser loads the page, so a server-rendered app with no
  * visitors yet — or one Patchstack cannot reach to observe — never registers as deployed even while its
  * guard is plainly running. The guard knows what the widget would report (the public host it serves), and
- * it is already making authenticated requests, so it reports it, once per origin when the service stores it.
+ * it is already making authenticated requests, so it reports it, and again once a day while it keeps serving.
  *
  * Sent INLINE on the first request for an origin rather than as background work: an edge runtime freezes
  * the moment it answers, which cancels a fire-and-forget request, and the context needed for `waitUntil`
- * is not reachable from every framework seam. One request paying for one short POST, once per process, is
- * the price of not depending on it. Best-effort and fail-open throughout.
+ * is not reachable from every framework seam. One request paying for one short POST, about once a day per
+ * origin, is the price of not depending on it. Best-effort and fail-open throughout.
  *
  * `buildId` is the map identity stamped into this guard — the one it already presents on the rules fetch —
  * so the service can tie an uploaded map to the build actually serving traffic. Validated the same way the
@@ -146,7 +153,10 @@ export function publicOriginOf(request) {
  * yet), so a 2xx alone does not end reporting: see {@link acknowledged}. Anything unacknowledged is sent
  * again by a later request once its cooldown passes — one minute, doubling to thirty, per origin — at most
  * {@link MAX_ATTEMPTS} times per origin, for at most {@link MAX_ORIGINS} origins, and never more than one
- * report a minute in all. No timer: a process with no requests sends nothing more.
+ * report a minute in all. An acknowledged origin is reported again by the first request once the
+ * acknowledgement is {@link REFRESH_AFTER_MS} old, through the same backoff, so the service's record of a
+ * long-running deployment does not expire while it serves. An origin that used up its attempts rests as long,
+ * then starts a fresh budget. No timer: a process with no requests sends nothing more.
  *
  * @param {{ siteUuid?: string, pulseAuth?: string, baseUrl?: string, fetchImpl?: typeof fetch, buildId?: string | null }} opts
  */
@@ -163,7 +173,11 @@ export function createLiveReporter(opts) {
   const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : undefined;
   const buildId = canonicalBuildId(opts.buildId);
 
-  /** @type {Map<string, { done: boolean, attempts: number, failuresInARow: number, nextAttemptAt: number }>} */
+  /**
+   * Per origin: `attempts` and `failuresInARow` count the current round, which an acknowledgement or a used-up
+   * budget ends; `nextAttemptAt` is when a request may next report it (a retry, a refresh, or a fresh round).
+   * @type {Map<string, { attempts: number, failuresInARow: number, nextAttemptAt: number }>}
+   */
   const origins = new Map();
   let nextAnyAttemptAt = 0;
 
@@ -176,7 +190,6 @@ export function createLiveReporter(opts) {
   const due = (origin) => {
     if (typeof origin !== 'string' || origin === '') return false;
     const state = origins.get(origin);
-    if (state !== undefined && (state.done || state.attempts >= MAX_ATTEMPTS)) return false;
     let host;
     try { host = new URL(origin).hostname; } catch { return false; }
     if (host === '' || isLocalHost(host)) return false;
@@ -190,7 +203,7 @@ export function createLiveReporter(opts) {
     due,
     /**
      * Report that this guard is serving `origin` (and, when known, the build it was cut from). A no-op
-     * once the service has acknowledged it for that origin, and throttled between attempts.
+     * while the service's acknowledgement for that origin is fresh, and throttled between attempts.
      *
      * @param {string | undefined} origin  the public origin the guard is serving (scheme://host[:port])
      * @param {string | undefined} [checksum]  the build fingerprint, when the guard was shipped with one
@@ -198,7 +211,7 @@ export function createLiveReporter(opts) {
     async note(origin, checksum) {
       if (!due(origin)) return;
       let state = origins.get(origin);
-      if (state === undefined) origins.set(origin, (state = { done: false, attempts: 0, failuresInARow: 0, nextAttemptAt: 0 }));
+      if (state === undefined) origins.set(origin, (state = { attempts: 0, failuresInARow: 0, nextAttemptAt: 0 }));
       state.attempts++;
       const startedAt = Date.now();
       // Set before the request, so concurrent requests in the meantime do not send a second report.
@@ -229,8 +242,12 @@ export function createLiveReporter(opts) {
       } catch {
         /* fail open; the cooldown lets a later request try again */
       }
-      if (done) {
-        state.done = true; // stored — never again this process
+      if (done || state.attempts >= MAX_ATTEMPTS) {
+        // Stored, or out of attempts: either way the round is over. Report again a day from now, with a
+        // fresh budget — to renew what the service stored, or to try once more after a long outage.
+        state.attempts = 0;
+        state.failuresInARow = 0;
+        state.nextAttemptAt = Date.now() + REFRESH_AFTER_MS;
       } else {
         state.failuresInARow++;
       }

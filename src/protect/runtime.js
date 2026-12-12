@@ -1871,7 +1871,7 @@ export async function createProtection(options = {}) {
       else handler(req, res, next);
     };
     // Screened in the same tick unless there is a live report to send first: at most one a minute, and
-    // a bounded number per process (see live-report.js).
+    // a bounded number per origin each day (see live-report.js).
     const proceed = () => {
       const request = nodeHeadersOf(req);
       if (liveReportDue(request)) noteLive(request).then(screen, screen);

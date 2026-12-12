@@ -35,7 +35,7 @@ describe('createLiveReporter', () => {
   beforeEach(() => clearPulseToken());
   afterEach(() => { clearPulseToken(); vi.restoreAllMocks(); });
 
-  it('reports the serving origin to /live/<uuid> once, then never again for that origin', async () => {
+  it('reports the serving origin to /live/<uuid> once, then not again while the acknowledgement is fresh', async () => {
     const { fetchImpl, posts } = transport();
     const r = reporter(fetchImpl);
 
@@ -192,7 +192,7 @@ describe('createLiveReporter: the service acknowledges the build it stored', () 
     expect(retry.posts).toHaveLength(2);
   });
 
-  it('backs off from one minute, doubling to a 30-minute cap, and stops after a bounded number of attempts', async () => {
+  it('backs off from one minute, doubling to a 30-minute cap, and rests after a bounded number of attempts', async () => {
     const { fetchImpl, posts } = transport(503);
     const r = reporter(fetchImpl, { buildId: BUILD });
     const sentAt: number[] = [];
@@ -260,6 +260,189 @@ describe('createLiveReporter: the service acknowledges the build it stored', () 
     }
     expect(new Set(posts.map((p) => p.body.origin)).size).toBe(16);
     expect(r.due('https://h99.example.net')).toBe(false);
+  });
+
+  describe('refreshing the acknowledgement', () => {
+    const DAY = 24 * 60 * MINUTE;
+    const echo = (body: Record<string, unknown>) => JSON.stringify({ build_id: body.build_id });
+
+    it('sends an acknowledged origin again on the first request once the acknowledgement is 24 hours old', async () => {
+      const { fetchImpl, posts } = transport(202, echo);
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(1);
+
+      now += DAY - 1;
+      expect(r.due(ORIGIN)).toBe(false);
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(1);
+
+      now += 1;
+      expect(r.due(ORIGIN)).toBe(true);
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(2);
+      expect(posts[1]!.body).toEqual({ origin: ORIGIN, build_id: BUILD });
+
+      // The refresh was acknowledged, so the clock starts again from it.
+      now += DAY - 1;
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(2);
+      now += 1;
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(3);
+    });
+
+    it('sends nothing for an acknowledged origin while no request arrives', async () => {
+      const { fetchImpl, posts } = transport(202, echo);
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      now += 3 * DAY;
+      expect(posts).toHaveLength(1);
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(2);
+    });
+
+    it('retries a refresh the service does not acknowledge through the same backoff and budget', async () => {
+      let stored = true;
+      const { fetchImpl, posts } = transport(202, (body) => (stored ? echo(body) : JSON.stringify({ build_id: null, retry: true })));
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      now += DAY;
+      stored = false;
+      const start = now;
+      const sentAt: number[] = [];
+      for (let i = 0; i < 12 * 60; i++) {
+        const before = posts.length;
+        await r.note(ORIGIN);
+        if (posts.length > before) sentAt.push((now - start) / MINUTE);
+        now += MINUTE;
+      }
+      const gaps = sentAt.slice(1).map((t, i) => t - sentAt[i]!);
+      expect(sentAt[0]).toBe(0);
+      expect(gaps).toEqual([1, 2, 4, 8, 16, 30, 30, 30, 30, 30, 30]);
+      expect(posts).toHaveLength(13);
+      expect(r.due(ORIGIN)).toBe(false);
+    });
+
+    it('starts the backoff over after a refresh that succeeds on a retry', async () => {
+      let stored = true;
+      const { fetchImpl, posts } = transport(202, (body) => (stored ? echo(body) : JSON.stringify({ build_id: null, retry: true })));
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      await r.note(ORIGIN);
+      now += DAY;
+      stored = false;
+      await r.note(ORIGIN); // refresh, not stored
+      now += MINUTE;
+      await r.note(ORIGIN); // retry, not stored
+      now += 2 * MINUTE;
+      stored = true;
+      await r.note(ORIGIN); // retry, stored
+      expect(posts).toHaveLength(4);
+      now += DAY;
+      stored = false;
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(5);
+      now += MINUTE; // a one-minute cooldown again, not the four it had reached
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(6);
+    });
+
+    it('gives an origin that used up its attempts a fresh budget 24 hours after the last one', async () => {
+      let status = 503;
+      const posts: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (url: string, init: RequestInit = {}) => {
+        if (String(url).endsWith('/token')) {
+          return new Response(JSON.stringify({ access_token: 'jwt', expires_in: 3600 }), { status: 200 });
+        }
+        posts.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ build_id: BUILD }), { status });
+      });
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      let lastAt = 0;
+      for (let i = 0; i < 6 * 60; i++) {
+        const before = posts.length;
+        await r.note(ORIGIN);
+        if (posts.length > before) lastAt = now;
+        now += MINUTE;
+      }
+      expect(posts).toHaveLength(12);
+
+      now = lastAt + DAY - 1;
+      expect(r.due(ORIGIN)).toBe(false);
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(12);
+
+      now = lastAt + DAY;
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(13);
+      // A fresh budget: the cooldown is back to one minute, and twelve more attempts are allowed.
+      for (let i = 0; i < 6 * 60; i++) {
+        now += MINUTE;
+        await r.note(ORIGIN);
+      }
+      expect(posts).toHaveLength(24);
+
+      // And it ends like any other acknowledgement once the service stores it.
+      status = 202;
+      now += DAY;
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(25);
+      await traffic(r, 120);
+      expect(posts).toHaveLength(25);
+    });
+
+    it.each([
+      ['an ignored report', 202, JSON.stringify({ status: 'ignored' }), BUILD],
+      ['a legacy 2xx with no body', 202, null, BUILD],
+      ['a legacy 2xx {}', 200, '{}', BUILD],
+      ['a 2xx for a guard with no build id', 202, JSON.stringify({ build_id: null }), undefined],
+    ])('refreshes after %s too', async (_label, status, reply, buildId) => {
+      const { fetchImpl, posts } = transport(status, reply);
+      const r = reporter(fetchImpl, { buildId });
+      await r.note(ORIGIN);
+      await traffic(r, 24 * 60 - 1);
+      expect(posts).toHaveLength(1);
+      now += MINUTE;
+      await r.note(ORIGIN);
+      expect(posts).toHaveLength(2);
+    });
+
+    it('still sends at most one report a minute when several refreshes fall due together', async () => {
+      const { fetchImpl, posts } = transport(202, echo);
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      const hosts = ['https://a.example.com', 'https://b.example.com', 'https://c.example.com'];
+      for (const h of hosts) {
+        await r.note(h);
+        now += MINUTE;
+      }
+      expect(posts).toHaveLength(3);
+      now += DAY;
+      for (const h of hosts) await r.note(h);
+      expect(posts).toHaveLength(4);
+      now += MINUTE - 1;
+      for (const h of hosts) await r.note(h);
+      expect(posts).toHaveLength(4);
+      now += 1;
+      for (const h of hosts) await r.note(h);
+      expect(posts).toHaveLength(5);
+      now += MINUTE;
+      for (const h of hosts) await r.note(h);
+      expect(posts.map((p) => p.body.origin).slice(3)).toEqual(hosts);
+    });
+
+    it('keeps tracking at most 16 origins after they are acknowledged', async () => {
+      const { fetchImpl, posts } = transport(202, echo);
+      const r = reporter(fetchImpl, { buildId: BUILD });
+      for (let i = 0; i < 16; i++) {
+        await r.note(`https://h${i}.example.net`);
+        now += MINUTE;
+      }
+      now += DAY;
+      expect(r.due('https://new.example.net')).toBe(false);
+      await r.note('https://new.example.net');
+      expect(posts).toHaveLength(16);
+      expect(r.due('https://h0.example.net')).toBe(true);
+    });
   });
 
   it('accepts an echoed build_id in upper case', async () => {
