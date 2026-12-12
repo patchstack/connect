@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { connect as connectTcp, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer as createViteServer } from 'vite';
@@ -239,4 +239,125 @@ it('serves real Vite modules and delivers an HMR update through the admitted lis
     await vite?.close();
     await rm(root, { force: true, recursive: true });
   }
+});
+
+// Sends a raw handshake and returns everything the server wrote before closing the connection.
+function rawHandshake(origin: string, head: string): Promise<string> {
+  const { hostname, port } = new URL(origin);
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp(Number(port), hostname);
+    const chunks: Buffer[] = [];
+    socket.on('data', chunk => chunks.push(chunk));
+    socket.once('error', reject);
+    socket.once('close', () => resolve(Buffer.concat(chunks).toString('latin1')));
+    socket.write(head);
+  });
+}
+
+function closed(client: WebSocket) {
+  return new Promise<{ opened: boolean }>(resolve => {
+    let opened = false;
+    client.once('open', () => { opened = true; });
+    client.on('error', () => {});
+    client.once('close', () => resolve({ opened }));
+  });
+}
+
+it('refuses with 503 while maxPendingAuthorizations are in progress, then admits once one settles', async () => {
+  const server = createServer();
+  const transport = new WebSocketServer({ noServer: true });
+  let release!: (allowed: boolean) => void;
+  let held!: () => void;
+  const holding = new Promise<void>(resolve => { held = resolve; });
+  const authorize = vi.fn(request => {
+    if (request.url !== '/held') return true;
+    held();
+    return new Promise<boolean>(resolve => { release = resolve; });
+  });
+  const accept = vi.fn((request, socket, head) => transport.handleUpgrade(request, socket, head, () => {}));
+  server.on('upgrade', createWebSocketAdmission({
+    authorize, accept, maxConnections: 10, maxPendingAuthorizations: 1, authorizationTimeoutMs: 10_000,
+  }));
+  const origin = (await listen(server)).replace('http:', 'ws:');
+  const first = connect(origin + '/held');
+  await holding;
+  expect(await status(connect(origin + '/other'))).toBe(503);
+  expect(authorize).toHaveBeenCalledTimes(1);
+
+  release(true);
+  await once(first, 'open');
+  const next = connect(origin + '/other');
+  await once(next, 'open');
+  expect(accept.mock.calls.map(call => call[0].url)).toEqual(['/held', '/other']);
+});
+
+it.each([
+  ['a non-GET upgrade', 'POST /events HTTP/1.1', 'websocket'],
+  ['an upgrade to another protocol', 'GET /events HTTP/1.1', 'h2c'],
+])('refuses %s with 400 without authorizing it', async (_label, requestLine, protocol) => {
+  const server = createServer();
+  const authorize = vi.fn(() => true);
+  const accept = vi.fn();
+  server.on('upgrade', createWebSocketAdmission({ authorize, accept }));
+  const origin = await listen(server);
+  const response = await rawHandshake(
+    origin,
+    `${requestLine}\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: ${protocol}\r\n` +
+      'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 0\r\n\r\n',
+  );
+  expect(response.startsWith('HTTP/1.1 400 Bad Request\r\n')).toBe(true);
+  expect(authorize).not.toHaveBeenCalled();
+  expect(accept).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['a string', 'yes'],
+  ['a number', 1],
+  ['an object', { mayConnect: true }],
+  ['a promise of a string', Promise.resolve('true')],
+])('refuses with 403 when authorize returns %s instead of true', async (_label, verdict) => {
+  const server = createServer();
+  const accept = vi.fn();
+  server.on('upgrade', createWebSocketAdmission({ authorize: () => verdict as never, accept }));
+  const origin = (await listen(server)).replace('http:', 'ws:');
+  expect(await status(connect(origin + '/events'))).toBe(403);
+  expect(accept).not.toHaveBeenCalled();
+});
+
+it('closes the socket, reports the error and frees its slot when accept throws', async () => {
+  const server = createServer();
+  const transport = new WebSocketServer({ noServer: true });
+  const error = new Error('test transport unavailable');
+  const onError = vi.fn();
+  let calls = 0;
+  server.on('upgrade', createWebSocketAdmission({
+    authorize: () => true,
+    accept: (request, socket, head) => {
+      calls++;
+      if (calls === 1) throw error;
+      transport.handleUpgrade(request, socket, head, () => {});
+    },
+    onError,
+    maxConnections: 1,
+  }));
+  const origin = (await listen(server)).replace('http:', 'ws:');
+  expect(await closed(connect(origin + '/events'))).toEqual({ opened: false });
+  expect(onError).toHaveBeenCalledWith(error);
+  // The only connection slot is released with the destroyed socket.
+  const next = connect(origin + '/events');
+  await once(next, 'open');
+  expect(calls).toBe(2);
+});
+
+it('closes the socket and reports a TypeError when accept returns a promise', async () => {
+  const server = createServer();
+  const onError = vi.fn();
+  const accept = vi.fn(async () => {});
+  server.on('upgrade', createWebSocketAdmission({ authorize: () => true, accept, onError }));
+  const origin = (await listen(server)).replace('http:', 'ws:');
+  expect(await closed(connect(origin + '/events'))).toEqual({ opened: false });
+  expect(accept).toHaveBeenCalledTimes(1);
+  expect(onError).toHaveBeenCalledTimes(1);
+  expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(TypeError);
+  expect(String(onError.mock.calls[0]?.[0].message)).toContain('must hand off the socket synchronously');
 });
