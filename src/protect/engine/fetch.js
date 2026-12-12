@@ -56,6 +56,9 @@ export async function fromFetchRequest(request, options = {}) {
     body = parsed.body;
     files = parsed.files;
     parts = parsed.parts;
+  } else if (bodyInspectionSkip === null) {
+    // Read in full and empty (or a GET or HEAD, which has none): there are no parts to read.
+    parts = noPartsRecord(contentType);
   }
 
   const uri = url.pathname + url.search;
@@ -91,7 +94,7 @@ export async function fromFetchRequest(request, options = {}) {
   if (receivedBody !== null) {
     // A Fetch handler reads the bytes as they were sent, not decoded, so those are screened as well.
     // Everything read from the body (fields, uploads, part headers) comes from those bytes, not the decoded ones.
-    const received = receivedBody ? parseBody(receivedBody, contentType) : { body: {}, files: undefined };
+    const received = receivedBody ? parseBody(receivedBody, contentType) : { body: {}, files: undefined, parts: noPartsRecord(contentType) };
     const asReceived = { ...shaped, body: received.body, files: received.files, _rawBody: receivedBody };
     if (received.parts === undefined) delete asReceived[MULTIPART_PARTS];
     else asReceived[MULTIPART_PARTS] = received.parts;
@@ -133,6 +136,8 @@ async function readCappedText(request, max, codings = []) {
   }
 
   const body = clone.body;
+  // A null body is a request sent without one: there is nothing to read, and nothing left unread.
+  if (body === null) return { text: '', skip: null };
   if (body && typeof body.getReader === 'function') {
     const reader = body.getReader();
     const chunks = [];
@@ -338,6 +343,15 @@ function collectParts(rawBody, boundary, collector, onlyNew) {
       if (!file || asField) collector.add(false, name, content, content, onlyNew);
     }
   }
+}
+
+/**
+ * The part-headers record of a multipart request whose body was read in full and was empty: no parts, so
+ * nothing for `multipart.*` to report as unseen. Undefined for any other media type.
+ */
+export function noPartsRecord(contentType) {
+  if (!/^\s*multipart\//i.test(String(contentType || ''))) return undefined;
+  return { parsed: { headerNames: [], dispositions: [] }, read() { return this.parsed; } };
 }
 
 /**

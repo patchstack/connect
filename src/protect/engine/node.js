@@ -8,7 +8,7 @@
 // any body-parser — it consumes the stream and exposes the parsed body as `req.body`.
 import { resolveClientIp } from '../client-ip.js';
 import { RuleEngine } from './engine.js';
-import { parseBody } from './fetch.js';
+import { noPartsRecord, parseBody } from './fetch.js';
 import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
@@ -97,6 +97,14 @@ export function readRequestBody(req, maxBytes, done) {
   });
 }
 
+/**
+ * The body text of a `readRequestBody` result to shape the request from: undefined when the read was cut
+ * short with nothing to show for it, so an empty text is not taken for a body read in full and empty.
+ */
+export function bodyTextOf(read) {
+  return read.text || read.skip === null ? read.text : undefined;
+}
+
 // The length of `bytes` without a UTF-8 sequence left incomplete at its end.
 function completeUtf8Length(bytes) {
   let start = bytes.length - 1;
@@ -108,8 +116,12 @@ function completeUtf8Length(bytes) {
   return bytes.length - start < needed ? start : bytes.length;
 }
 
-// Build the engine's request shape from a Node IncomingMessage + its raw body text.
-export function fromNodeRequest(req, rawBody = '', options = {}) {
+// Build the engine's request shape from a Node IncomingMessage + its raw body text. A `rawBody` of
+// undefined means the body was not read here (a host parser consumed the stream), so its multipart part
+// headers are reported as unseen; a string, empty included, is the body as read.
+export function fromNodeRequest(req, rawBody, options = {}) {
+  const bodyRead = typeof rawBody === 'string';
+  if (!bodyRead) rawBody = '';
   const method = (req.method || 'GET').toUpperCase();
 
   const headers = {};
@@ -147,6 +159,9 @@ export function fromNodeRequest(req, rawBody = '', options = {}) {
     body = parsed.body;
     files = parsed.files;
     parts = parsed.parts;
+  } else if (bodyRead) {
+    // Read and empty (a GET, or a POST with no body): there are no parts to read.
+    parts = noPartsRecord(contentType);
   }
 
   const uri = url.pathname + url.search;
@@ -215,7 +230,7 @@ export function createNodeMiddleware(rulesData, options = {}) {
       try {
         // The caller's policy reaches the shaping, or this adapter would always report the socket peer
         // even where its caller declared a trusted front end.
-        shaped = fromNodeRequest(req, read.text, { trustedProxy: options.trustedProxy }); // never crash
+        shaped = fromNodeRequest(req, bodyTextOf(read), { trustedProxy: options.trustedProxy }); // never crash
         if (read.skip) notify(options.onSkip, { phase: 'request', reason: read.skip }, 'onSkip');
         result = engine.evaluate(shaped);
       } catch (err) {

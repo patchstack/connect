@@ -24,7 +24,7 @@ import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { fromNodeRequest, readRequestBody } from './engine/node.js';
+import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
@@ -2068,7 +2068,7 @@ export async function createProtection(options = {}) {
         // the body the parser left instead — a guard that stops serving the app is a worse outcome than the
         // registration order it was trying to insist on.
         if (req.readableEnded || req.body !== undefined) {
-          screenNodeRequest(req, res, next, '', req.body);
+          screenNodeRequest(req, res, next, undefined, req.body);
           return;
         }
 
@@ -2081,7 +2081,7 @@ export async function createProtection(options = {}) {
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
-          screenNodeRequest(req, res, next, read.text, undefined, read.skip !== null);
+          screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
         });
       });
 

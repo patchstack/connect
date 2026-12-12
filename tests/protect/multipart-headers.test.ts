@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
+import { Readable } from 'node:stream';
 import { deflateSync, gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { RuleEngine } from '../../src/protect/engine/engine.js';
 import { AS_RECEIVED, evaluateFetchRequest, fromFetchRequest, multipartBoundaries, multipartPartHeaders, parseBody } from '../../src/protect/engine/fetch.js';
-import { fromNodeRequest } from '../../src/protect/engine/node.js';
+import { bodyTextOf, createNodeMiddleware, fromNodeRequest } from '../../src/protect/engine/node.js';
+import { createProtection } from '../../src/protect/runtime.js';
 import { RequestResolver } from '../../src/protect/engine/request.js';
 import { validateBundle } from '../../src/protect/rules/validate.js';
 import { parameterProblem, SOURCES } from '../../src/protect/rules/contract.js';
@@ -142,6 +144,63 @@ describe('multipart sources through the adapters', () => {
     expect(evaluateFetchRequest(partHeader('X-Decoded'), trailed).blocked).toBe(true);
     expect(evaluateFetchRequest(partHeader('X-Received'), trailed).blocked).toBe(true);
     expect(evaluateFetchRequest(partHeader('X-Received'), gzipped).blocked).toBe(false);
+  });
+
+  it('reads the part headers of an encoded Node body from the decoded bytes', async () => {
+    const sent = '--b\r\ncontent-disposition: form-data; name="a"\r\n__proto__: x\r\n\r\n1\r\n--b--\r\n';
+    const guard = createNodeMiddleware(headerRule);
+    const screen = (body: Buffer) => new Promise<number>((done) => {
+      const req = Object.assign(Readable.from([body]), {
+        method: 'POST', url: '/upload', headers: { 'content-type': CT, 'content-encoding': 'gzip' },
+      });
+      const res = { statusCode: 200, setHeader() {}, end() { done(this.statusCode); } };
+      guard(req as never, res as never, () => done(0));
+    });
+    expect(await screen(gzipSync(sent))).toBe(403);
+    expect(await screen(gzipSync(sent.replace('__proto__', 'x-extra')))).toBe(0);
+  });
+
+  it('reports no skip for a multipart request with no body, as there are no parts to read', async () => {
+    const empty = [
+      fromNodeRequest({ method: 'GET', url: '/upload', headers: { 'content-type': CT } }, ''),
+      node(''),
+      await fromFetchRequest(new Request('https://app.test/upload', { headers: { 'content-type': CT } })),
+      await fetched(''),
+      await fromFetchRequest(new Request('https://app.test/upload', { method: 'POST', headers: { 'content-type': CT } })),
+      // No boundary either: an empty body still has no parts.
+      await fetched('', 'multipart/form-data'),
+    ];
+    for (const req of empty) {
+      const result = evaluateFetchRequest(headerRule, req);
+      expect(result.blocked).toBe(false);
+      expect(result.skips ?? []).not.toContain('multipart-headers-unavailable');
+      expect(resolve(req, 'multipart.header_names')).toEqual([]);
+      expect((req as { _bodyInspectionSkip?: string })._bodyInspectionSkip).toBeUndefined();
+    }
+  });
+
+  it('still reports a Node body whose read failed with nothing read', () => {
+    for (const skip of ['read-failed', 'decode-failed']) {
+      const req = fromNodeRequest({ method: 'POST', url: '/upload', headers: { 'content-type': CT } }, bodyTextOf({ text: '', skip }));
+      expect(headerRule.evaluate(req).skips).toContain('multipart-headers-unavailable');
+    }
+    expect(bodyTextOf({ text: '', skip: null })).toBe('');
+    expect(bodyTextOf({ text: 'x', skip: 'body-cap' })).toBe('x');
+  });
+
+  it('still reports a multipart body the Node guard did not read itself', async () => {
+    const protection: any = await createProtection({
+      mode: 'block',
+      rules: { firewall: [{ id: 1, title: 'part header', rule_v2: [{ parameter: 'multipart.header_names', match: { type: 'contains', value: '__proto__' } }] }], whitelists: [], whitelist_keys: {} },
+    });
+    // An upload parser ahead of the guard consumed the stream.
+    const req = { method: 'POST', url: '/upload', originalUrl: '/upload', headers: { 'content-type': CT }, query: {}, body: { a: '1' }, socket: { remoteAddress: '198.51.100.7' }, readableEnded: true };
+    const res = { statusCode: 200, setHeader() {}, getHeader() {}, end() {} };
+    let passed = false;
+    protection.node()(req, res, () => { passed = true; });
+    expect(passed).toBe(true);
+    expect(protection.coverage().skipped['request:multipart-headers-unavailable']).toBe(1);
+    protection.stop();
   });
 
   it('answers nothing for a body that is not multipart', () => {
