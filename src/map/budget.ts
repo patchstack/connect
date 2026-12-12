@@ -287,7 +287,16 @@ function applyRemovals(map: SiteInputMap, removed: Set<string>): SiteInputMap {
       // A package missing from a trimmed inventory may still be imported, so the inventory stops licensing
       // any "not imported" conclusion.
       ...(importsOmitted > 0
-        ? { importsComplete: false, importCoverageGaps: { ...map.coverage.importCoverageGaps!, omittedForSize: importsOmitted } }
+        ? {
+            importsComplete: false,
+            importCoverageGaps: {
+              ...map.coverage.importCoverageGaps!,
+              omittedForSize: importsOmitted,
+              ...(map.coverage.importCoverageGaps?.importsCompleteExceptIgnoredBuildOutput !== undefined
+                ? { importsCompleteExceptIgnoredBuildOutput: false }
+                : {}),
+            },
+          }
         : {}),
     },
   };

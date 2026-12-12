@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
+import { addEdge, type DependencyGraph } from './graph.js';
 
 /**
  * Parses pnpm-lock.yaml without pulling in a YAML library. We don't need full
@@ -14,7 +15,11 @@ import { recordUnreadable, type ParseReport } from './report.js';
  *   v6-v8: /pkg@1.0.0                /@scope/pkg@1.0.0     (optional `(peer@x)` suffix)
  *   v9:    pkg@1.0.0                 @scope/pkg@1.0.0      (optional `(peer@x)` suffix, may be quoted)
  */
-export async function parsePnpmLockfile(lockfilePath: string, report?: ParseReport): Promise<PackageEntry[]> {
+export async function parsePnpmLockfile(
+  lockfilePath: string,
+  report?: ParseReport,
+  graph?: DependencyGraph,
+): Promise<PackageEntry[]> {
   let raw: string;
   try {
     raw = await readFile(lockfilePath, 'utf8');
@@ -46,11 +51,21 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
     );
   }
 
+  const tree = yamlTree(lines);
+  const located = locatedVersions(tree);
+  if (graph) readPnpmGraph(tree, major, located, graph);
+
   const entries: PackageEntry[] = [];
   for (const key of packageKeys) {
-    const parsed = parsePackageKey(key);
+    const parsed = inventoryKey(key, located);
     if (parsed === null) {
       recordUnreadable(report, key);
+      continue;
+    }
+    if (parsed === 'unrecorded') {
+      // The key holds the URL the package came from, which can carry a registry credential: the sample
+      // names the package only.
+      recordUnreadable(report, `${parsePackageKey(key)!.name}@<url>`);
       continue;
     }
     entries.push({
@@ -69,6 +84,42 @@ export async function parsePnpmLockfile(lockfilePath: string, report?: ParseRepo
 interface ParsedKey {
   name: string;
   version: string;
+}
+
+/**
+ * Whether a key's version is where the package came from rather than its version: a tarball URL, a git
+ * remote, a `file:` path. Such a locator can name a private registry, carry its credential
+ * (`https://user:token@…`), or a path on this machine, and no advisory is written against it.
+ */
+const isLocator = (version: string): boolean => version.includes('://') || /^[a-z][a-z0-9+.-]*:/i.test(version);
+
+/**
+ * For each `packages:` entry whose key holds a locator, the version pnpm recorded beside it (`version:`),
+ * or null when it recorded none. Keyed by the parsed `name@locator`, so a snapshot key with a peer suffix
+ * finds its package too.
+ */
+function locatedVersions(tree: YamlNode): Map<string, string | null> {
+  const out = new Map<string, string | null>();
+  const block = tree.children.get('packages');
+  for (const [key, entry] of block?.children ?? []) {
+    const parsed = parsePackageKey(key);
+    if (parsed === null || !isLocator(parsed.version)) continue;
+    const recorded = entry.children.get('version')?.value;
+    const version = recorded === undefined ? null : unquote(recorded.trim());
+    out.set(`${parsed.name}@${parsed.version}`, version !== null && version !== '' && !isLocator(version) ? version : null);
+  }
+  return out;
+}
+
+/**
+ * A key as the inventory reports it: the recorded version in place of a locator, `unrecorded` when there
+ * is none to report, null when the key does not parse.
+ */
+function inventoryKey(key: string, located: Map<string, string | null>): ParsedKey | 'unrecorded' | null {
+  const parsed = parsePackageKey(key);
+  if (parsed === null || !isLocator(parsed.version)) return parsed;
+  const version = located.get(`${parsed.name}@${parsed.version}`);
+  return version === undefined || version === null ? 'unrecorded' : { name: parsed.name, version };
 }
 
 export function parsePackageKey(rawKey: string): ParsedKey | null {
@@ -413,7 +464,8 @@ function keyValue(trimmed: string): [string, string] | null {
 function snapshotKey(name: string, version: string): string | null {
   if (version.startsWith('link:')) return null;
   // An alias resolves to another package: `string-width-cjs: string-width@4.2.3`.
-  if (/^@?[^@()]+@[^@]/.test(version) && !/^\d/.test(version)) return version;
+  // A locator (`https://user@host/x.tgz`) holds an `@` too, and is this package's own key, not an alias.
+  if (/^@?[^@()]+@[^@]/.test(version) && !/^\d/.test(version) && !isLocator(version)) return version;
   return `${name}@${version}`;
 }
 
@@ -582,4 +634,124 @@ function extractLeafName(trimmed: string): string | null {
     name = name.slice(1, -1);
   }
   return name.length > 0 ? name : null;
+}
+
+interface YamlNode {
+  value?: string;
+  children: Map<string, YamlNode>;
+}
+
+/**
+ * The block mappings of a pnpm lockfile as a tree: `key:` opens a child, `key: value` is a leaf. Sequence
+ * items and flow collections other than `{}` are kept as leaf text, which is all the graph needs: every
+ * edge pnpm writes is a `name: version` line inside a block mapping.
+ */
+function yamlTree(lines: string[]): YamlNode {
+  const root: YamlNode = { children: new Map() };
+  const stack: Array<{ indent: number; node: YamlNode }> = [{ indent: -1, node: root }];
+  for (const line of lines) {
+    if (isBlankOrComment(line)) continue;
+    const indent = indentOf(line);
+    const trimmed = line.trim();
+    if (trimmed.startsWith('- ')) continue;
+    while (stack.length > 1 && stack[stack.length - 1]!.indent >= indent) stack.pop();
+    const parent = stack[stack.length - 1]!.node;
+    const opened = stripTrailingColon(trimmed);
+    if (opened !== null) {
+      const node: YamlNode = { children: new Map() };
+      parent.children.set(unquote(opened), node);
+      stack.push({ indent, node });
+      continue;
+    }
+    const kv = keyValue(trimmed);
+    if (kv !== null) parent.children.set(kv[0], { value: kv[1], children: new Map() });
+  }
+  return root;
+}
+
+const IMPORTER_GROUPS = ['dependencies', 'optionalDependencies', 'devDependencies'] as const;
+
+/**
+ * The graph pnpm records. Importers (the project and each workspace) declare the direct dependencies;
+ * `snapshots:` (v9) or `packages:` (v5 to v8) hold each resolved package's own `dependencies` and
+ * `optionalDependencies`, keyed exactly as the edges name them once the format's prefix is applied.
+ * A `link:` target is a workspace, whose dependencies are roots of their own, so it is not an edge.
+ */
+function readPnpmGraph(
+  tree: YamlNode,
+  major: number | null,
+  located: Map<string, string | null>,
+  graph: DependencyGraph,
+): void {
+  if (major === null || major < 5 || major > 9) {
+    graph.complete = false;
+    return;
+  }
+  const block = tree.children.get(major >= 9 ? 'snapshots' : 'packages');
+  if (block === undefined) {
+    graph.complete = false;
+    return;
+  }
+
+  const targetOf = (name: string, version: string): string | null => {
+    if (version.startsWith('link:')) return null;
+    if (major >= 9) return snapshotKey(name, version);
+    if (version.startsWith('/') || version.startsWith('file:')) return version;
+    return major === 5 ? `/${name}/${version}` : `/${name}@${version}`;
+  };
+
+  for (const key of block.children.keys()) {
+    // Named as the inventory names it, so each node meets its package entry.
+    const parsed = inventoryKey(key, located);
+    if (parsed === null || parsed === 'unrecorded') {
+      graph.complete = false;
+      continue;
+    }
+    graph.nodes.set(key, parsed);
+  }
+
+  const link = (from: string | null, name: string, version: string, required: boolean): string | null => {
+    const target = targetOf(name, version);
+    if (target === null) return null;
+    if (!graph.nodes.has(target)) {
+      if (required) graph.complete = false;
+      return null;
+    }
+    if (from !== null) addEdge(graph, from, target);
+    return target;
+  };
+
+  for (const [key, entry] of block.children) {
+    if (!graph.nodes.has(key)) continue;
+    for (const group of ['dependencies', 'optionalDependencies'] as const) {
+      for (const [name, dep] of entry.children.get(group)?.children ?? []) {
+        if (dep.value !== undefined) link(key, name, dep.value, group === 'dependencies');
+      }
+    }
+  }
+
+  // v9 always, and workspaces before it, list importers; a single-project v5 to v8 lockfile puts the
+  // groups at the top level.
+  const importers = tree.children.get('importers');
+  const declarations = importers !== undefined ? [...importers.children.values()] : [tree];
+  for (const importer of declarations) {
+    const prod = new Set<string>();
+    const declared = new Map<string, string>();
+    for (const group of IMPORTER_GROUPS) {
+      for (const [name, dep] of importer.children.get(group)?.children ?? []) {
+        // `name: 1.0.0` (v5) or `name:` with `specifier:` and `version:` children (v6 and later).
+        const version = dep.value ?? dep.children.get('version')?.value;
+        if (version === undefined) {
+          graph.complete = false;
+          continue;
+        }
+        if (group !== 'devDependencies') prod.add(name);
+        if (!declared.has(name)) declared.set(name, version);
+      }
+    }
+    for (const [name, version] of declared) {
+      const id = link(null, name, version, true);
+      if (id !== null) graph.roots.push({ name, id, dev: !prod.has(name) });
+    }
+  }
 }

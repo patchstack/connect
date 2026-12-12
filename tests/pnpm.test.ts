@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parsePackageKey, parsePnpmLockfile } from '../src/parsers/pnpm.js';
 import { detectLockfile, scanLockfile } from '../src/parsers/index.js';
+import { buildWirePayload } from '../src/normalize.js';
 import { PatchstackError } from '../src/types.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -190,5 +191,76 @@ describe('scanLockfile for pnpm', () => {
     expect(manifest.ecosystem).toBe('npm');
     expect(manifest.packages.length).toBeGreaterThan(0);
     expect(manifest.packages.find((p) => p.name === 'axios')).toBeDefined();
+  });
+});
+
+describe('a pnpm dependency installed from a URL', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(path.join(tmpdir(), 'patchstack-connect-pnpm-url-'));
+  });
+
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  // A private tarball's URL can carry the registry credential. pnpm writes it into the key, and the
+  // package's own version beside it.
+  const TARBALL = 'https://ci:s3cr3t-token@npm.corp.example/priv/-/priv-1.0.0.tgz';
+  const v9 = (withVersion: boolean) => [
+    "lockfileVersion: '9.0'",
+    '',
+    'importers:',
+    '',
+    '  .:',
+    '    dependencies:',
+    '      priv:',
+    `        specifier: ${TARBALL}`,
+    `        version: ${TARBALL}`,
+    '',
+    'packages:',
+    '',
+    `  priv@${TARBALL}:`,
+    `    resolution: {tarball: ${TARBALL}}`,
+    ...(withVersion ? ['    version: 1.0.0'] : []),
+    '',
+    '  ms@2.1.3:',
+    '    resolution: {integrity: sha512-x}',
+    '',
+    'snapshots:',
+    '',
+    `  priv@${TARBALL}:`,
+    '    dependencies:',
+    '      ms: 2.1.3',
+    '',
+    '  ms@2.1.3: {}',
+    '',
+  ].join('\n');
+
+  it('reports the package version pnpm recorded, never the URL', async () => {
+    await writeFile(path.join(cwd, 'package.json'), JSON.stringify({ name: 'app', dependencies: { priv: TARBALL } }));
+    await writeFile(path.join(cwd, 'pnpm-lock.yaml'), v9(true));
+
+    const manifest = await scanLockfile(cwd);
+    const { payload } = buildWirePayload(manifest);
+
+    expect(JSON.stringify(payload)).not.toMatch(/s3cr3t|corp\.example|:\/\//);
+    expect(payload.packages.find((p) => p.name === 'priv')).toMatchObject({ version: '1.0.0', direct: true });
+    expect(payload.packages.find((p) => p.name === 'ms')!.chains).toEqual([['priv']]);
+    expect(payload.chainsComplete).toBe(true);
+  });
+
+  it('leaves the package out, and says so without the URL, when pnpm recorded no version', async () => {
+    await writeFile(path.join(cwd, 'package.json'), JSON.stringify({ name: 'app', dependencies: { priv: TARBALL } }));
+    await writeFile(path.join(cwd, 'pnpm-lock.yaml'), v9(false));
+
+    const manifest = await scanLockfile(cwd);
+    const { payload } = buildWirePayload(manifest);
+
+    expect(JSON.stringify(payload)).not.toMatch(/s3cr3t|corp\.example|:\/\//);
+    expect(JSON.stringify(manifest.warnings ?? [])).not.toMatch(/s3cr3t|corp\.example/);
+    expect(payload.packages.find((p) => p.name === 'priv')).toBeUndefined();
+    expect(payload.chainsComplete).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 {
   "$comment": "GENERATED from src/map/capabilities.ts by scripts/emit-capabilities.mjs — do not edit by hand. The single versioned definition of what the input-flow map can describe, vendored by the reachability recipe schema/validator and by the server that binds coordinates into rules.",
-  "version": "1.3.0",
+  "version": "1.5.0",
   "sinkKinds": [
     "db",
     "fs",
@@ -82,12 +82,326 @@
     "factory",
     "reexport"
   ],
+  "sinkModelReceivers": [
+    "export",
+    "module",
+    "constructor",
+    "instance"
+  ],
   "packageSinkModels": [
     {
       "package": "node-serialize",
       "api": "unserialize",
       "sinkKind": "eval",
       "argumentRole": "code",
+      "candidateFamily": "code-injection"
+    },
+    {
+      "package": "cross-spawn",
+      "api": "spawn",
+      "receiver": "module",
+      "sinkKind": "exec",
+      "argumentRole": "command",
+      "argumentIndex": 0,
+      "candidateFamily": "command-injection"
+    },
+    {
+      "package": "cross-spawn",
+      "api": "spawn",
+      "receiver": "export",
+      "sinkKind": "exec",
+      "argumentRole": "command",
+      "argumentIndex": 0,
+      "candidateFamily": "command-injection"
+    },
+    {
+      "package": "cross-spawn",
+      "api": "sync",
+      "receiver": "export",
+      "sinkKind": "exec",
+      "argumentRole": "command",
+      "argumentIndex": 0,
+      "candidateFamily": "command-injection"
+    },
+    {
+      "package": "undici",
+      "api": "request",
+      "receiver": "export",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "stream",
+      "receiver": "export",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "pipeline",
+      "receiver": "export",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "connect",
+      "receiver": "export",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "upgrade",
+      "receiver": "export",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "fetch",
+      "receiver": "export",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "Client",
+      "receiver": "constructor",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "Pool",
+      "receiver": "constructor",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "WebSocket",
+      "receiver": "constructor",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "undici",
+      "api": "EventSource",
+      "receiver": "constructor",
+      "sinkKind": "http",
+      "argumentRole": "url",
+      "argumentIndex": 0,
+      "candidateFamily": "ssrf"
+    },
+    {
+      "package": "tar",
+      "api": "x",
+      "receiver": "export",
+      "sinkKind": "fs",
+      "argumentRole": "options",
+      "argumentIndex": 0
+    },
+    {
+      "package": "tar",
+      "api": "extract",
+      "receiver": "export",
+      "sinkKind": "fs",
+      "argumentRole": "options",
+      "argumentIndex": 0
+    },
+    {
+      "package": "tar",
+      "api": "t",
+      "receiver": "export",
+      "sinkKind": "fs",
+      "argumentRole": "options",
+      "argumentIndex": 0
+    },
+    {
+      "package": "tar",
+      "api": "list",
+      "receiver": "export",
+      "sinkKind": "fs",
+      "argumentRole": "options",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongodb",
+      "api": "MongoClient",
+      "receiver": "constructor",
+      "sinkKind": "db",
+      "argumentRole": "url",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongodb",
+      "api": "MongoClient.connect",
+      "receiver": "export",
+      "sinkKind": "db",
+      "argumentRole": "url",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "connect",
+      "receiver": "export",
+      "sinkKind": "db",
+      "argumentRole": "url",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "createConnection",
+      "receiver": "export",
+      "sinkKind": "db",
+      "argumentRole": "url",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "find",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "findOne",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "findOneAndUpdate",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "findOneAndDelete",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "findOneAndReplace",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "updateOne",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "updateMany",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "deleteOne",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "deleteMany",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "replaceOne",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "countDocuments",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "mongoose",
+      "api": "exists",
+      "receiver": "instance",
+      "sinkKind": "db",
+      "argumentRole": "values",
+      "argumentIndex": 0
+    },
+    {
+      "package": "vm2",
+      "api": "run",
+      "receiver": "instance",
+      "constructedFrom": [
+        "VM",
+        "NodeVM"
+      ],
+      "sinkKind": "eval",
+      "argumentRole": "code",
+      "argumentIndex": 0,
+      "candidateFamily": "code-injection"
+    },
+    {
+      "package": "vm2",
+      "api": "VMScript",
+      "receiver": "constructor",
+      "sinkKind": "eval",
+      "argumentRole": "code",
+      "argumentIndex": 0,
+      "candidateFamily": "code-injection"
+    },
+    {
+      "package": "vm2",
+      "api": "NodeVM.code",
+      "receiver": "export",
+      "sinkKind": "eval",
+      "argumentRole": "code",
+      "argumentIndex": 0,
       "candidateFamily": "code-injection"
     }
   ]

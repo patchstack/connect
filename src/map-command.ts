@@ -10,6 +10,9 @@ import { isPreBundleBuildHook, keylessBuilderPublish } from './build-hook.js';
 import { inputMapBuildId, NonCanonicalInputMap } from './input-map-id.js';
 import { atomicWriteFileSync } from './safe-file.js';
 import type { Config } from './types.js';
+import { scanLockfile } from './parsers/index.js';
+import { buildWirePayload } from './normalize.js';
+import { computeManifestChecksum } from './checksum.js';
 
 export interface MapResult {
   code: number;
@@ -56,6 +59,7 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
   const { map, error } = await buildInputMap(cwd, {
     followSymlinks: flags.get('follow-symlinks') === true,
   });
+  const generatedAt = new Date().toISOString();
   if (!map) {
     log(`patchstack: ${error}`);
     return { code: isPreBundleBuildHook() ? 0 : 1, error: error ?? 'could not analyse the project' };
@@ -193,7 +197,9 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
     if (buildId && buildId === options.previousBuildId) {
       return { code: 0, endpoints: map.endpoints.length, buildId, unchangedLocal: true };
     }
-    const outcome = await postInputMap(config, map, buildId);
+    const manifestChecksum = await manifestChecksumOf(cwd);
+    if (manifestChecksum !== null) detail(`patchstack: this map belongs to the build whose package list checksum is ${manifestChecksum}.`);
+    const outcome = await postInputMap(config, map, buildId, { manifestChecksum, generatedAt });
     if (outcome.result === 'stored') {
       log(`patchstack: uploaded the attack surface (revision ${outcome.revision}).`);
     } else if (outcome.result === 'unchanged') {
@@ -210,4 +216,19 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
     return { code: 0, endpoints: map.endpoints.length, buildId, upload: outcome };
   }
   return { code: 0, endpoints: map.endpoints.length };
+}
+
+/**
+ * The checksum `scan` reports for this project's package list, or null when there is no lockfile to read.
+ * The same scan and the same deduplication as the manifest push, so the two values match for one build.
+ */
+export async function manifestChecksumOf(cwd: string): Promise<string | null> {
+  try {
+    // Chains do not enter the checksum, so the graph is not walked here.
+    const { graph: _graph, ...manifest } = await scanLockfile(cwd);
+    const { payload } = buildWirePayload(manifest);
+    return payload.packages.length > 0 ? computeManifestChecksum(payload.packages) : null;
+  } catch {
+    return null;
+  }
 }

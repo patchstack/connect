@@ -137,7 +137,7 @@ it.skipIf(!existsSync(join(root, 'dist/register.js')))('reports, deploys and rol
     for (const [index, deployment] of [first, second].entries()) {
       const site = sites[index];
       expect(requests).toContainEqual(expect.objectContaining({ action: 'manifest', site,
-        body: expect.objectContaining({ packages: expect.arrayContaining([{ name: 'express', version: '5.3.0' }]) }) }));
+        body: expect.objectContaining({ packages: expect.arrayContaining([expect.objectContaining({ name: 'express', version: '5.3.0' })]) }) }));
       expect(requests).toContainEqual(expect.objectContaining({ action: 'input-map', site,
         body: expect.objectContaining({ build_id: deployment.buildId, endpoints: expect.arrayContaining([
           expect.objectContaining({ route: '/submit' }),

@@ -928,7 +928,7 @@ async function runScan(
       console.log(`--dry-run: not posting to Patchstack (site UUID ${config.siteUuid}).`);
     }
     console.log('Payload preview:');
-    const preview = JSON.stringify(body, null, 2).split('\n');
+    const preview = previewLines(body);
     console.log(preview.slice(0, Math.min(preview.length, 30)).join('\n'));
     if (preview.length > 30) {
       console.log(`  ... (${preview.length - 30} more lines)`);
@@ -2607,3 +2607,25 @@ main()
     console.error('Unexpected error:', err);
     finish(2);
   });
+
+/**
+ * The request body as the dry-run preview prints it: indented, with each package on one line. A package
+ * entry with its parent chains runs to a dozen lines indented, which would push every field after the
+ * package list out of the preview.
+ */
+function previewLines(body: Record<string, unknown>): string[] {
+  const placeholder = '\u0000packages';
+  const marker = JSON.stringify(placeholder);
+  const lines = JSON.stringify({ ...body, packages: placeholder }, null, 2).split('\n');
+  const packages = Array.isArray(body.packages) ? body.packages : [];
+  return lines.flatMap((line) => {
+    if (!line.endsWith(marker) && !line.endsWith(`${marker},`)) return [line];
+    const comma = line.endsWith(',') ? ',' : '';
+    if (packages.length === 0) return [`  "packages": []${comma}`];
+    return [
+      '  "packages": [',
+      ...packages.map((pkg, i) => `    ${JSON.stringify(pkg)}${i < packages.length - 1 ? ',' : ''}`),
+      `  ]${comma}`,
+    ];
+  });
+}
