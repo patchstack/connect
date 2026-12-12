@@ -75,6 +75,14 @@ function anyRefuses(screens, url, host, method) {
 }
 
 const DEFAULT_REDIRECT_CREDENTIALS = ['authorization', 'cookie', 'proxy-authorization'];
+// Fetch's request-body-header names, plus content-length, dropped when a redirect turns the request into a GET.
+const REQUEST_BODY_HEADERS = [
+  'content-encoding',
+  'content-language',
+  'content-location',
+  'content-type',
+  'content-length',
+];
 
 function credentialHeaderNames(names = []) {
   if (!Array.isArray(names)) throw new TypeError('redirectSensitiveHeaders must be a list of HTTP header names');
@@ -364,13 +372,17 @@ export async function installEgressGuard({
         }
 
         const next = new URL(location, url).href;
-        // Fetch redirect semantics: 303, and 301/302 on a POST, become a bodyless GET.
-        if (resp.status === 303 || ((resp.status === 301 || resp.status === 302) && method === 'POST')) {
+        // Fetch redirect semantics (HTTP-redirect fetch): a 303 on anything but GET or HEAD, and a
+        // 301/302 on a POST, become a bodyless GET without the request-body headers. GET and HEAD
+        // keep their method on a 303; every other method keeps its method and body otherwise.
+        if (
+          (resp.status === 303 && method !== 'GET' && method !== 'HEAD') ||
+          ((resp.status === 301 || resp.status === 302) && method === 'POST')
+        ) {
           method = 'GET';
           body = undefined;
           replay.cancel();
-          headers.delete('content-type');
-          headers.delete('content-length');
+          for (const name of REQUEST_BODY_HEADERS) headers.delete(name);
         } else if (body === undefined && method !== 'GET' && method !== 'HEAD') {
           const captured = await replay.result;
           if (captured.tooLarge) {
