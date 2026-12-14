@@ -144,11 +144,19 @@ function measure(tarball, { shape, sideEffectsFalse = false, dropModule = false 
 const tarball = pack();
 console.log(`bundling an edge guard from ${path.basename(tarball)} with esbuild ${run(path.join(root, 'node_modules', '.bin', 'esbuild'), ['--version'], root).trim()}\n`);
 
-// Ceilings, not pins. Generous over what is measured today (0.8 kB root, 97 kB edge guard) so ordinary
-// growth does not trip them, and low enough to catch the two regressions that matter: a top-level side
-// effect or a heavy static import added to the ROOT entry, which would put the whole scanner into every
-// consumer's bundle; and the edge guard doubling, which is the one with a hard platform limit.
-const CEILING = { 'root-import': 8 * 1024, 'edge-guard': 200 * 1024 };
+// Ceilings, not pins. Generous over what is measured so ordinary growth does not trip them, and low
+// enough to catch the two regressions that matter: a top-level side effect or a heavy static import added
+// to the ROOT entry, which would put the whole scanner into every consumer's bundle; and an unexpected
+// jump in the edge guard, which is the one with a hard platform limit.
+//
+// Both were first set at 0.8 kB root and 97 kB edge guard. In December 2026 the edge guard measured
+// 199.4 kB as published, under half a kilobyte from the old 200 kB ceiling, after legitimate engine and
+// runtime growth (request body Content-Encoding decoding, deep_key matching, raw request sources,
+// credential handling on cross-origin redirects). Its ceiling was raised to 250 kB, about 25% over that
+// size, so it stays a tripwire for unexpected growth rather than a budget that normal feature work hits.
+// Node-only code must stay out of the edge graph: put it behind a module with an edge twin, as
+// `node-servers.js` does with `node-servers.edge.js` (swapped in by `scripts/build-edge.mjs`).
+const CEILING = { 'root-import': 8 * 1024, 'edge-guard': 250 * 1024 };
 
 const CONFIGS = [
   { label: 'as published', opts: {} },
