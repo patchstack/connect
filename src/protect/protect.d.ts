@@ -69,7 +69,25 @@ export interface Protection {
    * not decode in full is screened as far as it decoded, counted as a `body-cap`, `decode-ratio`,
    * `encoded-body` or `decode-failed` skip, and is not exposed as `req.body`.
    */
-  node(options?: { maxBodyBytes?: number; screenResponses?: boolean }): (req: unknown, res: unknown, next: () => void) => void;
+  node(options?: {
+    maxBodyBytes?: number;
+    /** Leave the request stream to downstream middleware. Rules or exemptions that need the body
+     *  make the affected rule ineligible at this hook. Defaults to true. A later `node()` or `express()`
+     *  of the same protection on the same request evaluates every rule again on the request as it is
+     *  then; it does not repeat a dry-run detection this pass reported for an unchanged request. */
+    inspectBody?: boolean;
+    screenResponses?: boolean;
+  }): (req: unknown, res: unknown, next: () => void) => void;
+  /**
+   * Screen the `upgrade` requests (WebSocket handshakes) of a Node HTTP server before any of its
+   * `upgrade` listeners runs, including listeners added later. Rules see the request target, query,
+   * headers (`server.HTTP_ORIGIN`, `server.HTTP_HOST`, `server.HTTP_UPGRADE`,
+   * `server.HTTP_SEC_WEBSOCKET_PROTOCOL`, ...), cookies and peer address; a rule that needs a body is
+   * ineligible and counted as `request:body-inspection-disabled`. A refused request gets a 403 on the
+   * socket, which is then closed, and no listener sees it. An error while screening lets the request
+   * through and is reported to `onError`. Returns a function that removes the screen.
+   */
+  screenUpgrades(server: { emit(event: string | symbol, ...args: any[]): boolean }): () => void;
   /** Present when `egress: true` — removes this protection's outbound screen. Outbound calls are
    *  screened by every protection that has one registered, and any one of them can refuse a call:
    *  a host in one protection's `allowHosts` is still refused when another protection refuses it.
@@ -520,6 +538,18 @@ export interface CreateProtectionOptions {
 }
 
 export function createProtection(options?: CreateProtectionOptions): Promise<Protection>;
+
+/**
+ * A Vite plugin for the dev server (`vite`) and the preview server (`vite preview`). Each server gets a
+ * protection created from `options`, stopped when the server (or its HTTP server) closes. Ordinary requests are screened
+ * before Vite's own middleware with `node({ inspectBody: false })`, and WebSocket upgrades with
+ * `screenUpgrades`. Does not import Vite.
+ */
+export function createVitePlugin(options?: CreateProtectionOptions): {
+  name: string;
+  configureServer(server: unknown): Promise<void>;
+  configurePreviewServer(server: unknown): Promise<void>;
+};
 
 export const GUARD_PATH: string;
 

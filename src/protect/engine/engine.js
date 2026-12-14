@@ -1632,6 +1632,21 @@ export function matchValue(type, value, matchVal, matchObj) {
   }
 }
 
+// These sources can be resolved before another middleware takes ownership of the body.
+const EARLY_REQUEST_SOURCES = new Set(['get', 'cookie', 'server', 'false']);
+
+function canScreenWithoutBody(conditions) {
+  return conditions.every((condition) => {
+    if (!condition || typeof condition !== 'object') return false;
+    const { parameter, match, rules } = condition;
+    if (parameter === 'rules' && Array.isArray(rules)) return canScreenWithoutBody(rules);
+    if (match?.type === 'cross_origin') return true;
+    const sources = Array.isArray(parameter) ? parameter : [parameter];
+    return sources.every((source) =>
+      typeof source === 'string' && EARLY_REQUEST_SOURCES.has(source.split('.', 1)[0]));
+  });
+}
+
 export class RuleEngine {
   #rules;
   #whitelists;
@@ -1678,7 +1693,13 @@ export class RuleEngine {
     console.error('[patchstack] rule evaluation error (rule skipped, request allowed):', err);
   }
 
-  evaluate(req) {
+  /**
+   * `inspectBody: false` evaluates only what request metadata can decide (see canScreenWithoutBody).
+   * `passOver(rule)`, when given, names rules this evaluation steps past: the caller has already
+   * reported that rule for this same request and it would not block it, so returning it again would
+   * only repeat the report and hide the rules after it. Every other rule is evaluated as usual.
+   */
+  evaluate(req, { inspectBody = true, passOver } = {}) {
     let normalizedReq;
     let resolver;
     try {
@@ -1706,8 +1727,17 @@ export class RuleEngine {
           continue;
         }
 
+        if (!inspectBody && !canScreenWithoutBody(conditions)) {
+          resolver.noteSkip('body-inspection-disabled');
+          continue;
+        }
+
         if (this.#evaluateRule(conditions, resolver)) {
-          if (this.#isWhitelisted(normalizedReq, rule)) {
+          if (this.#isWhitelisted(normalizedReq, rule, inspectBody, resolver)) {
+            continue;
+          }
+
+          if (typeof passOver === 'function' && passOver(rule)) {
             continue;
           }
 
@@ -1853,11 +1883,12 @@ export class RuleEngine {
     return false;
   }
 
-  #isWhitelisted(req, rule) {
+  #isWhitelisted(req, rule, inspectBody, requestResolver) {
     if (!this.#whitelists || this.#whitelists.length === 0) {
       return false;
     }
 
+    let needsBody = false;
     for (const whitelist of this.#whitelists) {
       if (!Array.isArray(whitelist.rule_v2)) {
         continue;
@@ -1867,13 +1898,20 @@ export class RuleEngine {
         continue;
       }
 
+      if (!inspectBody && !canScreenWithoutBody(whitelist.rule_v2)) {
+        needsBody = true;
+        continue;
+      }
+
       const resolver = new RequestResolver(req);
       if (this.#evaluateRule(whitelist.rule_v2, resolver)) {
         return true;
       }
     }
 
-    return false;
+    // An exemption that could apply makes a metadata-only block decision incomplete.
+    if (needsBody) requestResolver.noteSkip('body-inspection-disabled');
+    return needsBody;
   }
 }
 

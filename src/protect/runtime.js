@@ -40,6 +40,7 @@ import { createLiveReporter, publicOriginOf } from './live-report.js';
 import { reportingState } from './reporting-state.js';
 import { hardensWithoutBody, readsOnlyResponseHeaders } from './response-hardening.js';
 import { notify } from './notify.js';
+import { createMetadataReports, createUpgradeScreens, vitePlugin } from './node-servers.js';
 import { SOURCE_REQUEST } from './supabase-guard.js';
 import { createFirewallLogReporter, resolveApiBase, telemetryEnabled } from './firewall-log.js';
 import { canonicalBuildId, readBuildStamp } from '../build-id.js';
@@ -138,6 +139,14 @@ const DETECTION_STALE_MS = 10_000;
  * without any request waiting for it. An unchanged answer is a bodiless 304.
  */
 const BACKGROUND_CHECK_MS = 30_000;
+
+/**
+ * A Vite plugin that screens the dev server (`vite`) and the preview server (`vite preview`). See
+ * `node-servers.js`. Vite itself is never imported.
+ */
+export function createVitePlugin(options = {}) {
+  return vitePlugin(createProtection, options);
+}
 
 export async function createProtection(options = {}) {
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
@@ -1924,6 +1933,21 @@ export async function createProtection(options = {}) {
     }
   };
 
+  // Detections a metadata-only `node({ inspectBody: false })` pass reported and let through, so a later
+  // pass on the same request does not report them again. See `node-servers.js`.
+  const { recordMetadataReport, alreadyReportedFor } = createMetadataReports(ruleMode);
+
+  const screenUpgrades = createUpgradeScreens({
+    // The engine is replaced whenever the rules change: read it at each request, never hold one.
+    evaluate: (shaped, evaluateOptions) => engine.evaluate(shaped, evaluateOptions),
+    decide,
+    recordEvaluationSkips,
+    reportError: (err) => notify(onError, err, 'onError'),
+    blockBody,
+    requestMeta: nodeRequestMeta,
+    trustedProxy: options.trustedProxy,
+  });
+
   const protection = {
     get mode() {
       return mode;
@@ -2030,7 +2054,7 @@ export async function createProtection(options = {}) {
         // three different addresses.
         const { shaped, client } = shapeExpressRequest(req);
         try {
-          result = engine.evaluate(shaped);
+          result = engine.evaluate(shaped, { passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2061,8 +2085,14 @@ export async function createProtection(options = {}) {
     // also needed. (`.express()` is the other way round — it reads a body somebody else parsed.)
     // Pass { screenResponses: true } to also screen the outgoing response (buffers it).
     node(nodeOptions = {}) {
+      const inspectBody = nodeOptions.inspectBody !== false;
       const maxBytes = nodeOptions.maxBodyBytes ?? 1024 * 1024;
       return withRequestSync((req, res, next) => {
+        if (!inspectBody) {
+          screenNodeRequest(req, res, next, '');
+          return;
+        }
+
         // Registered after a body parser, the stream is already at its end: 'data' and 'end' will not fire
         // again, and waiting for them would hold the request open for as long as the client allows. Screen
         // the body the parser left instead — a guard that stops serving the app is a worse outcome than the
@@ -2095,7 +2125,7 @@ export async function createProtection(options = {}) {
         try {
           shaped = fromNodeRequest(req, rawBody, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
-          result = engine.evaluate(shaped);
+          result = engine.evaluate(shaped, { inspectBody, passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2118,7 +2148,9 @@ export async function createProtection(options = {}) {
             // This guard consumed the request stream to screen it; re-expose the parsed
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
             // the cap is not re-exposed: what was parsed is only its beginning, not the request's body.
-            if (req.body === undefined && !truncated) req.body = shaped.body;
+            if (inspectBody && req.body === undefined && !truncated) req.body = shaped.body;
+            // A detection let through here is not reported again by a later pass on the same request.
+            if (!inspectBody && result?.blocked) recordMetadataReport(req, result.rule, ruleMode(result.rule));
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
             next();
@@ -2127,6 +2159,10 @@ export async function createProtection(options = {}) {
         );
       }
     },
+
+    // Screen the `upgrade` requests (WebSocket handshakes) of a Node HTTP server before any of its
+    // `upgrade` listeners runs. Returns a function that removes the screen. See `node-servers.js`.
+    screenUpgrades,
   };
 
   // Said once per guard: each holds for every outbound call this guard would otherwise cover.

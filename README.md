@@ -335,6 +335,79 @@ the local credential file. Never expose it as a `NEXT_PUBLIC_*` variable. A pass
 proof of live protection: the running guard's `ruleSource`, `mode`, and coverage determine what it
 actually received and screened.
 
+### Screen a Node server before routing
+
+Use `protection.node({ inspectBody: false })` as early middleware on a Node HTTP listener
+whose downstream handlers read the original request stream. It screens the request method,
+target, query, cookies, headers and peer address. It passes the stream to the next handler
+without reading it or populating `req.body`. A rule that needs the body, or has a matching-scope
+exemption that needs it, is ineligible at this hook. The guard reports those skips in
+`coverage().skipped['request:body-inspection-disabled']`. A later `node()` or `express()` of the
+same protection on the same request evaluates every rule again, against the request as it is by then,
+so a route or header that middleware rewrote in between is screened as rewritten. A detection this hook
+reported and let through (dry-run) is not reported again by the later pass while the request's method,
+target, headers and peer address are unchanged. The later pass then goes on to the rules after it, so a
+chain of guards can block on a rule that sits behind a dry-run rule, where one guard on its own stops
+at the first rule that matches.
+
+`protection.screenUpgrades(server)` does the same for the WebSocket handshakes (`upgrade` requests)
+of a Node `http.Server`. It runs before every `upgrade` listener on that server, including ones added
+later. A refused handshake gets a 403 and its socket is closed, and no listener sees it. Rules read the
+upgrade from the headers, for example `server.HTTP_UPGRADE`, `server.HTTP_ORIGIN`,
+`server.HTTP_SEC_WEBSOCKET_PROTOCOL`, or a parameterless `cross_origin` match. It returns a function
+that removes the screen.
+
+### Protect dev and preview servers
+
+Development servers have their own advisories: files outside the project served through special
+paths or query strings, a Host header the server was not started for (DNS rebinding), a WebSocket
+handshake from another site, and permissive CORS. Direct requests only matter when the server is
+reachable from other machines, for example with `--host`, inside a container, or behind a tunnel. The
+browser-driven cases (DNS rebinding, cross-site WebSocket, CORS) can also reach a server that listens
+only on `localhost`, through the developer's own browser.
+
+For Vite, add the plugin. It screens `vite` and `vite preview` before Vite's own middleware, and screens
+their WebSocket upgrades, including HMR. It takes the same options as `createProtection`:
+
+```js
+import { readFileSync } from 'node:fs';
+import { createVitePlugin } from '@patchstack/connect/protect';
+import { defineConfig } from 'vite';
+
+export default defineConfig({
+  plugins: [
+    createVitePlugin({
+      rules: JSON.parse(readFileSync(new URL('./patchstack-dev-rules.json', import.meta.url), 'utf8')),
+      mode: 'block',
+      reportDetections: false,
+      reportFirewallLog: false,
+      activationCheck: false,
+    }),
+  ],
+});
+```
+
+For another Node dev server (webpack-dev-server, a custom Next.js server, a plain `http.Server`), mount
+`protection.node({ inspectBody: false })` as its first middleware and call
+`protection.screenUpgrades(server)` on its HTTP server.
+
+What this cannot cover:
+
+- A listener the guard is not running in: a dev server started in another process, or a separate
+  HMR port (Vite's `server.hmr.port`). Vite in middleware mode has no HTTP server of its own, so the
+  application that owns it calls `screenUpgrades`.
+- Dev servers that are not Node (for example Bun's or Deno's own servers).
+- The request target exactly as received. `server.REQUEST_URI` is the path and query after URL
+  parsing and decoding: dot segments are resolved, `\` becomes `/`, and a `#` fragment is dropped.
+  `server.REQUEST_PATH` is the received path up to the first `?` or `#`, percent-decoded, with dot
+  segments left as they were.
+- A rule that reads the query or cookies and the body together (for example `["get.x", "post.x"]`) is
+  not applied by the metadata-only hook, even where the query alone would match. It is counted as
+  `request:body-inspection-disabled`.
+
+Keep private ingress or a trusted access proxy in front of dev servers where you can, and keep
+installing upstream security updates.
+
 ### Bound JSON before calling a decoder
 
 On a handler that reads JSON itself, opt in to `readBoundedJsonBody` before calling your decoder. The helper consumes the original UTF-8 byte stream and enforces the configured byte, nesting, and token limits. Set those limits from valid traffic for the route. Every JSON string, scalar, bracket, brace, comma, and colon counts as one token.
