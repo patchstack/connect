@@ -2,7 +2,7 @@
 // then the progress checklist and the one next step. Technical detail is not part of it; the commands
 // print that only with --verbose.
 
-import { renderBox, renderFindings, renderMarkdownLogo, renderMenu } from './art.js';
+import { renderBox, renderFindings, renderMarkdownLogo, renderMenu, STALE_NOTE, UNCHECKED_NOTE } from './art.js';
 import { DEFAULT_ENDPOINT, type PackageSummary } from './client.js';
 import { SECRET_CONFIG_FILENAME } from './config.js';
 import {
@@ -324,6 +324,8 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
     const vulnerabilities = findings.severity.high + findings.severity.medium + findings.severity.low + findings.severity.unknown;
     const worst = (['high', 'medium', 'low'] as const).find((level) => findings.severity[level] > 0);
     headline = `${checked ?? 'Patchstack'}: ${vulnerabilities} ${vulnerabilities === 1 ? 'vulnerability' : 'vulnerabilities'} in ${findings.vulnerable} ${findings.vulnerable === 1 ? 'package' : 'packages'}${worst !== undefined ? ` (highest severity: ${worst})` : ''}`;
+  } else if (counted && !findings.checkComplete) {
+    headline = `${checked ?? 'Patchstack'}: could not check for vulnerabilities yet`;
   } else if (counted) {
     headline = `${checked ?? 'Patchstack'}: no known vulnerabilities`;
   } else {
@@ -331,6 +333,8 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   }
 
   const lines = [...renderMarkdownLogo(), `### 🛡️ ${headline}`, ''];
+  // A check that did not finish is said under the headline, so the counts are never read as final.
+  if (counted && !findings.checkComplete) lines.push(findings.vulnerable > 0 ? STALE_NOTE : UNCHECKED_NOTE, '');
   // Where the project's details went is the person's to judge, so an address other than Patchstack's is named to them.
   if (options.endpointHost !== undefined) {
     lines.push(`This setup sent your project's details to **${options.endpointHost}** instead of Patchstack's own address, ${new URL(DEFAULT_ENDPOINT).host}.`, '');
@@ -379,7 +383,7 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
       .filter(([, count]) => count > 0)
       .map(([label, count]) => `${label} **${count}**`);
     const parts = [
-      ...(severity.length > 0 ? severity : ['No known vulnerabilities']),
+      ...(severity.length > 0 ? severity : [findings.checkComplete ? 'No known vulnerabilities' : 'Vulnerabilities not checked yet']),
       ...(outdated > 0 ? [`${outdated} ${outdated === 1 ? 'package' : 'packages'} outdated`] : []),
       ...(rules !== null ? [rules] : []),
     ];

@@ -8,6 +8,7 @@ const summary = (overrides: Partial<PackageSummary> = {}): PackageSummary => ({
   outdated: 12,
   total: 89,
   severity: { high: 1, medium: 3, low: 1, unknown: 0 },
+  checkComplete: true,
   ...overrides,
 });
 
@@ -62,6 +63,21 @@ describe('renderFindings', () => {
     expect(
       renderFindings(summary({ vulnerable: 0, outdated: 1, severity: { high: 0, medium: 0, low: 0, unknown: 0 } }), { useColor: false }),
     ).toEqual([' ✔ No known vulnerabilities in your 89 packages', '   1 package is outdated']);
+  });
+
+  it('never calls a project clear when the check did not finish', () => {
+    const lines = renderFindings(
+      summary({ vulnerable: 0, outdated: 0, total: 68, checkComplete: false, severity: { high: 0, medium: 0, low: 0, unknown: 0 } }),
+      { useColor: false },
+    );
+    expect(lines).toEqual([' ⚠ Could not check your 68 packages for vulnerabilities yet', '   Patchstack will check them again shortly.']);
+    expect(lines.join('\n')).not.toMatch(/no known vulnerabilities/i);
+  });
+
+  it('says counts from an earlier check may be short when the latest one did not finish', () => {
+    const lines = renderFindings(summary({ outdated: 0, checkComplete: false }), { useColor: false });
+    expect(lines[0]).toBe(' ⚠ 5 vulnerabilities in 3 packages');
+    expect(lines.slice(-2)).toEqual(['', '   The latest check did not finish, so there may be more. Patchstack will check again shortly.']);
   });
 
   it('says nothing when there is no summary or it has not counted any packages yet', () => {
