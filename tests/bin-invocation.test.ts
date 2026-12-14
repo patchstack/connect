@@ -179,6 +179,47 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('points at pnpm\'s own approval step when pnpm is holding installs for a build-script decision', () => {
+    // pnpm refuses every install in such a project, so the add command would fail the same way again.
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-held-'));
+    const fakeBin = mkdtempSync(path.join(tmpdir(), 'ps-bin-fake-pnpm-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'shop', version: '1.0.0' }));
+      writeFileSync(path.join(project, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+      const calls = path.join(fakeBin, 'calls.txt');
+      writeFileSync(
+        path.join(fakeBin, 'pnpm'),
+        [
+          '#!/bin/sh',
+          `echo "$@" >> '${calls}'`,
+          'echo "Error: ERR_PNPM_IGNORED_BUILDS" >&2',
+          'echo "  × adding a new package" >&2',
+          'echo "  ╰─▶ Ignored build scripts: esbuild@0.25.12, @scope/native@1.2.3" >&2',
+          'echo "  help: Run \\"pnpm approve-builds\\" to pick which dependencies should be allowed to run scripts." >&2',
+          'exit 1',
+        ].join('\n') + '\n',
+        { mode: 0o755 },
+      );
+      const result = spawnSync(process.execPath, [bin, 'setup', '--widget'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${fakeBin}${path.delimiter}${process.env.PATH}`, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest' },
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('may run their build scripts: esbuild@0.25.12, @scope/native@1.2.3');
+      expect(result.stderr).toContain('\n  pnpm approve-builds\n');
+      expect(result.stderr).not.toContain('pnpm add @patchstack/connect');
+      expect(result.stderr).not.toContain('Could not add Patchstack');
+      // One attempt: asking again for a different version meets the same refusal.
+      expect(readFileSync(calls, 'utf8').trim().split('\n')).toHaveLength(1);
+      expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(/^Setup did not finish, so Patchstack is not set up/);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+      rmSync(fakeBin, { recursive: true, force: true });
+    }
+  });
+
   it('finishes with the newest version the project accepts when it refuses the one running', () => {
     // pnpm 11 and later skip a version published in the last day, so the release that `npx` just fetched is
     // often refused. Without a version the package manager picks one it allows, and that version's own setup
