@@ -173,6 +173,31 @@ export function referrerPolicyFromHeader(value, loose = false) {
   return policy;
 }
 
+// The policies a request may now carry after a redirect whose Referrer-Policy header is `value`, given
+// those it may carry before it. The header is read as the standard parses it and as Node's fetch does;
+// each reading that names no policy leaves the earlier ones. Where the readings differ, every policy
+// either could leave is kept until a later redirect names one both agree on, so each hop can send the
+// least any of them sends, as a reading that ties on one hop can send more on a later one.
+export function referrerPoliciesAfterRedirect(policies, value) {
+  const next = new Set();
+  for (const named of [referrerPolicyFromHeader(value), referrerPolicyFromHeader(value, true)]) {
+    if (named) next.add(named);
+    else for (const policy of policies) next.add(policy);
+  }
+  return next;
+}
+
+// The least Referer any of `policies` sends from `referrer` to `destination`, with the policy that
+// sends it; the first in order on a tie.
+export function leastReferrer(referrer, policies, destination) {
+  let least;
+  for (const policy of policies) {
+    const sent = referrer === null ? null : requestReferrer(referrer, policy, destination);
+    if (least === undefined || referrerRank(sent) < referrerRank(least.sent)) least = { policy, sent };
+  }
+  return least;
+}
+
 // "Is URL potentially trustworthy", as Fetch's downgrade checks use it. `broad` also trusts the
 // localhost names some Node versions trust (a trailing dot, or "localhost." anywhere in the host); it is
 // used for the referrer, where trusting more means sending less.
@@ -551,6 +576,7 @@ export async function installEgressGuard({
       // carry along the chain). On a redirect Fetch takes a Referrer-Policy the 3xx names and works the
       // next hop's Referer out from the previous one, so it never grows back along a chain.
       let referrerPolicy = initIsEmpty(init) ? referrerOptions.referrerPolicy ?? '' : cur.referrerPolicy;
+      let referrerPolicies = new Set([referrerPolicy]);
       let referrer = requestReferrer(
         initIsEmpty(init) ? referrerOptions.referrer ?? 'about:client' : cur.referrer,
         referrerPolicy,
@@ -635,20 +661,10 @@ export async function installEgressGuard({
           // drops it; the next hop then carries the Host of its own URL.
           headers.delete('host');
         }
-        // The header as the standard parses it and as Node's fetch does; where they differ, the one
-        // that sends less.
-        const named = resp.headers.get('referrer-policy');
-        const candidates = [
-          referrerPolicyFromHeader(named) || referrerPolicy,
-          referrerPolicyFromHeader(named, true) || referrerPolicy,
-        ];
-        let chosen;
-        for (const candidate of candidates) {
-          const sent = referrer === null ? null : requestReferrer(referrer, candidate, next);
-          if (chosen === undefined || referrerRank(sent) < referrerRank(chosen.sent)) chosen = { candidate, sent };
-        }
-        referrerPolicy = chosen.candidate;
-        referrer = chosen.sent;
+        // Every policy the request may now carry, kept along the chain; the next hop sends the least
+        // any of them sends.
+        referrerPolicies = referrerPoliciesAfterRedirect(referrerPolicies, resp.headers.get('referrer-policy'));
+        ({ policy: referrerPolicy, sent: referrer } = leastReferrer(referrer, referrerPolicies, next));
         if (new URL(next).origin !== firstOrigin) crossOrigin = true;
         await screenUrl(next, method);
         url = next;

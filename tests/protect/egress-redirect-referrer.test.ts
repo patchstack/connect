@@ -2,7 +2,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { createHash } from 'node:crypto';
 import { createProtection } from '../../src/protect/runtime.js';
-import { referrerPolicyFromHeader, requestReferrer } from '../../src/protect/egress.js';
+import {
+  leastReferrer,
+  referrerPoliciesAfterRedirect,
+  referrerPolicyFromHeader,
+  requestReferrer,
+} from '../../src/protect/egress.js';
 
 // Following redirects on the caller's behalf sends each hop as a request of its own, so the Referer
 // Fetch would send on a redirect, and the response it would hand back, are rebuilt by the guard. These
@@ -181,6 +186,18 @@ describe('egress redirect following sends the referrer Fetch sends', () => {
     expect([undefined, `${a}/`]).toContain(native[1]);
   });
 
+  it('keeps both readings of a Referrer-Policy that tie on one hop for the hops after it', async () => {
+    // The standard reads this header as unsafe-url, Node's fetch as strict-origin-when-cross-origin.
+    // Both send the full referrer on the same-origin hop it names; the cross-origin hop after it, with
+    // no header of its own, must send the origin only, as native fetch does.
+    const path = `/r?to=same&next=r&rp=${encodeURIComponent('unsafe-url, \u00a0strict-origin-when-cross-origin')}`;
+    const native = await referers(() => nativeFetch(a + path, unsafeInit()));
+    await guard();
+    const guarded = await referers(() => fetch(a + path, unsafeInit()));
+    expect(native).toEqual([full(), full(), `${a}/`]);
+    expect(guarded).toEqual(native);
+  });
+
   it('keeps a Request referrer and a redirect policy on every hop', async () => {
     const request = (rp?: string) =>
       new Request(`${a}/r${rp ? `?rp=${rp}` : ''}`, { referrer: `${a}/from`, referrerPolicy: 'unsafe-url' });
@@ -267,6 +284,40 @@ describe('requestReferrer', () => {
     expect(referrerPolicyFromHeader('Origin')).toBe('');
     expect(referrerPolicyFromHeader('')).toBe('');
     expect(referrerPolicyFromHeader(null)).toBe('');
+  });
+});
+
+describe('referrerPoliciesAfterRedirect', () => {
+  it('keeps every policy either reading of the header leaves until a later header names one', () => {
+    const tie = 'unsafe-url, \u00a0strict-origin-when-cross-origin';
+    let policies = referrerPoliciesAfterRedirect(new Set(['origin']), tie);
+    expect([...policies]).toEqual(['unsafe-url', 'strict-origin-when-cross-origin']);
+    // No header leaves the set as it is.
+    policies = referrerPoliciesAfterRedirect(policies, null);
+    expect([...policies]).toEqual(['unsafe-url', 'strict-origin-when-cross-origin']);
+    // A reading that names nothing keeps the earlier ones beside the policy the other names.
+    expect([...referrerPoliciesAfterRedirect(policies, 'no-referrer\u00a0')]).toEqual([
+      'unsafe-url',
+      'strict-origin-when-cross-origin',
+      'no-referrer',
+    ]);
+    // A header both read alike replaces the set.
+    expect([...referrerPoliciesAfterRedirect(policies, 'origin')]).toEqual(['origin']);
+  });
+
+  it('sends the least any kept policy sends, on every hop', () => {
+    const policies = referrerPoliciesAfterRedirect(new Set(['']), 'unsafe-url, \u00a0strict-origin-when-cross-origin');
+    const ref = 'https://a.example/p?q=1';
+    // Same origin: both send the full referrer, and the first is named.
+    expect(leastReferrer(ref, policies, 'https://a.example/x')).toEqual({ policy: 'unsafe-url', sent: ref });
+    // Cross origin: the origin only, whichever was named on the hop before.
+    expect(leastReferrer(ref, policies, 'https://b.example/')).toEqual({
+      policy: 'strict-origin-when-cross-origin',
+      sent: 'https://a.example/',
+    });
+    // Native caps apply under every kept policy.
+    expect(leastReferrer(ref, new Set(['unsafe-url', 'same-origin']), 'https://a.example/').sent).toBeNull();
+    expect(leastReferrer(null, policies, 'https://a.example/')).toEqual({ policy: 'unsafe-url', sent: null });
   });
 });
 
