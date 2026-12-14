@@ -23,8 +23,8 @@ import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engi
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
-import { fromFetchRequest } from './engine/fetch.js';
-import { fromNodeRequest, readBodyPrefix } from './engine/node.js';
+import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
+import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
@@ -862,6 +862,9 @@ export async function createProtection(options = {}) {
         url: requestField(req, 'url'),
         originalUrl: requestField(req, 'originalUrl'),
         headers: requestField(req, 'headers'),
+        // The header list as the transport delivered it, and the mark that `originalUrl` is the request
+        // line itself: Node sets both on the request it parsed, so a raw-request rule reads real bytes.
+        rawHeaders: requestField(req, 'rawHeaders'),
         query: requestField(req, 'query'),
         body: requestField(req, 'body'),
         files: requestField(req, 'files'),
@@ -959,9 +962,12 @@ export async function createProtection(options = {}) {
         if (options.trustedProxy !== undefined && shaped._clientIp.source === 'unavailable') warnNoPeer();
       }
       if (shaped?._bodyInspectionSkip) {
-        recordSkip('request', shaped._bodyInspectionSkip, { limit: options.maxBodyBytes ?? 1024 * 1024 });
+        recordSkip('request', shaped._bodyInspectionSkip, {
+          limit: options.maxBodyBytes ?? 1024 * 1024,
+          ...(shaped._bodyEncoding ? { encoding: shaped._bodyEncoding } : {}),
+        });
       }
-      result = engine.evaluate(shaped);
+      result = evaluateFetchRequest(engine, shaped);
       recordEvaluationSkips(result);
     } catch (err) {
       notify(onError, err, 'onError');
@@ -2062,20 +2068,20 @@ export async function createProtection(options = {}) {
         // the body the parser left instead — a guard that stops serving the app is a worse outcome than the
         // registration order it was trying to insist on.
         if (req.readableEnded || req.body !== undefined) {
-          screenNodeRequest(req, res, next, '', req.body);
+          screenNodeRequest(req, res, next, undefined, req.body);
           return;
         }
 
-        // A body longer than the cap is screened up to the cap, as on the Fetch path, and reported.
-        readBodyPrefix(req, maxBytes, (err, read) => {
+        // A body longer than the cap is screened up to the cap, as on the Fetch path, and reported. A
+        // content-encoded body is decoded first, the cap counting decoded bytes.
+        readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
             notify(onError, err, 'onError');
             next();
             return;
           }
-          if (read.overflow) recordSkip('request', 'body-cap', { bytes: read.size, limit: maxBytes });
-          if (read.failed) recordSkip('request', 'read-failed', { bytes: read.size });
-          screenNodeRequest(req, res, next, read.text, undefined, read.overflow || read.failed);
+          if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
+          screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
         });
       });
 
@@ -2548,6 +2554,13 @@ function looksBinary(bytes) {
     if (b < 9 || (b > 13 && b < 32)) ctrl++;
   }
   return n > 0 && ctrl / n > 0.1;
+}
+
+/** The `onSkip` detail for a request body the Node adapter read only in part, or could not decode. */
+function requestBodySkipDetail(reason, read, limit) {
+  if (reason === 'read-failed') return { bytes: read.size };
+  const detail = reason === 'body-cap' || reason === 'decode-ratio' ? { bytes: read.size, limit } : {};
+  return read.encoding ? { ...detail, encoding: read.encoding } : detail;
 }
 
 /** The content codings a `Content-Encoding` value declares, `identity` left out. Empty: not encoded. */

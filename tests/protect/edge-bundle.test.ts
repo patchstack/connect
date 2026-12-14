@@ -39,10 +39,83 @@ describe('edge bundle', () => {
 
   it('contains no Node builtin import at all (static or dynamic)', () => {
     const src = readFileSync(EDGE, 'utf8');
-    const refs = src.match(/(?:^|[\s(])(?:import|require)\s*\(?\s*["'](?:node:)?(?:fs|fs\/promises|path|os|dns|net|crypto|child_process|worker_threads|module)["']/gm);
+    const refs = src.match(/(?:^|[\s(])(?:import|require)\s*\(?\s*["'](?:node:)?(?:fs|fs\/promises|path|os|dns|net|crypto|child_process|worker_threads|module|zlib)["']/gm);
     expect(refs ?? []).toEqual([]);
     expect(src).not.toMatch(/process\.(?:cwd|platform)\b/);
   });
+
+  it('reads globals Next.js does not list for its Edge Runtime off globalThis, not as free identifiers', () => {
+    // Next.js builds edge code with a check that warns, in the consumer's build output, on any free
+    // reference to a global its Edge Runtime does not list, guarded or not. A property read off
+    // `globalThis` is feature detection it leaves alone. The names are the ones that check lists.
+    const unlisted = [
+      'clearImmediate', 'setImmediate', 'BroadcastChannel', 'ByteLengthQueuingStrategy', 'CompressionStream',
+      'CountQueuingStrategy', 'DecompressionStream', 'DomException', 'MessageChannel', 'MessageEvent',
+      'MessagePort', 'ReadableByteStreamController', 'ReadableStreamBYOBRequest',
+      'ReadableStreamDefaultController', 'TransformStreamDefaultController', 'WritableStreamDefaultController',
+    ];
+    const src = readFileSync(EDGE, 'utf8');
+    const free = new RegExp(`(?<![\\w$]|(?<!\\.\\.)\\.)(?:${unlisted.join('|')})\\b`, 'g');
+    expect(src.match(free) ?? []).toEqual([]);
+  });
+
+  it('decodes a content-encoded request body with DecompressionStream', async () => {
+    const { gzipSync, deflateSync, brotliCompressSync } = await import('node:zlib');
+    const { createProtection } = await import(EDGE);
+    const rules = {
+      firewall: [{ id: 'edge-enc', rule_v2: [{ parameter: 'post.title', match: { type: 'contains', value: 'sample-marker' } }] }],
+      whitelists: [],
+      whitelist_keys: {},
+    };
+    const skips: Array<{ reason: string }> = [];
+    const p: any = await createProtection({ rules, mode: 'block', onSkip: (s: { reason: string }) => skips.push(s) });
+    const app = p.fetch(() => new Response('ok'));
+    const post = (body: Uint8Array, encoding: string) =>
+      new Request('https://app.test/x', { method: 'POST', headers: { 'content-type': 'application/json', 'content-encoding': encoding }, body });
+    const matching = JSON.stringify({ title: 'a sample-marker b' });
+
+    expect((await app(post(gzipSync(matching), 'gzip'))).status).toBe(403);
+    expect((await app(post(deflateSync(matching), 'deflate'))).status).toBe(403);
+    expect((await app(post(gzipSync(JSON.stringify({ title: 'ok' })), 'gzip'))).status).toBe(200);
+    expect(skips).toEqual([]);
+
+    // Brotli is decoded where this runtime's DecompressionStream supports it, and reported where not.
+    let brotli = true;
+    try {
+      new DecompressionStream('brotli' as CompressionFormat);
+    } catch {
+      brotli = false;
+    }
+    const br = await app(post(brotliCompressSync(matching), 'br'));
+    if (brotli) expect(br.status).toBe(403);
+    else expect(skips).toContainEqual(expect.objectContaining({ reason: 'encoded-body' }));
+  }, 60_000);
+
+  it('bounds DecompressionStream output and reports what it could not decode', async () => {
+    const { gzipSync, deflateRawSync } = await import('node:zlib');
+    const { createProtection } = await import(EDGE);
+    const rules = {
+      firewall: [{ id: 'edge-raw', rule_v2: [{ parameter: 'raw', match: { type: 'contains', value: 'sample-marker' } }] }],
+      whitelists: [],
+      whitelist_keys: {},
+    };
+    const skips: Array<{ reason: string }> = [];
+    const p: any = await createProtection({ rules, mode: 'block', maxBodyBytes: 8 * 1024 * 1024, onSkip: (s: { reason: string }) => skips.push(s) });
+    const app = p.fetch(() => new Response('ok'));
+    const post = (body: Uint8Array | string, encoding: string) =>
+      new Request('https://app.test/x', { method: 'POST', headers: { 'content-type': 'text/plain', 'content-encoding': encoding }, body });
+
+    expect((await app(post(gzipSync(gzipSync('sample-marker')), 'gzip, gzip'))).status).toBe(403);
+
+    expect((await app(post(gzipSync(Buffer.alloc(4 * 1024 * 1024, 0x20)), 'gzip'))).status).toBe(200);
+    expect(skips.map((s) => s.reason)).toEqual(['decode-ratio']);
+
+    const corrupt = gzipSync('plain text');
+    corrupt[corrupt.length - 6] ^= 0xff;
+    await app(post(corrupt, 'gzip'));
+    await app(post(deflateRawSync('plain text'), 'deflate'));
+    expect(skips.map((s) => s.reason)).toEqual(['decode-ratio', 'decode-failed', 'decode-failed']);
+  }, 60_000);
 
   it('still enforces rules when imported (no filesystem, cacheDir ignored)', async () => {
     const { createProtection } = await import(EDGE);
@@ -99,6 +172,38 @@ describe('edge bundle', () => {
     try {
       expect((await protection.fetchGuard()(new Request('https://app.example/?input=synthetic-block'))).status).toBe(403);
       expect(await protection.fetchGuard()(new Request('https://app.example/?input=ordinary'))).toBeNull();
+    } finally {
+      await protection.stop();
+    }
+  });
+
+  it('reports an encoded body it cannot decode where the runtime has no DecompressionStream', async () => {
+    const { build } = await import('esbuild');
+    const { gzipSync } = await import('node:zlib');
+    const built = await build({ entryPoints: [EDGE], bundle: true, write: false, format: 'iife',
+      globalName: 'PatchstackRuntime', platform: 'browser', logLevel: 'silent' });
+    // No DecompressionStream in this context, and node:zlib is not in the edge build.
+    const context = {
+      Request, Response, Headers, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
+      setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto,
+      console: { log() {}, warn() {}, error() {} },
+      fetch: async () => new Response('unexpected network', { status: 503 }),
+      process: { env: {} },
+    };
+    const runtime = runInNewContext(`${built.outputFiles[0]!.text}\nPatchstackRuntime`, context);
+    const skips: Array<{ reason: string }> = [];
+    const protection = await runtime.createProtection({
+      mode: 'block', onSkip: (s: { reason: string }) => skips.push(s),
+      rules: { firewall: [{ id: 'synthetic-edge-body', rule_v2: [
+        { parameter: 'raw', match: { type: 'contains', value: 'synthetic-block' } },
+      ] }], whitelists: [], whitelist_keys: {} },
+    });
+    try {
+      const encoded = new Request('https://app.example/x', { method: 'POST',
+        headers: { 'content-type': 'text/plain', 'content-encoding': 'gzip' }, body: gzipSync('synthetic-block') });
+      await protection.fetch(() => new Response('ok'))(encoded);
+      // Reported as a body that could not be read, not screened as though its encoded bytes were the text.
+      expect(skips.map((s) => s.reason)).toEqual(['encoded-body']);
     } finally {
       await protection.stop();
     }
