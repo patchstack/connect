@@ -66,24 +66,50 @@ export function installArgs(pm: PackageManager, spec: string): string[] {
 /**
  * Add `@patchstack/connect` to the project with its own package manager, at the version that is running,
  * so the project gets the code the person just approved. With no version, the package manager picks the
- * newest one it allows. Like any install, the package manager runs the project's own install scripts. In a
- * terminal its output goes straight there. Read by an assistant, the output is held back and its last lines
- * are shown only if the install fails (and `showFailure` is not false): a long install log can push setup's
- * own summary out of what the assistant gets to read.
+ * newest one it allows. Like any install, the package manager runs the project's own install scripts. Its
+ * output goes straight to the terminal unless `quiet` is set; then it is held back and returned, so the
+ * caller can read why an install failed and decide how much of it to show.
  */
-export function installSelf(cwd: string, pm: PackageManager, version: string | null, options: { quiet?: boolean; showFailure?: boolean } = {}): { ok: boolean; command: string } {
+export function installSelf(cwd: string, pm: PackageManager, version: string | null, options: { quiet?: boolean } = {}): { ok: boolean; command: string; output: string | null } {
   const spec = version !== null && /^\d+\.\d+\.\d+/.test(version) ? `@patchstack/connect@${version}` : '@patchstack/connect';
   const args = installArgs(pm, spec);
   const quiet = options.quiet === true;
   const result = spawnSync(pm, args, { cwd, stdio: quiet ? 'pipe' : 'inherit', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: process.platform === 'win32' });
-  if (quiet && result.status !== 0 && options.showFailure !== false) {
-    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trimEnd().split('\n');
-    for (const line of output.slice(-INSTALL_FAILURE_LINES)) console.error(line);
-  }
-  return { ok: result.status === 0, command: [pm, ...args].join(' ') };
+  const output = quiet ? `${result.stdout ?? ''}${result.stderr ?? ''}`.trimEnd() : null;
+  return { ok: result.status === 0, command: [pm, ...args].join(' '), output };
+}
+
+/**
+ * The end of a held-back install log: enough to say why it failed. A long log can push setup's own
+ * summary out of what an assistant gets to read.
+ */
+export function installFailureLines(output: string): string[] {
+  return output.split('\n').slice(-INSTALL_FAILURE_LINES);
 }
 
 const INSTALL_FAILURE_LINES = 20;
+
+/**
+ * The packages pnpm named when it refused an install because their build scripts have not been allowed
+ * or denied yet, or null when the install failed for another reason. pnpm refuses every install in the
+ * project until that is decided, so running the same install again cannot succeed.
+ */
+export function pnpmHeldBuilds(output: string): string[] | null {
+  if (!output.includes('ERR_PNPM_IGNORED_BUILDS')) return null;
+  // The list can wrap over several lines; it ends where pnpm's own advice starts.
+  const listed = /Ignored build scripts:([\s\S]*?)(?:\n\s*help:|\n\s*\n|$)/.exec(output)?.[1] ?? '';
+  return listed.split(/[\s,]+/).filter((name) => /^@?[\w.-]+(?:\/[\w.-]+)?(?:@[\w.+-]+)?$/.test(name));
+}
+
+/** What setup says when pnpm is holding installs for a decision about build scripts. */
+export function heldBuildsMessage(packages: string[]): string {
+  const which = packages.length > 0 ? `these packages may run their build scripts: ${packages.join(', ')}` : 'some packages may run their build scripts';
+  return [
+    `pnpm will not install anything in this project until someone decides whether ${which}`,
+    'That choice belongs to the project\'s owner, so setup did not make it and did not finish. Run this, choose, then run setup again:',
+    '  pnpm approve-builds',
+  ].join('\n');
+}
 
 /** The CLI of the `@patchstack/connect` installed in this project, or null when there is none to run. */
 export function installedCli(cwd: string): string | null {
