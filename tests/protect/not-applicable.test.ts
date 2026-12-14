@@ -112,3 +112,37 @@ describe('a decisive static verdict precedes framework wiring', () => {
     expect(runVerify(cwd).applicable).toBe(true);
   });
 });
+
+describe('protect on a single-page app that runs only in the browser', () => {
+  let cwd: string;
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(path.join(tmpdir(), 'patchstack-protect-spa-'));
+    writeFileSync(
+      path.join(cwd, 'package.json'),
+      JSON.stringify({ name: 'app', type: 'module', scripts: { build: 'vite build' }, devDependencies: { vite: '^5.4.1' } }),
+    );
+    writeFileSync(path.join(cwd, 'index.html'), '<!doctype html><script type="module" src="/src/main.js"></script>');
+    mkdirSync(path.join(cwd, 'src'));
+    writeFileSync(path.join(cwd, 'src', 'main.js'), 'document.body.append("hello");\n');
+  });
+
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('installs nothing and verifies as not applicable', () => {
+    const result = runProtect(cwd);
+
+    expect(result.status).toBe('not-applicable');
+    expect(existsSync(path.join(cwd, 'src', 'patchstack'))).toBe(false);
+    expect(runVerify(cwd)).toMatchObject({ applicable: false, stack: 'static build' });
+  });
+
+  it('scaffolds the generic guard once a file in it serves', () => {
+    writeFileSync(path.join(cwd, 'src', 'api.js'), "import { createServer } from 'node:http';\ncreateServer(() => {}).listen(3000);\n");
+
+    expect(runProtect(cwd).status).toBe('scaffolded');
+    expect(runVerify(cwd)).toMatchObject({ applicable: true, wired: false });
+  });
+});

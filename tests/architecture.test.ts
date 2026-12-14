@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { classifyArchitecture } from '../src/architecture.js';
+import { SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
 
 describe('classifyArchitecture', () => {
   let cwd: string;
@@ -228,8 +229,134 @@ describe('classifyArchitecture: a hand-written HTML site', () => {
     expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
   });
 
+  it('stays one with the build step setup writes for a folder of pages', () => {
+    const base = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+    const scripts = {
+      build: SITE_BUILD_SCRIPT,
+      postinstall: 'patchstack-connect scan',
+      prebuild: 'patchstack-connect scan && patchstack-connect map --upload',
+      postbuild: 'patchstack-connect mark-build',
+    };
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ ...base, scripts }));
+
+    expect(classifyArchitecture(cwd).requestPath).toBe('none');
+  });
+
   it('needs the index.html', () => {
     rmSync(path.join(cwd, 'index.html'));
     expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+});
+
+describe('classifyArchitecture: a single-page app a bundler builds', () => {
+  let cwd: string;
+
+  const write = (file: string, text: string): void => {
+    mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
+    writeFileSync(path.join(cwd, file), text);
+  };
+
+  const manifest = (overrides: Record<string, unknown> = {}): void => {
+    write('package.json', JSON.stringify({
+      name: 'app',
+      type: 'module',
+      scripts: { dev: 'vite', build: 'vite build', preview: 'vite preview' },
+      dependencies: { react: '^18.3.1', 'react-dom': '^18.3.1' },
+      devDependencies: { vite: '^5.4.1', typescript: '^5.5.3' },
+      ...overrides,
+    }));
+  };
+
+  beforeEach(async () => {
+    cwd = await mkdtemp(path.join(tmpdir(), 'patchstack-architecture-spa-'));
+    manifest();
+    write('index.html', '<!doctype html><div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+    write('vite.config.ts', 'import { defineConfig } from "vite";\nexport default defineConfig({ plugins: [] });\n');
+    write('src/main.tsx', 'import { createRoot } from "react-dom/client";\ncreateRoot(document.getElementById("root")!).render(null);\n');
+  });
+
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  it('has no request path', () => {
+    const verdict = classifyArchitecture(cwd);
+
+    expect(verdict.requestPath).toBe('none');
+    expect(verdict.evidence).toEqual(['static build: vite single-page app (index.html entry, no server code)']);
+  });
+
+  it('has none when the bundler is parcel', () => {
+    manifest({ devDependencies: { parcel: '^2.12.0' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('none');
+  });
+
+  it('still has none once it is built', () => {
+    // A bundle carries its libraries, and a client router's `history.listen(` reads like a server's.
+    write('dist/index.html', '<!doctype html><script type="module" src="/assets/index.js"></script>');
+    write('dist/assets/index.js', 'history.listen(()=>{});');
+
+    expect(classifyArchitecture(cwd).requestPath).toBe('none');
+  });
+
+  it('still has none beside the guard helper an earlier setup left, which nothing calls', () => {
+    write('src/patchstack/guard.js', readFileSync(new URL('../src/protect/templates/generic-guard.js', import.meta.url), 'utf8'));
+    expect(classifyArchitecture(cwd).requestPath).toBe('none');
+  });
+
+  it('is unknown when that helper file serves in its code', () => {
+    write('src/patchstack/guard.js', 'export default { fetch: () => new Response("hi") };\n');
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  // Each is a way a bundler-built app gets a server side with no server framework in its manifest.
+  it.each([
+    ['a file that serves, under any name', 'tools/run.ts', "Bun.serve({ fetch: () => new Response('hi') });"],
+    ['a worker handler', 'src/worker.ts', 'export default {\n  async fetch(request) { return new Response("hi"); },\n};'],
+    ['a file that renders on a server', 'src/render.tsx', 'import { renderToString } from "react-dom/server";\nexport const html = () => renderToString(null);'],
+    ['a server function', 'src/actions.ts', '"use server";\nexport async function save() {}'],
+    ['a file named as server code', 'src/entry-server.tsx', 'export const render = () => "";'],
+    ['a folder named as server code', 'server/routes.ts', 'export const routes = [];'],
+    ['a bundler config that builds for a server', 'vite.config.ts', 'export default { ssr: { noExternal: true } };'],
+    ['a build output with no built page in it', 'dist/main.js', "require('http').createServer(() => {}).listen(3000);"],
+  ])('is unknown beside %s', (_label, file, source) => {
+    write(file, source);
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown with a toolkit that serves the routes itself', () => {
+    manifest({ devDependencies: { vite: '^5.4.1', vinxi: '^0.5.0' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown when a script builds for a server', () => {
+    manifest({ scripts: { build: 'vite build && vite build --ssr src/render.tsx' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown when the page loads no module script from the project', () => {
+    write('index.html', '<!doctype html><script type="module" src="https://cdn.example/app.js"></script>');
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+
+    rmSync(path.join(cwd, 'index.html'));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('is unknown when a file could not be read in full', () => {
+    symlinkSync(path.join(cwd, 'src'), path.join(cwd, 'linked'));
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+  });
+
+  it('has a request path when a server framework is installed, whatever the source reads like', () => {
+    manifest({ dependencies: { react: '^18.3.1', express: '^4.19.0' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+  });
+
+  it('is unknown beside provider-shaped folders, and has a request path beside provider functions', () => {
+    write('api/handler.ts', 'export default (req: Request) => new Response("ok");');
+    expect(classifyArchitecture(cwd).requestPath).toBe('unknown');
+
+    write('netlify/functions/hello.ts', 'export default () => new Response("hi");');
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
   });
 });

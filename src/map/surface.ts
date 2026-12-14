@@ -1,5 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import { stripComments } from '../protect/install/source-scope.js';
+import { SITE_BUILD_SCRIPT } from '../site-build.js';
 import type { DeploymentShape, ServerSurface, SurfaceSignal, TsModule } from './types.js';
 
 // Does this app have a server side at all?
@@ -109,12 +111,24 @@ const SCRIPT_FILE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const PLAIN_SITE_MAX_FILES = 2000;
 const PLAIN_SITE_MAX_BYTES = 2 * 1024 * 1024;
 
+/** What `noSourceServes` reads past, and what it refuses on top of a file that serves. */
+interface SourceReadOptions {
+  /** Further text that means the project is not a static one. */
+  alsoRefuse?: RegExp;
+  /** A file or directory name that means the same, whatever the file holds. */
+  refuseName?: RegExp;
+  /** A top-level directory that is this project's own build output, so not source. */
+  buildOutput?: string;
+  /** Project-relative files whose comments are not read: helpers this package writes, with example calls in them. */
+  commentsIgnoredIn?: string[];
+}
+
 /**
- * Whether every script file in the project was read and none of them serves. Only `node_modules` and
- * `.git` are not walked; a file too large to read, a tree too large to finish, or an unreadable entry
- * answers no.
+ * Whether every script file in the project was read and none of them serves. Only `node_modules`, `.git`
+ * and a named build output are not walked; a file too large to read, a tree too large to finish, or an
+ * unreadable entry answers no.
  */
-function noSourceServes(cwd: string): boolean {
+function noSourceServes(cwd: string, options: SourceReadOptions = {}): boolean {
   const pending = [cwd];
   let files = 0;
 
@@ -129,18 +143,23 @@ function noSourceServes(cwd: string): boolean {
 
     for (const entry of entries) {
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
+      if (dir === cwd && entry.name === options.buildOutput) continue;
       const full = join(dir, entry.name);
       if (entry.isSymbolicLink()) return false;
       if (entry.isDirectory()) {
+        if (options.refuseName?.test(entry.name)) return false;
         pending.push(full);
         continue;
       }
       if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) continue;
+      if (options.refuseName?.test(entry.name)) return false;
 
       if (++files > PLAIN_SITE_MAX_FILES) return false;
       try {
         if (statSync(full).size > PLAIN_SITE_MAX_BYTES) return false;
-        if (SERVES_REQUESTS.test(readFileSync(full, 'utf8'))) return false;
+        const raw = readFileSync(full, 'utf8');
+        const text = options.commentsIgnoredIn?.includes(relative(cwd, full).replace(/\\/g, '/')) ? stripComments(raw) : raw;
+        if (SERVES_REQUESTS.test(text) || options.alsoRefuse?.test(text)) return false;
       } catch {
         return false;
       }
@@ -152,8 +171,8 @@ function noSourceServes(cwd: string): boolean {
 
 /**
  * A hand-written static site: an `index.html` at the project root, no build tooling, no package beyond
- * this one and type checking, no scripts beyond the ones `setup` wires, no runtime config, and no script
- * file anywhere in the project that serves a request. Such a project is uploaded to a host as-is, so its
+ * this one and type checking, no scripts beyond the ones `setup` wires or writes (its copy-to-`dist/`
+ * build step included), no runtime config, and no script file anywhere in the project that serves a request. Such a project is uploaded to a host as-is, so its
  * own files are the whole deployment, and the check reads all of them.
  */
 export const PLAIN_HTML_LABEL = 'plain HTML (index.html, no build step)';
@@ -166,10 +185,91 @@ export function plainHtmlSite(cwd: string): boolean {
   if (manifest !== null) {
     const deps = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
     if (!deps.every((dep) => PLAIN_SITE_PACKAGES.test(dep))) return false;
-    if (!Object.values(manifest.scripts ?? {}).every((script) => OWN_SCRIPT.test(script))) return false;
+    const scripts = Object.values(manifest.scripts ?? {});
+    if (!scripts.every((script) => script === SITE_BUILD_SCRIPT || OWN_SCRIPT.test(script))) return false;
   }
 
   return noSourceServes(cwd);
+}
+
+/**
+ * Bundlers that build a client app from an `index.html`, and equally sit under server frameworks. Naming
+ * one says a bundle is built, not that nothing serves beside it.
+ */
+export const CLIENT_BUNDLERS: Array<{ dep: string; label: string }> = [
+  { dep: 'vite', label: 'vite' },
+  { dep: 'parcel', label: 'parcel' },
+];
+
+/**
+ * Toolkits that put a server under a bundler without the project's own source ever calling one: routes
+ * and server functions are files the toolkit serves. With one installed, reading the source for a call
+ * that serves proves nothing.
+ */
+const BUNDLER_SERVER_TOOLKITS = [
+  'vinxi', 'nitro', 'nitropack', '@solidjs/start', '@analogjs/platform', 'waku', '@builder.io/qwik-city',
+  '@react-router/dev', '@remix-run/dev', '@redwoodjs/core', 'rakkas', '@hono/vite-dev-server',
+];
+
+/** Whether the page loads a module script from the project itself, which is the entry a bundler builds from. */
+function loadsLocalModuleScript(html: string): boolean {
+  for (const tag of html.match(/<script\b[^>]*>/gi) ?? []) {
+    if (!/\btype\s*=\s*["']?module\b/i.test(tag)) continue;
+    const src = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const value = src?.[1] ?? src?.[2] ?? src?.[3] ?? '';
+    if (value !== '' && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(value)) return true;
+  }
+
+  return false;
+}
+
+/** Source that renders on a server, or declares code that only runs on one. */
+const RENDERS_ON_SERVER = /\b(?:renderToString|renderToStaticMarkup|renderToPipeableStream|renderToReadableStream|renderToNodeStream|ssrLoadModule|createServerFn|createServerFileRoute)\b|["']use server["']|\bssr\s*:/;
+
+/**
+ * Where the generic guard helper is scaffolded. Its comments show how to wire it into a fetch handler, and
+ * a helper nothing calls serves nothing, so only its code is read.
+ */
+const GUARD_HELPERS = ['src/patchstack', 'patchstack'].flatMap((dir) => ['guard.ts', 'guard.js', 'guard.cjs'].map((file) => `${dir}/${file}`));
+
+/** `server.ts`, `entry-server.tsx`, `data.server.ts`, a `server/` folder: names server code is kept under. */
+const SERVER_NAME = /(?:^|[._-])server(?:[._-]|$)/i;
+
+/**
+ * A single-page app that runs only in the browser: a bundler, a root `index.html` that loads a module
+ * script from the project, and no script file anywhere in the project that serves a request, renders on
+ * a server, or is named as server code. Returns the label to report it under, or null.
+ *
+ * The `index.html` entry is the positive half: it is what a bundler builds a client app from, and the
+ * server frameworks built on the same bundler do not have one. Reading every script file is the other
+ * half, as it is for a hand-written site. A project that fails either is not called static here.
+ */
+export function clientOnlyBundle(cwd: string): string | null {
+  if (RUNTIME_CONFIGS.some((file) => existsSync(join(cwd, file)))) return null;
+
+  const manifest = readManifest(cwd);
+  if (manifest === null) return null;
+
+  const deps = { ...manifest.dependencies, ...manifest.devDependencies };
+  const bundler = CLIENT_BUNDLERS.find((candidate) => deps[candidate.dep] !== undefined);
+  if (bundler === undefined) return null;
+  if (BUNDLER_SERVER_TOOLKITS.some((dep) => deps[dep] !== undefined)) return null;
+  if (Object.values(manifest.scripts ?? {}).some((script) => /--ssr\b/.test(script))) return null;
+
+  let shell: string;
+  try {
+    shell = readFileSync(join(cwd, 'index.html'), 'utf8');
+  } catch {
+    return null;
+  }
+  if (!loadsLocalModuleScript(shell)) return null;
+
+  // `dist/` is the bundle built from the files read here, once it holds the built copy of the shell.
+  const built = existsSync(join(cwd, 'dist', 'index.html')) ? 'dist' : undefined;
+  const read = { alsoRefuse: RENDERS_ON_SERVER, refuseName: SERVER_NAME, buildOutput: built, commentsIgnoredIn: GUARD_HELPERS };
+  if (!noSourceServes(cwd, read)) return null;
+
+  return `${bundler.label} single-page app (index.html entry, no server code)`;
 }
 
 /** Astro and Next ship both modes, so the adapter or the output setting decides. */
