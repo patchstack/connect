@@ -238,8 +238,18 @@ describe('fetchClaimState', () => {
 
     await expect(fetchClaimPreview(config)).resolves.toEqual({
       state: 'unclaimed',
-      summary: { vulnerable: 3, outdated: 12, total: 89, severity: { high: 1, medium: 3, low: 1, unknown: 0 } },
+      summary: { vulnerable: 3, outdated: 12, total: 89, severity: { high: 1, medium: 3, low: 1, unknown: 0 }, checkComplete: true },
     });
+  });
+
+  it('reads a check as unfinished only when the API says so', async () => {
+    const counts = { vulnerable: 0, outdated: 0, total: 68, severity: { high: 0, medium: 0, low: 0, unknown: 0 } };
+
+    vi.stubGlobal('fetch', answering({ state: 'claimable', package_summary: { ...counts, vulnerability_check_complete: false } }));
+    await expect(fetchClaimPreview(config)).resolves.toMatchObject({ summary: { checkComplete: false } });
+
+    vi.stubGlobal('fetch', answering({ state: 'claimable', package_summary: { ...counts, vulnerability_check_complete: true } }));
+    await expect(fetchClaimPreview(config)).resolves.toMatchObject({ summary: { checkComplete: true } });
   });
 
   it('returns no summary when a count is missing or malformed', async () => {

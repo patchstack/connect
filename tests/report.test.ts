@@ -34,6 +34,7 @@ const summary = (overrides: Partial<PackageSummary> = {}): PackageSummary => ({
   outdated: 12,
   total: 89,
   severity: { high: 1, medium: 3, low: 1, unknown: 0 },
+  checkComplete: true,
   ...overrides,
 });
 
@@ -233,6 +234,22 @@ describe('renderSummary', () => {
       '',
       `_Patchstack is now part of your install and build. Your API key is in \`${SECRET_CONFIG_FILENAME}\`: git ignores it, so never share it._`,
     ]);
+  });
+
+  it('never reports no known vulnerabilities when the check did not finish', () => {
+    const unchecked = summary({ vulnerable: 0, outdated: 2, total: 68, checkComplete: false, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
+    const lines = renderSummary(report({ checked: 68, findings: unchecked }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });
+
+    expect(lines).toContain('### 🛡️ Checked 68 packages: could not check for vulnerabilities yet');
+    expect(lines).toContain('Patchstack will check them again shortly.');
+    expect(lines).toContain('Vulnerabilities not checked yet · 2 packages outdated');
+    expect(lines.join('\n')).not.toMatch(/no known vulnerabilities/i);
+  });
+
+  it('says counts from an earlier check may be short when the latest one did not finish', () => {
+    const lines = renderSummary(report({ findings: summary({ checkComplete: false }) }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });
+
+    expect(lines).toContain('The latest check did not finish, so there may be more. Patchstack will check again shortly.');
   });
 
   it('makes no protection claims for an app with no server, and leaves the missing server to the dashboard', () => {
