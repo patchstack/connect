@@ -564,6 +564,37 @@ export function createSupabaseGuard(opts: {
   timeoutMs?: number;
 }): (request: Request, ...hostArgs: unknown[]) => Promise<Response>;
 
+export interface WebSocketUpgradeRequest {
+  method?: string;
+  url?: string;
+  headers: Record<string, string | string[] | undefined>;
+}
+
+export interface WebSocketAdmissionOptions<
+  UpgradeRequest extends WebSocketUpgradeRequest = WebSocketUpgradeRequest,
+  UpgradeSocket = unknown,
+  UpgradeHead extends Uint8Array = Uint8Array,
+> {
+  authorize: (request: UpgradeRequest, context: { signal: AbortSignal }) => boolean | Promise<boolean>;
+  accept: (request: UpgradeRequest, socket: UpgradeSocket, head: UpgradeHead) => void;
+  /** Reserved and connected sockets, counted together. Defaults to 256. */
+  maxConnections?: number;
+  /** Authorization callbacks still running. Defaults to 32. */
+  maxPendingAuthorizations?: number;
+  /** Time allowed before refusing the upgrade. Defaults to 2,000 ms. */
+  authorizationTimeoutMs?: number;
+  onError?(error: unknown): void;
+}
+
+/** Make the sole upgrade listener for a Node HTTP server with an application-supplied authorization policy. */
+export function createWebSocketAdmission<
+  UpgradeRequest extends WebSocketUpgradeRequest = WebSocketUpgradeRequest,
+  UpgradeSocket = unknown,
+  UpgradeHead extends Uint8Array = Uint8Array,
+>(
+  options: WebSocketAdmissionOptions<UpgradeRequest, UpgradeSocket, UpgradeHead>,
+): WebSocketAdmissionOptions<UpgradeRequest, UpgradeSocket, UpgradeHead>['accept'];
+
 /**
  * Server-function guard: inspect a TanStack server function's decoded args against the same
  * policy. Returns a block receipt to throw on (aborts the call before it writes), or null to allow.
