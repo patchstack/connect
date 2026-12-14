@@ -136,10 +136,14 @@ const PREPARE = {
 
 const PROBE_TS = `
 import { buildWirePayload, collectHostingEnvKeys } from '@patchstack/connect';
-import { createProtection } from '@patchstack/connect/protect';
+import { createProtection, createWebSocketAdmission } from '@patchstack/connect/protect';
 void buildWirePayload({ ecosystem: 'npm', packages: [] });
 void collectHostingEnvKeys({ VERCEL: '1' });
 void createProtection;
+void createWebSocketAdmission({
+  authorize: request => request.headers.origin === 'https://example.test',
+  accept: (_request, _socket, head) => { void head.byteLength; },
+});
 `;
 
 const TSCONFIG = (module_, resolution, types) => JSON.stringify({

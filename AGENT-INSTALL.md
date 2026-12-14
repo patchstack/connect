@@ -11,6 +11,8 @@ This versioned reference ships inside `@patchstack/connect` and documents each s
 - **Host-managed Node applications:** The optional `@patchstack/connect/register` preload starts the existing live guard for a site configured by the host. It can enable outbound screening. The host can mount its Express adapter for request and response screening. The `@patchstack/connect/register/fastify` pilot attaches the Fastify 5.12.1 adapter at startup without editing the app. The optional `prepare-deploy` command uploads the dependency manifest and structural input map for an existing site and writes a credential-free deployment metadata file for the preload. `verify-deploy` reads that file and waits for a signed readiness verdict at an explicitly configured running app URL. See the [host-managed Node setup](README.md#host-managed-node-applications).
 - **How setup ends:** run outside a terminal, as you run it, `setup` ends with `──── Summary ────` and a short message written for the person: what Patchstack found, the link to connect the site, what is left to do and the next step. **That summary is your final message.** Show it exactly as written, with every section. It ends by telling the person to say "done" once they have done the one thing it asks — usually connecting their account. When they say "done", run `npx @patchstack/connect next`, which checks where the project stands and says the next thing to do; show what it prints the same way. Do not add a list of the files `setup` changed: the setup output lists them, so answer from it if the person asks. Do not reword it, drop a section, or add your own: no recap, no account of the commands you ran. Add at most one line, after it, for something you did beyond `setup`. If the summary did not reach you (long output can be cut short), run `npx @patchstack/connect summary`: it prints the same summary again, from `.patchstack/summary.md`, where `setup` saves it. "The message you end on" below has the details, and "Commands for later" lists what to run when the person asks for more (`vulns` shows the vulnerabilities).
 
+- **WebSocket admission:** A Node application can use the opt-in `createWebSocketAdmission` helper at its own HTTP upgrade listener. The application supplies authorization and selects the WebSocket transport. See the [WebSocket integration](README.md#admit-websocket-connections-on-a-node-http-server).
+
 ## Choose the project path first
 
 Use the package setup flow below for an existing JS/Node application. Work in its package directory; a missing `package.json` can mean you are in a subdirectory or looking at generated HTML rather than the source project. A page containing HTML can still belong to a server-rendered application. Do not infer that runtime protection is unnecessary from the file extension alone.
@@ -625,7 +627,7 @@ a generic guard file and lists the wiring under `To do`. This finishes it for an
    | --- | --- | --- |
    | `fetch(request, …)` returning a `Response`: Cloudflare Workers, Bun, Deno, Hono, an `export default { fetch }` module | `protectFetch` | `export default { fetch: protectFetch(app.fetch.bind(app)) }` |
    | `(req, res)` on Node's `http` server, including what Koa's `app.callback()` returns | `patchstackMiddleware`, before anything reads the body | `http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res)))` |
-   | Express or Connect | `patchstackMiddleware`, registered first, before body parsers and routes | `app.use(patchstackMiddleware)` |
+   | Express or Connect | The generic guard's `patchstackMiddleware`, before body parsers and routes. It reads the request stream itself. If the guard file is the Express guard `protect` wrote, register it after the body parser instead: it reads the parsed `req.body` and never the stream | `app.use(patchstackMiddleware)` |
    | Fastify | the plugin `protect` writes for it | run `npx @patchstack/connect protect` |
 
    Keep any extra arguments the host passes (`env`, `ctx`) flowing through to the handler. The wrapped
@@ -749,9 +751,19 @@ set **`trustLocalRuleScope: true`** to take responsibility for the match.
 Running `setup` authorizes this workflow, including its prebuild map uploads. Standalone mapping sends nothing without `--upload`. The identifier is a one-way
 digest of the map — never a message, an author, a diff, a branch name, source text, or environment value.
 
-## Opt-in JSON body limits
+## Opt-in handler controls
 
-The `/protect` entry point exports `readBoundedJsonBody` for route handlers that own their JSON decoder. It enforces host-configured byte, nesting, and token limits before decoding. Wire it on the original body stream before a parser consumes it. The host chooses the routes and limits and handles the error status. The helper processes the body locally.
+The `/protect` entry point exports helpers the application can wire at a boundary it owns:
+
+- `readBoundedJsonBody` applies byte, nesting, and token limits before JSON decoding.
+- `readBoundedBody` limits bytes and total read time while consuming a body, then returns its original bytes. On Node HTTP/1.1, send `Connection: close` after a `BodyReadError`.
+- `createGraphQLBudget` checks the cost, field depth, and operation count of a parsed and validated request before resolver execution. Set and verify the parser’s token limit first (`maxTokens` is supported from GraphQL.js 16.6.0 on the 16.x line), cap list arguments, and disable introspection in production.
+- `createResolvedRouteGuard` runs application authorization at a selected handler registered under a fixed route ID. The application supplies the verified identity, permission decision, and denial response. On Express 4, pass the wrapper's rejections to `next` (see the README); on Fastify, return or await `reply`. It preserves declared arity so routers can still distinguish request handlers from error middleware.
+
+- `createRedirectPolicy` checks a redirect destination against the application's public origins and explicit external allowlists, parsing it as a browser does. Send the decision's `location`, never the raw input: on a denial it is the configured fallback. Wire it at every redirect that uses a value the application did not write itself, such as `next`, `returnTo`, SAML `RelayState`, or an outgoing OAuth `redirect_uri`.
+- `createOutputProjection` copies only the declared own data fields of a structured result, with optional role or relation rules for a recipient the application verified. Call it where the result is serialized, before any cache, export or queue write. It never runs getters or `toJSON`. Object selection and authorization stay with the application.
+
+These helpers run locally. The application chooses the routes and limits, registers the helpers, and handles their decisions. See the [runtime examples](README.md#bound-json-before-calling-a-decoder).
 
 ## Runtime guard reporting
 
