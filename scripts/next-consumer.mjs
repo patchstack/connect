@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,6 +42,18 @@ function run(command, args, cwd = app, includeStderr = false) {
   }
   return result.stdout + (includeStderr ? result.stderr : '');
 }
+// What the application's own outbound calls reach. It answers with the method and body it was sent, so a
+// probe can tell that a call arrived whole. `/moved` redirects with the body kept, and `/held` never answers.
+const upstream = createServer((request, response) => {
+  if (request.url.startsWith('/held')) return;
+  if (request.url.startsWith('/moved')) return response.writeHead(307, { location: '/echo' }).end();
+  const chunks = [];
+  request.on('data', chunk => chunks.push(chunk));
+  request.on('end', () => response.end(`${request.method} ${Buffer.concat(chunks)}`));
+});
+upstream.listen(0, '127.0.0.1');
+await once(upstream, 'listening');
+env.SYNTHETIC_UPSTREAM = `http://127.0.0.1:${upstream.address().port}`;
 let server;
 let serverOutput = '';
 async function stop() {
@@ -100,6 +113,63 @@ const rules = { _patchstack:{build_id:fixtureBuildId}, firewall: [
   { id: 'synthetic-request', rule_v2: [{ parameter: 'raw', match: { type: 'contains', value: 'synthetic-deny' } }] },
   { id: 'synthetic-response', phase: 'response', action: 'redact', rule_v2: [{ parameter: 'response.body', match: { type: 'regex', value: '/synthetic-private-value/' } }] },
 ], whitelists: [], whitelist_keys: {} };
+
+// Each case is one outbound call made inside a route handler, through whatever `fetch` the server has at
+// that point: the framework's own, and the outbound guard over it once the app is protected.
+const outboundRoute = `export const dynamic = 'force-dynamic';
+const sent = '{"a":1}';
+// Each probe names its call, so no two share an address and none is answered from the framework's cache.
+let call = '';
+const to = (path: string) => process.env.SYNTHETIC_UPSTREAM + path + '?call=' + call;
+const cases: Record<string, () => Promise<Response>> = {
+  text: () => fetch(to('/echo'), { method: 'POST', body: sent }),
+  bytes: () => fetch(to('/echo'), { method: 'PUT', body: new TextEncoder().encode(sent) }),
+  request: () => fetch(new Request(to('/echo'), { method: 'POST', body: sent })),
+  stream: () => fetch(to('/echo'), { method: 'POST', duplex: 'half', body: new Blob([sent]).stream() } as RequestInit),
+  signal: () => fetch(to('/echo'), { method: 'POST', body: sent, signal: AbortSignal.timeout(3000) }),
+  uncached: () => fetch(to('/echo'), { method: 'POST', body: sent, cache: 'no-store' }),
+  moved: () => fetch(to('/moved'), { method: 'POST', body: sent }),
+  unfollowed: () => fetch(new Request(to('/echo'), { method: 'POST', body: sent, redirect: 'manual' })),
+  held: () => fetch(to('/held'), { method: 'POST', body: sent, signal: AbortSignal.timeout(300) }),
+};
+export async function GET(request: Request) {
+  const asked = new URL(request.url).searchParams;
+  call = asked.get('call') as string;
+  try {
+    const response = await cases[asked.get('case') as string]();
+    return Response.json({ answer: await response.text() });
+  } catch (error) {
+    return Response.json({ error: (error as Error).name + ': ' + (error as Error).message });
+  }
+}`;
+let outboundCalls = 0;
+async function outbound(base, name) {
+  const response = await fetch(`${base}/api/outbound?case=${name}&call=${++outboundCalls}`, { signal: AbortSignal.timeout(5000) }).catch(error => {
+    throw new Error(`outbound "${name}" call did not settle: ${error.message}`);
+  });
+  return response.json();
+}
+async function outboundProbes(base) {
+  for (const name of ['text', 'request', 'stream', 'signal', 'uncached', 'moved', 'unfollowed']) {
+    assert.deepEqual(await outbound(base, name), { answer: 'POST {"a":1}' }, `outbound "${name}" call`);
+  }
+  assert.deepEqual(await outbound(base, 'bytes'), { answer: 'PUT {"a":1}' });
+  // The caller's own time limit ends a call the far side never answers.
+  assert.match((await outbound(base, 'held')).error, /^(TimeoutError|AbortError)/);
+}
+// The upstream is a loopback address, which the guard refuses while it enforces. So the same calls are made
+// again with the guard only observing: it still stands between the handler and the framework's fetch, and
+// its report of each call is what shows that it did.
+async function outboundUnderGuard() {
+  env.PATCHSTACK_MODE = 'dry-run';
+  try {
+    await serve(async base => {
+      await outboundProbes(base);
+      assert.match(serverOutput, /DETECT \(dry-run\) phase=egress/);
+    });
+  } finally { delete env.PATCHSTACK_MODE; }
+  console.log(`PASS Next ${version.next}: outbound calls with bodies arrive whole and settle under the outbound guard`);
+}
 
 async function probes(base, protectedApp) {
   const request = (url, init = {}) => fetch(base + url, { ...init, redirect: 'manual', signal: AbortSignal.timeout(5000) });
@@ -162,7 +232,9 @@ async function probes(base, protectedApp) {
   assert.equal(deny.status, protectedApp ? 403 : 201);
   // A page has no edited route handler: this assertion isolates the middleware guard.
   if (protectedApp) assert.equal((await request('/', { method: 'POST', body: 'synthetic-deny' })).status, 403);
-  console.log(`PASS Next ${version.next}: ${protectedApp ? 'protected' : 'baseline'} auth, rewrites, cookies, JSON, signed bytes, uploads, SSE, methods and errors`);
+  if (protectedApp) assert.match((await outbound(base, 'text')).error, /Patchstack blocked an outbound request/);
+  else await outboundProbes(base);
+  console.log(`PASS Next ${version.next}: ${protectedApp ? 'protected' : 'baseline'} auth, rewrites, cookies, JSON, signed bytes, uploads, SSE, methods, errors and outbound calls`);
 }
 
 try {
@@ -204,6 +276,7 @@ try {
     }`);
   put('src/app/api/error/route.ts', `export const dynamic = 'force-dynamic';
     export async function GET() { throw new Error('synthetic application failure'); return new Response('unreachable'); }`);
+  put('src/app/api/outbound/route.ts', outboundRoute);
   console.log(`Installing synthetic fixture: Next ${version.next}, React ${version.react}`);
   run('npm', ['install', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund']);
   assert.equal(JSON.parse(read('node_modules/next/package.json')).version, version.next);
@@ -225,6 +298,7 @@ try {
   assert.match(run(process.execPath, [...cli, 'protect', '--check']), /guard is wired/);
   build();
   await serve(base => probes(base, true));
+  await outboundUnderGuard();
 
   if (major === '16') {
     // A real proxy build must preserve routing and screen requests without competing middleware.
@@ -261,5 +335,7 @@ try {
   process.exitCode = 1;
 } finally {
   await stop();
+  upstream.closeAllConnections();
+  upstream.close();
   rmSync(scratch, { recursive: true, force: true });
 }

@@ -58,7 +58,7 @@ import {
 } from './config.js';
 import { painter, renderBox, renderFindings, renderLogo } from './art.js';
 import { detectHost, HOST_NAMES, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
-import { createSiteProject, installedCli, installSelf, isPlainHtmlSite, runInstalledSetup } from './bootstrap.js';
+import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, pnpmHeldBuilds, runInstalledSetup } from './bootstrap.js';
 import {
   buildInjectionSnippet,
   buildSandboxSnippet,
@@ -1656,22 +1656,31 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     console.log('Adding Patchstack to this project…');
     const quiet = process.stdout.isTTY !== true;
     const running = packageVersion();
-    // Its failure is not shown: the install below is the one that settles it, and says why if it fails too.
-    let installed = installSelf(cwd, before.packageManager, running, { quiet, showFailure: false });
+    let installed = installSelf(cwd, before.packageManager, running, { quiet });
     before = await collectGuideState(cwd);
-    if (!installed.ok || before.installed === null) {
+    let heldBuilds = installed.output === null ? null : pnpmHeldBuilds(installed.output);
+    if (heldBuilds === null && (!installed.ok || before.installed === null)) {
       // A package manager can refuse a version for being new: pnpm 11 and later skip anything published in the
       // last day, which is often the release running here. Asked for no version, it picks the newest it allows.
-      installed = installSelf(cwd, before.packageManager, null, { quiet });
+      // This install settles it, so pnpm's output is always read: what to do next depends on why it refused.
+      installed = installSelf(cwd, before.packageManager, null, { quiet: quiet || before.packageManager === 'pnpm' });
       before = await collectGuideState(cwd);
+      heldBuilds = installed.output === null ? null : pnpmHeldBuilds(installed.output);
       const cli = installed.ok && before.installed !== null && before.installed.version !== running ? installedCli(cwd) : null;
       if (cli !== null) {
         console.log(`This project accepts @patchstack/connect ${before.installed!.version}, not ${running}, so setup continues with ${before.installed!.version}.`);
         return runInstalledSetup(cli, process.argv.slice(2), cwd);
       }
+      if (!installed.ok && heldBuilds === null && installed.output !== null) {
+        for (const line of installFailureLines(installed.output)) console.error(line);
+      }
     }
-    if (!installed.ok || before.installed === null) {
-      console.error(`Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`);
+    if (heldBuilds !== null || !installed.ok || before.installed === null) {
+      console.error(
+        heldBuilds !== null
+          ? heldBuildsMessage(heldBuilds)
+          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`,
+      );
       if (quiet) console.log(SETUP_NOT_FINISHED);
       return 1;
     }
