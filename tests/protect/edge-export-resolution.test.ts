@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync, rmSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,7 +52,10 @@ describe('edge conditional-export resolution', () => {
     symlinkSync(repo, join(dir, 'node_modules', '@patchstack', 'connect'), 'dir');
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'fixture', private: true, type: 'module' }));
     writeFileSync(join(dir, 'entry.js'), `
-      export { createProtection, createResolvedRouteGuard, createGraphQLBudget, readBoundedBody }
+      export {
+        createProtection, createResolvedRouteGuard, createGraphQLBudget, readBoundedBody,
+        createRedirectPolicy, createOutputProjection, OutputProjectionError,
+      }
       from '@patchstack/connect/protect';
     `);
   }, 300_000);
@@ -67,6 +71,21 @@ describe('edge conditional-export resolution', () => {
     },
     60_000,
   );
+
+  it('runs the redirect policy and output projection from the bundle a workerd consumer resolves', async () => {
+    const r = await bundleWith(['workerd', 'import']);
+    expect(r.errors).toEqual([]);
+    const file = join(dir, 'worker-bundle.mjs');
+    writeFileSync(file, r.text);
+    const edge = await import(pathToFileURL(file).href);
+    const policy = edge.createRedirectPolicy({ publicOrigins: 'https://app.example' });
+    const denied: Response = policy.redirect('/\\evil.example', { status: 303 });
+    expect([denied.status, denied.headers.get('location')]).toEqual([303, '/']);
+    expect(policy.redirect('/next?x=1').headers.get('location')).toBe('/next?x=1');
+    const project = edge.createOutputProjection({ fields: { id: true } }, { maxNodes: 2 });
+    expect(project({ id: 1, secret: 'x' })).toEqual({ id: 1 });
+    expect(() => edge.createOutputProjection({ items: true }, { maxNodes: 2 })([1, 2])).toThrow(edge.OutputProjectionError);
+  }, 60_000);
 
   it('CONTROL: without an edge condition it resolves to the Node build, which is not edge-bundleable', async () => {
     const r = await bundleWith(['import']);
