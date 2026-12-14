@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
+import { addEdge, type DependencyGraph } from './graph.js';
 
 /**
  * Parses `bun.lock` — Bun's text lockfile — without a JSON5 dependency.
@@ -28,7 +29,11 @@ import { recordUnreadable, type ParseReport } from './report.js';
  * `workspace:`, `file:`, a git URL — are skipped: they are not registry packages, and inventing a version
  * for them would put something in a vulnerability inventory that no advisory can ever match.
  */
-export async function parseBunLockfile(lockfilePath: string, report?: ParseReport): Promise<PackageEntry[]> {
+export async function parseBunLockfile(
+  lockfilePath: string,
+  report?: ParseReport,
+  graph?: DependencyGraph,
+): Promise<PackageEntry[]> {
   let raw: string;
   try {
     raw = await readFile(lockfilePath, 'utf8');
@@ -50,6 +55,7 @@ export async function parseBunLockfile(lockfilePath: string, report?: ParseRepor
 
   const direct = directDependencyNames(parsed);
   const devOnly = devOnlyKeys(parsed, packages as Record<string, unknown>);
+  if (graph) readBunGraph(parsed, packages as Record<string, unknown>, graph);
   const entries: PackageEntry[] = [];
   let skipped = 0;
 
@@ -164,56 +170,9 @@ const PRODUCTION_GROUPS = ['dependencies', 'optionalDependencies', 'peerDependen
  * a finding.
  */
 function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<string> | null {
-  const workspaces = (parsed as { workspaces?: unknown } | null)?.workspaces;
-  if (typeof workspaces !== 'object' || workspaces === null) return null;
-  const byPath = workspaces as Record<string, unknown>;
-
-  const groupsOf = (value: unknown): Record<string, Record<string, unknown>> => {
-    if (typeof value !== 'object' || value === null) return {};
-    const out: Record<string, Record<string, unknown>> = {};
-    // Only the groups read here, each an own property: a `__proto__` key in the lockfile must not become
-    // this object's prototype.
-    for (const group of [...PRODUCTION_GROUPS, 'devDependencies']) {
-      if (!Object.hasOwn(value, group)) continue;
-      const deps = (value as Record<string, unknown>)[group];
-      if (typeof deps === 'object' && deps !== null && !Array.isArray(deps)) {
-        out[group] = deps as Record<string, unknown>;
-      }
-    }
-    return out;
-  };
-
-  const resolve = (chain: string[], dep: string): { key: string; chain: string[] } | null => {
-    for (let depth = chain.length; depth >= 0; depth--) {
-      const candidate = [...chain.slice(0, depth), dep];
-      const key = candidate.join('/');
-      if (Object.prototype.hasOwnProperty.call(packages, key)) return { key, chain: candidate };
-    }
-    return null;
-  };
-
-  // A package's own dependency groups. Where they sit depends on the kind of entry: npm-registry entries
-  // are [descriptor, registry, info, integrity], while git, github, tarball, file and link entries are
-  // [descriptor, info, ...]. Either way it is the first plain object after the descriptor. A workspace
-  // package uses the workspace block its `workspace:` descriptor points at. An entry with no such object
-  // is a shape this walk does not know, and makes the whole answer unknown.
-  const dependenciesOf = (key: string): Record<string, Record<string, unknown>> | null => {
-    const value = packages[key];
-    if (!Array.isArray(value)) return null;
-    const descriptor = value[0];
-    if (typeof descriptor === 'string') {
-      const marker = descriptor.indexOf('@workspace:');
-      if (marker > 0) {
-        // A workspace the lockfile does not list is unknown, not dependency-free: reading it as empty
-        // would let its production dependencies fall to the dev side.
-        const workspacePath = descriptor.slice(marker + '@workspace:'.length);
-        // An own property only: `x@workspace:constructor` must not read Object.prototype's as an empty workspace.
-        return Object.hasOwn(byPath, workspacePath) ? groupsOf(byPath[workspacePath]) : null;
-      }
-    }
-    const info = value.slice(1).find((part) => typeof part === 'object' && part !== null && !Array.isArray(part));
-    return info === undefined ? null : groupsOf(info);
-  };
+  const resolver = bunResolver(parsed, packages);
+  if (resolver === null) return null;
+  const { byPath, groupsOf, resolve, dependenciesOf } = resolver;
 
   const walk = (roots: Array<{ chain: string[]; dep: string; required: boolean }>): Set<string> | null => {
     const seen = new Set<string>();
@@ -265,6 +224,134 @@ function devOnlyKeys(parsed: unknown, packages: Record<string, unknown>): Set<st
     if (!production.has(key)) devOnly.add(key);
   }
   return devOnly;
+}
+
+
+type DependencyGroups = Record<string, Record<string, unknown>>;
+
+/**
+ * How bun.lock resolves a dependency, shared by the scope walk and the graph. Null when the lockfile has no
+ * workspaces block to start from.
+ */
+function bunResolver(parsed: unknown, packages: Record<string, unknown>): {
+  byPath: Record<string, unknown>;
+  groupsOf: (value: unknown) => DependencyGroups;
+  resolve: (chain: string[], dep: string) => { key: string; chain: string[] } | null;
+  dependenciesOf: (key: string) => DependencyGroups | null;
+} | null {
+  const workspaces = (parsed as { workspaces?: unknown } | null)?.workspaces;
+  if (typeof workspaces !== 'object' || workspaces === null) return null;
+  const byPath = workspaces as Record<string, unknown>;
+
+  const groupsOf = (value: unknown): Record<string, Record<string, unknown>> => {
+    if (typeof value !== 'object' || value === null) return {};
+    const out: Record<string, Record<string, unknown>> = {};
+    // Only the groups read here, each an own property: a `__proto__` key in the lockfile must not become
+    // this object's prototype.
+    for (const group of [...PRODUCTION_GROUPS, 'devDependencies']) {
+      if (!Object.hasOwn(value, group)) continue;
+      const deps = (value as Record<string, unknown>)[group];
+      if (typeof deps === 'object' && deps !== null && !Array.isArray(deps)) {
+        out[group] = deps as Record<string, unknown>;
+      }
+    }
+    return out;
+  };
+
+  const resolve = (chain: string[], dep: string): { key: string; chain: string[] } | null => {
+    for (let depth = chain.length; depth >= 0; depth--) {
+      const candidate = [...chain.slice(0, depth), dep];
+      const key = candidate.join('/');
+      if (Object.prototype.hasOwnProperty.call(packages, key)) return { key, chain: candidate };
+    }
+    return null;
+  };
+
+  // A package's own dependency groups. Where they sit depends on the kind of entry: npm-registry entries
+  // are [descriptor, registry, info, integrity], while git, github, tarball, file and link entries are
+  // [descriptor, info, ...]. Either way it is the first plain object after the descriptor. A workspace
+  // package uses the workspace block its `workspace:` descriptor points at. An entry with no such object
+  // is a shape this walk does not know, and makes the whole answer unknown.
+  const dependenciesOf = (key: string): Record<string, Record<string, unknown>> | null => {
+    const value = packages[key];
+    if (!Array.isArray(value)) return null;
+    const descriptor = value[0];
+    if (typeof descriptor === 'string') {
+      const marker = descriptor.indexOf('@workspace:');
+      if (marker > 0) {
+        // A workspace the lockfile does not list is unknown, not dependency-free: reading it as empty
+        // would let its production dependencies fall to the dev side.
+        const workspacePath = descriptor.slice(marker + '@workspace:'.length);
+        // An own property only: `x@workspace:constructor` must not read Object.prototype's as an empty workspace.
+        return Object.hasOwn(byPath, workspacePath) ? groupsOf(byPath[workspacePath]) : null;
+      }
+    }
+    const info = value.slice(1).find((part) => typeof part === 'object' && part !== null && !Array.isArray(part));
+    return info === undefined ? null : groupsOf(info);
+  };
+
+  return { byPath, groupsOf, resolve, dependenciesOf };
+}
+
+/**
+ * The graph bun.lock records: every package key is a node, its dependency groups are its edges (resolved
+ * nearest-first, as Node does), and each workspace's declared dependencies are the roots. A `workspace:`
+ * entry is a workspace, whose dependencies are roots of their own, so it is not a node.
+ */
+function readBunGraph(parsed: unknown, packages: Record<string, unknown>, graph: DependencyGraph): void {
+  const resolver = bunResolver(parsed, packages);
+  if (resolver === null) {
+    graph.complete = false;
+    return;
+  }
+  const { byPath, groupsOf, resolve, dependenciesOf } = resolver;
+  for (const [key, value] of Object.entries(packages)) {
+    const descriptor = Array.isArray(value) ? value[0] : undefined;
+    const split = typeof descriptor === 'string' ? splitDescriptor(descriptor) : null;
+    if (split !== null) graph.nodes.set(key, split);
+  }
+
+  const link = (from: string | null, chain: string[], dep: string, required: boolean) => {
+    const resolved = resolve(chain, dep);
+    if (resolved === null || !graph.nodes.has(resolved.key)) {
+      if (required && (resolved === null || !isWorkspaceEntry(packages[resolved.key]))) graph.complete = false;
+      return null;
+    }
+    if (from !== null) addEdge(graph, from, resolved.key);
+    return resolved.key;
+  };
+
+  for (const key of graph.nodes.keys()) {
+    const groups = dependenciesOf(key);
+    if (groups === null) {
+      graph.complete = false;
+      continue;
+    }
+    const chain = key.split('/').reduce<string[]>((acc, part) => {
+      // Scoped names occupy two segments of the key.
+      if (acc.length > 0 && acc[acc.length - 1]!.startsWith('@') && !acc[acc.length - 1]!.includes('/')) acc[acc.length - 1] += `/${part}`;
+      else acc.push(part);
+      return acc;
+    }, []);
+    for (const group of PRODUCTION_GROUPS) {
+      for (const dep of Object.keys(groups[group] ?? {})) link(key, chain, dep, group === 'dependencies');
+    }
+  }
+
+  for (const [workspacePath, workspace] of Object.entries(byPath)) {
+    const groups = groupsOf(workspace);
+    const name = (workspace as { name?: unknown } | null)?.name;
+    const chain = workspacePath === '' || typeof name !== 'string' ? [] : [name];
+    const prod = new Set(PRODUCTION_GROUPS.flatMap((group) => Object.keys(groups[group] ?? {})));
+    for (const dep of new Set([...prod, ...Object.keys(groups.devDependencies ?? {})])) {
+      const id = link(null, chain, dep, Object.hasOwn(groups.dependencies ?? {}, dep) || !prod.has(dep));
+      if (id !== null) graph.roots.push({ name: dep, id, dev: !prod.has(dep) });
+    }
+  }
+}
+
+function isWorkspaceEntry(value: unknown): boolean {
+  return Array.isArray(value) && typeof value[0] === 'string' && value[0].includes('@workspace:');
 }
 
 /**

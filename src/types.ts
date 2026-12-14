@@ -1,3 +1,5 @@
+import type { DependencyGraph } from './parsers/graph.js';
+
 export type Ecosystem = 'npm' | 'composer';
 
 /**
@@ -50,6 +52,12 @@ export interface Manifest {
    * was used, or when no fully-consistent source existed. Never fatal.
    */
   warnings?: string[];
+  /**
+   * The dependency graph of the lockfile the packages were read from, when that lockfile records one.
+   * Absent for the `node_modules` walk, a v1 `package-lock.json`, a lockfile that did not match
+   * package.json, and a workspace member read through its root's lockfile.
+   */
+  graph?: DependencyGraph;
 }
 
 export interface Config {

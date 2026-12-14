@@ -496,6 +496,39 @@ export interface Coverage {
      */
     skippedDirsUnsettled?: number;
     /**
+     * Each directory behind `skippedDirsWithSource` and `skippedDirsUnsettled`, with what is known about
+     * it, sorted by path and capped at 50 (`skippedDirsTruncated` counts the rest). Diagnostic, like the
+     * rest of this object: every entry is already counted against `importsComplete`.
+     *
+     *   path        repo-relative, as in `skippedDirsWithSource`
+     *   kind        what the directory's NAME suggests it is — a guess, never evidence of its contents:
+     *               `build-output`, `tool-cache`, `static-assets`, `vendored`, or `hidden` (any other
+     *               dot-directory)
+     *   gitignored  true only when the project's `.gitignore` files plainly exclude it and no negation could
+     *               take that back; false covers "not ignored" and "could not tell"
+     *   holdsSource true when source files were found in it, `unknown` when the probe could not settle it
+     */
+    skippedDirs?: SkippedDirGap[];
+    /** Skipped directories left out of `skippedDirs` by its cap. */
+    skippedDirsTruncated?: number;
+    /**
+     * The top-level directories, repo-relative, where the walk found source files it read (`.` for files
+     * at the project root), sorted and capped at 20. Empty means the walk found no source at all, so a
+     * skipped directory may be where the whole app lives. Present, like the field below, only when
+     * `importsComplete` is false.
+     */
+    sourceRoots?: string[];
+    /**
+     * A narrower claim than `importsComplete`, for a reader that accepts one assumption: that a directory
+     * git ignores and whose name marks it as build output or a tool cache is generated from the source
+     * that was walked, so its imports are the walked source's imports.
+     *
+     * True only when every gap is such a directory (each one in `skippedDirs` with `gitignored: true` and
+     * kind `build-output` or `tool-cache`), no other counter here is non-zero, nothing was left out for
+     * size, and `sourceRoots` is not empty. Absent when `importsComplete` is true, which already says more.
+     */
+    importsCompleteExceptIgnoredBuildOutput?: boolean;
+    /**
      * Local packages the app depends on (`workspace:`, `file:`, `link:`, or a symlink out of node_modules)
      * whose source lies outside the mapped directory, so their imports were not walked. Present only when
      * non-empty.
@@ -669,3 +702,11 @@ export interface ImportedPackage {
 
 /** The TypeScript module surface we use (a subset of `typescript`), resolved from the target app. */
 export type TsModule = typeof import('typescript');
+
+/** One directory the source walk skipped by name and could not rule out. See `importCoverageGaps.skippedDirs`. */
+export interface SkippedDirGap {
+  path: string;
+  kind: 'build-output' | 'tool-cache' | 'static-assets' | 'vendored' | 'hidden';
+  gitignored: boolean;
+  holdsSource: true | 'unknown';
+}

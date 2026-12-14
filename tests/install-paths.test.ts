@@ -246,7 +246,9 @@ describe('the sources that can supply a location', () => {
     });
     try {
       const { payload } = buildWirePayload(await scanLockfile(dir), { installPaths: true });
-      const lodash = payload.packages.filter((p) => p.name === 'lodash');
+      const lodash = payload.packages
+        .filter((p) => p.name === 'lodash')
+        .map(({ name, version, paths }) => ({ name, version, paths }));
 
       expect(lodash).toEqual([
         { name: 'lodash', version: '4.17.11', paths: ['apps/api/node_modules/lodash'] },

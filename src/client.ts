@@ -275,10 +275,40 @@ export type InputMapUploadOutcome =
  * Fail-open by construction: every failure path returns a result rather than throwing, because this runs
  * during someone's build and a Patchstack outage must never break it. The caller decides what to print.
  */
+/**
+ * Which build a map was produced for, sent beside it rather than in it.
+ *
+ * `manifestChecksum` is the checksum `scan` reports for the same project's package list — the value the
+ * manifest push carries and the guard's rules file records — so a reader can tell a map of this build
+ * from one of an earlier build. `generatedAt` is when the analysis ran, as an ISO 8601 UTC timestamp, so a
+ * reader can tell how old the map is when it arrives later than it was made.
+ *
+ * Both travel as request headers because the map document's content is its identity: the same source has
+ * to produce the same document, and a timestamp inside it would make every build a new map.
+ */
+export interface InputMapBinding {
+  manifestChecksum: string | null;
+  generatedAt: string;
+}
+
+const MANIFEST_CHECKSUM = /^[0-9a-f]{12}$/;
+const GENERATED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+function bindingHeaders(binding: InputMapBinding | undefined): Record<string, string> {
+  if (binding === undefined) return {};
+  return {
+    ...(binding.manifestChecksum !== null && MANIFEST_CHECKSUM.test(binding.manifestChecksum)
+      ? { 'X-Patchstack-Manifest-Checksum': binding.manifestChecksum }
+      : {}),
+    ...(GENERATED_AT.test(binding.generatedAt) ? { 'X-Patchstack-Map-Generated-At': binding.generatedAt } : {}),
+  };
+}
+
 export async function postInputMap(
   config: Config,
   map: { version: number; endpoints: unknown[] },
   buildId?: string | null,
+  binding?: InputMapBinding,
 ): Promise<InputMapUploadOutcome> {
   if (config.siteUuid === null) {
     return { result: 'skipped', message: 'No site UUID configured — run `patchstack-connect scan` first.' };
@@ -305,6 +335,7 @@ export async function postInputMap(
         // field, so the map's content and build identity stay exactly as they were. The server only weighs a
         // map against the production manifest when production reported it.
         ...(config.environment !== undefined ? { 'X-Patchstack-Environment': config.environment } : {}),
+        ...bindingHeaders(binding),
       },
       // `build_id` is additive to the v3 document: a reader that ignores it behaves exactly as before.
       // It is the digest of the policy map carrying these coordinates, so the server can serve a rule pinned

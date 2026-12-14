@@ -7,6 +7,7 @@ import { parseNpmLockfile } from './npm.js';
 import { walkNodeModules } from './node_modules.js';
 import { parsePnpmLockfile } from './pnpm.js';
 import { parseYarnLockfile } from './yarn.js';
+import { newGraph, type DependencyGraph } from './graph.js';
 import { newReport, unreadableWarning, type ParseReport } from './report.js';
 import { productionDependencyNames, readText, startRunsDevTooling } from './run-commands.js';
 
@@ -95,7 +96,8 @@ export async function scanLockfile(cwd: string): Promise<Manifest> {
     // root's covers it. That file lists every member's packages, so this over-reports rather than going
     // silent, and which of them only devDependencies reach is left unsaid: the root's scope is not this
     // member's.
-    const rootManifest = await scanLockfileSources(root);
+    // For the same reason the root's graph is left out: its direct dependencies are every member's.
+    const { graph: _graph, ...rootManifest } = await scanLockfileSources(root);
     return {
       ...rootManifest,
       packages: rootManifest.packages.map(({ dev: _dev, ...entry }) => entry),
@@ -110,7 +112,12 @@ export async function scanLockfile(cwd: string): Promise<Manifest> {
   const staleScope = manifest.packages.some((entry) => entry.dev === true && production.has(entry.name));
   // Anything but a confident `false` (an unreadable package.json is null) leaves the run command unknown.
   if (startRunsDevTooling(cwd) !== false || staleScope) {
-    return { ...manifest, packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry) };
+    return {
+      ...manifest,
+      packages: manifest.packages.map(({ dev: _dev, ...entry }) => entry),
+      // The chains stay, since who depends on whom is unchanged, but none of them is dev-only any more.
+      ...(manifest.graph ? { graph: { ...manifest.graph, roots: manifest.graph.roots.map((root) => ({ ...root, dev: false })) } } : {}),
+    };
   }
   return manifest;
 }
@@ -140,13 +147,14 @@ async function scanLockfileSources(cwd: string): Promise<Manifest> {
   // Taking the first source that merely lists the right NAMES is what let a stale lockfile decide the
   // version: a fossil that still names every dependency looks complete, and the version is what decides
   // whether a package is vulnerable.
-  const parsedSources: Array<{ packages: PackageEntry[]; filename: string }> = [];
+  const parsedSources: Array<{ packages: PackageEntry[]; filename: string; graph: DependencyGraph | null }> = [];
 
   for (const candidate of candidates) {
     let packages: PackageEntry[];
     const report = newReport();
+    const graph = candidate.strategy === 'node-modules-walk' ? null : newGraph();
     try {
-      packages = await runStrategy(candidate, cwd, report);
+      packages = await runStrategy(candidate, cwd, report, graph ?? undefined);
     } catch {
       continue;
     }
@@ -157,7 +165,9 @@ async function scanLockfileSources(cwd: string): Promise<Manifest> {
       walkWasCandidate = true;
     }
     firstParsed ??= { packages, filename: candidate.filename };
-    parsedSources.push({ packages, filename: candidate.filename });
+    // A scanner that dropped entries read only part of the graph as well.
+    if (graph !== null && report.unreadable > 0) graph.complete = false;
+    parsedSources.push({ packages, filename: candidate.filename, graph });
   }
 
   for (const source of parsedSources) {
@@ -176,7 +186,7 @@ async function scanLockfileSources(cwd: string): Promise<Manifest> {
     );
 
     if (conflicts.length === 0) {
-      return manifestWith(source.packages, warnings);
+      return manifestWith(source.packages, warnings, source.graph);
     }
 
     warnings.push(conflictWarning(source.filename, conflicts));
@@ -224,18 +234,21 @@ async function scanLockfileSources(cwd: string): Promise<Manifest> {
   return manifestWith(firstParsed.packages.map(({ dev: _dev, ...entry }) => entry), warnings);
 }
 
-function manifestWith(packages: PackageEntry[], warnings: string[]): Manifest {
-  return warnings.length > 0
-    ? { ecosystem: 'npm', packages, warnings }
-    : { ecosystem: 'npm', packages };
+function manifestWith(packages: PackageEntry[], warnings: string[], graph: DependencyGraph | null = null): Manifest {
+  return {
+    ecosystem: 'npm',
+    packages,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(graph !== null ? { graph } : {}),
+  };
 }
 
 /** The other sources that are themselves name-complete — the only ones whose versions are worth comparing. */
-function otherCompleteSources(
-  all: Array<{ packages: PackageEntry[]; filename: string }>,
+function otherCompleteSources<T extends { packages: PackageEntry[]; filename: string }>(
+  all: T[],
   current: { filename: string },
   declared: DeclaredDependency[],
-): Array<{ packages: PackageEntry[]; filename: string }> {
+): T[] {
   return all.filter(
     (source) => source.filename !== current.filename && missingDependencies(declared, source.packages).length === 0,
   );
@@ -288,18 +301,19 @@ async function runStrategy(
   detected: DetectedLockfile,
   cwd: string,
   report: ParseReport,
+  graph?: DependencyGraph,
 ): Promise<PackageEntry[]> {
   switch (detected.strategy) {
     case 'npm-lockfile':
-      return parseNpmLockfile(detected.filePath);
+      return parseNpmLockfile(detected.filePath, graph);
     case 'bun-lockfile':
-      return parseBunLockfile(detected.filePath, report);
+      return parseBunLockfile(detected.filePath, report, graph);
     // The hand-written scanners. Each meets entries it was not written for, and each is asked to say how
     // many it dropped, because a manifest short a package reads exactly like a project without it.
     case 'pnpm-lockfile':
-      return parsePnpmLockfile(detected.filePath, report);
+      return parsePnpmLockfile(detected.filePath, report, graph);
     case 'yarn-lockfile':
-      return parseYarnLockfile(detected.filePath, report);
+      return parseYarnLockfile(detected.filePath, report, graph);
     case 'node-modules-walk':
       return walkNodeModules(cwd);
   }

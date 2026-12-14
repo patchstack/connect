@@ -182,6 +182,29 @@ describe('a guard without the site credential, shipped with a rules reader', () 
     await protection.stop();
   });
 
+  it('names the map its rules file is stamped with in the live report — the same id the rules fetch presents', async () => {
+    const stamp = 'c0ffee'.repeat(10) + 'beef';
+    const { protection, calls } = await guard({ rules_reader: READER, manifest_checksum: 'a1b2c3d4e5f6', build_id: stamp.toUpperCase() });
+
+    await protection.fetchGuard()(new Request('https://my-live-app.example.com/'));
+
+    const rules = calls.find((c) => c.url.includes('/rules/'));
+    expect((rules?.init.headers as Record<string, string>)['X-Patchstack-Build']).toBe(stamp);
+    const live = calls.find((c) => c.url.includes('/live/'));
+    expect(JSON.parse(String(live?.init.body))).toEqual({ origin: 'https://my-live-app.example.com', checksum: 'a1b2c3d4e5f6', build_id: stamp });
+    await protection.stop();
+  });
+
+  it('leaves a malformed build stamp out of the live report', async () => {
+    const { protection, calls } = await guard({ rules_reader: READER, manifest_checksum: 'a1b2c3d4e5f6', build_id: 'not-a-build-id' });
+
+    await protection.fetchGuard()(new Request('https://my-live-app.example.com/'));
+
+    const live = calls.find((c) => c.url.includes('/live/'));
+    expect(JSON.parse(String(live?.init.body))).toEqual({ origin: 'https://my-live-app.example.com', checksum: 'a1b2c3d4e5f6' });
+    await protection.stop();
+  });
+
   it('reports the forwarded public host, not the internal one, behind a reverse proxy', async () => {
     const { protection, calls } = await guard({ rules_reader: READER });
 
@@ -198,7 +221,7 @@ describe('a guard without the site credential, shipped with a rules reader', () 
   });
 
   it.each(['express', 'node'] as const)('reports the live deployment from the %s middleware too', async (seam) => {
-    const { protection, calls } = await guard({ rules_reader: READER });
+    const { protection, calls } = await guard({ rules_reader: READER, build_id: 'd'.repeat(64) });
 
     // A Node server behind a proxy: the request carries a path, and the public address rides the headers.
     const req = {
@@ -216,7 +239,7 @@ describe('a guard without the site credential, shipped with a rules reader', () 
     await vi.waitFor(() => expect(calls.some((c) => c.url.includes('/live/'))).toBe(true));
 
     const live = calls.find((c) => c.url.includes('/live/'));
-    expect(JSON.parse(String(live?.init.body))).toMatchObject({ origin: 'https://my-live-app.example.com' });
+    expect(JSON.parse(String(live?.init.body))).toEqual({ origin: 'https://my-live-app.example.com', build_id: 'd'.repeat(64) });
     expect((live?.init.headers as Record<string, string>).Authorization).toBe('Bearer reader-token');
     await protection.stop();
   });

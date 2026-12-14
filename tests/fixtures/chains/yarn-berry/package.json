@@ -1,0 +1,12 @@
+{
+  "name": "chain-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "cross-spawn": "7.0.6",
+    "debug": "4.3.7"
+  },
+  "devDependencies": {
+    "execa": "5.1.1"
+  }
+}
