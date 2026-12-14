@@ -14,10 +14,16 @@
 // We call esbuild directly instead of adding a tsup entry because tsup externalises Node builtins
 // before a plugin can intercept them (and drops the `node:` prefix while doing so).
 import * as esbuild from 'esbuild';
+import { fileURLToPath } from 'node:url';
 
-const NODE_ONLY = /^(node:)?(fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url)$/;
+const NODE_ONLY = /^(node:)?(fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
 // `refresh-manifest` pulls in the lockfile scanner (node:fs/promises) — Node-only by nature.
 const NODE_ONLY_LOCAL = /refresh-manifest(\.js)?$/;
+// `node-servers` screens Node HTTP servers (WebSocket upgrades, the Vite plugin). It is imported
+// statically, so it is not stubbed to throw on import: the edge build takes `node-servers.edge.js`,
+// which has the same exports and throws only when one of them is used.
+const NODE_SERVERS = /^\.\/node-servers(\.js)?$/;
+const NODE_SERVERS_EDGE = fileURLToPath(new URL('../src/protect/node-servers.edge.js', import.meta.url));
 
 const stubNodeOnly = {
   name: 'ps-stub-node-only',
@@ -25,6 +31,7 @@ const stubNodeOnly = {
     const toStub = () => ({ path: 'ps-edge-stub', namespace: 'ps-edge' });
     build.onResolve({ filter: NODE_ONLY }, toStub);
     build.onResolve({ filter: NODE_ONLY_LOCAL }, toStub);
+    build.onResolve({ filter: NODE_SERVERS }, () => ({ path: NODE_SERVERS_EDGE }));
     build.onLoad({ filter: /.*/, namespace: 'ps-edge' }, () => ({
       // Throwing on import is exactly what the runtime's try/catch fallbacks expect.
       contents: 'throw new Error("[patchstack] this module is Node-only and unavailable on an edge runtime");',

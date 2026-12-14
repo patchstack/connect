@@ -23,8 +23,8 @@ import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engi
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
-import { fromFetchRequest } from './engine/fetch.js';
-import { fromNodeRequest, readBodyPrefix } from './engine/node.js';
+import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
+import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
@@ -40,6 +40,7 @@ import { createLiveReporter, publicOriginOf } from './live-report.js';
 import { reportingState } from './reporting-state.js';
 import { hardensWithoutBody, readsOnlyResponseHeaders } from './response-hardening.js';
 import { notify } from './notify.js';
+import { createMetadataReports, createUpgradeScreens, vitePlugin } from './node-servers.js';
 import { SOURCE_REQUEST } from './supabase-guard.js';
 import { createFirewallLogReporter, resolveApiBase, telemetryEnabled } from './firewall-log.js';
 import { canonicalBuildId, readBuildStamp } from '../build-id.js';
@@ -54,6 +55,7 @@ export { createGraphQLBudget } from './graphql-budget.js';
 export { createResolvedRouteGuard } from './resolved-route.js';
 export { createRedirectPolicy } from './redirect-policy.js';
 export { createOutputProjection, OutputProjectionError } from './output-projection.js';
+export { createWebSocketAdmission } from './websocket-admission.js';
 // The seam side of `protect --check --runtime`. Exported because a scaffolded guard is a file in the
 // app, and it has to be able to answer a verification request without carrying the logic itself.
 export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
@@ -143,6 +145,14 @@ const DETECTION_STALE_MS = 10_000;
  * without any request waiting for it. An unchanged answer is a bodiless 304.
  */
 const BACKGROUND_CHECK_MS = 30_000;
+
+/**
+ * A Vite plugin that screens the dev server (`vite`) and the preview server (`vite preview`). See
+ * `node-servers.js`. Vite itself is never imported.
+ */
+export function createVitePlugin(options = {}) {
+  return vitePlugin(createProtection, options);
+}
 
 export async function createProtection(options = {}) {
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
@@ -867,6 +877,9 @@ export async function createProtection(options = {}) {
         url: requestField(req, 'url'),
         originalUrl: requestField(req, 'originalUrl'),
         headers: requestField(req, 'headers'),
+        // The header list as the transport delivered it, and the mark that `originalUrl` is the request
+        // line itself: Node sets both on the request it parsed, so a raw-request rule reads real bytes.
+        rawHeaders: requestField(req, 'rawHeaders'),
         query: requestField(req, 'query'),
         body: requestField(req, 'body'),
         files: requestField(req, 'files'),
@@ -964,9 +977,12 @@ export async function createProtection(options = {}) {
         if (options.trustedProxy !== undefined && shaped._clientIp.source === 'unavailable') warnNoPeer();
       }
       if (shaped?._bodyInspectionSkip) {
-        recordSkip('request', shaped._bodyInspectionSkip, { limit: options.maxBodyBytes ?? 1024 * 1024 });
+        recordSkip('request', shaped._bodyInspectionSkip, {
+          limit: options.maxBodyBytes ?? 1024 * 1024,
+          ...(shaped._bodyEncoding ? { encoding: shaped._bodyEncoding } : {}),
+        });
       }
-      result = engine.evaluate(shaped);
+      result = evaluateFetchRequest(engine, shaped);
       recordEvaluationSkips(result);
     } catch (err) {
       notify(onError, err, 'onError');
@@ -1923,6 +1939,21 @@ export async function createProtection(options = {}) {
     }
   };
 
+  // Detections a metadata-only `node({ inspectBody: false })` pass reported and let through, so a later
+  // pass on the same request does not report them again. See `node-servers.js`.
+  const { recordMetadataReport, alreadyReportedFor } = createMetadataReports(ruleMode);
+
+  const screenUpgrades = createUpgradeScreens({
+    // The engine is replaced whenever the rules change: read it at each request, never hold one.
+    evaluate: (shaped, evaluateOptions) => engine.evaluate(shaped, evaluateOptions),
+    decide,
+    recordEvaluationSkips,
+    reportError: (err) => notify(onError, err, 'onError'),
+    blockBody,
+    requestMeta: nodeRequestMeta,
+    trustedProxy: options.trustedProxy,
+  });
+
   const protection = {
     get mode() {
       return mode;
@@ -2029,7 +2060,7 @@ export async function createProtection(options = {}) {
         // three different addresses.
         const { shaped, client } = shapeExpressRequest(req);
         try {
-          result = engine.evaluate(shaped);
+          result = engine.evaluate(shaped, { passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2060,27 +2091,33 @@ export async function createProtection(options = {}) {
     // also needed. (`.express()` is the other way round — it reads a body somebody else parsed.)
     // Pass { screenResponses: true } to also screen the outgoing response (buffers it).
     node(nodeOptions = {}) {
+      const inspectBody = nodeOptions.inspectBody !== false;
       const maxBytes = nodeOptions.maxBodyBytes ?? 1024 * 1024;
       return withRequestSync((req, res, next) => {
+        if (!inspectBody) {
+          screenNodeRequest(req, res, next, '');
+          return;
+        }
+
         // Registered after a body parser, the stream is already at its end: 'data' and 'end' will not fire
         // again, and waiting for them would hold the request open for as long as the client allows. Screen
         // the body the parser left instead — a guard that stops serving the app is a worse outcome than the
         // registration order it was trying to insist on.
         if (req.readableEnded || req.body !== undefined) {
-          screenNodeRequest(req, res, next, '', req.body);
+          screenNodeRequest(req, res, next, undefined, req.body);
           return;
         }
 
-        // A body longer than the cap is screened up to the cap, as on the Fetch path, and reported.
-        readBodyPrefix(req, maxBytes, (err, read) => {
+        // A body longer than the cap is screened up to the cap, as on the Fetch path, and reported. A
+        // content-encoded body is decoded first, the cap counting decoded bytes.
+        readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
             notify(onError, err, 'onError');
             next();
             return;
           }
-          if (read.overflow) recordSkip('request', 'body-cap', { bytes: read.size, limit: maxBytes });
-          if (read.failed) recordSkip('request', 'read-failed', { bytes: read.size });
-          screenNodeRequest(req, res, next, read.text, undefined, read.overflow || read.failed);
+          if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
+          screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
         });
       });
 
@@ -2094,7 +2131,7 @@ export async function createProtection(options = {}) {
         try {
           shaped = fromNodeRequest(req, rawBody, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
-          result = engine.evaluate(shaped);
+          result = engine.evaluate(shaped, { inspectBody, passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2117,7 +2154,9 @@ export async function createProtection(options = {}) {
             // This guard consumed the request stream to screen it; re-expose the parsed
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
             // the cap is not re-exposed: what was parsed is only its beginning, not the request's body.
-            if (req.body === undefined && !truncated) req.body = shaped.body;
+            if (inspectBody && req.body === undefined && !truncated) req.body = shaped.body;
+            // A detection let through here is not reported again by a later pass on the same request.
+            if (!inspectBody && result?.blocked) recordMetadataReport(req, result.rule, ruleMode(result.rule));
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
             next();
@@ -2126,7 +2165,29 @@ export async function createProtection(options = {}) {
         );
       }
     },
+
+    // Screen the `upgrade` requests (WebSocket handshakes) of a Node HTTP server before any of its
+    // `upgrade` listeners runs. Returns a function that removes the screen. See `node-servers.js`.
+    screenUpgrades,
   };
+
+  // Said once per guard: each holds for every outbound call this guard would otherwise cover.
+  const warnedEgress = new Set();
+  const warnEgress = (message) => {
+    if (warnedEgress.has(message)) return;
+    warnedEgress.add(message);
+    if (typeof onError === 'function') notify(onError, new Error(message), 'onError');
+    else console.warn(message);
+  };
+  const redirectHeadersConfigured =
+    options.redirectSensitiveHeaders !== undefined &&
+    !(Array.isArray(options.redirectSensitiveHeaders) && options.redirectSensitiveHeaders.length === 0);
+  if (!options.egress && redirectHeadersConfigured) {
+    warnEgress(
+      '[patchstack] redirectSensitiveHeaders is set, but egress is not enabled, so outbound Fetch redirects ' +
+        'are not followed by the guard and the setting has no effect. Pass { egress: true } to apply it.',
+    );
+  }
 
   // Egress interception is opt-in (it wraps the global fetch, and node:http/https on Node).
   if (options.egress) {
@@ -2136,8 +2197,10 @@ export async function createProtection(options = {}) {
       // Route egress coverage gaps (a DNS resolver failure / no resolver on this runtime) into the
       // same skip accounting as the request/response phases.
       onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
+      onWarning: warnEgress,
       dnsScreen: options.screenDns !== false,
       allowHosts,
+      redirectSensitiveHeaders: options.redirectSensitiveHeaders,
     });
   }
 
@@ -2533,6 +2596,13 @@ function looksBinary(bytes) {
     if (b < 9 || (b > 13 && b < 32)) ctrl++;
   }
   return n > 0 && ctrl / n > 0.1;
+}
+
+/** The `onSkip` detail for a request body the Node adapter read only in part, or could not decode. */
+function requestBodySkipDetail(reason, read, limit) {
+  if (reason === 'read-failed') return { bytes: read.size };
+  const detail = reason === 'body-cap' || reason === 'decode-ratio' ? { bytes: read.size, limit } : {};
+  return read.encoding ? { ...detail, encoding: read.encoding } : detail;
 }
 
 /** The content codings a `Content-Encoding` value declares, `identity` left out. Empty: not encoded. */
