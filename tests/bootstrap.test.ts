@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { createSiteProject, installArgs, isPlainHtmlSite, SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
+import { createSiteProject, heldBuildsMessage, installArgs, isPlainHtmlSite, pnpmHeldBuilds, SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
 
 describe('bootstrap', () => {
   let cwd: string;
@@ -56,5 +56,29 @@ describe('bootstrap', () => {
     expect(installArgs('npm', '@patchstack/connect@1.2.3')).toEqual(['install', '--save', '@patchstack/connect@1.2.3']);
     expect(installArgs('bun', '@patchstack/connect')).toEqual(['add', '@patchstack/connect']);
     expect(installArgs('pnpm', '@patchstack/connect')).toEqual(['add', '@patchstack/connect']);
+  });
+  it('reads the packages pnpm is holding from its refusal, and nothing from any other failure', () => {
+    const refusal = [
+      'Error: ERR_PNPM_IGNORED_BUILDS',
+      '',
+      '  × adding a new package',
+      '  ╰─▶ Ignored build scripts: esbuild@0.25.12, @scope/native@1.2.3,',
+      '      sharp@0.34.0',
+      '  help: Run "pnpm approve-builds" to pick which dependencies should be allowed',
+      '        to run scripts.',
+    ].join('\n');
+    expect(pnpmHeldBuilds(refusal)).toEqual(['esbuild@0.25.12', '@scope/native@1.2.3', 'sharp@0.34.0']);
+    expect(pnpmHeldBuilds('Error: ERR_PNPM_IGNORED_BUILDS')).toEqual([]);
+    expect(pnpmHeldBuilds('ERR_PNPM_NO_MATURE_MATCHING_VERSION')).toBeNull();
+    // pnpm versions that only warn about skipped build scripts did not refuse the install.
+    expect(pnpmHeldBuilds('Ignored build scripts: esbuild@0.25.12')).toBeNull();
+  });
+
+  it('names the held packages and pnpm\'s approval command, never the install that would fail again', () => {
+    const named = heldBuildsMessage(['esbuild@0.25.12']);
+    expect(named).toContain('these packages may run their build scripts: esbuild@0.25.12');
+    expect(named.split('\n').at(-1)).toBe('  pnpm approve-builds');
+    expect(named).not.toContain('pnpm add');
+    expect(heldBuildsMessage([])).toContain('some packages may run their build scripts');
   });
 });
