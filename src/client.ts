@@ -470,6 +470,12 @@ export interface PackageSummary {
   outdated: number;
   total: number;
   severity: { high: number; medium: number; low: number; unknown: number };
+  /**
+   * False when Patchstack could not finish checking the packages for vulnerabilities, so the counts
+   * above are not a result: zero then means "not checked", never "nothing found". An API that does
+   * not say is read as having checked.
+   */
+  checkComplete: boolean;
 }
 
 export interface ClaimPreview {
@@ -534,6 +540,7 @@ function readPackageSummary(value: unknown): PackageSummary | null {
     outdated: fields.outdated!,
     total: fields.total!,
     severity: { high: fields.high!, medium: fields.medium!, low: fields.low!, unknown: fields.unknown! },
+    checkComplete: raw.vulnerability_check_complete !== false,
   };
 }
 
