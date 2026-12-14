@@ -107,53 +107,127 @@ const integrityFailure = (cause) => new TypeError('fetch failed', { cause });
 
 // Fetch's integrity check on a response: its whole body is read before the response is handed back,
 // and a body that matches none of the strongest digests, or no body at all, is a network error.
-// Resolves to a response carrying the verified bytes. Every hop went out without the caller's
+// The bytes are read from a clone, and the response itself is handed back as the underlying fetch
+// made it, so its url, type, read-only headers and body behave as they would without the guard; the
+// body is held in memory twice until the caller reads it. Every hop went out without the caller's
 // integrity, so a runtime without Web Crypto refuses rather than return an unchecked body.
 async function checkIntegrity(response, tokens, signal) {
   if (tokens.length === 0) return response;
+  const discard = () => void response.body?.cancel().catch(() => {});
   const subtle = globalThis.crypto?.subtle;
   if (typeof subtle?.digest !== 'function') {
-    void response.body?.cancel().catch(() => {});
+    discard();
     throw integrityFailure(new Error('integrity check failed: Web Crypto is not available'));
   }
   if (response.body === null || response.body === undefined) {
     throw integrityFailure(new Error('integrity check failed: the response has no body'));
   }
   let actual;
-  let bytes;
   try {
-    bytes = await response.arrayBuffer();
+    const bytes = await response.clone().arrayBuffer();
     const digest = new Uint8Array(await subtle.digest(INTEGRITY_ALGORITHMS.get(tokens[0].alg), bytes));
     let binary = '';
     for (const byte of digest) binary += String.fromCharCode(byte);
     actual = btoa(binary).replace(/=+$/, '');
   } catch (error) {
-    void response.body.cancel().catch(() => {});
+    discard();
     if (signal?.aborted) throw signal.reason ?? error;
     throw integrityFailure(error);
   }
   if (!tokens.some((t) => comparableDigest(t.digest) === actual)) {
+    discard();
     throw integrityFailure(new Error('integrity mismatch'));
   }
-  // The body is read once, as Fetch reads it, and handed back as the bytes that were checked.
-  let verified;
+  return response;
+}
+
+// How much of a referrer a Referer sends: none, the origin (ending in its "/" path), or more.
+const referrerRank = (referrer) => (referrer === null ? 0 : new URL(referrer).pathname === '/' && !new URL(referrer).search ? 1 : 2);
+
+// Referrer Policy (https://w3c.github.io/webappsec-referrer-policy/). Each hop the guard follows is a
+// request of its own, so the referrer Fetch would send on a redirect is worked out here and handed to
+// the underlying fetch, which can then only send that much or less. Where Node's fetch sends less than
+// the standard, the guard sends that less too: the value is carried to the next hop, and a hop must
+// never send more than the same chain would natively.
+const REFERRER_POLICIES = new Set([
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'same-origin',
+  'origin',
+  'strict-origin',
+  'origin-when-cross-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url',
+]);
+
+// "Parse a referrer policy from a Referrer-Policy header": the last token that names a policy wins,
+// and tokens naming none are ignored. Empty when no token names a policy, which leaves the request's own.
+// Tokens are trimmed of HTTP whitespace, as the standard says, or with `loose` of any whitespace, as
+// Node's fetch trims them.
+export function referrerPolicyFromHeader(value, loose = false) {
+  let policy = '';
+  for (const item of String(value ?? '').split(',')) {
+    const token = loose ? item.trim() : item.replace(/^[\t ]+|[\t ]+$/g, '');
+    if (REFERRER_POLICIES.has(token)) policy = token;
+  }
+  return policy;
+}
+
+// "Is URL potentially trustworthy", as Fetch's downgrade checks use it. `broad` also trusts the
+// localhost names some Node versions trust (a trailing dot, or "localhost." anywhere in the host); it is
+// used for the referrer, where trusting more means sending less.
+function potentiallyTrustworthy(url, broad = false) {
+  if (url.href === 'about:blank' || url.href === 'about:srcdoc') return true;
+  if (url.protocol === 'data:' || url.protocol === 'file:') return true;
+  if (url.protocol === 'https:' || url.protocol === 'wss:') return true;
+  const host = url.hostname;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host) || host === '[::1]' || host === 'localhost' || host.endsWith('.localhost')) {
+    return true;
+  }
+  return broad && host.includes('localhost.');
+}
+
+// "Determine request's referrer": the Referer a request with this referrer and policy sends to
+// `destination`, or null for none, capped at what Node's fetch sends (noted per policy). A referrer of
+// "about:client" or "" is none, since a server runtime has no client to stand in for it. Only an
+// http(s) referrer is sent; any other is treated as none.
+export function requestReferrer(referrer, policy, destination) {
+  let source;
+  let target;
   try {
-    verified = new Response(bytes, {
-      status: response.status,
-      statusText: response.statusText,
-      headers: response.headers,
-    });
-  } catch (error) {
-    throw integrityFailure(error);
+    source = new URL(String(referrer));
+    target = new URL(String(destination));
+  } catch {
+    return null;
   }
-  for (const key of ['url', 'redirected', 'type']) {
-    try {
-      Object.defineProperty(verified, key, { value: response[key], configurable: true });
-    } catch {
-      /* a response that cannot take the property keeps its own */
-    }
+  if (source.protocol !== 'http:' && source.protocol !== 'https:') return null;
+  source.username = '';
+  source.password = '';
+  source.hash = '';
+  const origin = `${source.protocol}//${source.host}/`;
+  const full = source.href.length > 4096 ? origin : source.href;
+  const sameOrigin = source.origin === target.origin;
+  const downgrade = potentiallyTrustworthy(source, true) && !potentiallyTrustworthy(target);
+  switch (policy) {
+    case 'no-referrer':
+      return null;
+    case 'origin':
+      return origin;
+    case 'unsafe-url':
+      return full;
+    case 'strict-origin':
+      return downgrade ? null : origin;
+    // The standard sends the full referrer to the same origin under these three. Node's fetch never
+    // finds a referrer same-origin under the first two, and Node 20 and 22 send the third's origin only.
+    case 'same-origin':
+      return null;
+    case 'origin-when-cross-origin':
+      return origin;
+    case 'no-referrer-when-downgrade':
+      return downgrade ? null : origin;
+    default: // strict-origin-when-cross-origin, and the empty policy that defaults to it
+      return sameOrigin ? full : downgrade ? null : origin;
   }
-  return verified;
 }
 
 // The options a caller's own Request carries that native `follow` applies to every hop, with their
@@ -472,6 +546,19 @@ export async function installEgressGuard({
           }
         }
       }
+      // The referrer and policy the request carries, as the underlying fetch builds them from these
+      // arguments, then the Referer of the first hop (worked out by the underlying fetch, and here to
+      // carry along the chain). On a redirect Fetch takes a Referrer-Policy the 3xx names and works the
+      // next hop's Referer out from the previous one, so it never grows back along a chain.
+      let referrerPolicy = initIsEmpty(init) ? referrerOptions.referrerPolicy ?? '' : cur.referrerPolicy;
+      let referrer = requestReferrer(
+        initIsEmpty(init) ? referrerOptions.referrer ?? 'about:client' : cur.referrer,
+        referrerPolicy,
+        url,
+      );
+      // A response reached through another origin is a CORS response, as Fetch taints it.
+      const firstOrigin = new URL(url).origin;
+      let crossOrigin = false;
       // Integrity applies to the final response only. Every hop goes out without it, since one sent
       // with it would be checked against a 3xx, and the response that ends the chain is checked here.
       const integrity = typeof cur.integrity === 'string' ? cur.integrity : '';
@@ -488,9 +575,10 @@ export async function installEgressGuard({
             hop > 0
               ? await originalFetch(url, {
                   ...requestOptions,
-                  ...referrerOptions,
                   ...callerOptions,
                   ...noIntegrity,
+                  referrer: referrer ?? '',
+                  referrerPolicy,
                   method,
                   headers,
                   body,
@@ -508,7 +596,7 @@ export async function installEgressGuard({
         if (!location) {
           replay.cancel();
           if (integrity) resp = await checkIntegrity(resp, strongestIntegrity(integrity), signal);
-          return hop === 0 ? resp : markRedirected(resp);
+          return hop === 0 ? resp : markRedirected(resp, crossOrigin);
         }
         await discardResponseBody(resp);
         if (hop >= MAX_REDIRECTS) {
@@ -547,6 +635,21 @@ export async function installEgressGuard({
           // drops it; the next hop then carries the Host of its own URL.
           headers.delete('host');
         }
+        // The header as the standard parses it and as Node's fetch does; where they differ, the one
+        // that sends less.
+        const named = resp.headers.get('referrer-policy');
+        const candidates = [
+          referrerPolicyFromHeader(named) || referrerPolicy,
+          referrerPolicyFromHeader(named, true) || referrerPolicy,
+        ];
+        let chosen;
+        for (const candidate of candidates) {
+          const sent = referrer === null ? null : requestReferrer(referrer, candidate, next);
+          if (chosen === undefined || referrerRank(sent) < referrerRank(chosen.sent)) chosen = { candidate, sent };
+        }
+        referrerPolicy = chosen.candidate;
+        referrer = chosen.sent;
+        if (new URL(next).origin !== firstOrigin) crossOrigin = true;
         await screenUrl(next, method);
         url = next;
       }
@@ -628,12 +731,26 @@ export async function installEgressGuard({
 }
 
 // A response reached by following redirects reports it, as native `follow` would. The final hop was
-// itself fetched with `redirect: 'manual'`, so its own flag reads false.
-function markRedirected(response) {
+// itself fetched with `redirect: 'manual'`, so its own flag reads false, and its type reads "basic" where
+// Fetch, having been redirected through another origin, reports "cors". Clones keep both.
+function markRedirected(response, crossOrigin) {
+  const nativeClone = response.clone;
+  const properties = {
+    redirected: { value: true, configurable: true },
+    // A clone of a redirected response is redirected too.
+    clone: {
+      value() {
+        return markRedirected(Reflect.apply(nativeClone, this, []), crossOrigin);
+      },
+      configurable: true,
+      writable: true,
+    },
+  };
+  if (crossOrigin && response.type === 'basic') properties.type = { value: 'cors', configurable: true };
   try {
-    Object.defineProperty(response, 'redirected', { value: true, configurable: true });
+    Object.defineProperties(response, properties);
   } catch {
-    /* a response that cannot take the property is returned as it is */
+    /* a response that cannot take the properties is returned as it is */
   }
   return response;
 }
