@@ -64,9 +64,30 @@ export interface Protection {
    * Node / Connect middleware that reads the request body itself and exposes it as `req.body`.
    *
    * A body longer than `maxBodyBytes` (default 1 MiB) has its first `maxBodyBytes` screened, is counted as
-   * a `body-cap` skip in `coverage()` / `onSkip`, and is not exposed as `req.body`.
+   * a `body-cap` skip in `coverage()` / `onSkip`, and is not exposed as `req.body`. A body sent under
+   * `Content-Encoding` is decoded before rules match, `maxBodyBytes` counting decoded bytes; one that does
+   * not decode in full is screened as far as it decoded, counted as a `body-cap`, `decode-ratio`,
+   * `encoded-body` or `decode-failed` skip, and is not exposed as `req.body`.
    */
-  node(options?: { maxBodyBytes?: number; screenResponses?: boolean }): (req: unknown, res: unknown, next: () => void) => void;
+  node(options?: {
+    maxBodyBytes?: number;
+    /** Leave the request stream to downstream middleware. Rules or exemptions that need the body
+     *  make the affected rule ineligible at this hook. Defaults to true. A later `node()` or `express()`
+     *  of the same protection on the same request evaluates every rule again on the request as it is
+     *  then; it does not repeat a dry-run detection this pass reported for an unchanged request. */
+    inspectBody?: boolean;
+    screenResponses?: boolean;
+  }): (req: unknown, res: unknown, next: () => void) => void;
+  /**
+   * Screen the `upgrade` requests (WebSocket handshakes) of a Node HTTP server before any of its
+   * `upgrade` listeners runs, including listeners added later. Rules see the request target, query,
+   * headers (`server.HTTP_ORIGIN`, `server.HTTP_HOST`, `server.HTTP_UPGRADE`,
+   * `server.HTTP_SEC_WEBSOCKET_PROTOCOL`, ...), cookies and peer address; a rule that needs a body is
+   * ineligible and counted as `request:body-inspection-disabled`. A refused request gets a 403 on the
+   * socket, which is then closed, and no listener sees it. An error while screening lets the request
+   * through and is reported to `onError`. Returns a function that removes the screen.
+   */
+  screenUpgrades(server: { emit(event: string | symbol, ...args: any[]): boolean }): () => void;
   /** Present when `egress: true` — removes this protection's outbound screen. Outbound calls are
    *  screened by every protection that has one registered, and any one of them can refuse a call:
    *  a host in one protection's `allowHosts` is still refused when another protection refuses it.
@@ -406,9 +427,9 @@ export interface CreateProtectionOptions {
   bootTimeoutMs?: number;
   /** How long a refresh's rules fetch may take. Default 30000ms. */
   refreshTimeoutMs?: number;
-  /** Largest request body the Fetch path buffers for inspection. A larger body is passed through
-   *  uninspected and counted as a `request:body-cap` skip. Default 1 MiB. The Node guard takes its own
-   *  `node({ maxBodyBytes })`. */
+  /** Largest request body the Fetch path buffers for inspection, counted in decoded bytes for a body sent
+   *  under `Content-Encoding`. A larger body has its beginning screened and is counted as a
+   *  `request:body-cap` skip. Default 1 MiB. The Node guard takes its own `node({ maxBodyBytes })`. */
   maxBodyBytes?: number;
   /**
    * Apply the valid part of a live rules update when some of its rules fail validation. By default the
@@ -470,6 +491,9 @@ export interface CreateProtectionOptions {
   trustLocalRuleScope?: boolean;
   /** Opt in to wrapping global fetch to screen the app's outbound calls (SSRF). */
   egress?: boolean;
+  /** Additional credentials to strip from cross-origin redirects followed by the egress Fetch guard.
+   * Header names are case-insensitive. Active guards combine their configured names. */
+  redirectSensitiveHeaders?: readonly string[];
   /** Hosts exempt from egress screening. */
   allowHosts?: string[];
   /**
@@ -514,6 +538,18 @@ export interface CreateProtectionOptions {
 }
 
 export function createProtection(options?: CreateProtectionOptions): Promise<Protection>;
+
+/**
+ * A Vite plugin for the dev server (`vite`) and the preview server (`vite preview`). Each server gets a
+ * protection created from `options`, stopped when the server (or its HTTP server) closes. Ordinary requests are screened
+ * before Vite's own middleware with `node({ inspectBody: false })`, and WebSocket upgrades with
+ * `screenUpgrades`. Does not import Vite.
+ */
+export function createVitePlugin(options?: CreateProtectionOptions): {
+  name: string;
+  configureServer(server: unknown): Promise<void>;
+  configurePreviewServer(server: unknown): Promise<void>;
+};
 
 export const GUARD_PATH: string;
 
