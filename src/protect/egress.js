@@ -74,6 +74,117 @@ function anyRefuses(screens, url, host, method) {
   return refused;
 }
 
+// Subresource Integrity, which Fetch applies to the final response of a redirect chain only. The
+// algorithms Fetch knows, weakest first; a token naming any other algorithm is ignored.
+const INTEGRITY_ALGORITHMS = new Map([
+  ['sha256', 'SHA-256'],
+  ['sha384', 'SHA-384'],
+  ['sha512', 'SHA-512'],
+]);
+const INTEGRITY_RANK = ['sha256', 'sha384', 'sha512'];
+
+// The tokens of the strongest algorithm named in a request's integrity metadata (SRI "parse
+// metadata", then "get the strongest metadata from set"). Tokens are separated by ASCII whitespace,
+// each `alg-digest` with optional `?options`, which are ignored. Empty when no token names a known
+// algorithm, and then nothing is checked.
+function strongestIntegrity(metadata) {
+  const tokens = [];
+  for (const item of String(metadata ?? '').split(/[\t\n\f\r ]+/)) {
+    const expression = item.split('?', 1)[0];
+    const dash = expression.indexOf('-');
+    const alg = (dash < 0 ? expression : expression.slice(0, dash)).toLowerCase();
+    if (!INTEGRITY_ALGORITHMS.has(alg)) continue;
+    tokens.push({ alg, digest: dash < 0 ? '' : expression.slice(dash + 1) });
+  }
+  const strongest = Math.max(-1, ...tokens.map((t) => INTEGRITY_RANK.indexOf(t.alg)));
+  return tokens.filter((t) => INTEGRITY_RANK.indexOf(t.alg) === strongest);
+}
+
+// A digest as written in metadata, in the form compared: base64url read as base64, padding dropped.
+const comparableDigest = (digest) => digest.replace(/={1,2}$/, '').replace(/-/g, '+').replace(/_/g, '/');
+
+const integrityFailure = (cause) => new TypeError('fetch failed', { cause });
+
+// Fetch's integrity check on a response: its whole body is read before the response is handed back,
+// and a body that matches none of the strongest digests, or no body at all, is a network error.
+// Resolves to a response carrying the verified bytes. Every hop went out without the caller's
+// integrity, so a runtime without Web Crypto refuses rather than return an unchecked body.
+async function checkIntegrity(response, tokens, signal) {
+  if (tokens.length === 0) return response;
+  const subtle = globalThis.crypto?.subtle;
+  if (typeof subtle?.digest !== 'function') {
+    void response.body?.cancel().catch(() => {});
+    throw integrityFailure(new Error('integrity check failed: Web Crypto is not available'));
+  }
+  if (response.body === null || response.body === undefined) {
+    throw integrityFailure(new Error('integrity check failed: the response has no body'));
+  }
+  let actual;
+  let bytes;
+  try {
+    bytes = await response.arrayBuffer();
+    const digest = new Uint8Array(await subtle.digest(INTEGRITY_ALGORITHMS.get(tokens[0].alg), bytes));
+    let binary = '';
+    for (const byte of digest) binary += String.fromCharCode(byte);
+    actual = btoa(binary).replace(/=+$/, '');
+  } catch (error) {
+    void response.body.cancel().catch(() => {});
+    if (signal?.aborted) throw signal.reason ?? error;
+    throw integrityFailure(error);
+  }
+  if (!tokens.some((t) => comparableDigest(t.digest) === actual)) {
+    throw integrityFailure(new Error('integrity mismatch'));
+  }
+  // The body is read once, as Fetch reads it, and handed back as the bytes that were checked.
+  let verified;
+  try {
+    verified = new Response(bytes, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  } catch (error) {
+    throw integrityFailure(error);
+  }
+  for (const key of ['url', 'redirected', 'type']) {
+    try {
+      Object.defineProperty(verified, key, { value: response[key], configurable: true });
+    } catch {
+      /* a response that cannot take the property keeps its own */
+    }
+  }
+  return verified;
+}
+
+// The options a caller's own Request carries that native `follow` applies to every hop, with their
+// default values, which are left out. A URL string takes them from `init`, which every hop is already
+// sent with. The referrer is handled on its own.
+const REQUEST_HOP_OPTIONS = { cache: 'default', credentials: 'same-origin', keepalive: false, mode: 'cors' };
+
+// The RequestInit members Fetch reads. An init with none of them set leaves a copied Request as it was.
+const REQUEST_INIT_MEMBERS = [
+  'method', 'headers', 'body', 'referrer', 'referrerPolicy', 'mode', 'credentials', 'cache', 'redirect',
+  'integrity', 'keepalive', 'signal', 'window', 'duplex', 'priority', 'dispatcher',
+];
+const initIsEmpty = (init) =>
+  init === null || init === undefined || REQUEST_INIT_MEMBERS.every((key) => init[key] === undefined);
+
+// Whether this runtime's Request keeps the referrer of a Request it copies. Node 24's does not, so its
+// fetch sends no Referer for a caller's Request; Node 20 and 22 keep it.
+let copyKeepsReferrer;
+function requestCopyKeepsReferrer() {
+  if (copyKeepsReferrer === undefined) {
+    try {
+      copyKeepsReferrer =
+        new Request(new Request('http://referrer.invalid/', { referrer: 'http://referrer.invalid/from' })).referrer ===
+        'http://referrer.invalid/from';
+    } catch {
+      copyKeepsReferrer = false;
+    }
+  }
+  return copyKeepsReferrer;
+}
+
 const DEFAULT_REDIRECT_CREDENTIALS = ['authorization', 'cookie', 'proxy-authorization'];
 // Fetch's request-body-header names, plus content-length, dropped when a redirect turns the request into a GET.
 const REQUEST_BODY_HEADERS = [
@@ -342,9 +453,32 @@ export async function installEgressGuard({
             },
           }
         : captureReplayBody(cur);
-      // Every hop is sent with the caller's own options (a dispatcher, keepalive, referrer policy, …).
-      // Only what this loop owns per hop is replaced; the body is consumed by the first hop's Request.
+      // Every hop is sent with the caller's own options (a dispatcher, keepalive, referrer policy, …),
+      // whether given in `init` or carried by the caller's Request. Only what this loop owns per hop is
+      // replaced; the body is consumed by the first hop's Request.
       const { body: _callerBody, ...callerOptions } = init || {};
+      const requestOptions = {};
+      const referrerOptions = {};
+      if (input !== null && typeof input === 'object' && !(input instanceof URL)) {
+        for (const [key, fallback] of Object.entries(REQUEST_HOP_OPTIONS)) {
+          if (cur[key] !== undefined && cur[key] !== fallback) requestOptions[key] = cur[key];
+        }
+        // A Request built with any init resets its referrer, so `cur` (built with `redirect`) no
+        // longer has the caller's. Fetch keeps it when the call came with no init options, on a
+        // runtime whose Request keeps it when copied.
+        if (initIsEmpty(init) && requestCopyKeepsReferrer()) {
+          for (const key of ['referrer', 'referrerPolicy']) {
+            if (typeof input[key] === 'string') referrerOptions[key] = input[key];
+          }
+        }
+      }
+      // Integrity applies to the final response only. Every hop goes out without it, since one sent
+      // with it would be checked against a 3xx, and the response that ends the chain is checked here.
+      const integrity = typeof cur.integrity === 'string' ? cur.integrity : '';
+      const noIntegrity = integrity ? { integrity: '' } : {};
+      // A same-origin request may not be redirected to another origin (Fetch "main fetch"). Each hop
+      // here is a request of its own, so the underlying fetch cannot see that.
+      const sameOriginOnly = cur.mode === 'same-origin' ? new URL(url).origin : null;
       let body;
 
       for (let hop = 0; ; hop++) {
@@ -352,10 +486,20 @@ export async function installEgressGuard({
         try {
           resp =
             hop > 0
-              ? await originalFetch(url, { ...callerOptions, method, headers, body, redirect: 'manual', signal })
+              ? await originalFetch(url, {
+                  ...requestOptions,
+                  ...referrerOptions,
+                  ...callerOptions,
+                  ...noIntegrity,
+                  method,
+                  headers,
+                  body,
+                  redirect: 'manual',
+                  signal,
+                })
               : sendAsItCame
-                ? await originalFetch(input, { ...(init || {}), redirect: 'manual' })
-                : await originalFetch(cur, { ...callerOptions, redirect: 'manual' });
+                ? await originalFetch(input, { ...(init || {}), ...referrerOptions, ...noIntegrity, redirect: 'manual' })
+                : await originalFetch(cur, { ...callerOptions, ...referrerOptions, ...noIntegrity, redirect: 'manual' });
         } catch (error) {
           replay.cancel();
           throw error;
@@ -363,6 +507,7 @@ export async function installEgressGuard({
         const location = REDIRECT_STATUSES.has(resp.status) ? resp.headers.get('location') : null;
         if (!location) {
           replay.cancel();
+          if (integrity) resp = await checkIntegrity(resp, strongestIntegrity(integrity), signal);
           return hop === 0 ? resp : markRedirected(resp);
         }
         await discardResponseBody(resp);
@@ -372,6 +517,10 @@ export async function installEgressGuard({
         }
 
         const next = new URL(location, url).href;
+        if (sameOriginOnly !== null && new URL(next).origin !== sameOriginOnly) {
+          replay.cancel();
+          throw new TypeError('fetch failed', { cause: new Error('request mode cannot be "same-origin"') });
+        }
         // Fetch redirect semantics (HTTP-redirect fetch): a 303 on anything but GET or HEAD, and a
         // 301/302 on a POST, become a bodyless GET without the request-body headers. GET and HEAD
         // keep their method on a 303; every other method keeps its method and body otherwise.
