@@ -61,10 +61,17 @@ const SEVERITIES = [
 
 const BAR_WIDTH = 20;
 
+/** Said when nothing could be checked, so there is no result to show. */
+export const UNCHECKED_NOTE = 'Patchstack will check them again shortly.';
+/** Said next to counts from an earlier check, when the latest one did not finish. */
+export const STALE_NOTE = 'The latest check did not finish, so there may be more. Patchstack will check again shortly.';
+
 /**
  * What was found, as a heading and one bar per severity. Nothing when there is no summary, or it counts
  * no packages: the counts can trail the report by a moment, and an empty chart from a summary that has
- * not caught up would read as an all-clear.
+ * not caught up would read as an all-clear. For the same reason a summary whose check did not finish
+ * never says the packages are clear: it says they could not be checked, and that any counts it does
+ * have may be short.
  *
  * The severity buckets count vulnerabilities, not packages, so the heading says both numbers and the
  * bars are labelled as vulnerabilities.
@@ -75,7 +82,12 @@ export function renderFindings(summary: PackageSummary | null, options: { useCol
   const lines: string[] = [];
 
   const vulnerabilities = SEVERITIES.reduce((sum, { level }) => sum + summary.severity[level], 0);
-  if (summary.vulnerable === 0) {
+  if (summary.vulnerable === 0 && !summary.checkComplete) {
+    lines.push(
+      ` ${paint('yellow', '⚠')} ${paint('bold', `Could not check your ${summary.total} packages for vulnerabilities yet`)}`,
+      `   ${UNCHECKED_NOTE}`,
+    );
+  } else if (summary.vulnerable === 0) {
     lines.push(` ${paint('green', '✔')} ${paint('bold', 'No known vulnerabilities')} in your ${summary.total} packages`);
   } else {
     const inPackages = `${summary.vulnerable} ${summary.vulnerable === 1 ? 'package' : 'packages'}`;
@@ -92,6 +104,7 @@ export function renderFindings(summary: PackageSummary | null, options: { useCol
       const bar = paint(color, '█'.repeat(filled)) + paint('dim', '░'.repeat(BAR_WIDTH - filled));
       lines.push(`   ${label.padEnd(labelWidth)}  ${bar}  ${count}`);
     }
+    if (!summary.checkComplete) lines.push('', `   ${paint('dim', STALE_NOTE)}`);
   }
   if (summary.outdated > 0) {
     if (summary.vulnerable > 0) lines.push('');

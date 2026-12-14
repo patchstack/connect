@@ -353,6 +353,13 @@ export async function installEgressGuard({ shouldBlock, onBlock, onSkip, dnsScre
       }
     };
     guarded.__patchstackGuarded = true;
+    // Next.js 14 patches the global fetch again unless that fetch carries its mark, and reads its
+    // request store off the same function. Both are answered from the fetch beneath, so a framework
+    // that has already patched leaves this guard on top, and a call goes through the framework's fetch
+    // once. The fetch beneath is not offered the same way: that would be a way round the guard.
+    for (const mark of ['__nextPatched', '__nextGetStaticStore']) {
+      Object.defineProperty(guarded, mark, { configurable: true, get: () => originalFetch[mark] });
+    }
     globalThis.fetch = guarded;
     // Released only while it is still the global: a wrapper layered on top later (an APM agent, …)
     // keeps calling this one, which then stays registered and screens with whichever screens are
