@@ -2129,6 +2129,24 @@ export async function createProtection(options = {}) {
     },
   };
 
+  // Said once per guard: each holds for every outbound call this guard would otherwise cover.
+  const warnedEgress = new Set();
+  const warnEgress = (message) => {
+    if (warnedEgress.has(message)) return;
+    warnedEgress.add(message);
+    if (typeof onError === 'function') notify(onError, new Error(message), 'onError');
+    else console.warn(message);
+  };
+  const redirectHeadersConfigured =
+    options.redirectSensitiveHeaders !== undefined &&
+    !(Array.isArray(options.redirectSensitiveHeaders) && options.redirectSensitiveHeaders.length === 0);
+  if (!options.egress && redirectHeadersConfigured) {
+    warnEgress(
+      '[patchstack] redirectSensitiveHeaders is set, but egress is not enabled, so outbound Fetch redirects ' +
+        'are not followed by the guard and the setting has no effect. Pass { egress: true } to apply it.',
+    );
+  }
+
   // Egress interception is opt-in (it wraps the global fetch, and node:http/https on Node).
   if (options.egress) {
     protection.uninstallEgress = await installEgressGuard({
@@ -2137,8 +2155,10 @@ export async function createProtection(options = {}) {
       // Route egress coverage gaps (a DNS resolver failure / no resolver on this runtime) into the
       // same skip accounting as the request/response phases.
       onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
+      onWarning: warnEgress,
       dnsScreen: options.screenDns !== false,
       allowHosts,
+      redirectSensitiveHeaders: options.redirectSensitiveHeaders,
     });
   }
 
