@@ -251,6 +251,12 @@ Only when the person asks you to publish the site. Start with `npx @patchstack/c
    bun add @patchstack/connect               # bun.lock / bun-managed platforms
    ```
 
+   If pnpm stops with `ERR_PNPM_IGNORED_BUILDS`, it is waiting for a decision on whether the packages it
+   names (often `esbuild`, which Vite uses) may run their build scripts, and it refuses every install in
+   the project until that is decided. Running the install again fails the same way. The decision belongs
+   to the project's owner: ask them, record it with `pnpm approve-builds`, then install again. `setup`
+   stops with the same instruction when it meets this.
+
 2. **Run bounded setup:**
 
    ```
@@ -551,7 +557,9 @@ It is server-only. Never put it in the widget tag, client bundles, or public env
    it with the project's package manager, and like any install that runs the project's install scripts.
    If the package manager refuses the version that is running (pnpm 11 and later skip versions published
    in the last day), `setup` lets it add the newest version it allows, and then runs that installed
-   version's `setup` with the same arguments.
+   version's `setup` with the same arguments. If pnpm refuses the install because build scripts are
+   waiting for a decision (`ERR_PNPM_IGNORED_BUILDS`), `setup` stops, names the packages and points to
+   `pnpm approve-builds`; it does not approve or deny them.
 
 5. **Commit** `.patchstackrc.json`, the updated `package.json`, the guard/framework source changes, and the layout/HTML file carrying the widget tag (and the production marker, when `scan` wrote one into a JSX root or Astro layout), so every developer and CI run reports to the same site.
 
