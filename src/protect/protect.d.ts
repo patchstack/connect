@@ -64,7 +64,10 @@ export interface Protection {
    * Node / Connect middleware that reads the request body itself and exposes it as `req.body`.
    *
    * A body longer than `maxBodyBytes` (default 1 MiB) has its first `maxBodyBytes` screened, is counted as
-   * a `body-cap` skip in `coverage()` / `onSkip`, and is not exposed as `req.body`.
+   * a `body-cap` skip in `coverage()` / `onSkip`, and is not exposed as `req.body`. A body sent under
+   * `Content-Encoding` is decoded before rules match, `maxBodyBytes` counting decoded bytes; one that does
+   * not decode in full is screened as far as it decoded, counted as a `body-cap`, `decode-ratio`,
+   * `encoded-body` or `decode-failed` skip, and is not exposed as `req.body`.
    */
   node(options?: {
     maxBodyBytes?: number;
@@ -424,9 +427,9 @@ export interface CreateProtectionOptions {
   bootTimeoutMs?: number;
   /** How long a refresh's rules fetch may take. Default 30000ms. */
   refreshTimeoutMs?: number;
-  /** Largest request body the Fetch path buffers for inspection. A larger body is passed through
-   *  uninspected and counted as a `request:body-cap` skip. Default 1 MiB. The Node guard takes its own
-   *  `node({ maxBodyBytes })`. */
+  /** Largest request body the Fetch path buffers for inspection, counted in decoded bytes for a body sent
+   *  under `Content-Encoding`. A larger body has its beginning screened and is counted as a
+   *  `request:body-cap` skip. Default 1 MiB. The Node guard takes its own `node({ maxBodyBytes })`. */
   maxBodyBytes?: number;
   /**
    * Apply the valid part of a live rules update when some of its rules fail validation. By default the
@@ -488,6 +491,9 @@ export interface CreateProtectionOptions {
   trustLocalRuleScope?: boolean;
   /** Opt in to wrapping global fetch to screen the app's outbound calls (SSRF). */
   egress?: boolean;
+  /** Additional credentials to strip from cross-origin redirects followed by the egress Fetch guard.
+   * Header names are case-insensitive. Active guards combine their configured names. */
+  redirectSensitiveHeaders?: readonly string[];
   /** Hosts exempt from egress screening. */
   allowHosts?: string[];
   /**

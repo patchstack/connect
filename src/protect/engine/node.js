@@ -8,18 +8,20 @@
 // any body-parser — it consumes the stream and exposes the parsed body as `req.body`.
 import { resolveClientIp } from '../client-ip.js';
 import { RuleEngine } from './engine.js';
-import { parseBody } from './fetch.js';
+import { noPartsRecord, parseBody } from './fetch.js';
 import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
-import { REQUEST_TARGET, requestField } from './normalizer.js';
+import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
+import { decodeRequestBody, requestCodings } from './content-encoding.js';
 
 /**
  * Read a Node request body, keeping at most `maxBytes` of it.
  *
  * The whole stream is consumed; bytes past the cap are counted and dropped rather than retained. `done`
- * receives `(error)` or `(null, { text, overflow, size })`, where `text` is the retained prefix — the
- * part that is screened, as on the Fetch path — and `overflow` says the body was longer than it.
+ * receives `(error)` or `(null, { text, bytes, overflow, size })`, where `text` is the retained prefix —
+ * the part that is screened, as on the Fetch path — `bytes` is that prefix as received, and `overflow`
+ * says the body was longer than it.
  *
  * The cap and `size` are in bytes. A stream something upstream switched to text (`setEncoding`) delivers
  * strings, which are measured and retained as the bytes they encode. A prefix that ends partway through a
@@ -62,8 +64,45 @@ export function readBodyPrefix(req, maxBytes, done) {
     const prefix = Buffer.concat(chunks);
     const overflow = size > maxBytes;
     const text = (overflow ? prefix.subarray(0, completeUtf8Length(prefix)) : prefix).toString('utf8');
-    finish(null, { text, overflow, size, failed: false });
+    finish(null, { text, bytes: prefix, overflow, size, failed: false });
   });
+}
+
+/**
+ * Read a Node request body as `readBodyPrefix` does, decoding any `Content-Encoding` it declares.
+ *
+ * `done` receives `(error)` or `(null, read)`, where `read` is `readBodyPrefix`'s result with the text
+ * decoded, and `skip` naming the one limit the read reached, or null: `read-failed`, `body-cap` (counted
+ * in decoded bytes), or a decoding outcome from `decodeRequestBody`. `encoding` lists the declared
+ * codings. A body with no coding takes the same synchronous path as before.
+ */
+export function readRequestBody(req, maxBytes, done) {
+  readBodyPrefix(req, maxBytes, (error, read) => {
+    if (error) return done(error);
+    const codings = read.failed ? [] : requestCodings(req.headers?.['content-encoding']);
+    if (codings.length === 0) {
+      done(null, { ...read, skip: read.failed ? 'read-failed' : read.overflow ? 'body-cap' : null, encoding: null });
+      return;
+    }
+    decodeRequestBody(read.bytes, codings, { maxBytes, truncated: read.overflow }).then(
+      (decoded) => {
+        const bytes = Buffer.from(decoded.bytes.buffer, decoded.bytes.byteOffset, decoded.bytes.byteLength);
+        const partial = decoded.skip !== null && decoded.skip !== 'encoded-body';
+        const text = (partial ? bytes.subarray(0, completeUtf8Length(bytes)) : bytes).toString('utf8');
+        done(null, { ...read, text, bytes, skip: decoded.skip, encoding: codings.join(', ') });
+      },
+      // decodeRequestBody does not reject; this keeps a defect in it from leaving the request hanging.
+      () => done(null, { ...read, text: '', skip: 'decode-failed', encoding: codings.join(', ') }),
+    );
+  });
+}
+
+/**
+ * The body text of a `readRequestBody` result to shape the request from: undefined when the read was cut
+ * short with nothing to show for it, so an empty text is not taken for a body read in full and empty.
+ */
+export function bodyTextOf(read) {
+  return read.text || read.skip === null ? read.text : undefined;
 }
 
 // The length of `bytes` without a UTF-8 sequence left incomplete at its end.
@@ -77,8 +116,12 @@ function completeUtf8Length(bytes) {
   return bytes.length - start < needed ? start : bytes.length;
 }
 
-// Build the engine's request shape from a Node IncomingMessage + its raw body text.
-export function fromNodeRequest(req, rawBody = '', options = {}) {
+// Build the engine's request shape from a Node IncomingMessage + its raw body text. A `rawBody` of
+// undefined means the body was not read here (a host parser consumed the stream), so its multipart part
+// headers are reported as unseen; a string, empty included, is the body as read.
+export function fromNodeRequest(req, rawBody, options = {}) {
+  const bodyRead = typeof rawBody === 'string';
+  if (!bodyRead) rawBody = '';
   const method = (req.method || 'GET').toUpperCase();
 
   const headers = {};
@@ -108,12 +151,17 @@ export function fromNodeRequest(req, rawBody = '', options = {}) {
   const contentType = headers['content-type'] || '';
   let body = {};
   let files;
+  let parts;
   if (rawBody) {
     // Same permissive content-type handling as the fetch adapter (+json / text/plain / no-CT bodies
     // still populate post.<field>; multipart exposes field + file metadata) on a raw-Node server too.
     const parsed = parseBody(rawBody, contentType);
     body = parsed.body;
     files = parsed.files;
+    parts = parsed.parts;
+  } else if (bodyRead) {
+    // Read and empty (a GET, or a POST with no body): there are no parts to read.
+    parts = noPartsRecord(contentType);
   }
 
   const uri = url.pathname + url.search;
@@ -127,6 +175,10 @@ export function fromNodeRequest(req, rawBody = '', options = {}) {
 
   return {
     [REQUEST_TARGET]: requestField(req, 'originalUrl') ?? requestField(req, 'url'),
+    // Each multipart part's headers as sent, read on first use.
+    ...(parts === undefined ? {} : { [MULTIPART_PARTS]: parts }),
+    // The header list as received: names in their sent case and order, duplicates kept apart.
+    ...(Array.isArray(requestField(req, 'rawHeaders')) ? { rawHeaders: requestField(req, 'rawHeaders') } : {}),
     method,
     url: uri,
     originalUrl: uri,
@@ -159,7 +211,9 @@ function defaultBlock(res, result) {
  * Connect/Express-style middleware `(req, res, next)` that buffers the body itself.
  * Accepts a `RuleEngine` instance or a `{ firewall, whitelists, whitelist_keys }` bundle.
  * Fails open: an engine error never blocks the request. A body longer than `maxBodyBytes` has its first
- * `maxBodyBytes` screened, is reported to `onSkip` as `body-cap`, and is not exposed as `req.body`.
+ * `maxBodyBytes` screened, is reported to `onSkip` as `body-cap`, and is not exposed as `req.body`. A body
+ * under a `Content-Encoding` is decoded first, `maxBodyBytes` counting decoded bytes; one that does not
+ * decode in full is reported the same way under the reason `readRequestBody` gives.
  * Options: `{ maxBodyBytes = 1MiB, onBlock, onError, onSkip, response }`.
  */
 export function createNodeMiddleware(rulesData, options = {}) {
@@ -168,7 +222,7 @@ export function createNodeMiddleware(rulesData, options = {}) {
   const maxBytes = options.maxBodyBytes ?? 1024 * 1024;
 
   return function guard(req, res, next) {
-    readBodyPrefix(req, maxBytes, (error, read) => {
+    readRequestBody(req, maxBytes, (error, read) => {
       if (error) return next(error);
 
       let result;
@@ -176,9 +230,8 @@ export function createNodeMiddleware(rulesData, options = {}) {
       try {
         // The caller's policy reaches the shaping, or this adapter would always report the socket peer
         // even where its caller declared a trusted front end.
-        shaped = fromNodeRequest(req, read.text, { trustedProxy: options.trustedProxy }); // never crash
-        if (read.overflow) notify(options.onSkip, { phase: 'request', reason: 'body-cap' }, 'onSkip');
-        if (read.failed) notify(options.onSkip, { phase: 'request', reason: 'read-failed' }, 'onSkip');
+        shaped = fromNodeRequest(req, bodyTextOf(read), { trustedProxy: options.trustedProxy }); // never crash
+        if (read.skip) notify(options.onSkip, { phase: 'request', reason: read.skip }, 'onSkip');
         result = engine.evaluate(shaped);
       } catch (err) {
         notify(options.onError, err, 'onError');
@@ -198,7 +251,7 @@ export function createNodeMiddleware(rulesData, options = {}) {
 
       // Expose the parsed body downstream so a body-parser isn't also required — unless the body was
       // longer than the cap, when what was parsed is only its beginning and is not handed on as the body.
-      if (!read.overflow && !read.failed) req.body = shaped.body;
+      if (read.skip === null) req.body = shaped.body;
       next();
     });
   };
