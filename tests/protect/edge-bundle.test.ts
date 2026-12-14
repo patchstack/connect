@@ -132,6 +132,23 @@ describe('edge bundle', () => {
     expect((await p.fetch(() => new Response('ok'))(post('{"a":1}'))).status).toBe(200);
   }, 60_000);
 
+  it('leaves the Node server integrations out and says so when one is used', async () => {
+    // The edge build swaps `node-servers.js` for `node-servers.edge.js`; both must keep the same exports.
+    const node = await import('../../src/protect/node-servers.js');
+    const edge = await import('../../src/protect/node-servers.edge.js');
+    expect(Object.keys(edge).sort()).toEqual(Object.keys(node).sort());
+
+    const src = readFileSync(EDGE, 'utf8');
+    expect(src).not.toContain('HTTP/1.1 403 Forbidden');
+    expect(src).not.toContain('patchstack-protect');
+
+    const { createProtection, createVitePlugin } = await import(EDGE);
+    expect(() => createVitePlugin()).toThrow(/edge runtime/);
+    const p: any = await createProtection({ rules: { firewall: [], whitelists: [], whitelist_keys: {} }, mode: 'block' });
+    expect(() => p.screenUpgrades({ emit() { return false; } })).toThrow(/edge runtime/);
+    await p.stop();
+  }, 60_000);
+
   it('is selected by edge conditions in package.json exports', () => {
     const pkg = JSON.parse(readFileSync(root + 'package.json', 'utf8'));
     const protect = pkg.exports['./protect'];
