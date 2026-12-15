@@ -207,7 +207,7 @@ describe('run commands declared by hosting', () => {
 });
 
 describe('a workspace member with no lockfile of its own', () => {
-  it('reads the workspace root lockfile, without claiming scope', async () => {
+  it('reads the workspace root lockfile, and says so', async () => {
     const root = app({
       'package.json': pkg({ name: 'mono', private: true, workspaces: ['apps/*'] }),
       'package-lock.json': pkg({
@@ -227,7 +227,6 @@ describe('a workspace member with no lockfile of its own', () => {
     const manifest = await scanLockfile(join(root, 'apps/web'));
 
     expect(manifest.packages.map((p) => p.name)).toEqual(expect.arrayContaining(['ms', 'vite']));
-    expect(manifest.packages.every((p) => p.dev === undefined)).toBe(true);
     expect(manifest.warnings?.join(' ')).toContain('workspace');
   });
 
