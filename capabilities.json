@@ -729,6 +729,10 @@
           "1.7.30"
         ]
       },
+      "breaking": "minor",
+      "mountedWithUse": {
+        "better-auth": "1.3.8"
+      },
       "basePath": {
         "option": "basePath",
         "default": "/api/auth"
@@ -738,17 +742,20 @@
           "package": "better-auth/next-js",
           "api": "toNextJsHandler",
           "instanceArgument": 0,
-          "returns": "methods"
+          "returns": "methods",
+          "request": "web"
         },
         {
           "package": "better-auth/node",
           "api": "toNodeHandler",
           "instanceArgument": 0,
-          "returns": "handler"
+          "returns": "handler",
+          "request": "node"
         },
         {
           "member": "handler",
-          "returns": "handler"
+          "returns": "handler",
+          "request": "web"
         }
       ],
       "routes": [
@@ -1649,7 +1656,8 @@
           "package": "next-auth",
           "api": "default",
           "member": "handlers",
-          "returns": "methods"
+          "returns": "methods",
+          "request": "web"
         }
       ],
       "routes": [
@@ -1672,7 +1680,7 @@
           "query": "whole",
           "body": "whole",
           "since": {
-            "next-auth": "4.22.0"
+            "next-auth": "4.21.0"
           }
         },
         {
@@ -1757,7 +1765,8 @@
         {
           "package": "@auth/express",
           "api": "ExpressAuth",
-          "returns": "handler"
+          "returns": "handler",
+          "request": "node"
         }
       ],
       "routes": [
@@ -1780,7 +1789,7 @@
           "query": "whole",
           "body": "whole",
           "since": {
-            "next-auth": "4.22.0"
+            "next-auth": "4.21.0"
           }
         },
         {

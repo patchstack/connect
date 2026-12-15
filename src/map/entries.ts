@@ -67,7 +67,7 @@ export function extractFromFile(
   // A handler a library call built, mounted on a router: the mount is an endpoint, and a route table's
   // routes are emitted under it when they can be established.
   const mountLibraryHandler = (traced: Traced, node: any, route: string, method: string | undefined, viaUse: boolean, receiver: string) => {
-    const mount: HandlerMount = { registrationPath: route, viaUse, onRouter: true, ...(method ? { methods: new Set([method]) } : {}) };
+    const mount: HandlerMount = { registrationPath: route, viaUse, onRouter: true, request: 'node', ...(method ? { methods: new Set([method]) } : {}) };
     const table = tableRoutes(traced, mount, node, ts, ctx);
     remember(handlerCallEndpoint(route, 'route-registration', traced, node, ts, {
       method,
@@ -314,6 +314,8 @@ function methodExportEntries(
   const registrars = new Map<any, { registrar: string; pathDynamic: boolean }>();
   for (const [call, group] of tables) {
     const mount: HandlerMount = {
+      // App Router method exports are handed a web `Request`; a Pages Router API route's default export, Node's.
+      request: group.methods !== undefined && !isPagesApiFile(ctx.owner) ? 'web' : 'node',
       ...(catchAll ? { prefix: catchAll.prefix, catchAllParam: catchAll.param } : {}),
       ...(group.methods ? { methods: group.methods } : {}),
     };

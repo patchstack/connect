@@ -437,6 +437,35 @@ describe('better-auth route table', () => {
     expect(tableRoutes(pages)).toEqual(everything('better-auth', '/api/auth'));
   });
 
+  it('emits no routes for a handler handed the other kind of request object', async () => {
+    const pages = await mapOf({
+      'lib/auth.ts': AUTH_LIB(),
+      'pages/api/auth/[...all].ts': lines(`import { auth } from '../../../lib/auth';`, `export default auth.handler;`),
+    }, { 'better-auth': BETTER_AUTH });
+    expect(tableRoutes(pages)).toEqual([]);
+    const appNode = await mapOf({
+      'lib/auth.ts': AUTH_LIB(),
+      'app/api/auth/[...all]/route.ts': lines(`import { auth } from '@/lib/auth';`, `import { toNodeHandler } from 'better-auth/node';`, `export const POST = toNodeHandler(auth);`),
+      'tsconfig.json': TSCONFIG,
+    }, { 'better-auth': BETTER_AUTH });
+    expect(tableRoutes(appNode)).toEqual([]);
+  });
+
+  it('emits no routes past the minor release the table was read from', async () => {
+    const map = await mapOf({ 'lib/auth.ts': AUTH_LIB(), 'app/api/auth/[...all]/route.ts': NEXT_AUTH_ROUTE, 'tsconfig.json': TSCONFIG }, { 'better-auth': '^1.8.0' });
+    expect(tableRoutes(map)).toEqual([]);
+  });
+
+  it('gates plugin routes on the declared version', async () => {
+    const files = {
+      'lib/auth.ts': lines(`import { betterAuth } from 'better-auth';`, `import { organization } from 'better-auth/plugins';`, `export const auth = betterAuth({ plugins: [organization()] });`),
+      'app/api/auth/[...all]/route.ts': NEXT_AUTH_ROUTE,
+      'tsconfig.json': TSCONFIG,
+    };
+    expect(tableRoutes(await mapOf(files, { 'better-auth': '^1.6.0' }))).not.toContain('GET /api/auth/organization/get-organization');
+    expect(tableRoutes(await mapOf(files, { 'better-auth': '^1.7.0' }))).toContain('GET /api/auth/organization/get-organization');
+  });
+
   it('emits the table under an Express mount when the mount path is the base path', async () => {
     const server = (registration: string) => ({
       'lib/auth.ts': AUTH_LIB(),
@@ -458,6 +487,12 @@ describe('better-auth route table', () => {
       expect(tableRoutes(map)).toEqual(everything('better-auth', '/api/auth'));
       expect(map.coverage.notes.join(' ')).not.toContain('could not be traced statically');
     }
+    // Before 1.3.8 the handler does not restore the path a `use` mount strips, so it serves nothing there.
+    const oldUse = await mapOf(server(`app.use('/api/auth', toNodeHandler(auth));`), { 'better-auth': '^1.3.0' });
+    expect(tableRoutes(oldUse)).toEqual([]);
+    expect(handlerCalls(oldUse)[0].handlerCall.pathDynamic).toBe(true);
+    const oldAll = await mapOf(server(`app.all('/api/auth/*', toNodeHandler(auth));`), { 'better-auth': '^1.3.0' });
+    expect(tableRoutes(oldAll)).toContain('POST /api/auth/sign-in/email');
     const getOnly = await mapOf(server(`app.get('/api/auth/*', toNodeHandler(auth));`), { 'better-auth': BETTER_AUTH });
     expect(tableRoutes(getOnly)).toEqual(everything('better-auth', '/api/auth', ['GET']));
     for (const registration of [`app.all('/api/auth', toNodeHandler(auth));`, `app.all('/auth/*', toNodeHandler(auth));`, `app.all('/api/:v/auth/*', toNodeHandler(auth));`]) {
@@ -526,8 +561,8 @@ describe('Auth.js route table', () => {
         `const handler = NextAuth({ providers: [] });`,
         `export { handler as GET, handler as POST };`,
       ),
-    }, { 'next-auth': '4.21.0' });
-    // POST /session arrived in 4.22.0.
+    }, { 'next-auth': '4.20.0' });
+    // POST /session arrived in 4.21.0.
     expect(tableRoutes(map)).toEqual(baseline('next-auth', '/api/auth'));
     expect(tableRoutes(map)).not.toContain('POST /api/auth/session');
   });

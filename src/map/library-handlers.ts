@@ -272,6 +272,8 @@ export interface HandlerMount {
   methods?: ReadonlySet<string>;
   /** Registered on a router, whose own mount prefix applies on top. */
   onRouter?: boolean;
+  /** The request object the mount hands the handler: a web `Request` (App Router) or Node's (Pages Router, routers). */
+  request: 'web' | 'node';
 }
 
 export interface TableRoutes {
@@ -308,6 +310,14 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
   let base = mounted;
   const declared = declaredVersions(table, ctx);
   if (!declared || !instance) return undefined;
+  // A handler handed the other kind of request object fails on every request.
+  if (match.handler.request !== undefined && match.handler.request !== mount.request) return undefined;
+  if (mount.viaUse) {
+    for (const [pkg, since] of Object.entries(table.mountedWithUse ?? {})) {
+      const min = declared.get(pkg);
+      if (min === undefined || compareVersions(min, parseVersion(since)!) < 0) return undefined;
+    }
+  }
   const options = readOptions(instance.call.arguments[0], ts, instance.bindings, ctx, instance.file);
 
   let disabled = new Set<string>();
@@ -318,6 +328,8 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
       if (!options) return undefined;
       // better-call serves only under the base path it was given, and a base URL with a path of its own
       // replaces `basePath`. A mount anywhere else answers 404, so the routes are where the two agree.
+      // A base URL read from the environment (an option that is not a literal, or none) is taken to be an
+      // origin, as the library documents it; one carrying a path would move the routes.
       const configured = optionString(options, 'basePath', ts, ctx);
       if (configured === null) return undefined;
       let basePath = configured ?? table.basePath.default!;
@@ -347,6 +359,7 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
         if ((major !== undefined && major !== 4) || mount.catchAllParam !== 'nextauth') return undefined;
       } else {
         // Version 5 reads it from the path after `basePath`. A function of the request configures it lazily.
+        // As for better-auth, an `AUTH_URL` from the environment is taken to be an origin.
         if ((major !== undefined && major < 5) || !options) return undefined;
         const configured = optionString(options, 'basePath', ts, ctx);
         if (configured === null || !under(normalizeBase(configured ?? table.basePath.default!))) return undefined;
@@ -364,11 +377,11 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
   }
 
   const relevant = new Set(Object.keys(table.versions));
-  const allowed = (route: LibraryTableRoute, extra?: string) => {
+  const allowed = (route: LibraryTableRoute) => {
     if (mount.methods && !mount.methods.has(route.method)) return false;
     if (disabled.has(route.path)) return false;
     for (const [pkg, since] of Object.entries(route.since ?? {})) {
-      if (!relevant.has(pkg) && pkg !== extra) continue;
+      if (!relevant.has(pkg)) continue;
       const min = declared.get(pkg);
       if (min === undefined || compareVersions(min, parseVersion(since)!) < 0) return false;
     }
@@ -722,7 +735,7 @@ function declaredVersions(table: LibraryRouteTable, ctx: SinkContext): Map<strin
     if (min === undefined) continue;
     const floor = parseVersion(low)!;
     const top = parseVersion(high)!;
-    const ceiling: Version = top[0] > 0 ? [top[0] + 1, 0, 0] : [0, top[1] + 1, 0];
+    const ceiling: Version = top[0] > 0 && table.breaking !== 'minor' ? [top[0] + 1, 0, 0] : [top[0], top[1] + 1, 0];
     if (compareVersions(min, floor) < 0 || compareVersions(min, ceiling) >= 0) return undefined;
     out.set(pkg, min);
   }

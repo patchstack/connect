@@ -340,7 +340,7 @@ export interface LibraryRouteRegistrar {
 const AUTHJS_ROUTES = [
   { operation: 'providers', method: 'GET', path: '/providers', query: 'whole' },
   { operation: 'session', method: 'GET', path: '/session', query: 'whole' },
-  { operation: 'session', method: 'POST', path: '/session', query: 'whole', body: 'whole', since: { 'next-auth': '4.22.0' } },
+  { operation: 'session', method: 'POST', path: '/session', query: 'whole', body: 'whole', since: { 'next-auth': '4.21.0' } },
   { operation: 'csrf', method: 'GET', path: '/csrf', query: 'whole' },
   { operation: 'signin', method: 'GET', path: '/signin', query: 'whole' },
   { operation: 'signin', method: 'GET', path: '/signin/:provider', query: 'whole' },
@@ -365,11 +365,15 @@ export const LIBRARY_ROUTE_TABLES = [
     api: 'betterAuth',
     registration: 'fixed-table',
     versions: { 'better-auth': ['1.0.0', '1.7.30'], '@better-auth/api-key': ['1.5.0', '1.7.30'] },
+    // Minor releases have changed a route's method, so a release past the minor read is not assumed.
+    breaking: 'minor',
+    // A `use` mount strips the mount path, which the library's request adapter restores from 1.3.8 on.
+    mountedWithUse: { 'better-auth': '1.3.8' },
     basePath: { option: 'basePath', default: '/api/auth' },
     handlers: [
-      { package: 'better-auth/next-js', api: 'toNextJsHandler', instanceArgument: 0, returns: 'methods' },
-      { package: 'better-auth/node', api: 'toNodeHandler', instanceArgument: 0, returns: 'handler' },
-      { member: 'handler', returns: 'handler' },
+      { package: 'better-auth/next-js', api: 'toNextJsHandler', instanceArgument: 0, returns: 'methods', request: 'web' },
+      { package: 'better-auth/node', api: 'toNodeHandler', instanceArgument: 0, returns: 'handler', request: 'node' },
+      { member: 'handler', returns: 'handler', request: 'web' },
     ],
     routes: [
       get('ok', '/ok'),
@@ -501,7 +505,7 @@ export const LIBRARY_ROUTE_TABLES = [
         ],
       },
       {
-        // Exported from 1.4.0 on: an app that imports it is on 1.4.0 or later.
+        // Exported from 1.3.8 on: an app that imports it is on 1.3.8 or later.
         packages: BETTER_AUTH_PLUGINS('device-authorization'),
         api: 'deviceAuthorization',
         routes: [
@@ -548,7 +552,7 @@ export const LIBRARY_ROUTE_TABLES = [
     handlers: [
       // Version 4: `NextAuth(options)` is the handler. Version 5: it returns `{ handlers: { GET, POST } }`.
       { package: 'next-auth', api: 'default', returns: 'handler' },
-      { package: 'next-auth', api: 'default', member: 'handlers', returns: 'methods' },
+      { package: 'next-auth', api: 'default', member: 'handlers', returns: 'methods', request: 'web' },
     ],
     routes: AUTHJS_ROUTES,
   },
@@ -558,7 +562,7 @@ export const LIBRARY_ROUTE_TABLES = [
     registration: 'fixed-table',
     versions: { '@auth/express': ['0.5.0', '0.12.3'] },
     basePath: { mount: true },
-    handlers: [{ package: '@auth/express', api: 'ExpressAuth', returns: 'handler' }],
+    handlers: [{ package: '@auth/express', api: 'ExpressAuth', returns: 'handler', request: 'node' }],
     routes: AUTHJS_ROUTES,
   },
 ] as const satisfies readonly LibraryRouteTable[];
@@ -593,6 +597,8 @@ export interface LibraryTableHandler {
   member?: string;
   /** `handler`: a request handler. `methods`: an object of route-file method exports (`GET`, `POST`, …). */
   returns: 'handler' | 'methods';
+  /** The request object the handler reads: a web `Request` or Node's. Undefined when it takes either. */
+  request?: 'web' | 'node';
 }
 
 export interface LibraryRouteTable {
@@ -604,6 +610,10 @@ export interface LibraryRouteTable {
   registration: 'fixed-table';
   /** The lowest and highest version the table was read from, per package. */
   versions: Readonly<Record<string, readonly [string, string]>>;
+  /** The release a declared range may not reach: the next major after the highest version read (the next minor for 0.x), or the next minor. */
+  breaking?: 'minor';
+  /** The lowest version, per package, whose handler serves its routes when mounted with `use`. */
+  mountedWithUse?: Readonly<Record<string, string>>;
   /** Where the base path comes from: an option with a default, or the mount point alone. */
   basePath: { readonly option?: string; readonly default?: string; readonly mount?: true };
   handlers: readonly LibraryTableHandler[];
