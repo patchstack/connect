@@ -20,7 +20,7 @@
  * member is breaking and bumps the MAJOR, because a consumer pinned to the old list will keep emitting a
  * value that can no longer match.
  */
-export const CAPABILITY_VERSION = '1.5.0';
+export const CAPABILITY_VERSION = '1.6.0';
 
 /** Sink families the extractor recognizes. A dangerous OPERATION, not a package. */
 export const SINK_KINDS = ['db', 'fs', 'http', 'exec', 'eval'] as const;
@@ -202,6 +202,112 @@ export interface PackageSinkModel {
   candidateFamily?: (typeof CANDIDATE_FAMILIES)[number];
 }
 
+/**
+ * Optional rule semantics a guard may support and advertises to the rules service when it fetches rules.
+ * A coordinate marked with one of these (`InputField.requiresCapability`) may only be compiled into a rule
+ * served to a guard that advertises it: an older guard cannot resolve it, so the rule would never match.
+ *
+ *   deep-key  the keyless `body` and `query` parameters (the whole parsed body or query string, as a
+ *             structure) and the `deep_key` match type, from rule contract 2.14.
+ */
+export const RUNTIME_CAPABILITIES = ['deep-key'] as const;
+
+/** How a library builds the paths it registers, for `LIBRARY_ROUTE_REGISTRARS[].registration`. */
+export const LIBRARY_ROUTE_REGISTRATIONS = ['model-resource', 'service'] as const;
+
+/** What express-restify-mongoose parses from the query string on every route it registers. */
+const MODEL_QUERY_KEYS = ['query', 'populate', 'select', 'sort', 'limit', 'skip', 'distinct'] as const;
+
+/** Feathers' REST transport: each service method on the collection or member path. The service receives the whole query string as `params.query`. */
+const SERVICE_OPERATIONS = [
+  { operation: 'find', method: 'GET', at: 'collection', query: 'whole' },
+  { operation: 'get', method: 'GET', at: 'member', query: 'whole' },
+  { operation: 'create', method: 'POST', at: 'collection', query: 'whole', body: 'whole' },
+  { operation: 'update', method: 'PUT', at: 'member', query: 'whole', body: 'whole' },
+  { operation: 'patch', method: 'PATCH', at: 'member', query: 'whole', body: 'whole' },
+  { operation: 'patch', method: 'PATCH', at: 'collection', query: 'whole', body: 'whole' },
+  { operation: 'remove', method: 'DELETE', at: 'member', query: 'whole' },
+  { operation: 'remove', method: 'DELETE', at: 'collection', query: 'whole' },
+] as const satisfies readonly LibraryRouteOperation[];
+
+/**
+ * Route registrars: library APIs that register HTTP routes on the app's router themselves, so the routes
+ * never appear as `router.get(…)` calls in app source.
+ *
+ *   model-resource  `serve(router, Model, options?)`. The collection path is
+ *                   `<prefix><version>/<name>`, where `prefix` and `version` come from the options (with
+ *                   `defaults` when absent) and `name` is the `name` option or the model's registered name.
+ *                   The member path is the collection path plus `/:id`, unless `version` already holds
+ *                   `/:id`, in which case the collection path is the member path without it.
+ *   service         `app.use(path, service, options?)` on an app the package built. The collection path
+ *                   is `path` with its slashes trimmed, and the member path adds `/:id`. A literal
+ *                   `options.methods` limits the service methods exposed.
+ *
+ * Each operation names the HTTP method, whether it is served on the collection or the member path (plus a
+ * `suffix`), and what the library reads from the request for it: named `query` keys, or the whole query
+ * string or body (`'whole'`). A route is emitted only when every piece of its path is a literal.
+ */
+export const LIBRARY_ROUTE_REGISTRARS = [
+  {
+    package: 'express-restify-mongoose',
+    api: 'serve',
+    registration: 'model-resource',
+    routerArgument: 0,
+    modelArgument: 1,
+    optionsArgument: 2,
+    defaults: { prefix: '/api', version: '/v1' },
+    operations: [
+      { operation: 'find', method: 'GET', at: 'collection', query: MODEL_QUERY_KEYS },
+      { operation: 'count', method: 'GET', at: 'collection', suffix: '/count', query: MODEL_QUERY_KEYS },
+      { operation: 'findById', method: 'GET', at: 'member', query: MODEL_QUERY_KEYS },
+      { operation: 'findByIdShallow', method: 'GET', at: 'member', suffix: '/shallow', query: MODEL_QUERY_KEYS },
+      { operation: 'create', method: 'POST', at: 'collection', body: 'whole' },
+      { operation: 'update', method: 'POST', at: 'member', body: 'whole' },
+      { operation: 'update', method: 'PUT', at: 'member', body: 'whole' },
+      { operation: 'update', method: 'PATCH', at: 'member', body: 'whole' },
+      { operation: 'deleteMany', method: 'DELETE', at: 'collection', query: MODEL_QUERY_KEYS },
+      { operation: 'deleteById', method: 'DELETE', at: 'member' },
+    ],
+  },
+  {
+    package: '@feathersjs/express',
+    api: 'use',
+    registration: 'service',
+    operations: SERVICE_OPERATIONS,
+  },
+  {
+    package: '@feathersjs/koa',
+    api: 'use',
+    registration: 'service',
+    operations: SERVICE_OPERATIONS,
+  },
+] as const satisfies readonly LibraryRouteRegistrar[];
+
+export interface LibraryRouteOperation {
+  /** The library's name for what the route does (`find`, `create`, …). Not unique: one operation can be served on several methods. */
+  operation: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  at: 'collection' | 'member';
+  suffix?: string;
+  /** Query keys the library reads, or `'whole'` when it reads the entire query string. */
+  query?: readonly string[] | 'whole';
+  /** `'whole'` when the library reads the entire body. */
+  body?: 'whole';
+}
+
+export interface LibraryRouteRegistrar {
+  package: string;
+  api: string;
+  registration: (typeof LIBRARY_ROUTE_REGISTRATIONS)[number];
+  /** model-resource: argument positions of the router, the model and the options. */
+  routerArgument?: number;
+  modelArgument?: number;
+  optionsArgument?: number;
+  /** model-resource: the path options' values when the app does not set them. */
+  defaults?: { readonly prefix: string; readonly version: string };
+  operations: readonly LibraryRouteOperation[];
+}
+
 /** The whole contract, as the other repos consume it. Key order is stable so the JSON is diffable. */
 export const CAPABILITY_MANIFEST = {
   version: CAPABILITY_VERSION,
@@ -218,6 +324,9 @@ export const CAPABILITY_MANIFEST = {
   invocationResolutions: INVOCATION_RESOLUTIONS,
   sinkModelReceivers: SINK_MODEL_RECEIVERS,
   packageSinkModels: PACKAGE_SINK_MODELS,
+  runtimeCapabilities: RUNTIME_CAPABILITIES,
+  libraryRouteRegistrations: LIBRARY_ROUTE_REGISTRATIONS,
+  libraryRouteRegistrars: LIBRARY_ROUTE_REGISTRARS,
 } as const;
 
 /**

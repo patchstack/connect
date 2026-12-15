@@ -17,11 +17,12 @@
 import { writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const src = readFileSync(join(root, 'src/map/capabilities.ts'), 'utf8');
 
-// Parsed rather than imported so this script needs no build step and no TypeScript loader.
+// Parsed rather than imported so this script needs no build step.
 const arrayOf = (name) => {
   const m = new RegExp(`export const ${name} = \\[([^\\]]*)\\] as const;`, 's').exec(src);
   if (!m) throw new Error(`could not find ${name} in src/map/capabilities.ts`);
@@ -61,6 +62,11 @@ const packageSinkModels = () => {
   });
 };
 
+// The registrar catalogue is nested records built from shared constants, which a pattern cannot read
+// faithfully, so the module is transpiled (it has no imports) and the value read from it.
+const transpiled = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+const compiled = await import(`data:text/javascript;base64,${Buffer.from(transpiled).toString('base64')}`);
+
 const manifest = {
   $comment:
     'GENERATED from src/map/capabilities.ts by scripts/emit-capabilities.mjs — do not edit by hand. ' +
@@ -80,6 +86,9 @@ const manifest = {
   invocationResolutions: arrayOf('INVOCATION_RESOLUTIONS'),
   sinkModelReceivers: arrayOf('SINK_MODEL_RECEIVERS'),
   packageSinkModels: packageSinkModels(),
+  runtimeCapabilities: arrayOf('RUNTIME_CAPABILITIES'),
+  libraryRouteRegistrations: arrayOf('LIBRARY_ROUTE_REGISTRATIONS'),
+  libraryRouteRegistrars: compiled.LIBRARY_ROUTE_REGISTRARS,
 };
 
 const out = join(root, 'capabilities.json');

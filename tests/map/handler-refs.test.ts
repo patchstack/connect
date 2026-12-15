@@ -217,7 +217,7 @@ describe('route handlers passed by reference', () => {
 });
 
 describe('a request namespace passed whole to a dependency', () => {
-  it('links it as an input named * that no rule can pin', async () => {
+  it('links it as an input named * addressed by the keyless body parameter', async () => {
     const root = tree({
       'app.js': [
         `const express = require('express');`,
@@ -229,12 +229,31 @@ describe('a request namespace passed whole to a dependency', () => {
     });
     const { map }: any = await buildInputMap(root);
     const [whole, field] = map.endpoints;
-    expect(whole.inputs).toEqual([expect.objectContaining({ id: 'post:*', name: '*', source: 'body', runtimeParameter: null })]);
+    expect(whole.inputs).toEqual([{ id: 'post:*', name: '*', source: 'body', runtimeParameter: 'body', requiresCapability: 'deep-key' }]);
     expect(whole.dependencyInputFlows).toEqual([expect.objectContaining({ api: 'merge', input: '*', inputId: 'post:*', argumentIndex: 2, argumentUse: 'direct' })]);
     expect(whole.flows).toEqual([]);
-    // A field read is linked as before, and adds no whole-namespace input.
+    // A field read is linked as before, adds no whole-namespace input, and needs no capability.
     expect(field.inputs.map((i: any) => i.id)).toEqual(['post:prefs']);
+    expect(field.inputs[0]).not.toHaveProperty('requiresCapability');
     expect(field.dependencyInputFlows[0]).toMatchObject({ input: 'prefs', inputId: 'post:prefs' });
+  });
+
+  it('addresses a whole query string by the keyless query parameter, and leaves a whole cookie jar unaddressed', async () => {
+    const root = tree({
+      'app.js': [
+        `const express = require('express');`,
+        `const _ = require('lodash');`,
+        `const app = express();`,
+        `app.get('/q', (req, res) => res.json(_.defaultsDeep({}, req.query)));`,
+        `app.get('/c', (req, res) => res.json(_.defaultsDeep({}, req.cookies)));`,
+      ].join('\n'),
+    });
+    const { map }: any = await buildInputMap(root);
+    const [query, cookies] = map.endpoints;
+    expect(query.inputs).toEqual([{ id: 'get:*', name: '*', source: 'query', runtimeParameter: 'query', requiresCapability: 'deep-key' }]);
+    expect(query.dependencyInputFlows).toEqual([expect.objectContaining({ api: 'defaultsDeep', inputId: 'get:*', argumentIndex: 1 })]);
+    expect(cookies.inputs).toEqual([expect.objectContaining({ id: 'cookie:*', name: '*', source: 'cookie', runtimeParameter: null })]);
+    expect(cookies.inputs[0]).not.toHaveProperty('requiresCapability');
   });
 });
 

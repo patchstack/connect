@@ -10,6 +10,7 @@ import { linkedFlows } from './flows.js';
 import { collectInvocations } from './invocations.js';
 import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
 import { chainReceiver } from './mounts.js';
+import { libraryRoutes } from './library-routes.js';
 
 /**
  * The router or app each route registration was made on, by the identifier it hangs off (`router` in
@@ -121,6 +122,12 @@ export function extractFromFile(
           out.push(handlerEntry(functionNameFromPath(ctx.file) ?? 'serve', 'edge-function', handler.parameters, handler.body, ts, localSinks, bindings, ctx, spanOf(node)));
         }
       }
+    }
+
+    // (4) Routes a library registers itself: `serve(router, Model)`, a Feathers `app.use('/x', service)`.
+    if (ts.isCallExpression(node)) {
+      const registered = libraryRoutes(node, ts, bindings, ctx);
+      if (registered) for (const ep of registered.endpoints) remember(ep, registered.receiver);
     }
 
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {

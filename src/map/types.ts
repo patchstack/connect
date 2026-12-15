@@ -1,7 +1,7 @@
 // The closed vocabularies below are derived from `capabilities.ts` — the single versioned definition
 // shared with the rule-authoring and rule-binding layers. Declaring a union here too would be a copy,
 // and the failure mode of the two disagreeing is silent (a value that can never match).
-import { ADDRESS_SPACES, ARGUMENT_ROLES, CANDIDATE_FAMILIES, INPUT_SOURCES, INVOCATION_KINDS, INVOCATION_RESOLUTIONS, SINK_KINDS } from './capabilities.js';
+import { ADDRESS_SPACES, ARGUMENT_ROLES, CANDIDATE_FAMILIES, INPUT_SOURCES, INVOCATION_KINDS, INVOCATION_RESOLUTIONS, RUNTIME_CAPABILITIES, SINK_KINDS } from './capabilities.js';
 
 // The build-time input-flow ("attack surface") map. connect's `map` command walks the app's source
 // and emits this per-site: entry points → the inputs each reads → the sinks/dependencies they reach.
@@ -66,7 +66,16 @@ export interface InputField {
    */
   runtimeParameter?: string | null;
   runtimeParameterReason?: string;
+  /**
+   * The guard capability `runtimeParameter` depends on. Set on the keyless `body` and `query` coordinates,
+   * which only a guard advertising `deep-key` resolves: a rule built on one must not be served to a guard
+   * that does not advertise it. Absent when any guard resolves the coordinate.
+   */
+  requiresCapability?: RuntimeCapability;
 }
+
+/** An optional guard capability a coordinate can depend on — see `RUNTIME_CAPABILITIES`. */
+export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES)[number];
 
 /** Sink families the extractor recognizes today. Kept as a closed union so a consumer can exhaustively
  * switch on it; add a member here when a recognizer is added. */
@@ -132,6 +141,22 @@ export interface Sink {
   id?: string;
 }
 
+/** The library call behind a `library-route` endpoint — see `LIBRARY_ROUTE_REGISTRARS`. */
+export interface LibraryRoute {
+  /** The package whose API registered the route. */
+  package: string;
+  /** The API called (`serve`, `use`). */
+  api: string;
+  /** The library's name for what the route does (`find`, `create`, …). */
+  operation: string;
+  /**
+   * A piece of the registered path is not a literal the map can read (a computed prefix, a model whose
+   * name could not be traced, a router mounted at an unknown path). The endpoint then has no `route`, and
+   * nothing may be scoped to it.
+   */
+  pathDynamic?: true;
+}
+
 /** Something the analyser could not model at this endpoint — i.e. why it cannot be rule-generated. */
 export interface Limitation {
   kind: 'dynamic-key' | 'spread-into-sink' | 'non-static-sink-argument' | 'unresolved-helper';
@@ -143,7 +168,11 @@ export interface Limitation {
 export interface Endpoint {
   /** Exported server-fn name / route id / handler — the entry point. */
   name: string;
-  /** How it was recognized: server-fn | route-handler | route-registration | server-action. */
+  /**
+   * How it was recognized: server-fn | route-handler | route-registration | server-action | edge-function |
+   * library-route. A `library-route` is registered by a library call (see `libraryRoute`), not by a
+   * handler in app source, so it has no handler of its own: no sinks and no flows.
+   */
   entryKind: string;
   /** HTTP method when known. */
   method?: string;
@@ -154,6 +183,8 @@ export interface Endpoint {
    * path, so a rule scoping to it needs a glob/regex `when.path`, not an equality match.
    */
   routeDynamic?: boolean;
+  /** For a `library-route`: the library call that registered it. */
+  libraryRoute?: LibraryRoute;
   /** Repo-relative source file. */
   file: string;
   /** 1-based line of the entry-point declaration in `file`. */
