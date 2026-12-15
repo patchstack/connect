@@ -156,6 +156,32 @@ export interface LibraryRoute {
    * endpoint then has no `route`, and nothing may be scoped to it.
    */
   pathDynamic?: true;
+  /** For a route a fixed-table plugin adds: the plugin's factory (`twoFactor`, `admin`). */
+  plugin?: string;
+}
+
+/**
+ * The handler of an endpoint whose handler is not a function in app source: what a call returned
+ * (`export const { GET, POST } = toNextJsHandler(auth)`, `app.use('/trpc', createExpressMiddleware(opts))`).
+ * The map cannot read such a handler, so the endpoint has a route but no inputs, sinks or flows, and
+ * `inputsResolved` is false.
+ */
+export interface HandlerCall {
+  /** The module the called API is imported from; absent when the callee is not imported. */
+  package?: string;
+  /** The API called (its export name, `default` for a default export), or the member read off an instance. */
+  api?: string;
+  /**
+   * The handler serves a fixed route table from `LIBRARY_ROUTE_TABLES`, named by its package. The routes are
+   * emitted as `library-route` endpoints, unless `pathDynamic` is set.
+   */
+  registrar?: string;
+  /**
+   * With `registrar`: the table's routes could not be established statically (the mount point or the base
+   * path is not a literal, the two disagree, the routes depend on options that are not literals, or the
+   * declared version is outside the range the table was read from), so none were emitted.
+   */
+  pathDynamic?: true;
 }
 
 /** Something the analyser could not model at this endpoint — i.e. why it cannot be rule-generated. */
@@ -186,6 +212,8 @@ export interface Endpoint {
   routeDynamic?: boolean;
   /** For a `library-route`: the library call that registered it. */
   libraryRoute?: LibraryRoute;
+  /** For an endpoint whose handler is built by a call rather than written in app source. */
+  handlerCall?: HandlerCall;
   /** Repo-relative source file. */
   file: string;
   /** 1-based line of the entry-point declaration in `file`. */
@@ -228,8 +256,9 @@ export interface Endpoint {
   /** More links existed than the bounded map could carry; absence beyond this point proves nothing. */
   dependencyInputFlowsTruncated?: true;
   /**
-   * false when the endpoint DECLARES an input validator that static analysis could not parse — its
-   * `inputs` are UNKNOWN rather than empty. Absent when the extracted inputs can be trusted as-is.
+   * false when the endpoint DECLARES an input validator that static analysis could not parse, or its handler
+   * is built by a call (`handlerCall`) — its `inputs` are UNKNOWN rather than empty. Absent when the
+   * extracted inputs can be trusted as-is.
    */
   inputsResolved?: boolean;
   /**
@@ -588,7 +617,8 @@ export interface SiteInputMap {
    * `ruleGeneratable` on flows. Spans are **UTF-16 code-unit offsets** (JavaScript string indices), not
    * byte offsets; pair them with `fingerprint` so a server can reject stale coordinates after a deploy.
    *
-   * Still version 3 with `library-route` endpoints and `InputField.requiresCapability`: both are additive.
+   * Still version 3 with `library-route` endpoints, `Endpoint.handlerCall` and `InputField.requiresCapability`:
+   * all are additive.
    * A consumer that compiles rules from `runtimeParameter` must honour `requiresCapability` — the keyless
    * `body` / `query` coordinates resolve only on a guard that advertises that capability.
    */

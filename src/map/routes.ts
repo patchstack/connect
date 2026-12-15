@@ -32,8 +32,39 @@ export function functionNameFromPath(relFile: string): string | undefined {
 }
 
 export function routeFromFilePath(relFile: string): { route?: string; dynamic?: boolean } {
+  const segs = routeSegments(relFile);
+  if (!segs) return {};
+
+  let dynamic = false;
+  const mapped = segs.map((s) => {
+    const m = /^\[+(\.{0,3})(.+?)\]+$/.exec(s); // [id], [...slug], [[...slug]]
+    if (m) {
+      dynamic = true;
+      return ':' + m[2];
+    }
+    return s;
+  });
+  const route = '/' + mapped.join('/');
+  return { route: route.length > 1 ? route.replace(/\/+$/, '') : '/', dynamic };
+}
+
+/**
+ * For a file route whose last segment is a catch-all (`app/api/auth/[...all]/route.ts`,
+ * `pages/api/auth/[...nextauth].ts`): the static path above it and the parameter's name. Undefined for any
+ * other file, including one with a parameter before the catch-all.
+ */
+export function catchAllRoute(relFile: string): { prefix: string; param: string } | undefined {
+  const segs = routeSegments(relFile);
+  const last = segs?.[segs.length - 1];
+  const m = last ? /^\[\[?\.\.\.([A-Za-z0-9_$]+)\]\]?$/.exec(last) : null;
+  if (!segs || !m || segs.slice(0, -1).some((s) => s.includes('['))) return undefined;
+  return { prefix: segs.length > 1 ? '/' + segs.slice(0, -1).join('/') : '', param: m[1]! };
+}
+
+/** The URL segments a file route's location gives, before parameters are mapped; undefined when it is no route. */
+function routeSegments(relFile: string): string[] | undefined {
   const parts = relFile.split(/[\\/]/).filter(Boolean);
-  if (parts.length === 0) return {};
+  if (parts.length === 0) return undefined;
   const base = (parts[parts.length - 1] ?? '').replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, '');
   const dirs = parts.slice(0, -1);
   const at = (name: string) => dirs.lastIndexOf(name);
@@ -52,22 +83,23 @@ export function routeFromFilePath(relFile: string): { route?: string; dynamic?: 
     const root = nuxtRoot(dirs)!;
     segs = [...root, ...(base === 'index' ? [] : [base.replace(/\.(get|post|put|patch|delete|head|options)$/i, '')])];
   }
-  if (!segs) return {};
+  if (!segs) return undefined;
 
   // Next route groups `(marketing)` and parallel/private segments don't appear in the URL.
-  segs = segs.filter((s) => !(s.startsWith('(') && s.endsWith(')')) && !s.startsWith('@') && !s.startsWith('_'));
+  return segs.filter((s) => !(s.startsWith('(') && s.endsWith(')')) && !s.startsWith('@') && !s.startsWith('_'));
+}
 
-  let dynamic = false;
-  const mapped = segs.map((s) => {
-    const m = /^\[+(\.{0,3})(.+?)\]+$/.exec(s); // [id], [...slug], [[...slug]]
-    if (m) {
-      dynamic = true;
-      return ':' + m[2];
-    }
-    return s;
-  });
-  const route = '/' + mapped.join('/');
-  return { route: route.length > 1 ? route.replace(/\/+$/, '') : '/', dynamic };
+/**
+ * Whether a file is a route file the framework serves only by its named method exports: a Next.js App
+ * Router `route.ts` (even under a folder named `pages`) or a SvelteKit `+server.ts`. Its default export is
+ * not a handler.
+ */
+export function servesMethodExportsOnly(relFile: string): boolean {
+  const parts = relFile.split(/[\\/]/).filter(Boolean);
+  const base = (parts[parts.length - 1] ?? '').replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, '');
+  const dirs = parts.slice(0, -1);
+  // The same test `routeFromFilePath` routes an App Router file by.
+  return (base === 'route' && dirs.includes('app')) || (base === '+server' && dirs.includes('routes'));
 }
 
 /** Whether a file is a Next.js Pages Router API route (`pages/api/**`), whose default export is the handler. */

@@ -1,6 +1,6 @@
 {
   "$comment": "GENERATED from src/map/capabilities.ts by scripts/emit-capabilities.mjs — do not edit by hand. The single versioned definition of what the input-flow map can describe, vendored by the reachability recipe schema/validator and by the server that binds coordinates into rules.",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "sinkKinds": [
     "db",
     "fs",
@@ -410,7 +410,8 @@
   ],
   "libraryRouteRegistrations": [
     "model-resource",
-    "service"
+    "service",
+    "fixed-table"
   ],
   "libraryRouteRegistrars": [
     {
@@ -711,6 +712,1231 @@
           "body": "whole"
         }
       ]
+    }
+  ],
+  "libraryRouteTables": [
+    {
+      "package": "better-auth",
+      "api": "betterAuth",
+      "registration": "fixed-table",
+      "versions": {
+        "better-auth": [
+          "1.0.0",
+          "1.7.30"
+        ],
+        "@better-auth/api-key": [
+          "1.5.0",
+          "1.7.30"
+        ]
+      },
+      "breaking": "minor",
+      "mountedWithUse": {
+        "better-auth": "1.3.8"
+      },
+      "basePath": {
+        "option": "basePath",
+        "default": "/api/auth"
+      },
+      "handlers": [
+        {
+          "package": "better-auth/next-js",
+          "api": "toNextJsHandler",
+          "instanceArgument": 0,
+          "returns": "methods",
+          "request": "web"
+        },
+        {
+          "package": "better-auth/node",
+          "api": "toNodeHandler",
+          "instanceArgument": 0,
+          "returns": "handler",
+          "request": "node"
+        },
+        {
+          "member": "handler",
+          "returns": "handler",
+          "request": "web"
+        }
+      ],
+      "routes": [
+        {
+          "operation": "ok",
+          "method": "GET",
+          "path": "/ok",
+          "query": "whole"
+        },
+        {
+          "operation": "error",
+          "method": "GET",
+          "path": "/error",
+          "query": "whole"
+        },
+        {
+          "operation": "signInSocial",
+          "method": "POST",
+          "path": "/sign-in/social",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "callbackOAuth",
+          "method": "GET",
+          "path": "/callback/:id",
+          "query": "whole"
+        },
+        {
+          "operation": "callbackOAuth",
+          "method": "POST",
+          "path": "/callback/:id",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "getSession",
+          "method": "GET",
+          "path": "/get-session",
+          "query": "whole"
+        },
+        {
+          "operation": "getSession",
+          "method": "POST",
+          "path": "/get-session",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.5.0"
+          }
+        },
+        {
+          "operation": "signOut",
+          "method": "POST",
+          "path": "/sign-out",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "signUpEmail",
+          "method": "POST",
+          "path": "/sign-up/email",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "signInEmail",
+          "method": "POST",
+          "path": "/sign-in/email",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "forgetPassword",
+          "method": "POST",
+          "path": "/forget-password",
+          "query": "whole",
+          "body": "whole",
+          "until": {
+            "better-auth": "1.4.0"
+          }
+        },
+        {
+          "operation": "resetPassword",
+          "method": "POST",
+          "path": "/reset-password",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "requestPasswordResetCallback",
+          "method": "GET",
+          "path": "/reset-password/:token",
+          "query": "whole"
+        },
+        {
+          "operation": "requestPasswordReset",
+          "method": "POST",
+          "path": "/request-password-reset",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.2.9"
+          }
+        },
+        {
+          "operation": "verifyPassword",
+          "method": "POST",
+          "path": "/verify-password",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.4.11"
+          }
+        },
+        {
+          "operation": "verifyEmail",
+          "method": "GET",
+          "path": "/verify-email",
+          "query": "whole"
+        },
+        {
+          "operation": "sendVerificationEmail",
+          "method": "POST",
+          "path": "/send-verification-email",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "changeEmail",
+          "method": "POST",
+          "path": "/change-email",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "changePassword",
+          "method": "POST",
+          "path": "/change-password",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "updateSession",
+          "method": "POST",
+          "path": "/update-session",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.5.0"
+          }
+        },
+        {
+          "operation": "updateUser",
+          "method": "POST",
+          "path": "/update-user",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "deleteUser",
+          "method": "POST",
+          "path": "/delete-user",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "deleteUserCallback",
+          "method": "GET",
+          "path": "/delete-user/callback",
+          "query": "whole",
+          "since": {
+            "better-auth": "1.0.9"
+          }
+        },
+        {
+          "operation": "listSessions",
+          "method": "GET",
+          "path": "/list-sessions",
+          "query": "whole"
+        },
+        {
+          "operation": "revokeSession",
+          "method": "POST",
+          "path": "/revoke-session",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "revokeSessions",
+          "method": "POST",
+          "path": "/revoke-sessions",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "revokeOtherSessions",
+          "method": "POST",
+          "path": "/revoke-other-sessions",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "linkSocialAccount",
+          "method": "POST",
+          "path": "/link-social",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "listUserAccounts",
+          "method": "GET",
+          "path": "/list-accounts",
+          "query": "whole"
+        },
+        {
+          "operation": "unlinkAccount",
+          "method": "POST",
+          "path": "/unlink-account",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.1.8"
+          }
+        },
+        {
+          "operation": "refreshToken",
+          "method": "POST",
+          "path": "/refresh-token",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.2.5"
+          }
+        },
+        {
+          "operation": "getAccessToken",
+          "method": "POST",
+          "path": "/get-access-token",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.2.8"
+          }
+        },
+        {
+          "operation": "accountInfo",
+          "method": "POST",
+          "path": "/account-info",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "better-auth": "1.2.9"
+          },
+          "until": {
+            "better-auth": "1.4.0"
+          }
+        },
+        {
+          "operation": "accountInfo",
+          "method": "GET",
+          "path": "/account-info",
+          "query": "whole",
+          "since": {
+            "better-auth": "1.4.0"
+          }
+        }
+      ],
+      "plugins": [
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/admin"
+          ],
+          "api": "admin",
+          "routes": [
+            {
+              "operation": "listUsers",
+              "method": "GET",
+              "path": "/admin/list-users",
+              "query": "whole"
+            },
+            {
+              "operation": "getUser",
+              "method": "GET",
+              "path": "/admin/get-user",
+              "query": "whole",
+              "since": {
+                "better-auth": "1.3.8"
+              }
+            },
+            {
+              "operation": "setRole",
+              "method": "POST",
+              "path": "/admin/set-role",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "createUser",
+              "method": "POST",
+              "path": "/admin/create-user",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "adminUpdateUser",
+              "method": "POST",
+              "path": "/admin/update-user",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.3.0"
+              }
+            },
+            {
+              "operation": "listUserSessions",
+              "method": "POST",
+              "path": "/admin/list-user-sessions",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "unbanUser",
+              "method": "POST",
+              "path": "/admin/unban-user",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "banUser",
+              "method": "POST",
+              "path": "/admin/ban-user",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "impersonateUser",
+              "method": "POST",
+              "path": "/admin/impersonate-user",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "stopImpersonating",
+              "method": "POST",
+              "path": "/admin/stop-impersonating",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.0.21"
+              }
+            },
+            {
+              "operation": "revokeUserSession",
+              "method": "POST",
+              "path": "/admin/revoke-user-session",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "revokeUserSessions",
+              "method": "POST",
+              "path": "/admin/revoke-user-sessions",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "removeUser",
+              "method": "POST",
+              "path": "/admin/remove-user",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "setUserPassword",
+              "method": "POST",
+              "path": "/admin/set-user-password",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.1.18"
+              }
+            },
+            {
+              "operation": "userHasPermission",
+              "method": "POST",
+              "path": "/admin/has-permission",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.2.0"
+              }
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/organization"
+          ],
+          "api": "organization",
+          "routes": [
+            {
+              "operation": "createOrganization",
+              "method": "POST",
+              "path": "/organization/create",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "updateOrganization",
+              "method": "POST",
+              "path": "/organization/update",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "deleteOrganization",
+              "method": "POST",
+              "path": "/organization/delete",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "setActiveOrganization",
+              "method": "POST",
+              "path": "/organization/set-active",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "getOrganization",
+              "method": "GET",
+              "path": "/organization/get-organization",
+              "query": "whole",
+              "since": {
+                "better-auth": "1.7.0"
+              }
+            },
+            {
+              "operation": "getFullOrganization",
+              "method": "GET",
+              "path": "/organization/get-full-organization",
+              "query": "whole"
+            },
+            {
+              "operation": "listOrganizations",
+              "method": "GET",
+              "path": "/organization/list",
+              "query": "whole"
+            },
+            {
+              "operation": "createInvitation",
+              "method": "POST",
+              "path": "/organization/invite-member",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "cancelInvitation",
+              "method": "POST",
+              "path": "/organization/cancel-invitation",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "acceptInvitation",
+              "method": "POST",
+              "path": "/organization/accept-invitation",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "getInvitation",
+              "method": "GET",
+              "path": "/organization/get-invitation",
+              "query": "whole"
+            },
+            {
+              "operation": "rejectInvitation",
+              "method": "POST",
+              "path": "/organization/reject-invitation",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "listInvitations",
+              "method": "GET",
+              "path": "/organization/list-invitations",
+              "query": "whole",
+              "since": {
+                "better-auth": "1.2.6"
+              }
+            },
+            {
+              "operation": "getActiveMember",
+              "method": "GET",
+              "path": "/organization/get-active-member",
+              "query": "whole"
+            },
+            {
+              "operation": "checkOrganizationSlug",
+              "method": "POST",
+              "path": "/organization/check-slug",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.2.0"
+              }
+            },
+            {
+              "operation": "removeMember",
+              "method": "POST",
+              "path": "/organization/remove-member",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "updateMemberRole",
+              "method": "POST",
+              "path": "/organization/update-member-role",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "leaveOrganization",
+              "method": "POST",
+              "path": "/organization/leave",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.1.18"
+              }
+            },
+            {
+              "operation": "listUserInvitations",
+              "method": "GET",
+              "path": "/organization/list-user-invitations",
+              "query": "whole",
+              "since": {
+                "better-auth": "1.3.0"
+              }
+            },
+            {
+              "operation": "listMembers",
+              "method": "GET",
+              "path": "/organization/list-members",
+              "query": "whole",
+              "since": {
+                "better-auth": "1.3.4"
+              }
+            },
+            {
+              "operation": "getActiveMemberRole",
+              "method": "GET",
+              "path": "/organization/get-active-member-role",
+              "query": "whole",
+              "since": {
+                "better-auth": "1.3.10"
+              }
+            },
+            {
+              "operation": "hasPermission",
+              "method": "POST",
+              "path": "/organization/has-permission",
+              "query": "whole",
+              "body": "whole"
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/two-factor"
+          ],
+          "api": "twoFactor",
+          "routes": [
+            {
+              "operation": "enableTwoFactor",
+              "method": "POST",
+              "path": "/two-factor/enable",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "disableTwoFactor",
+              "method": "POST",
+              "path": "/two-factor/disable",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "getTOTPURI",
+              "method": "POST",
+              "path": "/two-factor/get-totp-uri",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "verifyTOTP",
+              "method": "POST",
+              "path": "/two-factor/verify-totp",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "sendTwoFactorOTP",
+              "method": "POST",
+              "path": "/two-factor/send-otp",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "verifyTwoFactorOTP",
+              "method": "POST",
+              "path": "/two-factor/verify-otp",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "generateBackupCodes",
+              "method": "POST",
+              "path": "/two-factor/generate-backup-codes",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "verifyBackupCode",
+              "method": "POST",
+              "path": "/two-factor/verify-backup-code",
+              "query": "whole",
+              "body": "whole"
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/magic-link"
+          ],
+          "api": "magicLink",
+          "routes": [
+            {
+              "operation": "signInMagicLink",
+              "method": "POST",
+              "path": "/sign-in/magic-link",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "magicLinkVerify",
+              "method": "GET",
+              "path": "/magic-link/verify",
+              "query": "whole"
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/email-otp"
+          ],
+          "api": "emailOTP",
+          "routes": [
+            {
+              "operation": "sendVerificationOTP",
+              "method": "POST",
+              "path": "/email-otp/send-verification-otp",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "checkVerificationOTP",
+              "method": "POST",
+              "path": "/email-otp/check-verification-otp",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.3.7"
+              }
+            },
+            {
+              "operation": "verifyEmailOTP",
+              "method": "POST",
+              "path": "/email-otp/verify-email",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "signInEmailOTP",
+              "method": "POST",
+              "path": "/sign-in/email-otp",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "requestPasswordResetEmailOTP",
+              "method": "POST",
+              "path": "/email-otp/request-password-reset",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.4.18"
+              }
+            },
+            {
+              "operation": "forgetPasswordEmailOTP",
+              "method": "POST",
+              "path": "/forget-password/email-otp",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "resetPasswordEmailOTP",
+              "method": "POST",
+              "path": "/email-otp/reset-password",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "requestEmailChangeEmailOTP",
+              "method": "POST",
+              "path": "/email-otp/request-email-change",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.5.0"
+              }
+            },
+            {
+              "operation": "changeEmailEmailOTP",
+              "method": "POST",
+              "path": "/email-otp/change-email",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.5.0"
+              }
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/username"
+          ],
+          "api": "username",
+          "routes": [
+            {
+              "operation": "signInUsername",
+              "method": "POST",
+              "path": "/sign-in/username",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "isUsernameAvailable",
+              "method": "POST",
+              "path": "/is-username-available",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.3.0"
+              }
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins",
+            "better-auth/plugins/device-authorization"
+          ],
+          "api": "deviceAuthorization",
+          "routes": [
+            {
+              "operation": "deviceCode",
+              "method": "POST",
+              "path": "/device/code",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "deviceToken",
+              "method": "POST",
+              "path": "/device/token",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "deviceVerify",
+              "method": "GET",
+              "path": "/device",
+              "query": "whole"
+            },
+            {
+              "operation": "deviceApprove",
+              "method": "POST",
+              "path": "/device/approve",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "deviceDeny",
+              "method": "POST",
+              "path": "/device/deny",
+              "query": "whole",
+              "body": "whole"
+            }
+          ]
+        },
+        {
+          "packages": [
+            "better-auth/plugins"
+          ],
+          "api": "apiKey",
+          "routes": [
+            {
+              "operation": "createApiKey",
+              "method": "POST",
+              "path": "/api-key/create",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "getApiKey",
+              "method": "GET",
+              "path": "/api-key/get",
+              "query": "whole"
+            },
+            {
+              "operation": "updateApiKey",
+              "method": "POST",
+              "path": "/api-key/update",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "deleteApiKey",
+              "method": "DELETE",
+              "path": "/api-key/delete",
+              "query": "whole",
+              "body": "whole",
+              "until": {
+                "better-auth": "1.2.5"
+              }
+            },
+            {
+              "operation": "deleteApiKey",
+              "method": "POST",
+              "path": "/api-key/delete",
+              "query": "whole",
+              "body": "whole",
+              "since": {
+                "better-auth": "1.2.5"
+              }
+            },
+            {
+              "operation": "listApiKeys",
+              "method": "GET",
+              "path": "/api-key/list",
+              "query": "whole"
+            }
+          ]
+        },
+        {
+          "packages": [
+            "@better-auth/api-key"
+          ],
+          "api": "apiKey",
+          "routes": [
+            {
+              "operation": "createApiKey",
+              "method": "POST",
+              "path": "/api-key/create",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "getApiKey",
+              "method": "GET",
+              "path": "/api-key/get",
+              "query": "whole"
+            },
+            {
+              "operation": "updateApiKey",
+              "method": "POST",
+              "path": "/api-key/update",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "deleteApiKey",
+              "method": "POST",
+              "path": "/api-key/delete",
+              "query": "whole",
+              "body": "whole"
+            },
+            {
+              "operation": "listApiKeys",
+              "method": "GET",
+              "path": "/api-key/list",
+              "query": "whole"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "package": "next-auth",
+      "api": "NextAuth",
+      "exportName": "default",
+      "registration": "fixed-table",
+      "versions": {
+        "next-auth": [
+          "4.0.0",
+          "5.0.0-beta.32"
+        ]
+      },
+      "basePath": {
+        "option": "basePath",
+        "default": "/api/auth"
+      },
+      "handlers": [
+        {
+          "package": "next-auth",
+          "api": "default",
+          "returns": "handler"
+        },
+        {
+          "package": "next-auth",
+          "api": "default",
+          "member": "handlers",
+          "returns": "methods",
+          "request": "web"
+        }
+      ],
+      "routes": [
+        {
+          "operation": "providers",
+          "method": "GET",
+          "path": "/providers",
+          "query": "whole"
+        },
+        {
+          "operation": "session",
+          "method": "GET",
+          "path": "/session",
+          "query": "whole"
+        },
+        {
+          "operation": "session",
+          "method": "POST",
+          "path": "/session",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "next-auth": "4.21.0"
+          }
+        },
+        {
+          "operation": "csrf",
+          "method": "GET",
+          "path": "/csrf",
+          "query": "whole"
+        },
+        {
+          "operation": "signin",
+          "method": "GET",
+          "path": "/signin",
+          "query": "whole"
+        },
+        {
+          "operation": "signin",
+          "method": "POST",
+          "path": "/signin/:provider",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "signout",
+          "method": "GET",
+          "path": "/signout",
+          "query": "whole"
+        },
+        {
+          "operation": "signout",
+          "method": "POST",
+          "path": "/signout",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "callback",
+          "method": "GET",
+          "path": "/callback/:provider",
+          "query": "whole"
+        },
+        {
+          "operation": "callback",
+          "method": "POST",
+          "path": "/callback/:provider",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "verify-request",
+          "method": "GET",
+          "path": "/verify-request",
+          "query": "whole"
+        },
+        {
+          "operation": "error",
+          "method": "GET",
+          "path": "/error",
+          "query": "whole"
+        },
+        {
+          "operation": "webauthn-options",
+          "method": "GET",
+          "path": "/webauthn-options/:provider",
+          "query": "whole",
+          "since": {
+            "next-auth": "5.0.0-beta.6",
+            "@auth/express": "0.5.1"
+          },
+          "whenOption": "experimental.enableWebAuthn"
+        }
+      ]
+    },
+    {
+      "package": "@auth/express",
+      "api": "ExpressAuth",
+      "registration": "fixed-table",
+      "versions": {
+        "@auth/express": [
+          "0.5.0",
+          "0.12.3"
+        ]
+      },
+      "basePath": {
+        "mount": true
+      },
+      "handlers": [
+        {
+          "package": "@auth/express",
+          "api": "ExpressAuth",
+          "returns": "handler",
+          "request": "node"
+        }
+      ],
+      "routes": [
+        {
+          "operation": "providers",
+          "method": "GET",
+          "path": "/providers",
+          "query": "whole"
+        },
+        {
+          "operation": "session",
+          "method": "GET",
+          "path": "/session",
+          "query": "whole"
+        },
+        {
+          "operation": "session",
+          "method": "POST",
+          "path": "/session",
+          "query": "whole",
+          "body": "whole",
+          "since": {
+            "next-auth": "4.21.0"
+          }
+        },
+        {
+          "operation": "csrf",
+          "method": "GET",
+          "path": "/csrf",
+          "query": "whole"
+        },
+        {
+          "operation": "signin",
+          "method": "GET",
+          "path": "/signin",
+          "query": "whole"
+        },
+        {
+          "operation": "signin",
+          "method": "POST",
+          "path": "/signin/:provider",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "signout",
+          "method": "GET",
+          "path": "/signout",
+          "query": "whole"
+        },
+        {
+          "operation": "signout",
+          "method": "POST",
+          "path": "/signout",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "callback",
+          "method": "GET",
+          "path": "/callback/:provider",
+          "query": "whole"
+        },
+        {
+          "operation": "callback",
+          "method": "POST",
+          "path": "/callback/:provider",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "verify-request",
+          "method": "GET",
+          "path": "/verify-request",
+          "query": "whole"
+        },
+        {
+          "operation": "error",
+          "method": "GET",
+          "path": "/error",
+          "query": "whole"
+        },
+        {
+          "operation": "webauthn-options",
+          "method": "GET",
+          "path": "/webauthn-options/:provider",
+          "query": "whole",
+          "since": {
+            "next-auth": "5.0.0-beta.6",
+            "@auth/express": "0.5.1"
+          },
+          "whenOption": "experimental.enableWebAuthn"
+        }
+      ]
+    }
+  ],
+  "libraryMountHandlers": [
+    {
+      "package": "@trpc/server/adapters/express",
+      "api": "createExpressMiddleware"
+    },
+    {
+      "package": "@apollo/server/express4",
+      "api": "expressMiddleware"
+    },
+    {
+      "package": "@as-integrations/express4",
+      "api": "expressMiddleware"
+    },
+    {
+      "package": "@as-integrations/express5",
+      "api": "expressMiddleware"
+    },
+    {
+      "package": "graphql-http/lib/use/express",
+      "api": "createHandler"
+    },
+    {
+      "package": "express-graphql",
+      "api": "graphqlHTTP"
+    },
+    {
+      "package": "inngest/express",
+      "api": "serve"
+    },
+    {
+      "package": "uploadthing/express",
+      "api": "createRouteHandler"
+    },
+    {
+      "package": "@hono/trpc-server",
+      "api": "trpcServer"
     }
   ]
 }

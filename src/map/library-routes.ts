@@ -27,7 +27,7 @@ const SERVICE_REGISTRARS = new Map<string, LibraryRouteRegistrar>(
 );
 
 /** A module read for one hop: a constant, a model, or a class it exports. */
-interface Module {
+export interface Module {
   sf: any;
   bindings: Bindings;
   file: string;
@@ -36,7 +36,7 @@ interface Module {
 /** One parse per imported module per map run. */
 const moduleCache = new WeakMap<object, Map<string, Module | null>>();
 
-function loadModule(ctx: SinkContext, fromFile: string, specifier: string, ts: TsModule): Module | undefined {
+export function loadModule(ctx: SinkContext, fromFile: string, specifier: string, ts: TsModule): Module | undefined {
   const file = ctx.graph.resolveLocal(fromFile, specifier);
   if (!file) return undefined;
   let cache = moduleCache.get(ctx.graph);
@@ -52,7 +52,7 @@ function loadModule(ctx: SinkContext, fromFile: string, specifier: string, ts: T
   return cache.get(file) ?? undefined;
 }
 
-function unwrap(node: any, ts: TsModule): any {
+export function unwrap(node: any, ts: TsModule): any {
   let cur = node;
   while (cur && (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur) || ts.isNonNullExpression(cur)
     || (ts.isSatisfiesExpression?.(cur) ?? false) || ts.isTypeAssertionExpression?.(cur))) cur = cur.expression;
@@ -117,7 +117,7 @@ function isWrittenThrough(name: any, ts: TsModule): boolean {
  * The expression a module exports under `exportName` (`default` for the module object). Undefined when
  * more than one statement assigns that export, since which value survives depends on execution order.
  */
-function exportedExpression(mod: Module, exportName: string, ts: TsModule): any | undefined {
+export function exportedExpression(mod: Module, exportName: string, ts: TsModule): any | undefined {
   const found: any[] = [];
   for (const st of mod.sf.statements) {
     if (exportName === 'default' && ts.isExportAssignment(st)) found.push(st.expression);
@@ -176,7 +176,7 @@ function follow(id: any, ts: TsModule, bindings: Bindings, ctx: SinkContext, fil
   return node ? { node, bindings: mod.bindings, file: mod.file } : undefined;
 }
 
-function isImportBinding(decl: any, ts: TsModule): boolean {
+export function isImportBinding(decl: any, ts: TsModule): boolean {
   const p = decl.parent;
   if (!p) return false;
   if (ts.isImportClause(p) || ts.isImportSpecifier(p) || ts.isNamespaceImport(p)) return true;

@@ -90,6 +90,8 @@ const manifest = {
   runtimeCapabilities: arrayOf('RUNTIME_CAPABILITIES'),
   libraryRouteRegistrations: arrayOf('LIBRARY_ROUTE_REGISTRATIONS'),
   libraryRouteRegistrars: compiled.LIBRARY_ROUTE_REGISTRARS,
+  libraryRouteTables: compiled.LIBRARY_ROUTE_TABLES,
+  libraryMountHandlers: compiled.LIBRARY_MOUNT_HANDLERS,
 };
 
 const out = join(root, 'capabilities.json');

@@ -15,6 +15,9 @@ import { createModuleGraph } from './module-graph.js';
 import { isProvenFlow } from './coordinates.js';
 import { endpointReceiver, extractFromFile, referencedHandlerEntry, type HandlerDiscovery, type PendingHandlerRef } from './entries.js';
 import { collectMountFacts, createMountResolver, joinPath, MAX_MOUNT_PREFIXES, type MountFacts } from './mounts.js';
+import { rootOnlyRoutes } from './library-handlers.js';
+import { loadInstalledVersions } from './package-versions.js';
+import { LIBRARY_ROUTE_TABLES } from './capabilities.js';
 import { findImportedHandler } from './handler-refs.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
 import { collectInvocations, createInvocationInventory } from './invocations.js';
@@ -77,9 +80,11 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   const parsedTargets = new Map<string, ReturnType<typeof parseHandlerModule>>();
   // Per parsed file: its routers, their exports and mounts; and every route registration's receiver.
   const mountFacts = new Map<string, MountFacts>();
-  const registered: { ep: Endpoint; file: string; receiver: string }[] = [];
+  const registered: { ep: Endpoint; file: string; receiver: string; rootOnly?: boolean }[] = [];
   let libraryRouteCount = 0;
   let libraryRoutesOmitted = 0;
+  // The route tables apply by the version installed, so the lockfile is read before any file is.
+  await loadInstalledVersions(cwd, files, [...new Set(LIBRARY_ROUTE_TABLES.flatMap((t) => Object.keys(t.versions)))], graph);
 
   for (const file of files) {
     try {
@@ -146,11 +151,12 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
           return parsedTarget ? findImportedHandler(parsedTarget.sf, ts, ref) : undefined;
         },
       };
-      const found = extractFromFile(sf, ts, localSinks, bindings, ctx, discovery);
+      const facts = collectMountFacts(sf, ts, bindings);
+      const found = extractFromFile(sf, ts, localSinks, bindings, ctx, discovery, facts.routers);
       for (const ref of discovery.pending) pendingRefs.push({ ref, from: file });
       unresolvedHandlerRefs += discovery.unresolved;
       // Keyed by absolute path: graph.resolveLocal answers absolute, and `--dir` may be relative.
-      mountFacts.set(resolve(file), collectMountFacts(sf, ts, bindings));
+      mountFacts.set(resolve(file), facts);
       for (const ep of found) {
         if (ep.entryKind === 'library-route' && libraryRouteCount++ >= MAX_LIBRARY_ROUTES_PER_MAP) {
           libraryRoutesOmitted++;
@@ -158,7 +164,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
         }
         const added = addEndpoint(ep, relFile, fingerprint);
         const receiver = endpointReceiver.get(ep);
-        if (receiver) registered.push({ ep: added, file: resolve(file), receiver });
+        if (receiver) registered.push({ ep: added, file: resolve(file), receiver, ...(rootOnlyRoutes.has(ep) ? { rootOnly: true } : {}) });
       }
     } catch (e) {
       // The fail-open below is right for production but hides bugs during development: a crash in the
@@ -269,7 +275,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
         }
       },
     );
-    for (const { ep, file, receiver } of registered) {
+    for (const { ep, file, receiver, rootOnly } of registered) {
       if (ep.route === undefined) continue;
       const prefixes = prefixesOf(file, receiver);
       // A library route's path is only as certain as the router it is registered on: one the map cannot
@@ -278,7 +284,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
         untracedReceivers++;
         continue;
       }
-      if (prefixes === null || prefixes === undefined) {
+      // A table route matched against the whole URL holds only where its router is served at the root.
+      const movedOffRoot = rootOnly === true && prefixes !== null && prefixes !== undefined && prefixes.some((p) => p !== '');
+      if (prefixes === null || prefixes === undefined || movedOffRoot) {
         if (prefixes === null) unknownMountRoutes++;
         delete ep.route;
         delete ep.routeDynamic;
@@ -364,6 +372,12 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   if (unresolvedHandlerRefs > 0) {
     notes.push(`${unresolvedHandlerRefs} route(s) have a handler that could not be traced statically, including unresolved references or wrappers. Their request inputs are unknown.`);
   }
+  const builtHandlers = endpoints.filter((e) => e.handlerCall);
+  if (builtHandlers.length > 0) {
+    const tables = builtHandlers.filter((e) => e.handlerCall?.registrar);
+    const dynamicTables = tables.filter((e) => e.handlerCall?.pathDynamic).length;
+    notes.push(`${builtHandlers.length} route(s) are served by a handler a library call built rather than a function in app source (\`handlerCall\`): the route is known, the inputs are not, and there are no flows.${tables.length > 0 ? ` ${tables.length} of them serve a library's fixed route table, emitted as \`library-route\` endpoints${dynamicTables > 0 ? `, except for ${dynamicTables} whose routes could not be established statically (\`handlerCall.pathDynamic\`)` : ''}.` : ''}`);
+  }
   notes.push('`inputs` and `sinks` are INVENTORIES (both present in the handler). Only `flows` asserts that an input reaches a sink: require confidence "exact-local" or "transformed-local" before pinning a rule, and identify the input by `inputId` — a field NAME can occur in more than one request namespace.');
   if (dependencyInputFlowCount > 0) {
     notes.push('`dependencyInputFlows` records request inputs observed in arguments of dependency API calls. This is weaker than a modeled sink: it does not establish what the dependency does internally or authorize a blocking rule. Absence is not evidence that no such call exists.');
@@ -375,7 +389,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     const sample = failed.slice(0, 5).join(', ');
     notes.push(`${failed.length} file(s) could not be analyzed and were skipped (fail-open): ${sample}${failed.length > 5 ? ', …' : ''}.`);
   }
-  const unresolved = endpoints.filter((e) => e.inputsResolved === false).length;
+  const unresolved = endpoints.filter((e) => e.inputsResolved === false && !e.handlerCall).length;
   const truncatedDependencyFlows = endpoints.filter((e) => e.dependencyInputFlowsTruncated).length;
   if (truncatedDependencyFlows > 0) {
     notes.push(`${truncatedDependencyFlows} endpoint(s) had more dependency-input links than the bounded map carries; those endpoint records are marked dependencyInputFlowsTruncated.`);
