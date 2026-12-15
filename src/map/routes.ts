@@ -89,6 +89,18 @@ function routeSegments(relFile: string): string[] | undefined {
   return segs.filter((s) => !(s.startsWith('(') && s.endsWith(')')) && !s.startsWith('@') && !s.startsWith('_'));
 }
 
+/**
+ * Whether a file is a route file the framework serves only by its named method exports: a Next.js App
+ * Router `route.ts` (even under a folder named `pages`) or a SvelteKit `+server.ts`. Its default export is
+ * not a handler.
+ */
+export function servesMethodExportsOnly(relFile: string): boolean {
+  const parts = relFile.split(/[\\/]/).filter(Boolean);
+  const base = (parts[parts.length - 1] ?? '').replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, '');
+  const dirs = parts.slice(0, -1);
+  return (base === 'route' && dirs.includes('app')) || (base === '+server' && dirs.includes('routes'));
+}
+
 /** Whether a file is a Next.js Pages Router API route (`pages/api/**`), whose default export is the handler. */
 export function isPagesApiFile(relFile: string): boolean {
   const dirs = relFile.split(/[\\/]/).filter(Boolean).slice(0, -1);

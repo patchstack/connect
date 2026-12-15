@@ -325,9 +325,12 @@ export interface LibraryRouteRegistrar {
  * calls that build the handler; a member such as `.handler` is read off the library's instance.
  *
  * `versions` is the range the table was read from, in the published package sources, per package. A route
- * added after the lowest of them carries `since`, the first version it was read from for that package: it is
- * emitted only when the app's package.json declares that package at a range whose lowest version is at least
- * `since`. With no declaration the app is assumed to be on the lowest version read.
+ * added after the lowest of them carries `since`, the first version that serves it for that package, and a
+ * route later removed carries `until`, the first version that no longer does. The versions an app can be
+ * running are the ones its lockfile installs or, with no lockfile entry, every version the range in its
+ * package.json admits. The table applies only when all of them are inside `versions`, and a route only when
+ * all of them are at least `since` and below `until`. An app that declares no version of the table's
+ * package gets no routes.
  *
  *   better-auth  core routes under `basePath` (default `/api/auth`). Endpoints a release marks server-only are
  *                not served over HTTP and are left out. Plugins add routes only when their factory is called
@@ -352,12 +355,14 @@ const AUTHJS_ROUTES = [
   { operation: 'callback', method: 'POST', path: '/callback/:provider', query: 'whole', body: 'whole' },
   { operation: 'verify-request', method: 'GET', path: '/verify-request', query: 'whole' },
   { operation: 'error', method: 'GET', path: '/error', query: 'whole' },
+  // From @auth/core 0.26.0. Without a provider id the action has no WebAuthn provider and fails.
+  { operation: 'webauthn-options', method: 'GET', path: '/webauthn-options/:provider', query: 'whole', since: { 'next-auth': '5.0.0-beta.6', '@auth/express': '0.5.1' } },
 ] as const satisfies readonly LibraryTableRoute[];
 
-const get = (operation: string, path: string, since?: string) =>
-  ({ operation, method: 'GET', path, query: 'whole', ...(since ? { since: { 'better-auth': since } } : {}) }) as const;
-const post = (operation: string, path: string, since?: string) =>
-  ({ operation, method: 'POST', path, query: 'whole', body: 'whole', ...(since ? { since: { 'better-auth': since } } : {}) }) as const;
+const get = (operation: string, path: string, since?: string, until?: string) =>
+  ({ operation, method: 'GET', path, query: 'whole', ...(since ? { since: { 'better-auth': since } } : {}), ...(until ? { until: { 'better-auth': until } } : {}) }) as const;
+const post = (operation: string, path: string, since?: string, until?: string) =>
+  ({ operation, method: 'POST', path, query: 'whole', body: 'whole', ...(since ? { since: { 'better-auth': since } } : {}), ...(until ? { until: { 'better-auth': until } } : {}) }) as const;
 const BETTER_AUTH_PLUGINS = (name: string) => ['better-auth/plugins', `better-auth/plugins/${name}`];
 
 export const LIBRARY_ROUTE_TABLES = [
@@ -368,7 +373,8 @@ export const LIBRARY_ROUTE_TABLES = [
     versions: { 'better-auth': ['1.0.0', '1.7.30'], '@better-auth/api-key': ['1.5.0', '1.7.30'] },
     // Minor releases have changed a route's method, so a release past the minor read is not assumed.
     breaking: 'minor',
-    // A `use` mount strips the mount path, which the library's request adapter restores from 1.3.8 on.
+    // A `use` mount strips the mount path. The Node adapter's better-call dependency restores it from
+    // better-call 1.0.14, and 1.3.8 is the first release that pins a better-call at or past that.
     mountedWithUse: { 'better-auth': '1.3.8' },
     basePath: { option: 'basePath', default: '/api/auth' },
     handlers: [
@@ -387,10 +393,11 @@ export const LIBRARY_ROUTE_TABLES = [
       post('signOut', '/sign-out'),
       post('signUpEmail', '/sign-up/email'),
       post('signInEmail', '/sign-in/email'),
+      post('forgetPassword', '/forget-password', undefined, '1.4.0'),
       post('resetPassword', '/reset-password'),
       get('requestPasswordResetCallback', '/reset-password/:token'),
-      post('requestPasswordReset', '/request-password-reset', '1.3.0'),
-      post('verifyPassword', '/verify-password', '1.5.0'),
+      post('requestPasswordReset', '/request-password-reset', '1.2.9'),
+      post('verifyPassword', '/verify-password', '1.4.11'),
       get('verifyEmail', '/verify-email'),
       post('sendVerificationEmail', '/send-verification-email'),
       post('changeEmail', '/change-email'),
@@ -398,16 +405,17 @@ export const LIBRARY_ROUTE_TABLES = [
       post('updateSession', '/update-session', '1.5.0'),
       post('updateUser', '/update-user'),
       post('deleteUser', '/delete-user'),
-      get('deleteUserCallback', '/delete-user/callback', '1.1.0'),
+      get('deleteUserCallback', '/delete-user/callback', '1.0.9'),
       get('listSessions', '/list-sessions'),
       post('revokeSession', '/revoke-session'),
       post('revokeSessions', '/revoke-sessions'),
       post('revokeOtherSessions', '/revoke-other-sessions'),
       post('linkSocialAccount', '/link-social'),
       get('listUserAccounts', '/list-accounts'),
-      post('unlinkAccount', '/unlink-account', '1.2.0'),
-      post('refreshToken', '/refresh-token', '1.3.0'),
-      post('getAccessToken', '/get-access-token', '1.3.0'),
+      post('unlinkAccount', '/unlink-account', '1.1.8'),
+      post('refreshToken', '/refresh-token', '1.2.5'),
+      post('getAccessToken', '/get-access-token', '1.2.8'),
+      post('accountInfo', '/account-info', '1.2.9', '1.4.0'),
       get('accountInfo', '/account-info', '1.4.0'),
     ],
     plugins: [
@@ -416,7 +424,7 @@ export const LIBRARY_ROUTE_TABLES = [
         api: 'admin',
         routes: [
           get('listUsers', '/admin/list-users'),
-          get('getUser', '/admin/get-user', '1.4.0'),
+          get('getUser', '/admin/get-user', '1.3.8'),
           post('setRole', '/admin/set-role'),
           post('createUser', '/admin/create-user'),
           post('adminUpdateUser', '/admin/update-user', '1.3.0'),
@@ -424,11 +432,11 @@ export const LIBRARY_ROUTE_TABLES = [
           post('unbanUser', '/admin/unban-user'),
           post('banUser', '/admin/ban-user'),
           post('impersonateUser', '/admin/impersonate-user'),
-          post('stopImpersonating', '/admin/stop-impersonating', '1.1.0'),
+          post('stopImpersonating', '/admin/stop-impersonating', '1.0.21'),
           post('revokeUserSession', '/admin/revoke-user-session'),
           post('revokeUserSessions', '/admin/revoke-user-sessions'),
           post('removeUser', '/admin/remove-user'),
-          post('setUserPassword', '/admin/set-user-password', '1.2.0'),
+          post('setUserPassword', '/admin/set-user-password', '1.1.18'),
           post('userHasPermission', '/admin/has-permission', '1.2.0'),
         ],
       },
@@ -448,15 +456,15 @@ export const LIBRARY_ROUTE_TABLES = [
           post('acceptInvitation', '/organization/accept-invitation'),
           get('getInvitation', '/organization/get-invitation'),
           post('rejectInvitation', '/organization/reject-invitation'),
-          get('listInvitations', '/organization/list-invitations', '1.3.0'),
+          get('listInvitations', '/organization/list-invitations', '1.2.6'),
           get('getActiveMember', '/organization/get-active-member'),
           post('checkOrganizationSlug', '/organization/check-slug', '1.2.0'),
           post('removeMember', '/organization/remove-member'),
           post('updateMemberRole', '/organization/update-member-role'),
-          post('leaveOrganization', '/organization/leave', '1.2.0'),
+          post('leaveOrganization', '/organization/leave', '1.1.18'),
           get('listUserInvitations', '/organization/list-user-invitations', '1.3.0'),
-          get('listMembers', '/organization/list-members', '1.4.0'),
-          get('getActiveMemberRole', '/organization/get-active-member-role', '1.4.0'),
+          get('listMembers', '/organization/list-members', '1.3.4'),
+          get('getActiveMemberRole', '/organization/get-active-member-role', '1.3.10'),
           post('hasPermission', '/organization/has-permission'),
         ],
       },
@@ -487,10 +495,10 @@ export const LIBRARY_ROUTE_TABLES = [
         api: 'emailOTP',
         routes: [
           post('sendVerificationOTP', '/email-otp/send-verification-otp'),
-          post('checkVerificationOTP', '/email-otp/check-verification-otp', '1.4.0'),
+          post('checkVerificationOTP', '/email-otp/check-verification-otp', '1.3.7'),
           post('verifyEmailOTP', '/email-otp/verify-email'),
           post('signInEmailOTP', '/sign-in/email-otp'),
-          post('requestPasswordResetEmailOTP', '/email-otp/request-password-reset', '1.5.0'),
+          post('requestPasswordResetEmailOTP', '/email-otp/request-password-reset', '1.4.18'),
           post('forgetPasswordEmailOTP', '/forget-password/email-otp'),
           post('resetPasswordEmailOTP', '/email-otp/reset-password'),
           post('requestEmailChangeEmailOTP', '/email-otp/request-email-change', '1.5.0'),
@@ -518,14 +526,15 @@ export const LIBRARY_ROUTE_TABLES = [
         ],
       },
       {
-        // Exported from better-auth/plugins in 1.2.0 to 1.4.x. 1.2.0 served the delete route on DELETE.
+        // Exported from better-auth/plugins in 1.2.0 to 1.4.x. Before 1.2.5 the delete route is served on DELETE.
         packages: ['better-auth/plugins'],
         api: 'apiKey',
         routes: [
           post('createApiKey', '/api-key/create'),
           get('getApiKey', '/api-key/get'),
           post('updateApiKey', '/api-key/update'),
-          post('deleteApiKey', '/api-key/delete', '1.3.0'),
+          { operation: 'deleteApiKey', method: 'DELETE', path: '/api-key/delete', query: 'whole', body: 'whole', until: { 'better-auth': '1.2.5' } },
+          post('deleteApiKey', '/api-key/delete', '1.2.5'),
           get('listApiKeys', '/api-key/list'),
         ],
       },
@@ -574,8 +583,10 @@ export interface LibraryTableRoute {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   /** Under the base path. A `:name` segment is a parameter. */
   path: string;
-  /** The first version the route was read from, per package; absent when it is in every version read. */
+  /** The first version that serves the route, per package; absent when every version read serves it. */
   since?: Readonly<Record<string, string>>;
+  /** The first version that no longer serves the route, per package; absent when the newest version read serves it. */
+  until?: Readonly<Record<string, string>>;
   query?: readonly string[] | 'whole';
   body?: 'whole';
 }

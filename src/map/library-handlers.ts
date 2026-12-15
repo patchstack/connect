@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
 import type { Endpoint, HandlerCall, InputField, TsModule } from './types.js';
 import type { Bindings } from './bindings.js';
 import type { SinkContext } from './sinks.js';
@@ -16,6 +14,7 @@ import { withCoordinates } from './coordinates.js';
 import { wholeNamespaceInput } from './flows.js';
 import { joinPath } from './mounts.js';
 import { exportedExpression, isImportBinding, loadModule, staticString, unwrap, type Module } from './library-routes.js';
+import { atLeast, below, ceilingAfter, inside, versionsOf, type Admitted } from './package-versions.js';
 
 // Handlers an app does not write itself: what a library call returns, exported from a Next.js route file
 // (`export const { GET, POST } = toNextJsHandler(auth)`, `export { handler as GET }`) or mounted on a router
@@ -182,6 +181,22 @@ export function handlerOrigin(traced: Traced, ts: TsModule): { package?: string;
   return {};
 }
 
+/**
+ * Packages whose calls build middleware: a route registration whose last argument is one of these
+ * (`app.post('/y', express.json())`) passes the request on rather than answering it.
+ */
+const MIDDLEWARE_PACKAGES = new Set([
+  'express', 'body-parser', 'cors', 'helmet', 'compression', 'cookie-parser', 'morgan', 'express-rate-limit',
+  'serve-static', 'serve-favicon', 'express-session', 'csurf', 'connect-timeout', 'express-validator', 'multer',
+  'method-override', 'hpp',
+]);
+
+/** Whether a traced handler is what a middleware package's call returns. */
+export function isMiddlewareFactory(traced: Traced, ts: TsModule): boolean {
+  const { package: pkg } = handlerOrigin(traced, ts);
+  return pkg !== undefined && MIDDLEWARE_PACKAGES.has(packageRoot(pkg));
+}
+
 /** Whether a traced handler is one an app mounts with `use`: a known mount handler, or a route table's. */
 export function isMountHandler(traced: Traced, ts: TsModule, ctx: SinkContext): boolean {
   if (traced.kind !== 'call' || traced.path.length > 0) return false;
@@ -272,8 +287,11 @@ export interface HandlerMount {
   methods?: ReadonlySet<string>;
   /** Registered on a router, whose own mount prefix applies on top. */
   onRouter?: boolean;
-  /** The request object the mount hands the handler: a web `Request` (App Router) or Node's (Pages Router, routers). */
-  request: 'web' | 'node';
+  /**
+   * The request object the mount hands the handler: a web `Request` (App Router), Node's (Pages Router,
+   * Express), or neither (a Fastify, Koa or Hono route, or a router the map cannot tell the kind of).
+   */
+  request: 'web' | 'node' | 'other';
 }
 
 export interface TableRoutes {
@@ -314,8 +332,8 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
   if (match.handler.request !== undefined && match.handler.request !== mount.request) return undefined;
   if (mount.viaUse) {
     for (const [pkg, since] of Object.entries(table.mountedWithUse ?? {})) {
-      const min = declared.get(pkg);
-      if (min === undefined || compareVersions(min, parseVersion(since)!) < 0) return undefined;
+      const running = declared.get(pkg);
+      if (!running || !atLeast(running, since)) return undefined;
     }
   }
   const options = readOptions(instance.call.arguments[0], ts, instance.bindings, ctx, instance.file);
@@ -328,8 +346,6 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
       if (!options) return undefined;
       // better-call serves only under the base path it was given, and a base URL with a path of its own
       // replaces `basePath`. A mount anywhere else answers 404, so the routes are where the two agree.
-      // A base URL read from the environment (an option that is not a literal, or none) is taken to be an
-      // origin, as the library documents it; one carrying a path would move the routes.
       const configured = optionString(options, 'basePath', ts, ctx);
       if (configured === null) return undefined;
       let basePath = configured ?? table.basePath.default!;
@@ -339,8 +355,13 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
         if (urlPath === undefined) return undefined;
         if (urlPath !== '/') basePath = urlPath;
       }
-      if (!under(normalizeBase(basePath))) return undefined;
       base = normalizeBase(basePath);
+      if (!under(base)) return undefined;
+      // A base URL read from the environment (`BETTER_AUTH_URL`, an option that is not a literal) is taken
+      // to be an origin, as the library documents it. A path in it would replace the base path, and a mount
+      // strictly above the base path would then serve the routes under a path the map cannot read, so they
+      // are emitted from the environment only for a mount at the base path.
+      if (typeof baseURL !== 'string' && base !== mounted) return undefined;
       // The handler sees the whole URL, so a router mounted under a prefix moves the routes off the base path.
       if (mount.onRouter) rootOnly = true;
       const off = optionStrings(options, 'disabledPaths', ts, ctx);
@@ -353,21 +374,23 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
     }
     case 'next-auth': {
       // `NextAuth(options)` is the handler in version 4 and returns `{ handlers }` from version 5 on.
-      const major = declared.get('next-auth')?.[0];
+      const running = declared.get('next-auth')!;
       if (match.handler.returns === 'handler') {
         // Version 4 reads the action from the catch-all parameter `nextauth`, wherever the route file is.
-        if ((major !== undefined && major !== 4) || mount.catchAllParam !== 'nextauth') return undefined;
+        if (!below(running, '5.0.0-0') || mount.catchAllParam !== 'nextauth') return undefined;
         // It reads a web `Request` (an App Router method export) only from 4.22.0; before that it reads
         // `req.query` and fails on every request.
-        const min = declared.get('next-auth');
-        if (mount.request === 'web' && (min === undefined || compareVersions(min, [4, 22, 0]) < 0)) return undefined;
+        if (mount.request === 'web' && !atLeast(running, '4.22.0')) return undefined;
       } else {
         // Version 5 reads it from the path after `basePath`. A function of the request configures it lazily.
-        // As for better-auth, an `AUTH_URL` from the environment is taken to be an origin.
-        if ((major !== undefined && major < 5) || !options) return undefined;
+        if (!atLeast(running, '5.0.0-0') || !options) return undefined;
         const configured = optionString(options, 'basePath', ts, ctx);
-        if (configured === null || !under(normalizeBase(configured ?? table.basePath.default!))) return undefined;
+        if (configured === null) return undefined;
         base = normalizeBase(configured ?? table.basePath.default!);
+        if (!under(base)) return undefined;
+        // With no `basePath`, the path of an `AUTH_URL` from the environment becomes it. As for better-auth,
+        // the URL is taken to be an origin, which holds only for a mount at the base path.
+        if (configured === undefined && base !== mounted) return undefined;
       }
       break;
     }
@@ -386,8 +409,13 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
     if (disabled.has(route.path)) return false;
     for (const [pkg, since] of Object.entries(route.since ?? {})) {
       if (!relevant.has(pkg)) continue;
-      const min = declared.get(pkg);
-      if (min === undefined || compareVersions(min, parseVersion(since)!) < 0) return false;
+      const running = declared.get(pkg);
+      if (!running || !atLeast(running, since)) return false;
+    }
+    for (const [pkg, until] of Object.entries(route.until ?? {})) {
+      if (!relevant.has(pkg)) continue;
+      const running = declared.get(pkg);
+      if (!running || !below(running, until)) return false;
     }
     return true;
   };
@@ -395,6 +423,9 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
   for (const p of plugins) {
     const plugin = table.plugins?.find((x) => x.api === p.api && x.packages.includes(p.package));
     if (!plugin) continue;
+    // A plugin from a package of its own (`@better-auth/api-key`) needs that package's version known too.
+    const root = packageRoot(p.package);
+    if (relevant.has(root) && !declared.has(root)) continue;
     for (const route of plugin.routes) if (allowed(route)) list.push({ route, plugin: plugin.api });
   }
   return { base, list, ...(rootOnly ? { rootOnly } : {}) };
@@ -660,88 +691,30 @@ export function expressAuthPrefix(path: string): string | undefined {
   return PATTERN_CHARS.test(head) || !(head === '' || head.startsWith('/')) ? undefined : head;
 }
 
-// --- declared versions ----------------------------------------------------------
+// --- versions -------------------------------------------------------------------
 
-type Version = [number, number, number];
-
-export function parseVersion(text: string): Version | undefined {
-  const m = /^v?(\d+)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?(?:[-+][0-9A-Za-z.-]+)?$/.exec(text.trim());
-  if (!m) return undefined;
-  const part = (s: string | undefined) => (s === undefined || s === 'x' || s === '*' ? 0 : Number(s));
-  return [Number(m[1]), part(m[2]), part(m[3])];
-}
-
-function compareVersions(a: Version, b: Version): number {
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! - b[i]!;
-  return 0;
+/** The package a module specifier belongs to: `better-auth/plugins` → `better-auth`. */
+function packageRoot(specifier: string): string {
+  const parts = specifier.split('/');
+  return specifier.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]!;
 }
 
 /**
- * The lowest version a package.json range admits: `^1.3.4`, `~1.3`, `>=1.3.0 <2`, `1.x`, `5.0.0-beta.25`.
- * Undefined for a range whose lowest version cannot be read (`*`, `latest`, a tag, a URL, `workspace:`).
+ * The versions the app can be running of each package the table was read for, keyed by package. Undefined
+ * when the table's own package has no known versions, or when the versions of any package are not all
+ * inside the range the table was read from: below the lowest, or at or past the next breaking release
+ * after the highest. Another package with no known versions is left out.
  */
-export function lowestVersion(range: string): Version | undefined {
-  let lowest: Version | undefined;
-  for (const alternative of range.split('||')) {
-    const first = alternative.trim().split(/\s+/)[0] ?? '';
-    const hyphen = /^(\S+)\s+-\s+\S+$/.exec(alternative.trim());
-    const text = hyphen ? hyphen[1]! : first.replace(/^(\^|~|>=|>|=)/, '');
-    if (/^[<]/.test(first)) return undefined;
-    const v = parseVersion(text);
-    if (!v) return undefined;
-    if (!lowest || compareVersions(v, lowest) < 0) lowest = v;
-  }
-  return lowest;
-}
-
-/** package.json dependencies by directory, read once per map run. */
-const manifestCaches = new WeakMap<object, Map<string, Record<string, string> | null>>();
-
-function dependenciesIn(dir: string, ctx: SinkContext): Record<string, string> | null {
-  let manifestCache = manifestCaches.get(ctx.graph);
-  if (!manifestCache) manifestCaches.set(ctx.graph, manifestCache = new Map());
-  if (manifestCache.has(dir)) return manifestCache.get(dir)!;
-  let deps: Record<string, string> | null = null;
-  try {
-    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-    deps = { ...pkg.peerDependencies, ...pkg.optionalDependencies, ...pkg.devDependencies, ...pkg.dependencies };
-  } catch {
-    deps = null;
-  }
-  manifestCache.set(dir, deps);
-  return deps;
-}
-
-/** The range the nearest package.json that lists `pkg` declares, looking up from `file`. */
-function declaredRange(pkg: string, ctx: SinkContext): string | undefined {
-  let dir = dirname(ctx.file);
-  for (let i = 0; i < 12; i++) {
-    const deps = dependenciesIn(dir, ctx);
-    const range = deps?.[pkg];
-    if (typeof range === 'string') return range;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return undefined;
-}
-
-/**
- * The lowest declared version of each package the table was read for, keyed by package (absent when the app
- * declares none, or one whose lowest version cannot be read). Undefined when a declared range falls outside
- * the versions read: below the lowest, or at or past the next breaking release after the highest.
- */
-function declaredVersions(table: LibraryRouteTable, ctx: SinkContext): Map<string, Version> | undefined {
-  const out = new Map<string, Version>();
+function declaredVersions(table: LibraryRouteTable, ctx: SinkContext): Map<string, Admitted> | undefined {
+  const out = new Map<string, Admitted>();
   for (const [pkg, [low, high]] of Object.entries(table.versions)) {
-    const range = declaredRange(pkg, ctx);
-    const min = range === undefined ? undefined : lowestVersion(range);
-    if (min === undefined) continue;
-    const floor = parseVersion(low)!;
-    const top = parseVersion(high)!;
-    const ceiling: Version = top[0] > 0 && table.breaking !== 'minor' ? [top[0] + 1, 0, 0] : [top[0], top[1] + 1, 0];
-    if (compareVersions(min, floor) < 0 || compareVersions(min, ceiling) >= 0) return undefined;
-    out.set(pkg, min);
+    const running = versionsOf(pkg, ctx.file, ctx.graph);
+    if (!running) {
+      if (pkg === table.package) return undefined;
+      continue;
+    }
+    if (!inside(running, low, ceilingAfter(high, table.breaking))) return undefined;
+    out.set(pkg, running);
   }
   return out;
 }

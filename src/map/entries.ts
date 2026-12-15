@@ -1,7 +1,7 @@
 import type { Endpoint, Sink, TsModule } from './types.js';
 import { hasExport, isFnLike, methodFromObjectArg, spanOf, unwindChain } from './ast.js';
 import type { Bindings } from './bindings.js';
-import { catchAllRoute, functionNameFromPath, isPagesApiFile, isRoutePath, ROUTE_REGISTER, routeFromChain, routeFromFilePath, routeObject } from './routes.js';
+import { catchAllRoute, functionNameFromPath, isPagesApiFile, isRoutePath, ROUTE_REGISTER, routeFromChain, routeFromFilePath, routeObject, servesMethodExportsOnly } from './routes.js';
 import { boundIdentifiers, declarationOf } from './scope.js';
 import { withCoordinates } from './coordinates.js';
 import { inputsFromHandler, inputsFromValidator } from './inputs.js';
@@ -11,7 +11,7 @@ import { collectInvocations } from './invocations.js';
 import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
 import { chainReceiver } from './mounts.js';
 import { libraryRoutes } from './library-routes.js';
-import { handlerCallEndpoint, handlerOrigin, isMountHandler, rootOnlyRoutes, tableRoutes, traceHandler, traceModuleExport, type HandlerMount, type Traced } from './library-handlers.js';
+import { handlerCallEndpoint, handlerOrigin, isMiddlewareFactory, isMountHandler, rootOnlyRoutes, tableRoutes, traceHandler, traceModuleExport, type HandlerMount, type Traced } from './library-handlers.js';
 
 /**
  * The router or app each route registration was made on, by the identifier it hangs off (`router` in
@@ -55,7 +55,7 @@ export function extractFromFile(
   ctx: SinkContext,
   handlerDiscovery: HandlerDiscovery,
   /** The routers and apps this file creates, by receiver name (`MountFacts.routers`). */
-  routers: ReadonlyMap<string, unknown> = new Map(),
+  routers: ReadonlyMap<string, { kind: string }> = new Map(),
 ): Omit<Endpoint, 'file'>[] {
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
@@ -69,7 +69,11 @@ export function extractFromFile(
   // A handler a library call built, mounted on a router: the mount is an endpoint, and a route table's
   // routes are emitted under it when they can be established.
   const mountLibraryHandler = (traced: Traced, node: any, route: string, method: string | undefined, viaUse: boolean, receiver: string) => {
-    const mount: HandlerMount = { registrationPath: route, viaUse, onRouter: true, request: 'node', ...(method ? { methods: new Set([method]) } : {}) };
+    // Express routers and apps hand a handler Node's request and response. A Fastify, Koa or Hono route
+    // hands it the framework's own objects, and a router made elsewhere could be any of these.
+    const kind = routers.get(receiver)?.kind;
+    const request = kind === 'express' || kind === 'app' ? 'node' : 'other';
+    const mount: HandlerMount = { registrationPath: route, viaUse, onRouter: true, request, ...(method ? { methods: new Set([method]) } : {}) };
     const table = tableRoutes(traced, mount, node, ts, ctx);
     remember(handlerCallEndpoint(route, 'route-registration', traced, node, ts, {
       method,
@@ -156,7 +160,7 @@ export function extractFromFile(
       const handler = defaultExportedHandler(node, ts);
       if (handler) {
         out.push(handlerEntry(handler.name ?? 'default', 'default-export', handler.fn.parameters, handler.fn.body, ts, localSinks, bindings, ctx, spanOf(handler.fn)));
-      } else if (ts.isExportAssignment(node) && !node.isExportEquals) {
+      } else if (ts.isExportAssignment(node) && !node.isExportEquals && !servesMethodExportsOnly(ctx.owner)) {
         // `export default NextAuth(options)`, `export default toNodeHandler(auth.handler)`.
         methodExports.push({ node, expr: node.expression });
       }
@@ -218,11 +222,13 @@ export function extractFromFile(
             // itself (a local factory, a `bind`) is an untraced handler and gets no endpoint. `.get`/`.post`
             // with a path and a package call is also how HTTP clients are called (`axios.post('/login',
             // qs.stringify(body))`), so a handler outside the catalogue counts only on a router or app this file
-            // creates.
+            // creates. Middleware in the last place (`app.post('/y', express.json())`) handles nothing.
             const traced = resolved ? undefined : traceHandler(handler, ts, bindings, ctx);
             const receiver = routeReceiver(node.expression.expression);
             if (resolved) {
               handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver });
+            } else if (traced && traced.kind !== 'fn' && isMiddlewareFactory(traced, ts)) {
+              // Not an endpoint, and not an untraced handler either.
             } else if (traced && traced.kind !== 'fn' && handlerOrigin(traced, ts).package !== undefined
               && (routers.has(receiver) || isMountHandler(traced, ts, ctx))) {
               mountLibraryHandler(traced, node, route, method, false, receiver);

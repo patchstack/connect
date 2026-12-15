@@ -16,6 +16,8 @@ import { isProvenFlow } from './coordinates.js';
 import { endpointReceiver, extractFromFile, referencedHandlerEntry, type HandlerDiscovery, type PendingHandlerRef } from './entries.js';
 import { collectMountFacts, createMountResolver, joinPath, MAX_MOUNT_PREFIXES, type MountFacts } from './mounts.js';
 import { rootOnlyRoutes } from './library-handlers.js';
+import { loadInstalledVersions } from './package-versions.js';
+import { LIBRARY_ROUTE_TABLES } from './capabilities.js';
 import { findImportedHandler } from './handler-refs.js';
 import { collectFileImports, countUnresolvableImports, createImportInventory, readPathAliases, scanFileImports } from './imports.js';
 import { collectInvocations, createInvocationInventory } from './invocations.js';
@@ -81,6 +83,8 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   const registered: { ep: Endpoint; file: string; receiver: string; rootOnly?: boolean }[] = [];
   let libraryRouteCount = 0;
   let libraryRoutesOmitted = 0;
+  // The route tables apply by the version installed, so the lockfile is read before any file is.
+  await loadInstalledVersions(cwd, files, [...new Set(LIBRARY_ROUTE_TABLES.flatMap((t) => Object.keys(t.versions)))], graph);
 
   for (const file of files) {
     try {
