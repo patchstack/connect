@@ -26,6 +26,7 @@ export function detectFramework(cwd: string): string {
     if (d['fastify']) return 'fastify';
     if (d['express']) return 'express';
     if (d['hono']) return 'hono';
+    if (d['koa'] || d['@koa/router'] || d['koa-router']) return 'koa';
   } catch { /* ignore */ }
   // A Deno/edge functions project may have no package.json at all.
   try {
