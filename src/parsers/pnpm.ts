@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
-import { addEdge, type DependencyGraph } from './graph.js';
+import { addEdge, newImporter, type DependencyGraph } from './graph.js';
 
 /**
  * Parses pnpm-lock.yaml without pulling in a YAML library. We don't need full
@@ -721,24 +721,37 @@ function readPnpmGraph(
     return target;
   };
 
+  // Every edge pnpm writes is a line of a block mapping. A group written any other way but empty holds
+  // edges this reader does not see.
+  const groupOf = (entry: YamlNode, group: string): YamlNode | undefined => {
+    const node = entry.children.get(group);
+    if (node?.value !== undefined && node.value !== '{}') graph.complete = false;
+    return node;
+  };
+
+  const unfollowed = new Set<string>();
   for (const [key, entry] of block.children) {
     if (!graph.nodes.has(key)) continue;
     for (const group of ['dependencies', 'optionalDependencies'] as const) {
-      for (const [name, dep] of entry.children.get(group)?.children ?? []) {
-        if (dep.value !== undefined) link(key, name, dep.value, group === 'dependencies');
+      for (const [name, dep] of groupOf(entry, group)?.children ?? []) {
+        if (dep.value === undefined) continue;
+        if (dep.value.startsWith('link:')) unfollowed.add(key);
+        link(key, name, dep.value, group === 'dependencies');
       }
     }
   }
+  graph.unfollowed = unfollowed;
 
   // v9 always, and workspaces before it, list importers; a single-project v5 to v8 lockfile puts the
   // groups at the top level.
   const importers = tree.children.get('importers');
-  const declarations = importers !== undefined ? [...importers.children.values()] : [tree];
-  for (const importer of declarations) {
+  const declarations: Array<[string | null, YamlNode]> = importers !== undefined ? [...importers.children] : [[null, tree]];
+  if (importers !== undefined) graph.importers = new Map();
+  for (const [importerPath, importer] of declarations) {
     const prod = new Set<string>();
     const declared = new Map<string, string>();
     for (const group of IMPORTER_GROUPS) {
-      for (const [name, dep] of importer.children.get(group)?.children ?? []) {
+      for (const [name, dep] of groupOf(importer, group)?.children ?? []) {
         // `name: 1.0.0` (v5) or `name:` with `specifier:` and `version:` children (v6 and later).
         const version = dep.value ?? dep.children.get('version')?.value;
         if (version === undefined) {
@@ -749,9 +762,27 @@ function readPnpmGraph(
         if (!declared.has(name)) declared.set(name, version);
       }
     }
+    const own = newImporter();
+    own.productionNames = prod;
+    // `.` is the root, and a member is named by its path from it.
+    const base = importerPath === null ? '' : posix.normalize(importerPath);
+    if (importerPath !== null) graph.importers?.set(base === '.' ? '' : base, own);
     for (const [name, version] of declared) {
+      const dev = !prod.has(name);
+      if (version.startsWith('link:')) {
+        const target = version.slice('link:'.length).replaceAll('\\', '/');
+        const resolved = posix.normalize(posix.join(base, target));
+        // An absolute link leads to a folder this lockfile says nothing about. So does a relative one out
+        // of the workspace, which names an importer the lockfile does not have.
+        if (target === '' || posix.isAbsolute(target) || /^[a-z]:/i.test(target)) own.complete = false;
+        else (dev ? own.developmentLinks : own.productionLinks).push(resolved === '.' ? '' : resolved);
+        continue;
+      }
       const id = link(null, name, version, true);
-      if (id !== null) graph.roots.push({ name, id, dev: !prod.has(name) });
+      if (id !== null) {
+        graph.roots.push({ name, id, dev });
+        (dev ? own.development : own.production).push(id);
+      }
     }
   }
 }

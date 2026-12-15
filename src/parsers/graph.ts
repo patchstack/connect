@@ -25,10 +25,35 @@ export interface GraphRoot {
   dev: boolean;
 }
 
+/** What one importer declares: the project root, or a workspace member. */
+export interface GraphImporter {
+  /** The nodes its production declarations resolve to, and the other importers they link to. */
+  production: string[];
+  productionLinks: string[];
+  /** The same for what it declares under `devDependencies` only. */
+  development: string[];
+  developmentLinks: string[];
+  /** Every name it declares for production, whatever that name resolves to. */
+  productionNames: Set<string>;
+  /** False when one of its declarations leads somewhere the lockfile does not record. */
+  complete: boolean;
+}
+
+export function newImporter(): GraphImporter {
+  return { production: [], productionLinks: [], development: [], developmentLinks: [], productionNames: new Set(), complete: true };
+}
+
 export interface DependencyGraph {
   nodes: Map<string, GraphNode>;
   edges: Map<string, string[]>;
   roots: GraphRoot[];
+  /**
+   * Each importer's own declarations, keyed by its path from the lockfile's directory (`''` for the root).
+   * Present when the lockfile records them per importer; `roots` is the same declarations, merged.
+   */
+  importers?: Map<string, GraphImporter>;
+  /** Nodes with a dependency on a workspace or local folder, which `edges` leaves out. */
+  unfollowed?: Set<string>;
   /**
    * False when the lockfile could not be read as a whole graph: a required dependency that resolves to
    * nothing, an entry in a shape the reader does not know. Chains read from such a graph are still true,

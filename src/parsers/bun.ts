@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { PatchstackError, type PackageEntry } from '../types.js';
 import { recordUnreadable, type ParseReport } from './report.js';
-import { addEdge, type DependencyGraph } from './graph.js';
+import { addEdge, newImporter, type DependencyGraph, type GraphImporter } from './graph.js';
 
 /**
  * Parses `bun.lock` — Bun's text lockfile — without a JSON5 dependency.
@@ -320,6 +320,10 @@ function readBunGraph(parsed: unknown, packages: Record<string, unknown>, graph:
     if (from !== null) addEdge(graph, from, resolved.key);
     return resolved.key;
   };
+  const importers = new Map<string, GraphImporter>();
+  const unfollowed = new Set<string>();
+  graph.importers = importers;
+  graph.unfollowed = unfollowed;
 
   for (const key of graph.nodes.keys()) {
     const groups = dependenciesOf(key);
@@ -334,7 +338,11 @@ function readBunGraph(parsed: unknown, packages: Record<string, unknown>, graph:
       return acc;
     }, []);
     for (const group of PRODUCTION_GROUPS) {
-      for (const dep of Object.keys(groups[group] ?? {})) link(key, chain, dep, group === 'dependencies');
+      for (const dep of Object.keys(groups[group] ?? {})) {
+        link(key, chain, dep, group === 'dependencies');
+        const resolved = resolve(chain, dep);
+        if (resolved !== null && isWorkspaceEntry(packages[resolved.key])) unfollowed.add(key);
+      }
     }
   }
 
@@ -343,11 +351,36 @@ function readBunGraph(parsed: unknown, packages: Record<string, unknown>, graph:
     const name = (workspace as { name?: unknown } | null)?.name;
     const chain = workspacePath === '' || typeof name !== 'string' ? [] : [name];
     const prod = new Set(PRODUCTION_GROUPS.flatMap((group) => Object.keys(groups[group] ?? {})));
+    const own = newImporter();
+    own.productionNames = prod;
+    importers.set(workspacePath, own);
     for (const dep of new Set([...prod, ...Object.keys(groups.devDependencies ?? {})])) {
-      const id = link(null, chain, dep, Object.hasOwn(groups.dependencies ?? {}, dep) || !prod.has(dep));
-      if (id !== null) graph.roots.push({ name: dep, id, dev: !prod.has(dep) });
+      const dev = !prod.has(dep);
+      const required = Object.hasOwn(groups.dependencies ?? {}, dep) || dev;
+      const id = link(null, chain, dep, required);
+      if (id !== null) {
+        graph.roots.push({ name: dep, id, dev });
+        (dev ? own.development : own.production).push(id);
+        continue;
+      }
+      const resolved = resolve(chain, dep);
+      if (resolved === null) {
+        if (required) own.complete = false;
+        continue;
+      }
+      // A dependency on another workspace: followed to that workspace's own declarations.
+      const linked = workspacePathOf(packages[resolved.key]);
+      if (linked !== null && Object.hasOwn(byPath, linked)) (dev ? own.developmentLinks : own.productionLinks).push(linked);
+      else own.complete = false;
     }
   }
+}
+
+/** The workspace path a `name@workspace:<path>` entry points at, or null for any other entry. */
+function workspacePathOf(value: unknown): string | null {
+  if (!isWorkspaceEntry(value)) return null;
+  const descriptor = (value as string[])[0]!;
+  return descriptor.slice(descriptor.indexOf('@workspace:') + '@workspace:'.length);
 }
 
 function isWorkspaceEntry(value: unknown): boolean {
