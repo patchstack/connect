@@ -58,7 +58,7 @@ import {
 } from './config.js';
 import { painter, renderBox, renderFindings, renderLogo } from './art.js';
 import { detectHost, HOST_NAMES, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
-import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
+import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
 import {
   buildInjectionSnippet,
   buildSandboxSnippet,
@@ -1677,9 +1677,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       }
     }
     if (heldBuilds !== null || !installed.ok || before.installed === null) {
-      if (before.packageManager === 'pnpm' && restoreLockfileAfterFailedAdd(cwd, beforeAdd)) {
-        console.error('pnpm changed pnpm-lock.yaml without adding Patchstack to package.json, so setup put pnpm-lock.yaml back as it was.');
-      }
+      const lockfileNote = before.packageManager === 'pnpm' ? lockfileRestoreMessage(restoreLockfileAfterFailedAdd(cwd, beforeAdd)) : null;
+      if (lockfileNote !== null) console.error(lockfileNote);
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)

@@ -133,22 +133,31 @@ export function snapshotBeforeAdd(cwd: string): AddSnapshot {
  * Put `pnpm-lock.yaml` back as it was before an add that pnpm did not complete. pnpm can record the new
  * package in the lockfile and still leave `package.json` without it, and its frozen-lockfile installs,
  * the one inside `pnpm approve-builds` among them, refuse a project whose two files disagree. Nothing is
- * touched when `package.json` changed, because the lockfile may then be the one that matches it. Returns
- * whether the lockfile was put back.
+ * touched when `package.json` changed, because the lockfile may then be the one that matches it.
+ * `failed` means the lockfile still disagrees with `package.json`, so the caller has to say so.
  */
-export function restoreLockfileAfterFailedAdd(cwd: string, before: AddSnapshot): boolean {
+export function restoreLockfileAfterFailedAdd(cwd: string, before: AddSnapshot): 'unchanged' | 'restored' | 'failed' {
   const manifest = readOrNull(path.join(cwd, 'package.json'));
-  if (before.manifest === null || manifest === null || !manifest.equals(before.manifest)) return false;
+  if (before.manifest === null || manifest === null || !manifest.equals(before.manifest)) return 'unchanged';
   const file = path.join(cwd, 'pnpm-lock.yaml');
   const lockfile = readOrNull(file);
-  if (lockfile === null || (before.lockfile !== null && lockfile.equals(before.lockfile))) return false;
+  if (lockfile === null || (before.lockfile !== null && lockfile.equals(before.lockfile))) return 'unchanged';
   try {
     if (before.lockfile === null) rmSync(file);
     else writeProjectFileSync(cwd, file, before.lockfile);
-    return true;
+    return 'restored';
   } catch {
-    return false;
+    return 'failed';
   }
+}
+
+/** What setup says about `pnpm-lock.yaml` after a failed add, or null when the add left it as it was. */
+export function lockfileRestoreMessage(outcome: 'unchanged' | 'restored' | 'failed'): string | null {
+  if (outcome === 'unchanged') return null;
+  const changed = 'pnpm changed pnpm-lock.yaml without adding Patchstack to package.json';
+  return outcome === 'restored'
+    ? `${changed}, so setup put pnpm-lock.yaml back as it was.`
+    : `${changed}, and setup could not put it back. Until the two files agree, pnpm commands that check the lockfile, \`pnpm approve-builds\` among them, can end with ERR_PNPM_OUTDATED_LOCKFILE. A choice made there is saved all the same, and running setup again fixes the lockfile.`;
 }
 
 /** The CLI of the `@patchstack/connect` installed in this project, or null when there is none to run. */

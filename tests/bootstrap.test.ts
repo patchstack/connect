@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { createSiteProject, heldBuildsMessage, installArgs, isPlainHtmlSite, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, SITE_BUILD_SCRIPT, snapshotBeforeAdd } from '../src/bootstrap.js';
+import { createSiteProject, heldBuildsMessage, installArgs, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, SITE_BUILD_SCRIPT, snapshotBeforeAdd } from '../src/bootstrap.js';
 
 describe('bootstrap', () => {
   let cwd: string;
@@ -89,10 +89,10 @@ describe('bootstrap', () => {
     writeFileSync(lockfile, "lockfileVersion: '9.0'\n");
     const before = snapshotBeforeAdd(cwd);
 
-    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(false);
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe('unchanged');
 
     writeFileSync(lockfile, "lockfileVersion: '9.0'\npackages:\n  '@patchstack/connect@1.2.3': {}\n");
-    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(true);
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe('restored');
     expect(readFileSync(lockfile, 'utf8')).toBe("lockfileVersion: '9.0'\n");
   });
 
@@ -101,8 +101,25 @@ describe('bootstrap', () => {
     const before = snapshotBeforeAdd(cwd);
     writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
 
-    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(true);
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe('restored');
     expect(existsSync(path.join(cwd, 'pnpm-lock.yaml'))).toBe(false);
+  });
+
+  it('says so when pnpm-lock.yaml cannot be put back, since pnpm will still reject the project', () => {
+    writeFileSync(path.join(cwd, 'package.json'), '{"name":"shop"}');
+    writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+    const before = snapshotBeforeAdd(cwd);
+    // Setup does not write through a link, so a lockfile that is now one stays as pnpm left it.
+    rmSync(path.join(cwd, 'pnpm-lock.yaml'));
+    writeFileSync(path.join(cwd, 'elsewhere.yaml'), 'changed\n');
+    symlinkSync(path.join(cwd, 'elsewhere.yaml'), path.join(cwd, 'pnpm-lock.yaml'));
+
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe('failed');
+    expect(readFileSync(path.join(cwd, 'elsewhere.yaml'), 'utf8')).toBe('changed\n');
+    expect(lockfileRestoreMessage('unchanged')).toBeNull();
+    expect(lockfileRestoreMessage('restored')).toContain('put pnpm-lock.yaml back as it was');
+    expect(lockfileRestoreMessage('failed')).toContain('could not put it back');
+    expect(lockfileRestoreMessage('failed')).toContain('ERR_PNPM_OUTDATED_LOCKFILE');
   });
 
   it('leaves pnpm-lock.yaml alone when package.json changed too, because the two may agree', () => {
@@ -113,7 +130,7 @@ describe('bootstrap', () => {
     writeFileSync(path.join(cwd, 'package.json'), '{"name":"shop","dependencies":{"@patchstack/connect":"1.2.3"}}');
     writeFileSync(lockfile, 'changed\n');
 
-    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(false);
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe('unchanged');
     expect(readFileSync(lockfile, 'utf8')).toBe('changed\n');
   });
 });
