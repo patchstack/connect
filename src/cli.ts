@@ -1557,7 +1557,18 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
         hint: [`You can delete: ${protection.install.leftovers.join(', ')}`],
       });
     }
-    return false;
+    // No server, so nothing to block requests in: a fact about the app, not a step left undone.
+    report.missing.push({
+      key: 'runtime-protection',
+      text: 'Runtime protection: this project has no server',
+      hint: [],
+      note: true,
+      plain: {
+        text: 'This project has no server, so Patchstack checks its packages. Blocking attacks needs a server.',
+        hint: [],
+      },
+    });
+    return true;
   }
   const scaffoldedWithoutServer =
     protection.install.status === 'scaffolded' && protection.install.plan.includes('Could not locate a server entry');

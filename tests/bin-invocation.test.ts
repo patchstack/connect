@@ -991,6 +991,31 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         const readConfig = (dir: string): Record<string, unknown> =>
           JSON.parse(readFileSync(path.join(dir, '.patchstackrc.json'), 'utf8')) as Record<string, unknown>;
 
+        it('tells a browser-only app it has no server, and adds no protection files or server steps', async () => {
+          const server = await acceptingServer();
+          const dir = freshProject();
+          try {
+            const manifest = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+            writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { build: 'vite build' }, devDependencies: { vite: '^5.4.1' } }));
+            writeFileSync(path.join(dir, 'index.html'), '<html><body><script type="module" src="/src/main.js"></script></body></html>');
+            mkdirSync(path.join(dir, 'src'));
+            writeFileSync(path.join(dir, 'src', 'main.js'), 'document.body.append("hello");\n');
+
+            const setup = await run(dir, server.endpoint, ['setup'], CONCISE);
+
+            expect(setup).toContain('  ℹ This project has no server, so Patchstack checks its packages. Blocking attacks needs a server.');
+            expect(setup).toContain(' ✘ Publish your app');
+            expect(setup).not.toMatch(/running app|only reported, not blocked|protection files|protect your live app/);
+            expect(existsSync(path.join(dir, 'src', 'patchstack'))).toBe(false);
+
+            const check = await run(dir, server.endpoint, ['protect', '--check']);
+            expect(check).toContain('no guard to wire — this project has no request path');
+          } finally {
+            await server.close();
+            rmSync(dir, { recursive: true, force: true });
+          }
+        });
+
         it('protects a new project first, offers the widget at the end, and stays free of technical words', async () => {
           const server = await acceptingServer();
           const dir = freshProject();

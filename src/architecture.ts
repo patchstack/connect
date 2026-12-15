@@ -3,6 +3,8 @@ import path from 'node:path';
 
 import { detectDeploymentShapes } from './map/sources.js';
 import {
+  CLIENT_BUNDLERS,
+  clientOnlyBundle,
   CONDITIONAL_SERVER_DEPENDENCIES,
   PLAIN_HTML_LABEL,
   plainHtmlSite,
@@ -22,13 +24,14 @@ import {
  * red check that teaches the reader to ignore the command.
  *
  * `none` is the dangerous answer, because it withholds protection, so it is only given on positive
- * static-only evidence: a static site GENERATOR is named, or the project is a hand-written HTML site whose
- * every script file was read and none serves (`plainHtmlSite`), and nothing else in the project could serve. A
- * bundler is not a generator — `vite` and its kin build client apps and server apps alike — so a bundler
- * alone never supports `none`. And a generator beside a `server.mjs` that calls `createServer` is not a
- * static site, so the usual server entry files are read for the calls that serve. Any of these turns the
- * answer to `unknown`, which scaffolds the generic guard and leaves its wiring to be finished, exactly as
- * an unrecognised project always has.
+ * static-only evidence: a static site GENERATOR is named, or every script file in the project was read and
+ * none serves — a hand-written HTML site (`plainHtmlSite`), or a single-page app a bundler builds from its
+ * `index.html` (`clientOnlyBundle`) — and nothing else in the project could serve. A bundler is not a
+ * generator — `vite` and its kin build client apps and server apps alike — so a bundler's name alone never
+ * supports `none`; only that read of the source does. And a generator beside a `server.mjs` that calls
+ * `createServer` is not a static site, so the usual server entry files are read for the calls that serve.
+ * Any of these turns the answer to `unknown`, which scaffolds the generic guard and leaves its wiring to
+ * be finished, exactly as an unrecognised project always has.
  *
  * This asks a NARROWER question than `map`'s `serverSurface`, and the two differ deliberately on one
  * signal. `serverSurface` describes the app, so a platform config (`netlify.toml`, `vercel.json`) blocks it
@@ -39,7 +42,7 @@ import {
 export type RequestPath =
   /** Something in this project receives requests, so a guard has a seam. */
   | 'server'
-  /** A static site generator was named and nothing here receives a request. */
+  /** The project is positively a static build and nothing here receives a request. */
   | 'none'
   /** Neither could be established. Never to be read as "no server side". */
   | 'unknown';
@@ -59,10 +62,10 @@ interface Manifest {
 }
 
 /**
- * Bundlers that appear in the static-generator registry because a plain client app is built with them,
- * but which say nothing about whether a server sits beside that app. Never enough on their own.
+ * Bundlers appear in the static-generator registry because a plain client app is built with them, but
+ * their names say nothing about whether a server sits beside that app. Never enough on their own.
  */
-const BUNDLERS_NOT_GENERATORS = new Set(['vite', 'parcel']);
+const BUNDLERS_NOT_GENERATORS = new Set(CLIENT_BUNDLERS.map((bundler) => bundler.dep));
 
 /**
  * Tooling that builds for an edge runtime, which serves requests without any of the server frameworks
@@ -179,7 +182,10 @@ export function classifyArchitecture(cwd: string): ArchitectureVerdict {
 
   const deps = { ...manifest.dependencies, ...manifest.devDependencies };
   const servers = serverDependencies(deps);
-  const statics = plainHtmlSite(cwd) ? [PLAIN_HTML_LABEL] : staticGenerators(deps);
+  const clientOnly = clientOnlyBundle(cwd);
+  const statics = plainHtmlSite(cwd)
+    ? [PLAIN_HTML_LABEL]
+    : [...staticGenerators(deps), ...(clientOnly === null ? [] : [clientOnly])];
 
   // Only a shape that SERVES counts towards `server`: a worker entry, or a provider function directory
   // with source in it. A platform config is not one (see the header); a bare root `api/` folder and a
