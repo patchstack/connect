@@ -20,7 +20,7 @@
  * member is breaking and bumps the MAJOR, because a consumer pinned to the old list will keep emitting a
  * value that can no longer match.
  */
-export const CAPABILITY_VERSION = '1.6.0';
+export const CAPABILITY_VERSION = '1.7.0';
 
 /** Sink families the extractor recognizes. A dangerous OPERATION, not a package. */
 export const SINK_KINDS = ['db', 'fs', 'http', 'exec', 'eval'] as const;
@@ -212,8 +212,8 @@ export interface PackageSinkModel {
  */
 export const RUNTIME_CAPABILITIES = ['deep-key'] as const;
 
-/** How a library builds the paths it registers, for `LIBRARY_ROUTE_REGISTRARS[].registration`. */
-export const LIBRARY_ROUTE_REGISTRATIONS = ['model-resource', 'service'] as const;
+/** How a library builds the paths it registers, for `LIBRARY_ROUTE_REGISTRARS[].registration` and `LIBRARY_ROUTE_TABLES[].registration`. */
+export const LIBRARY_ROUTE_REGISTRATIONS = ['model-resource', 'service', 'fixed-table'] as const;
 
 /** What express-restify-mongoose parses from the query string on every route it registers, whatever the operation. */
 const MODEL_QUERY_KEYS = ['query', 'populate', 'select', 'sort', 'limit', 'skip', 'distinct'] as const;
@@ -315,6 +315,320 @@ export interface LibraryRouteRegistrar {
   operations: readonly LibraryRouteOperation[];
 }
 
+/**
+ * Fixed route tables: libraries that serve a known set of routes under a base path, behind one handler the
+ * app mounts (a Next.js catch-all route file, `app.all('/api/auth/*', handler)`, `app.use('/auth', handler)`).
+ * Each route is `<base path><path>`, where the base path is the handler's mount point. A table's routes are
+ * emitted only when the mount point is a literal and agrees with the base path the library is configured
+ * with, the options that add or remove routes (`plugins`, `disabledPaths`) are literals, and the version the
+ * app declares is inside `versions`; otherwise the handler is recorded with no routes. `handlers` lists the
+ * calls that build the handler; a member such as `.handler` is read off the library's instance.
+ *
+ * `versions` is the range the table was read from, in the published package sources, per package. A route
+ * added after the lowest of them carries `since`, the first version it was read from for that package: it is
+ * emitted only when the app's package.json declares that package at a range whose lowest version is at least
+ * `since`. With no declaration the app is assumed to be on the lowest version read.
+ *
+ *   better-auth  core routes under `basePath` (default `/api/auth`). Endpoints a release marks server-only are
+ *                not served over HTTP and are left out. Plugins add routes only when their factory is called
+ *                in a literal `plugins: [...]`; routes a plugin registers only behind an option (organization
+ *                teams and roles) are left out.
+ *   next-auth    Auth.js actions under the catch-all route. Version 4 reads the action from a catch-all
+ *                parameter named `nextauth`; version 5 from the path after `basePath` (default `/api/auth`).
+ *   @auth/express  the same actions under the path `ExpressAuth` is mounted at with `use`.
+ */
+const AUTHJS_ROUTES = [
+  { operation: 'providers', method: 'GET', path: '/providers', query: 'whole' },
+  { operation: 'session', method: 'GET', path: '/session', query: 'whole' },
+  { operation: 'session', method: 'POST', path: '/session', query: 'whole', body: 'whole', since: { 'next-auth': '4.22.0' } },
+  { operation: 'csrf', method: 'GET', path: '/csrf', query: 'whole' },
+  { operation: 'signin', method: 'GET', path: '/signin', query: 'whole' },
+  { operation: 'signin', method: 'GET', path: '/signin/:provider', query: 'whole' },
+  { operation: 'signin', method: 'POST', path: '/signin/:provider', query: 'whole', body: 'whole' },
+  { operation: 'signout', method: 'GET', path: '/signout', query: 'whole' },
+  { operation: 'signout', method: 'POST', path: '/signout', query: 'whole', body: 'whole' },
+  { operation: 'callback', method: 'GET', path: '/callback/:provider', query: 'whole' },
+  { operation: 'callback', method: 'POST', path: '/callback/:provider', query: 'whole', body: 'whole' },
+  { operation: 'verify-request', method: 'GET', path: '/verify-request', query: 'whole' },
+  { operation: 'error', method: 'GET', path: '/error', query: 'whole' },
+] as const satisfies readonly LibraryTableRoute[];
+
+const get = (operation: string, path: string, since?: string) =>
+  ({ operation, method: 'GET', path, query: 'whole', ...(since ? { since: { 'better-auth': since } } : {}) }) as const;
+const post = (operation: string, path: string, since?: string) =>
+  ({ operation, method: 'POST', path, query: 'whole', body: 'whole', ...(since ? { since: { 'better-auth': since } } : {}) }) as const;
+const BETTER_AUTH_PLUGINS = (name: string) => ['better-auth/plugins', `better-auth/plugins/${name}`];
+
+export const LIBRARY_ROUTE_TABLES = [
+  {
+    package: 'better-auth',
+    api: 'betterAuth',
+    registration: 'fixed-table',
+    versions: { 'better-auth': ['1.0.0', '1.7.30'], '@better-auth/api-key': ['1.5.0', '1.7.30'] },
+    basePath: { option: 'basePath', default: '/api/auth' },
+    handlers: [
+      { package: 'better-auth/next-js', api: 'toNextJsHandler', instanceArgument: 0, returns: 'methods' },
+      { package: 'better-auth/node', api: 'toNodeHandler', instanceArgument: 0, returns: 'handler' },
+      { member: 'handler', returns: 'handler' },
+    ],
+    routes: [
+      get('ok', '/ok'),
+      get('error', '/error'),
+      post('signInSocial', '/sign-in/social'),
+      { operation: 'callbackOAuth', method: 'GET', path: '/callback/:id', query: 'whole' },
+      { operation: 'callbackOAuth', method: 'POST', path: '/callback/:id', query: 'whole', body: 'whole' },
+      get('getSession', '/get-session'),
+      post('getSession', '/get-session', '1.5.0'),
+      post('signOut', '/sign-out'),
+      post('signUpEmail', '/sign-up/email'),
+      post('signInEmail', '/sign-in/email'),
+      post('resetPassword', '/reset-password'),
+      get('requestPasswordResetCallback', '/reset-password/:token'),
+      post('requestPasswordReset', '/request-password-reset', '1.3.0'),
+      post('verifyPassword', '/verify-password', '1.5.0'),
+      get('verifyEmail', '/verify-email'),
+      post('sendVerificationEmail', '/send-verification-email'),
+      post('changeEmail', '/change-email'),
+      post('changePassword', '/change-password'),
+      post('updateSession', '/update-session', '1.5.0'),
+      post('updateUser', '/update-user'),
+      post('deleteUser', '/delete-user'),
+      get('deleteUserCallback', '/delete-user/callback', '1.1.0'),
+      get('listSessions', '/list-sessions'),
+      post('revokeSession', '/revoke-session'),
+      post('revokeSessions', '/revoke-sessions'),
+      post('revokeOtherSessions', '/revoke-other-sessions'),
+      post('linkSocialAccount', '/link-social'),
+      get('listUserAccounts', '/list-accounts'),
+      post('unlinkAccount', '/unlink-account', '1.2.0'),
+      post('refreshToken', '/refresh-token', '1.3.0'),
+      post('getAccessToken', '/get-access-token', '1.3.0'),
+      get('accountInfo', '/account-info', '1.4.0'),
+    ],
+    plugins: [
+      {
+        packages: BETTER_AUTH_PLUGINS('admin'),
+        api: 'admin',
+        routes: [
+          get('listUsers', '/admin/list-users'),
+          get('getUser', '/admin/get-user', '1.4.0'),
+          post('setRole', '/admin/set-role'),
+          post('createUser', '/admin/create-user'),
+          post('adminUpdateUser', '/admin/update-user', '1.3.0'),
+          post('listUserSessions', '/admin/list-user-sessions'),
+          post('unbanUser', '/admin/unban-user'),
+          post('banUser', '/admin/ban-user'),
+          post('impersonateUser', '/admin/impersonate-user'),
+          post('stopImpersonating', '/admin/stop-impersonating', '1.1.0'),
+          post('revokeUserSession', '/admin/revoke-user-session'),
+          post('revokeUserSessions', '/admin/revoke-user-sessions'),
+          post('removeUser', '/admin/remove-user'),
+          post('setUserPassword', '/admin/set-user-password', '1.2.0'),
+          post('userHasPermission', '/admin/has-permission', '1.2.0'),
+        ],
+      },
+      {
+        packages: BETTER_AUTH_PLUGINS('organization'),
+        api: 'organization',
+        routes: [
+          post('createOrganization', '/organization/create'),
+          post('updateOrganization', '/organization/update'),
+          post('deleteOrganization', '/organization/delete'),
+          post('setActiveOrganization', '/organization/set-active'),
+          get('getOrganization', '/organization/get-organization', '1.7.0'),
+          get('getFullOrganization', '/organization/get-full-organization'),
+          get('listOrganizations', '/organization/list'),
+          post('createInvitation', '/organization/invite-member'),
+          post('cancelInvitation', '/organization/cancel-invitation'),
+          post('acceptInvitation', '/organization/accept-invitation'),
+          get('getInvitation', '/organization/get-invitation'),
+          post('rejectInvitation', '/organization/reject-invitation'),
+          get('listInvitations', '/organization/list-invitations', '1.3.0'),
+          get('getActiveMember', '/organization/get-active-member'),
+          post('checkOrganizationSlug', '/organization/check-slug', '1.2.0'),
+          post('removeMember', '/organization/remove-member'),
+          post('updateMemberRole', '/organization/update-member-role'),
+          post('leaveOrganization', '/organization/leave', '1.2.0'),
+          get('listUserInvitations', '/organization/list-user-invitations', '1.3.0'),
+          get('listMembers', '/organization/list-members', '1.4.0'),
+          get('getActiveMemberRole', '/organization/get-active-member-role', '1.4.0'),
+          post('hasPermission', '/organization/has-permission'),
+        ],
+      },
+      {
+        packages: BETTER_AUTH_PLUGINS('two-factor'),
+        api: 'twoFactor',
+        routes: [
+          post('enableTwoFactor', '/two-factor/enable'),
+          post('disableTwoFactor', '/two-factor/disable'),
+          post('getTOTPURI', '/two-factor/get-totp-uri'),
+          post('verifyTOTP', '/two-factor/verify-totp'),
+          post('sendTwoFactorOTP', '/two-factor/send-otp'),
+          post('verifyTwoFactorOTP', '/two-factor/verify-otp'),
+          post('generateBackupCodes', '/two-factor/generate-backup-codes'),
+          post('verifyBackupCode', '/two-factor/verify-backup-code'),
+        ],
+      },
+      {
+        packages: BETTER_AUTH_PLUGINS('magic-link'),
+        api: 'magicLink',
+        routes: [
+          post('signInMagicLink', '/sign-in/magic-link'),
+          get('magicLinkVerify', '/magic-link/verify'),
+        ],
+      },
+      {
+        packages: BETTER_AUTH_PLUGINS('email-otp'),
+        api: 'emailOTP',
+        routes: [
+          post('sendVerificationOTP', '/email-otp/send-verification-otp'),
+          post('checkVerificationOTP', '/email-otp/check-verification-otp', '1.4.0'),
+          post('verifyEmailOTP', '/email-otp/verify-email'),
+          post('signInEmailOTP', '/sign-in/email-otp'),
+          post('requestPasswordResetEmailOTP', '/email-otp/request-password-reset', '1.5.0'),
+          post('forgetPasswordEmailOTP', '/forget-password/email-otp'),
+          post('resetPasswordEmailOTP', '/email-otp/reset-password'),
+          post('requestEmailChangeEmailOTP', '/email-otp/request-email-change', '1.5.0'),
+          post('changeEmailEmailOTP', '/email-otp/change-email', '1.5.0'),
+        ],
+      },
+      {
+        packages: BETTER_AUTH_PLUGINS('username'),
+        api: 'username',
+        routes: [
+          post('signInUsername', '/sign-in/username'),
+          post('isUsernameAvailable', '/is-username-available', '1.3.0'),
+        ],
+      },
+      {
+        // Exported from 1.4.0 on: an app that imports it is on 1.4.0 or later.
+        packages: BETTER_AUTH_PLUGINS('device-authorization'),
+        api: 'deviceAuthorization',
+        routes: [
+          post('deviceCode', '/device/code'),
+          post('deviceToken', '/device/token'),
+          get('deviceVerify', '/device'),
+          post('deviceApprove', '/device/approve'),
+          post('deviceDeny', '/device/deny'),
+        ],
+      },
+      {
+        // Exported from better-auth/plugins in 1.2.0 to 1.4.x. 1.2.0 served the delete route on DELETE.
+        packages: ['better-auth/plugins'],
+        api: 'apiKey',
+        routes: [
+          post('createApiKey', '/api-key/create'),
+          get('getApiKey', '/api-key/get'),
+          post('updateApiKey', '/api-key/update'),
+          post('deleteApiKey', '/api-key/delete', '1.3.0'),
+          get('listApiKeys', '/api-key/list'),
+        ],
+      },
+      {
+        // Its own package from 1.5.0 on; versions read: 1.5.0 and 1.7.30.
+        packages: ['@better-auth/api-key'],
+        api: 'apiKey',
+        routes: [
+          post('createApiKey', '/api-key/create'),
+          get('getApiKey', '/api-key/get'),
+          post('updateApiKey', '/api-key/update'),
+          post('deleteApiKey', '/api-key/delete'),
+          get('listApiKeys', '/api-key/list'),
+        ],
+      },
+    ],
+  },
+  {
+    package: 'next-auth',
+    api: 'NextAuth',
+    exportName: 'default',
+    registration: 'fixed-table',
+    versions: { 'next-auth': ['4.0.0', '5.0.0-beta.32'] },
+    basePath: { option: 'basePath', default: '/api/auth' },
+    handlers: [
+      // Version 4: `NextAuth(options)` is the handler. Version 5: it returns `{ handlers: { GET, POST } }`.
+      { package: 'next-auth', api: 'default', returns: 'handler' },
+      { package: 'next-auth', api: 'default', member: 'handlers', returns: 'methods' },
+    ],
+    routes: AUTHJS_ROUTES,
+  },
+  {
+    package: '@auth/express',
+    api: 'ExpressAuth',
+    registration: 'fixed-table',
+    versions: { '@auth/express': ['0.5.0', '0.12.3'] },
+    basePath: { mount: true },
+    handlers: [{ package: '@auth/express', api: 'ExpressAuth', returns: 'handler' }],
+    routes: AUTHJS_ROUTES,
+  },
+] as const satisfies readonly LibraryRouteTable[];
+
+export interface LibraryTableRoute {
+  /** The library's name for what the route does. Not unique: one operation can be served on several methods. */
+  operation: string;
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+  /** Under the base path. A `:name` segment is a parameter. */
+  path: string;
+  /** The first version the route was read from, per package; absent when it is in every version read. */
+  since?: Readonly<Record<string, string>>;
+  query?: readonly string[] | 'whole';
+  body?: 'whole';
+}
+
+export interface LibraryTablePlugin {
+  /** The modules the plugin factory is imported from. */
+  packages: readonly string[];
+  /** Its export name. */
+  api: string;
+  routes: readonly LibraryTableRoute[];
+}
+
+export interface LibraryTableHandler {
+  /** The module the handler factory is imported from, and its export (`default` for a default export). */
+  package?: string;
+  api?: string;
+  /** The argument holding the library's instance, for a factory that takes one. */
+  instanceArgument?: number;
+  /** A member read off the instance (`auth.handler`) or off what the factory returns (`handlers`). */
+  member?: string;
+  /** `handler`: a request handler. `methods`: an object of route-file method exports (`GET`, `POST`, …). */
+  returns: 'handler' | 'methods';
+}
+
+export interface LibraryRouteTable {
+  package: string;
+  /** The API that makes the library's instance. */
+  api: string;
+  /** Its export name, when that is not `api` (`default` for a default export). */
+  exportName?: string;
+  registration: 'fixed-table';
+  /** The lowest and highest version the table was read from, per package. */
+  versions: Readonly<Record<string, readonly [string, string]>>;
+  /** Where the base path comes from: an option with a default, or the mount point alone. */
+  basePath: { readonly option?: string; readonly default?: string; readonly mount?: true };
+  handlers: readonly LibraryTableHandler[];
+  routes: readonly LibraryTableRoute[];
+  plugins?: readonly LibraryTablePlugin[];
+}
+
+/**
+ * Library handlers an app mounts with `use` (`app.use('/trpc', createExpressMiddleware(...))`). A `use` with
+ * any other call is middleware as far as the map can tell, so only these become endpoints; a route method
+ * (`app.all`, `app.post`, …) with a handler built by any call does. The handlers of `LIBRARY_ROUTE_TABLES`
+ * are mount handlers too.
+ */
+export const LIBRARY_MOUNT_HANDLERS = [
+  { package: '@trpc/server/adapters/express', api: 'createExpressMiddleware' },
+  { package: '@apollo/server/express4', api: 'expressMiddleware' },
+  { package: '@as-integrations/express4', api: 'expressMiddleware' },
+  { package: '@as-integrations/express5', api: 'expressMiddleware' },
+  { package: 'graphql-http/lib/use/express', api: 'createHandler' },
+  { package: 'express-graphql', api: 'graphqlHTTP' },
+  { package: 'inngest/express', api: 'serve' },
+  { package: 'uploadthing/express', api: 'createRouteHandler' },
+  { package: '@hono/trpc-server', api: 'trpcServer' },
+] as const satisfies readonly { package: string; api: string }[];
+
 /** The whole contract, as the other repos consume it. Key order is stable so the JSON is diffable. */
 export const CAPABILITY_MANIFEST = {
   version: CAPABILITY_VERSION,
@@ -334,6 +648,8 @@ export const CAPABILITY_MANIFEST = {
   runtimeCapabilities: RUNTIME_CAPABILITIES,
   libraryRouteRegistrations: LIBRARY_ROUTE_REGISTRATIONS,
   libraryRouteRegistrars: LIBRARY_ROUTE_REGISTRARS,
+  libraryRouteTables: LIBRARY_ROUTE_TABLES,
+  libraryMountHandlers: LIBRARY_MOUNT_HANDLERS,
 } as const;
 
 /**

@@ -98,6 +98,10 @@ const NOT_AN_ENDPOINT: Record<string, { why: string; files: string[] }> = {
     why: 'the base path the per-site endpoints are built on, not an endpoint itself',
     files: ['src/device-flow.ts', 'src/protect/detections.js', 'src/protect/engine/pulse-client.js', 'src/protect/live-report.js'],
   },
+  'api/auth': {
+    why: "the default base path of an authentication library's route table, which the map reads in the scanned app's source",
+    files: ['src/map/capabilities.ts'],
+  },
   'api/tasks': {
     why: "a route in the demo's own throwaway app on localhost, used as the default exploit target",
     files: ['src/cli.ts', 'src/demo.ts'],

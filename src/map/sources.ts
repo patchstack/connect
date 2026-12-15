@@ -9,6 +9,9 @@ export function hasEntrySignal(text: string): boolean {
   return (
     text.includes('createServerFn') ||
     /\bexport\s+(async\s+)?(function|const)\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/.test(text) ||
+    // `export const { GET, POST } = …` and `export { handler as GET }` / `export { GET } from '…'`.
+    /\bexport\s+(const|let|var)\s*\{[^=]*\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b[^=]*\}\s*=/.test(text) ||
+    /\bexport\s*\{[^}]*\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b[^}]*\}/.test(text) ||
     ROUTE_CALL_RE.test(text) ||
     text.includes("'use server'") || text.includes('"use server"') ||
     text.includes('Deno.serve') || /\bserve\s*\(/.test(text)

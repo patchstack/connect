@@ -1,8 +1,8 @@
 import type { Endpoint, Sink, TsModule } from './types.js';
 import { hasExport, isFnLike, methodFromObjectArg, spanOf, unwindChain } from './ast.js';
 import type { Bindings } from './bindings.js';
-import { functionNameFromPath, isPagesApiFile, isRoutePath, ROUTE_REGISTER, routeFromChain, routeObject } from './routes.js';
-import { declarationOf } from './scope.js';
+import { catchAllRoute, functionNameFromPath, isPagesApiFile, isRoutePath, ROUTE_REGISTER, routeFromChain, routeFromFilePath, routeObject } from './routes.js';
+import { boundIdentifiers, declarationOf } from './scope.js';
 import { withCoordinates } from './coordinates.js';
 import { inputsFromHandler, inputsFromValidator } from './inputs.js';
 import { sinksFrom, type LocalSinks, type SinkContext } from './sinks.js';
@@ -11,6 +11,7 @@ import { collectInvocations } from './invocations.js';
 import { resolveHandlerArg, type HandlerFn, type HandlerImport } from './handler-refs.js';
 import { chainReceiver } from './mounts.js';
 import { libraryRoutes } from './library-routes.js';
+import { handlerCallEndpoint, handlerOrigin, isMountHandler, rootOnlyRoutes, tableRoutes, traceHandler, traceModuleExport, type HandlerMount, type Traced } from './library-handlers.js';
 
 /**
  * The router or app each route registration was made on, by the identifier it hangs off (`router` in
@@ -23,6 +24,18 @@ export interface PendingHandlerRef extends HandlerImport {
   method?: string;
   route: string;
   receiver?: string;
+  /** A route file's method export (`export { handler as GET }`), rather than a route registration. */
+  routeHandler?: { routeDynamic?: boolean };
+}
+
+/** A route file's method export, or a Pages Router default export, whose handler is not a function written in place. */
+interface MethodExport {
+  /** The exported method; undefined for a default export, which serves every method. */
+  method?: string;
+  node: any;
+  /** The exported expression, or the module and export it is re-exported from. */
+  expr?: any;
+  reexport?: { specifier: string; exportName: string };
 }
 
 export interface HandlerDiscovery {
@@ -49,6 +62,23 @@ export function extractFromFile(
   const remember = (ep: Omit<Endpoint, 'file'>, receiver: string) => {
     endpointReceiver.set(ep, receiver);
     out.push(ep);
+  };
+  const methodExports: MethodExport[] = [];
+  // A handler a library call built, mounted on a router: the mount is an endpoint, and a route table's
+  // routes are emitted under it when they can be established.
+  const mountLibraryHandler = (traced: Traced, node: any, route: string, method: string | undefined, viaUse: boolean, receiver: string) => {
+    const mount: HandlerMount = { registrationPath: route, viaUse, onRouter: true, ...(method ? { methods: new Set([method]) } : {}) };
+    const table = tableRoutes(traced, mount, node, ts, ctx);
+    remember(handlerCallEndpoint(route, 'route-registration', traced, node, ts, {
+      method,
+      route,
+      registrar: table?.registrar,
+      pathDynamic: table !== undefined && table.endpoints === undefined,
+    }), receiver);
+    for (const ep of table?.endpoints ?? []) {
+      if (table?.rootOnly) rootOnlyRoutes.add(ep);
+      remember(ep, receiver);
+    }
   };
 
   const visit = (node: any) => {
@@ -85,6 +115,26 @@ export function extractFromFile(
           } else if (isServerActionsFile) {
             out.push(handlerEntry(decl.name.text, 'server-action', decl.initializer.parameters, decl.initializer.body, ts, localSinks, bindings, ctx, spanOf(decl)));
           }
+        } else if (ts.isIdentifier(decl.name) && decl.initializer && HTTP_METHODS.has(decl.name.text)) {
+          // (2e) `export const GET = handler`, `export const GET = createHandler(config)`.
+          methodExports.push({ method: decl.name.text, node: decl, expr: decl.initializer });
+        } else if (ts.isObjectBindingPattern(decl.name) && decl.initializer) {
+          // (2e) `export const { GET, POST } = toHandler(x)`, `export const { handlers: { GET, POST } } = lib(config)`.
+          for (const id of boundIdentifiers(decl.name, ts)) {
+            if (HTTP_METHODS.has(id.text)) methodExports.push({ method: id.text, node: decl, expr: id });
+          }
+        }
+      }
+    }
+
+    // (2e) `export { handler as GET, handler as POST }`, `export { GET, POST } from './auth'`.
+    if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.exportClause && ts.isNamedExports(node.exportClause)) {
+      for (const el of node.exportClause.elements) {
+        if (el.isTypeOnly || !HTTP_METHODS.has(el.name.text)) continue;
+        const local = el.propertyName ?? el.name;
+        if (!node.moduleSpecifier) methodExports.push({ method: el.name.text, node: el, expr: local });
+        else if (ts.isStringLiteralLike(node.moduleSpecifier)) {
+          methodExports.push({ method: el.name.text, node: el, reexport: { specifier: node.moduleSpecifier.text, exportName: local.text } });
         }
       }
     }
@@ -104,6 +154,9 @@ export function extractFromFile(
       const handler = defaultExportedHandler(node, ts);
       if (handler) {
         out.push(handlerEntry(handler.name ?? 'default', 'default-export', handler.fn.parameters, handler.fn.body, ts, localSinks, bindings, ctx, spanOf(handler.fn)));
+      } else if (ts.isExportAssignment(node) && !node.isExportEquals) {
+        // `export default NextAuth(options)`, `export default toNodeHandler(auth.handler)`.
+        methodExports.push({ node, expr: node.expression });
       }
     }
 
@@ -158,9 +211,23 @@ export function extractFromFile(
               route,
               ...spanOf(node),
             }), routeReceiver(node.expression.expression));
-          } else if (resolved) {
-            handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver: routeReceiver(node.expression.expression) });
-          } else handlerDiscovery.unresolved++;
+          } else {
+            // A handler a library call built: `app.all('/api/auth/*', toNodeHandler(auth))`. One the app builds
+            // itself (a local factory, a `bind`) is an untraced handler and gets no endpoint.
+            const traced = resolved ? undefined : traceHandler(handler, ts, bindings, ctx);
+            if (resolved) {
+              handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver: routeReceiver(node.expression.expression) });
+            } else if (traced && traced.kind !== 'fn' && handlerOrigin(traced, ts).package !== undefined) {
+              mountLibraryHandler(traced, node, route, method, false, routeReceiver(node.expression.expression));
+            } else handlerDiscovery.unresolved++;
+          }
+        } else if (mname === 'use' && !fromChain && route !== undefined && isRoutePath(route) && args.length >= 2 && handler && !isFnLike(handler, ts)) {
+          // A library handler mounted at a path: `app.use('/trpc', createExpressMiddleware(opts))`. Any other
+          // call is middleware as far as the map can tell.
+          const traced = traceHandler(handler, ts, bindings, ctx);
+          if (traced && isMountHandler(traced, ts, ctx)) {
+            mountLibraryHandler(traced, node, route, undefined, true, routeReceiver(node.expression.expression));
+          }
         }
       }
       // (3b) Fastify object form: `app.route({ method, url, handler })` — one endpoint per method.
@@ -181,6 +248,88 @@ export function extractFromFile(
     ts.forEachChild(node, visit);
   };
   visit(sf);
+  out.push(...methodExportEntries(methodExports, ts, localSinks, bindings, ctx, handlerDiscovery));
+  return out;
+}
+
+/**
+ * The endpoints of a route file's method exports whose handler is not a function written in place. A
+ * function found by following the export is analysed like any handler; anything else is a handler a call
+ * built (`handlerCall`), with the file's route and no flows. When that call is a route table's handler, the
+ * table's routes under the file's catch-all are emitted too, once per handler, for the methods exported.
+ */
+function methodExportEntries(
+  exports: MethodExport[],
+  ts: TsModule,
+  localSinks: LocalSinks,
+  bindings: Bindings,
+  ctx: SinkContext,
+  handlerDiscovery: HandlerDiscovery,
+): Omit<Endpoint, 'file'>[] {
+  // Only a route file's exports are served: a module that a route file re-exports from is not a route itself.
+  const fileRoute = routeFromFilePath(ctx.owner);
+  if (exports.length === 0 || fileRoute.route === undefined) return [];
+  const out: Omit<Endpoint, 'file'>[] = [];
+  const built: { me: MethodExport; traced: Traced | undefined }[] = [];
+  for (const me of exports) {
+    let traced: Traced | undefined;
+    let ref: HandlerImport | undefined;
+    if (me.reexport) {
+      traced = traceModuleExport(me.reexport.specifier, me.reexport.exportName, ts, ctx);
+      ref = me.reexport;
+    } else {
+      const resolved = resolveHandlerArg(me.expr, ts, bindings, handlerDiscovery.loadWrapper);
+      if (resolved && 'fn' in resolved) {
+        out.push(handlerEntry(me.method ?? 'default', me.method ?? 'default-export', resolved.fn.parameters, resolved.fn.body, ts, localSinks, bindings, ctx, spanOf(me.node)));
+        continue;
+      }
+      traced = traceHandler(me.expr, ts, bindings, ctx);
+      if (resolved) ref = resolved.ref;
+    }
+    if (traced?.kind === 'fn') {
+      if (traced.local) {
+        out.push(handlerEntry(me.method ?? 'default', me.method ?? 'default-export', traced.fn.parameters, traced.fn.body, ts, localSinks, bindings, ctx, spanOf(me.node)));
+        continue;
+      }
+      // A function in another module is read there, with that module's imports.
+      if (ref) {
+        handlerDiscovery.pending.push({ ...ref, method: me.method, route: fileRoute.route, routeHandler: fileRoute.dynamic ? { routeDynamic: true } : {} });
+        continue;
+      }
+      traced = undefined;
+    }
+    built.push({ me, traced });
+  }
+
+  // One route table per handler call, for every method exported from it.
+  const tables = new Map<any, { traced: Traced; methods?: Set<string>; node: any }>();
+  for (const { me, traced } of built) {
+    if (traced?.kind !== 'call') continue;
+    const group = tables.get(traced.call) ?? { traced, methods: new Set<string>(), node: me.node };
+    if (me.method === undefined) group.methods = undefined;
+    else group.methods?.add(me.method);
+    tables.set(traced.call, group);
+  }
+  const catchAll = catchAllRoute(ctx.owner);
+  const registrars = new Map<any, { registrar: string; pathDynamic: boolean }>();
+  for (const [call, group] of tables) {
+    const mount: HandlerMount = {
+      ...(catchAll ? { prefix: catchAll.prefix, catchAllParam: catchAll.param } : {}),
+      ...(group.methods ? { methods: group.methods } : {}),
+    };
+    const table = tableRoutes(group.traced, mount, group.node, ts, ctx);
+    if (!table) continue;
+    registrars.set(call, { registrar: table.registrar, pathDynamic: table.endpoints === undefined });
+    out.push(...(table.endpoints ?? []));
+  }
+  for (const { me, traced } of built) {
+    const reg = traced?.kind === 'call' ? registrars.get(traced.call) : undefined;
+    out.push(handlerCallEndpoint(me.method ?? 'default', 'route-handler', traced, me.node, ts, {
+      method: me.method,
+      registrar: reg?.registrar,
+      pathDynamic: reg?.pathDynamic,
+    }));
+  }
   return out;
 }
 
@@ -196,6 +345,16 @@ export function referencedHandlerEntry(
   bindings: Bindings,
   ctx: SinkContext,
 ): Omit<Endpoint, 'file'> {
+  if (ref.routeHandler) {
+    // A route file's method export: the route is the route file's, wherever the function is written.
+    const ep = handlerEntry(ref.method ?? 'default', ref.method ?? 'default-export', fn.parameters, fn.body, ts, localSinks, bindings, ctx, {
+      method: ref.method,
+      route: ref.route,
+      ...spanOf(fn),
+    });
+    if (ref.routeHandler.routeDynamic) ep.routeDynamic = true;
+    return ep;
+  }
   return handlerEntry(ref.route, 'route-registration', fn.parameters, fn.body, ts, localSinks, bindings, ctx, {
     method: ref.method,
     route: ref.route,
