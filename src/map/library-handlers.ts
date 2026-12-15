@@ -357,6 +357,10 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
       if (match.handler.returns === 'handler') {
         // Version 4 reads the action from the catch-all parameter `nextauth`, wherever the route file is.
         if ((major !== undefined && major !== 4) || mount.catchAllParam !== 'nextauth') return undefined;
+        // It reads a web `Request` (an App Router method export) only from 4.22.0; before that it reads
+        // `req.query` and fails on every request.
+        const min = declared.get('next-auth');
+        if (mount.request === 'web' && (min === undefined || compareVersions(min, [4, 22, 0]) < 0)) return undefined;
       } else {
         // Version 5 reads it from the path after `basePath`. A function of the request configures it lazily.
         // As for better-auth, an `AUTH_URL` from the environment is taken to be an origin.

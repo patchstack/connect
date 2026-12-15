@@ -342,8 +342,9 @@ const AUTHJS_ROUTES = [
   { operation: 'session', method: 'GET', path: '/session', query: 'whole' },
   { operation: 'session', method: 'POST', path: '/session', query: 'whole', body: 'whole', since: { 'next-auth': '4.21.0' } },
   { operation: 'csrf', method: 'GET', path: '/csrf', query: 'whole' },
+  // GET `/signin/:provider` is left out: from @auth/core 0.22.0 (next-auth 5.0.0-beta.6, every @auth/express
+  // read) the sign-in page throws for a provider id and redirects to the error page.
   { operation: 'signin', method: 'GET', path: '/signin', query: 'whole' },
-  { operation: 'signin', method: 'GET', path: '/signin/:provider', query: 'whole' },
   { operation: 'signin', method: 'POST', path: '/signin/:provider', query: 'whole', body: 'whole' },
   { operation: 'signout', method: 'GET', path: '/signout', query: 'whole' },
   { operation: 'signout', method: 'POST', path: '/signout', query: 'whole', body: 'whole' },

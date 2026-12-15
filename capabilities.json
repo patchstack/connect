@@ -1697,12 +1697,6 @@
         },
         {
           "operation": "signin",
-          "method": "GET",
-          "path": "/signin/:provider",
-          "query": "whole"
-        },
-        {
-          "operation": "signin",
           "method": "POST",
           "path": "/signin/:provider",
           "query": "whole",
@@ -1802,12 +1796,6 @@
           "operation": "signin",
           "method": "GET",
           "path": "/signin",
-          "query": "whole"
-        },
-        {
-          "operation": "signin",
-          "method": "GET",
-          "path": "/signin/:provider",
           "query": "whole"
         },
         {

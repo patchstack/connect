@@ -54,6 +54,8 @@ export function extractFromFile(
   bindings: Bindings,
   ctx: SinkContext,
   handlerDiscovery: HandlerDiscovery,
+  /** The routers and apps this file creates, by receiver name (`MountFacts.routers`). */
+  routers: ReadonlyMap<string, unknown> = new Map(),
 ): Omit<Endpoint, 'file'>[] {
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
@@ -213,12 +215,17 @@ export function extractFromFile(
             }), routeReceiver(node.expression.expression));
           } else {
             // A handler a library call built: `app.all('/api/auth/*', toNodeHandler(auth))`. One the app builds
-            // itself (a local factory, a `bind`) is an untraced handler and gets no endpoint.
+            // itself (a local factory, a `bind`) is an untraced handler and gets no endpoint. `.get`/`.post`
+            // with a path and a package call is also how HTTP clients are called (`axios.post('/login',
+            // qs.stringify(body))`), so a handler outside the catalogue counts only on a router or app this file
+            // creates.
             const traced = resolved ? undefined : traceHandler(handler, ts, bindings, ctx);
+            const receiver = routeReceiver(node.expression.expression);
             if (resolved) {
-              handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver: routeReceiver(node.expression.expression) });
-            } else if (traced && traced.kind !== 'fn' && handlerOrigin(traced, ts).package !== undefined) {
-              mountLibraryHandler(traced, node, route, method, false, routeReceiver(node.expression.expression));
+              handlerDiscovery.pending.push({ ...resolved.ref, method, route, receiver });
+            } else if (traced && traced.kind !== 'fn' && handlerOrigin(traced, ts).package !== undefined
+              && (routers.has(receiver) || isMountHandler(traced, ts, ctx))) {
+              mountLibraryHandler(traced, node, route, method, false, receiver);
             } else handlerDiscovery.unresolved++;
           }
         } else if (mname === 'use' && !fromChain && route !== undefined && isRoutePath(route) && args.length >= 2 && handler && !isFnLike(handler, ts)) {

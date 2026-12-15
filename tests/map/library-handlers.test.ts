@@ -256,6 +256,20 @@ describe('library handlers mounted on a router', () => {
     });
     expect(map.endpoints).toEqual([]);
   });
+
+  it('takes a package call passed to an HTTP client for no handler', async () => {
+    const map = await mapOf({
+      'src/api.ts': lines(
+        `import axios from 'axios';`,
+        `import qs from 'qs';`,
+        `import { serialize } from 'object-to-formdata';`,
+        `const api = axios.create({ baseURL: '/' });`,
+        `export const login = (body) => axios.post('/api/login', qs.stringify(body));`,
+        `export const upload = (body) => api.put('/api/upload', serialize(body));`,
+      ),
+    }, { axios: '^1', qs: '^6' });
+    expect(map.endpoints).toEqual([]);
+  });
 });
 
 describe('better-auth route table', () => {
@@ -561,10 +575,25 @@ describe('Auth.js route table', () => {
         `const handler = NextAuth({ providers: [] });`,
         `export { handler as GET, handler as POST };`,
       ),
+    }, { 'next-auth': '^4.22.0' });
+    expect(tableRoutes(map)).toEqual(everything('next-auth', '/api/auth'));
+  });
+
+  it('emits version 4 App Router routes only from 4.22.0, and POST /session only from 4.21.0', async () => {
+    const appRouter = (version?: string) => mapOf({
+      'app/api/auth/[...nextauth]/route.ts': lines(`import NextAuth from 'next-auth';`, `const handler = NextAuth({ providers: [] });`, `export { handler as GET, handler as POST };`),
+    }, version ? { 'next-auth': version } : {});
+    // Before 4.22.0 the handler reads `req.query`, which a web Request does not have.
+    for (const version of ['^4.21.0', undefined]) {
+      const map = await appRouter(version);
+      expect(tableRoutes(map)).toEqual([]);
+      expect(handlerCalls(map)[0].handlerCall.pathDynamic).toBe(true);
+    }
+    const pages = await mapOf({
+      'pages/api/auth/[...nextauth].ts': lines(`import NextAuth from 'next-auth';`, `export default NextAuth({ providers: [] });`),
     }, { 'next-auth': '4.20.0' });
-    // POST /session arrived in 4.21.0.
-    expect(tableRoutes(map)).toEqual(baseline('next-auth', '/api/auth'));
-    expect(tableRoutes(map)).not.toContain('POST /api/auth/session');
+    expect(tableRoutes(pages)).toEqual(baseline('next-auth', '/api/auth'));
+    expect(tableRoutes(pages)).not.toContain('POST /api/auth/session');
   });
 
   it('emits no routes when the declared major does not match the shape the handler is used in', async () => {

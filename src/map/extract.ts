@@ -147,11 +147,12 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
           return parsedTarget ? findImportedHandler(parsedTarget.sf, ts, ref) : undefined;
         },
       };
-      const found = extractFromFile(sf, ts, localSinks, bindings, ctx, discovery);
+      const facts = collectMountFacts(sf, ts, bindings);
+      const found = extractFromFile(sf, ts, localSinks, bindings, ctx, discovery, facts.routers);
       for (const ref of discovery.pending) pendingRefs.push({ ref, from: file });
       unresolvedHandlerRefs += discovery.unresolved;
       // Keyed by absolute path: graph.resolveLocal answers absolute, and `--dir` may be relative.
-      mountFacts.set(resolve(file), collectMountFacts(sf, ts, bindings));
+      mountFacts.set(resolve(file), facts);
       for (const ep of found) {
         if (ep.entryKind === 'library-route' && libraryRouteCount++ >= MAX_LIBRARY_ROUTES_PER_MAP) {
           libraryRoutesOmitted++;
