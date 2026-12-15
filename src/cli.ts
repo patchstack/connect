@@ -58,7 +58,7 @@ import {
 } from './config.js';
 import { painter, renderBox, renderFindings, renderLogo } from './art.js';
 import { detectHost, HOST_NAMES, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
-import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, pnpmHeldBuilds, runInstalledSetup } from './bootstrap.js';
+import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
 import {
   buildInjectionSnippet,
   buildSandboxSnippet,
@@ -1656,6 +1656,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     console.log('Adding Patchstack to this project…');
     const quiet = process.stdout.isTTY !== true;
     const running = packageVersion();
+    const beforeAdd = snapshotBeforeAdd(cwd);
     let installed = installSelf(cwd, before.packageManager, running, { quiet });
     before = await collectGuideState(cwd);
     let heldBuilds = installed.output === null ? null : pnpmHeldBuilds(installed.output);
@@ -1676,6 +1677,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       }
     }
     if (heldBuilds !== null || !installed.ok || before.installed === null) {
+      const lockfileNote = before.packageManager === 'pnpm' ? lockfileRestoreMessage(restoreLockfileAfterFailedAdd(cwd, beforeAdd)) : null;
+      if (lockfileNote !== null) console.error(lockfileNote);
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)
