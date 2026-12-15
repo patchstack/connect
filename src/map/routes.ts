@@ -98,6 +98,7 @@ export function servesMethodExportsOnly(relFile: string): boolean {
   const parts = relFile.split(/[\\/]/).filter(Boolean);
   const base = (parts[parts.length - 1] ?? '').replace(/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/, '');
   const dirs = parts.slice(0, -1);
+  // The same test `routeFromFilePath` routes an App Router file by.
   return (base === 'route' && dirs.includes('app')) || (base === '+server' && dirs.includes('routes'));
 }
 

@@ -69,8 +69,9 @@ const NEXT_AUTH_ROUTE = lines(
 const TSCONFIG = JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['./*'] } } });
 
 const table = (pkg: string) => LIBRARY_ROUTE_TABLES.find((t) => t.package === pkg)!;
-/** The core routes a table lists, as `METHOD path`, for an app on `version` of the table's package. */
-const routesAt = (pkg: string, prefix: string, version: string, methods?: string[]) => table(pkg).routes
+/** The core routes a table lists, as `METHOD path`, for an app on `version` of the table's package, without routes an option turns on unless `withOptions`. */
+const routesAt = (pkg: string, prefix: string, version: string, methods?: string[], withOptions = false) => table(pkg).routes
+  .filter((r: any) => withOptions || !r.whenOption)
   .filter((r: any) => {
     const since = r.since?.[pkg];
     const until = r.until?.[pkg];
@@ -381,13 +382,30 @@ describe('better-auth route table', () => {
     const lockedOld = await mapOf({ ...NEXT_FILES, 'package-lock.json': npmLock({ 'better-auth': '^1.2.0' }, { 'better-auth': '1.2.4' }) }, { 'better-auth': '^1.2.0' });
     expect(tableRoutes(lockedOld)).toEqual(routesAt('better-auth', '/api/auth', '1.2.4', ['GET', 'POST']));
     expect(tableRoutes(lockedOld)).not.toContain('POST /api/auth/refresh-token');
-    const lockedNew = await mapOf({ ...NEXT_FILES, 'package-lock.json': npmLock({ 'better-auth': '~1.7.0' }, { 'better-auth': '1.8.1' }) }, { 'better-auth': '~1.7.0' });
+    const lockedNew = await mapOf({ ...NEXT_FILES, 'package-lock.json': npmLock({ 'better-auth': '^1.7.0' }, { 'better-auth': '1.8.1' }) }, { 'better-auth': '^1.7.0' });
     expect(tableRoutes(lockedNew)).toEqual([]);
+    // A stale lockfile, or one written for another app, installs a version the declared range does not admit: the range decides.
+    const stale = await mapOf({ ...NEXT_FILES, 'package-lock.json': npmLock({ 'better-auth': '~1.5.0' }, { 'better-auth': '1.3.34' }) }, { 'better-auth': '~1.5.0' });
+    expect(tableRoutes(stale)).toEqual(routesAt('better-auth', '/api/auth', '1.5.0', ['GET', 'POST']));
+    expect(tableRoutes(stale)).not.toContain('POST /api/auth/forget-password');
+    const staleWide = await mapOf({ ...NEXT_FILES, 'package-lock.json': npmLock({ 'better-auth': '^1.5.0' }, { 'better-auth': '1.3.34' }) }, { 'better-auth': '^1.5.0' });
+    expect(tableRoutes(staleWide)).toEqual([]);
     // Two installed copies: a route holds only if both serve it.
     const twoCopies = await mapOf({ ...NEXT_FILES, 'package-lock.json': npmLock({ 'better-auth': '^1.2.0' }, { 'better-auth': ['1.7.3', '1.2.4'] }) }, { 'better-auth': '^1.2.0' });
     const newer = routesAt('better-auth', '/api/auth', '1.7.3', ['GET', 'POST']);
     expect(tableRoutes(twoCopies)).toEqual(routesAt('better-auth', '/api/auth', '1.2.4', ['GET', 'POST']).filter((r) => newer.includes(r)));
     expect(tableRoutes(twoCopies)).not.toContain('POST /api/auth/forget-password');
+  });
+
+  it('takes no installed version from a lockfile above an app that declares a range it does not admit', async () => {
+    const map = await mapOf({
+      'package-lock.json': npmLock({ 'better-auth': '~1.3.0' }, { 'better-auth': '1.3.34' }),
+      'apps/a/package.json': JSON.stringify({ dependencies: { 'better-auth': '~1.6.0' } }),
+      'apps/a/lib/auth.ts': AUTH_LIB(),
+      'apps/a/app/api/auth/[...all]/route.ts': lines(`import { auth } from '../../../../lib/auth';`, `import { toNextJsHandler } from 'better-auth/next-js';`, `export const { GET, POST } = toNextJsHandler(auth);`),
+    }, { 'better-auth': '~1.3.0' });
+    expect(tableRoutes(map)).toEqual(routesAt('better-auth', '/api/auth', '1.6.0', ['GET', 'POST']));
+    expect(tableRoutes(map)).not.toContain('POST /api/auth/forget-password');
   });
 
   it('reads the installed version from a pnpm, yarn or bun lockfile', async () => {
@@ -722,6 +740,7 @@ describe('better-auth route table', () => {
         'server.ts': lines(`import { toNodeHandler } from 'better-auth/node';`, `import { auth } from './lib/auth';`, `import { app } from './app';`, `app.all('/api/auth/*', toNodeHandler(auth));`),
         'app.ts': lines(`import Fastify from 'fastify';`, `export const app = Fastify();`),
       },
+      { 'server.ts': lines(`import { feathers } from '@feathersjs/feathers';`, `import { koa } from '@feathersjs/koa';`, `import { toNodeHandler } from 'better-auth/node';`, `import { auth } from './lib/auth';`, `const app = koa(feathers());`, `app.use('/api/auth', toNodeHandler(auth));`) },
     ];
     for (const files of cases) {
       const map = await mapOf({ 'lib/auth.ts': AUTH_LIB(), ...files }, { 'better-auth': BETTER_AUTH, fastify: '^5', '@koa/router': '^13', hono: '^4' });
@@ -825,7 +844,23 @@ describe('Auth.js route table', () => {
       'tsconfig.json': TSCONFIG,
     }, { 'next-auth': '5.0.0-beta.25' });
     expect(tableRoutes(viaHandlers)).toEqual(routesAt('next-auth', '/api/auth', '5.0.0-beta.25'));
-    expect(tableRoutes(viaHandlers)).toContain('GET /api/auth/webauthn-options/:provider');
+    // The WebAuthn action serves only a WebAuthn provider, which needs the experimental flag.
+    expect(tableRoutes(viaHandlers)).not.toContain('GET /api/auth/webauthn-options/:provider');
+    const webauthn = await mapOf({
+      'auth.ts': authFile(`{ providers: [], experimental: { enableWebAuthn: true } }`),
+      'app/api/auth/[...nextauth]/route.ts': lines(`import { handlers } from '@/auth';`, `export const { GET, POST } = handlers;`),
+      'tsconfig.json': TSCONFIG,
+    }, { 'next-auth': '5.0.0-beta.25' });
+    expect(tableRoutes(webauthn)).toEqual(routesAt('next-auth', '/api/auth', '5.0.0-beta.25', undefined, true));
+    expect(tableRoutes(webauthn)).toContain('GET /api/auth/webauthn-options/:provider');
+    for (const flag of ['false', 'process.env.WEBAUTHN === "1"']) {
+      const off = await mapOf({
+        'auth.ts': authFile(`{ providers: [], experimental: { enableWebAuthn: ${flag} } }`),
+        'app/api/auth/[...nextauth]/route.ts': lines(`import { handlers } from '@/auth';`, `export const { GET, POST } = handlers;`),
+        'tsconfig.json': TSCONFIG,
+      }, { 'next-auth': '5.0.0-beta.25' });
+      expect(tableRoutes(off)).not.toContain('GET /api/auth/webauthn-options/:provider');
+    }
     const reexported = await mapOf({
       'auth.ts': lines(`import NextAuth from 'next-auth';`, `import authConfig from './auth.config';`, `export const { handlers: { GET, POST }, auth } = NextAuth({ ...authConfig, basePath: '/auth' });`),
       'auth.config.ts': `export default { providers: [] };`,
@@ -847,7 +882,7 @@ describe('Auth.js route table', () => {
     expect(tableRoutes(dynamicBase)).toEqual([]);
     // Before @auth/core 0.26.0 (next-auth 5.0.0-beta.6) there is no WebAuthn action.
     const early = await mapOf({
-      'auth.ts': authFile(`{ providers: [] }`),
+      'auth.ts': authFile(`{ providers: [], experimental: { enableWebAuthn: true } }`),
       'app/api/auth/[...nextauth]/route.ts': lines(`import { handlers } from '@/auth';`, `export const { GET, POST } = handlers;`),
       'tsconfig.json': TSCONFIG,
     }, { 'next-auth': '5.0.0-beta.5' });
@@ -869,6 +904,17 @@ describe('Auth.js route table', () => {
     expect(tableRoutes(literal)).toEqual(routesAt('next-auth', '/api/auth', '5.0.0-beta.25'));
   });
 
+  it('emits no version 5 routes for a range that admits a stable or later release, which was not read', async () => {
+    const files = {
+      'auth.ts': lines(`import NextAuth from 'next-auth';`, `export const { handlers, auth } = NextAuth({ providers: [] });`),
+      'app/api/auth/[...nextauth]/route.ts': lines(`import { handlers } from '@/auth';`, `export const { GET, POST } = handlers;`),
+      'tsconfig.json': TSCONFIG,
+    };
+    for (const range of ['^5.0.0-beta.25', '5.0.0', '^5.0.0']) {
+      expect(tableRoutes(await mapOf(files, { 'next-auth': range })), range).toEqual([]);
+    }
+  });
+
   it('emits the actions under the path ExpressAuth is mounted at with use', async () => {
     const server = (registration: string) => ({
       'server.ts': lines(`import express from 'express';`, `import { ExpressAuth } from '@auth/express';`, `const app = express();`, registration),
@@ -876,13 +922,14 @@ describe('Auth.js route table', () => {
     for (const [registration, prefix] of [[`app.use('/auth/*', ExpressAuth({ providers: [] }));`, '/auth'], [`app.use('/api/auth', ExpressAuth({ providers: [] }));`, '/api/auth']]) {
       const map = await mapOf(server(registration!), { '@auth/express': '^0.12.0' });
       expect(tableRoutes(map)).toEqual(routesAt('@auth/express', prefix!, '0.12.0'));
-      expect(tableRoutes(map)).toContain(`GET ${prefix}/webauthn-options/:provider`);
     }
+    const webauthn = await mapOf(server(`app.use('/auth', ExpressAuth({ providers: [], experimental: { enableWebAuthn: true } }));`), { '@auth/express': '^0.12.0' });
+    expect(tableRoutes(webauthn)).toContain('GET /auth/webauthn-options/:provider');
     // A route method leaves `req.baseUrl` empty, so the library cannot find its actions.
     const all = await mapOf(server(`app.all('/auth/*', ExpressAuth({ providers: [] }));`), { '@auth/express': '^0.12.0' });
     expect(tableRoutes(all)).toEqual([]);
     expect(handlerCalls(all)[0].handlerCall).toEqual({ package: '@auth/express', api: 'ExpressAuth', registrar: '@auth/express', pathDynamic: true });
-    const early = await mapOf(server(`app.use('/auth', ExpressAuth({ providers: [] }));`), { '@auth/express': '0.5.0' });
+    const early = await mapOf(server(`app.use('/auth', ExpressAuth({ providers: [], experimental: { enableWebAuthn: true } }));`), { '@auth/express': '0.5.0' });
     expect(tableRoutes(early)).toContain('GET /auth/session');
     expect(tableRoutes(early)).not.toContain('GET /auth/webauthn-options/:provider');
   });
@@ -906,7 +953,7 @@ describe('helpers', () => {
     expect(admittedRange('5.0.0-beta.25')).toEqual({ low: '5.0.0-beta.25', high: '5.0.0-beta.25', highInclusive: true });
     expect(admittedRange('^5.0.0-beta.25')).toEqual({ low: '5.0.0-beta.25', high: '6.0.0-0' });
     expect(admittedRange('^1.4.0 || ~1.2.0')).toEqual({ low: '1.2.0', high: '2.0.0-0' });
-    for (const unknown of ['latest', '*', '', 'workspace:*', '<2', 'github:x/y', 'npm:better-auth@1']) expect(admittedRange(unknown)).toBeUndefined();
+    for (const unknown of ['latest', '*', '', 'workspace:*', '<2', 'github:x/y', 'npm:better-auth@1', '^1.6.0 <1.3.0', '>1.2.0 <1.2.0']) expect(admittedRange(unknown)).toBeUndefined();
   });
 
   it('keeps a whole range inside the versions a table was read from, prerelease tags included', () => {
@@ -917,10 +964,11 @@ describe('helpers', () => {
     expect(inside(admittedRange('1.8.0-beta.1')!, '1.0.0', ceiling)).toBe(false);
     expect(inside(admittedRange('>=1.0.0 <1.8.0')!, '1.0.0', ceiling)).toBe(true);
     expect(inside(admittedRange('^0.9.0 || ~1.2')!, '1.0.0', ceiling)).toBe(false);
-    expect(ceilingAfter('5.0.0-beta.32')).toBe('6.0.0-0');
+    expect(ceilingAfter('5.0.0-beta.32')).toBe('5.0.0');
     expect(ceilingAfter('0.12.3')).toBe('0.13.0-0');
-    expect(inside(admittedRange('^5.0.0-beta.25')!, '4.0.0', '6.0.0-0')).toBe(true);
-    expect(inside(admittedRange('6.0.0-beta.1')!, '4.0.0', '6.0.0-0')).toBe(false);
+    expect(inside(admittedRange('5.0.0-beta.25')!, '4.0.0', '5.0.0')).toBe(true);
+    expect(inside(admittedRange('^5.0.0-beta.25')!, '4.0.0', '5.0.0')).toBe(false);
+    expect(inside(admittedRange('^4.24.0')!, '4.0.0', '5.0.0')).toBe(true);
   });
 
   it('reads the static prefix of a registration path', () => {

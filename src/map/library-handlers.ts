@@ -412,6 +412,7 @@ function establishRoutes(match: TableMatch, mount: HandlerMount, ts: TsModule, c
       const running = declared.get(pkg);
       if (!running || !atLeast(running, since)) return false;
     }
+    if (route.whenOption !== undefined && !optionIsTrue(options, route.whenOption, ts, ctx)) return false;
     for (const [pkg, until] of Object.entries(route.until ?? {})) {
       if (!relevant.has(pkg)) continue;
       const running = declared.get(pkg);
@@ -562,6 +563,15 @@ function isMutated(name: any, ts: TsModule): boolean {
   visit(name.getSourceFile());
   mutated.set(name, found);
   return found;
+}
+
+/** Whether an option, a dotted path through object literals, is the literal `true`. */
+function optionIsTrue(options: Map<string, OptionValue> | null, path: string, ts: TsModule, ctx: SinkContext): boolean {
+  const [key, ...rest] = path.split('.');
+  const v = options?.get(key!);
+  if (!v) return false;
+  if (rest.length === 0) return unwrap(v.node, ts)?.kind === ts.SyntaxKind.TrueKeyword;
+  return optionIsTrue(readOptions(v.node, ts, v.bindings, ctx, v.file, 1), rest.join('.'), ts, ctx);
 }
 
 /** A string option: its value, undefined when absent, or null when present but not a literal. */

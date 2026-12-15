@@ -355,8 +355,9 @@ const AUTHJS_ROUTES = [
   { operation: 'callback', method: 'POST', path: '/callback/:provider', query: 'whole', body: 'whole' },
   { operation: 'verify-request', method: 'GET', path: '/verify-request', query: 'whole' },
   { operation: 'error', method: 'GET', path: '/error', query: 'whole' },
-  // From @auth/core 0.26.0. Without a provider id the action has no WebAuthn provider and fails.
-  { operation: 'webauthn-options', method: 'GET', path: '/webauthn-options/:provider', query: 'whole', since: { 'next-auth': '5.0.0-beta.6', '@auth/express': '0.5.1' } },
+  // From @auth/core 0.26.0, for a WebAuthn provider, which needs `experimental.enableWebAuthn`. Without a
+  // provider id the action has no WebAuthn provider and fails.
+  { operation: 'webauthn-options', method: 'GET', path: '/webauthn-options/:provider', query: 'whole', since: { 'next-auth': '5.0.0-beta.6', '@auth/express': '0.5.1' }, whenOption: 'experimental.enableWebAuthn' },
 ] as const satisfies readonly LibraryTableRoute[];
 
 const get = (operation: string, path: string, since?: string, until?: string) =>
@@ -587,6 +588,8 @@ export interface LibraryTableRoute {
   since?: Readonly<Record<string, string>>;
   /** The first version that no longer serves the route, per package; absent when the newest version read serves it. */
   until?: Readonly<Record<string, string>>;
+  /** An option (a dotted path) that must be the literal `true` in the library's options for the route to be served. */
+  whenOption?: string;
   query?: readonly string[] | 'whole';
   body?: 'whole';
 }

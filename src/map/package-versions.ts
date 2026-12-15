@@ -43,9 +43,15 @@ export function below(admitted: Admitted, bound: string): boolean {
   return admitted.highInclusive ? c < 0 : c <= 0;
 }
 
-/** The first release past the versions a table was read from: the next major, or the next minor for 0.x or a table whose minors break. */
+/**
+ * The first release past the versions a table was read from: the next major, or the next minor for 0.x or
+ * a table whose minors break. For a table read up to a prerelease, that release.
+ */
 export function ceilingAfter(highest: string, breaking?: 'minor'): Version {
-  const [major, minor] = exactVersion(highest)!.split(/[.-]/).map(Number) as [number, number];
+  const exact = exactVersion(highest)!;
+  // A table read up to a prerelease was never read at the release itself.
+  if (exact.includes('-')) return exact.slice(0, exact.indexOf('-'));
+  const [major, minor] = exact.split(/[.-]/).map(Number) as [number, number];
   return major > 0 && breaking !== 'minor' ? lineStart(major + 1) : lineStart(major, minor + 1);
 }
 
@@ -170,6 +176,8 @@ function alternativeSpan(text: string): Admitted | undefined {
     }
   }
   if (low === undefined) return undefined;
+  // A range no version satisfies (`^1.6.0 <1.3.0`) says nothing about what is installed.
+  if (high !== undefined && (highInclusive ? cmp(low, high) > 0 : cmp(low, high) >= 0)) return undefined;
   return { low, ...(high !== undefined ? { high, ...(highInclusive ? { highInclusive } : {}) } : {}) };
 }
 
@@ -246,13 +254,30 @@ export async function loadInstalledVersions(cwd: string, files: readonly string[
 }
 
 /**
- * The versions of `pkg` the app can be running: those its lockfile installs, or, with no lockfile entry,
- * those the range package.json declares. Undefined when neither says (no declaration, or a range without
- * a readable lower bound).
+ * The versions of `pkg` the app can be running: those its lockfile installs that the nearest package.json
+ * range admits, or, when the lockfile has none of those, every version that range admits. A lockfile can
+ * be stale, or belong to another app in the repository, so an installed version outside the declared range
+ * is not taken for this file's. Undefined when nothing says (no declaration and no lockfile entry, or a
+ * range without a readable lower bound).
  */
 export function versionsOf(pkg: string, file: string, graph: ModuleGraph): Admitted | undefined {
-  const installed = installedByRun.get(graph)?.get(pkg);
-  if (installed && installed.length > 0) return installedSpan(installed);
+  const installed = installedByRun.get(graph)?.get(pkg) ?? [];
   const range = declaredRange(pkg, file, graph);
-  return range === undefined ? undefined : admittedRange(range);
+  const declared = range === undefined ? undefined : admittedRange(range);
+  if (range !== undefined && !declared) {
+    // A range the map cannot read (`workspace:*`, a tag): the installed versions are all there is.
+    return installed.length > 0 ? installedSpan(installed) : undefined;
+  }
+  const matching = declared ? installed.filter((v) => admits(declared, v)) : installed;
+  if (matching.length > 0) return installedSpan(matching);
+  return declared;
+}
+
+/** Whether a version lies within a span. */
+function admits(span: Admitted, version: string): boolean {
+  const v = exactVersion(version);
+  if (v === undefined || cmp(v, span.low) < 0) return false;
+  if (span.high === undefined) return true;
+  const c = cmp(v, span.high);
+  return span.highInclusive ? c <= 0 : c < 0;
 }

@@ -55,7 +55,7 @@ export function extractFromFile(
   ctx: SinkContext,
   handlerDiscovery: HandlerDiscovery,
   /** The routers and apps this file creates, by receiver name (`MountFacts.routers`). */
-  routers: ReadonlyMap<string, { kind: string }> = new Map(),
+  routers: ReadonlyMap<string, { kind: string; koa?: true }> = new Map(),
 ): Omit<Endpoint, 'file'>[] {
   const out: Omit<Endpoint, 'file'>[] = [];
   const isServerActionsFile = fileHasUseServer(sf, ts);
@@ -71,8 +71,8 @@ export function extractFromFile(
   const mountLibraryHandler = (traced: Traced, node: any, route: string, method: string | undefined, viaUse: boolean, receiver: string) => {
     // Express routers and apps hand a handler Node's request and response. A Fastify, Koa or Hono route
     // hands it the framework's own objects, and a router made elsewhere could be any of these.
-    const kind = routers.get(receiver)?.kind;
-    const request = kind === 'express' || kind === 'app' ? 'node' : 'other';
+    const router = routers.get(receiver);
+    const request = router && !router.koa && (router.kind === 'express' || router.kind === 'app') ? 'node' : 'other';
     const mount: HandlerMount = { registrationPath: route, viaUse, onRouter: true, request, ...(method ? { methods: new Set([method]) } : {}) };
     const table = tableRoutes(traced, mount, node, ts, ctx);
     remember(handlerCallEndpoint(route, 'route-registration', traced, node, ts, {

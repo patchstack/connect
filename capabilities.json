@@ -1781,7 +1781,8 @@
           "since": {
             "next-auth": "5.0.0-beta.6",
             "@auth/express": "0.5.1"
-          }
+          },
+          "whenOption": "experimental.enableWebAuthn"
         }
       ]
     },
@@ -1894,7 +1895,8 @@
           "since": {
             "next-auth": "5.0.0-beta.6",
             "@auth/express": "0.5.1"
-          }
+          },
+          "whenOption": "experimental.enableWebAuthn"
         }
       ]
     }

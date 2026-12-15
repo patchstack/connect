@@ -51,7 +51,8 @@ export interface Mount {
 }
 
 export interface MountFacts {
-  routers: Map<string, { kind: RouterKind; ownPrefix: string | null }>;
+  /** `koa` marks an app on Koa (`new Koa()`, `koa(feathers())`), whose handlers take Koa's context. */
+  routers: Map<string, { kind: RouterKind; ownPrefix: string | null; koa?: true }>;
   /** export name (`default` included) → local name */
   exports: Map<string, string>;
   /** Top-level constants holding a path or a list of paths, by local name. */
@@ -168,7 +169,7 @@ function stringList(node: any, ts: TsModule): string[] | undefined {
 }
 
 /** What a router- or app-creating initializer makes, if it makes one. */
-function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKind; ownPrefix: string | null } | undefined {
+function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKind; ownPrefix: string | null; koa?: true } | undefined {
   if (!init) return undefined;
   // `.basePath('/api')` on a Hono app.
   if (ts.isCallExpression(init) && ts.isPropertyAccessExpression(init.expression) && init.expression.name.text === 'basePath') {
@@ -202,7 +203,7 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
       const spec = from(callee.text);
       const exported = bindings.isPackageMember(callee.text) ? (bindings.exportNameOf(callee.text) ?? callee.text) : 'default';
       if ((spec === '@feathersjs/express' && exported === 'default') || (spec === '@feathersjs/koa' && ['default', 'koa'].includes(exported))) {
-        return { kind: 'app', ownPrefix: '' };
+        return { kind: 'app', ownPrefix: '', ...(spec === '@feathersjs/koa' ? { koa: true as const } : {}) };
       }
     }
     if (ts.isCallExpression(callee) && isGlobal(callee.expression, 'require', ts) && callee.arguments.length === 1) {
@@ -217,7 +218,7 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
   if (ts.isIdentifier(callee)) {
     const spec = from(callee.text);
     if (spec === '@koa/router' || spec === 'koa-router') return { kind: 'koa', ownPrefix: prefixOption(init.arguments?.[0], ts) };
-    if (spec === 'koa') return { kind: 'app', ownPrefix: '' };
+    if (spec === 'koa') return { kind: 'app', ownPrefix: '', koa: true };
     if (spec === 'hono' && callee.text === 'Hono') return { kind: 'hono', ownPrefix: '' };
   }
   return undefined;
@@ -328,7 +329,7 @@ function mountPrefix(arg: any, ts: TsModule, bindings: Bindings, routers: Map<st
 }
 
 export function collectMountFacts(sf: any, ts: TsModule, bindings: Bindings): MountFacts {
-  const routers = new Map<string, { kind: RouterKind; ownPrefix: string | null }>();
+  const routers = new Map<string, { kind: RouterKind; ownPrefix: string | null; koa?: true }>();
   const exports = new Map<string, string>();
   const constants = new Map<string, string[]>();
   const importedReceivers = new Map<string, ModuleRef>();
