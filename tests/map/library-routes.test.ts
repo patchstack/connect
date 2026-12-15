@@ -104,7 +104,9 @@ describe('model resources registered with serve(router, Model, options)', () => 
 
     const update = map.endpoints.find((e: any) => e.libraryRoute?.operation === 'update' && e.method === 'PATCH');
     expect(update).toMatchObject({ route: '/rest/v2/Gadget/:id', routeDynamic: true });
-    expect(update.inputs).toEqual([{ id: 'post:*', name: '*', source: 'body', runtimeParameter: 'body', requiresCapability: 'deep-key' }]);
+    // The library parses the query string on every route, and hands the whole body to the update.
+    expect(update.inputs.map((i: any) => i.id)).toEqual(['get:query', 'get:populate', 'get:select', 'get:sort', 'get:limit', 'get:skip', 'get:distinct', 'post:*']);
+    expect(update.inputs.at(-1)).toEqual({ id: 'post:*', name: '*', source: 'body', runtimeParameter: 'body', requiresCapability: 'deep-key' });
   });
 
   it('reads the name option, constants in the file, constants a module exports, and a version holding /:id', async () => {
@@ -196,7 +198,7 @@ describe('model resources registered with serve(router, Model, options)', () => 
       // The inputs the library reads are still known: only the path is not.
       expect(e.inputs.length + Number(e.libraryRoute.operation === 'deleteById')).toBeGreaterThan(0);
     }
-    expect(map.coverage.notes.join(' ')).toContain('have a path that could not be read statically');
+    expect(map.coverage.notes.join(' ')).toContain('have a route that could not be established statically');
   });
 
   it('marks the routes pathDynamic when the router cannot be traced, since it may be mounted anywhere', async () => {
@@ -235,6 +237,58 @@ describe('model resources registered with serve(router, Model, options)', () => 
       expect(e.route).toBeUndefined();
       expect(e.libraryRoute.pathDynamic).toBe(true);
     }
+  });
+
+  it('gives no route for options written through after declaration, or an export assigned twice', async () => {
+    const map = await mapOf({
+      'config.js': lines(`exports.PREFIX = '/a';`, `exports.PREFIX = '/b';`),
+      'models/widget.js': WIDGET_MODEL,
+      'server.js': lines(
+        `const express = require('express');`,
+        `const { serve } = require('express-restify-mongoose');`,
+        `const { PREFIX } = require('./config');`,
+        `const Widget = require('./models/widget');`,
+        `const app = express();`,
+        `const opts = { prefix: '/api' };`,
+        `opts.prefix = '/internal';`,
+        `serve(app, Widget, opts);`,
+        `serve(app, Widget, { prefix: PREFIX });`,
+      ),
+    });
+    const library = map.endpoints.filter((e: any) => e.entryKind === 'library-route');
+    expect(library.length).toBe(2 * LIBRARY_ROUTE_REGISTRARS[0].operations.length);
+    for (const e of library) expect(e.route).toBeUndefined();
+  });
+
+  it('falls back to the model name when the name option is not a string, as the library does', async () => {
+    const routes = await libraryRoutes({
+      'models/widget.js': WIDGET_MODEL,
+      'server.js': lines(
+        `const express = require('express');`,
+        `const { serve } = require('express-restify-mongoose');`,
+        `const Widget = require('./models/widget');`,
+        `const app = express();`,
+        `serve(app, Widget, { name: 5 });`,
+      ),
+    });
+    expect(routes).toContain('find GET /api/v1/Widget');
+  });
+
+  it('emits the routes once per prefix when the router is mounted at several', async () => {
+    const routes = await libraryRoutes({
+      'models/widget.js': WIDGET_MODEL,
+      'server.js': lines(
+        `const express = require('express');`,
+        `const { serve } = require('express-restify-mongoose');`,
+        `const Widget = require('./models/widget');`,
+        `const app = express();`,
+        `const router = express.Router();`,
+        `serve(router, Widget, { prefix: '', version: '' });`,
+        `app.use('/a', router);`,
+        `app.use('/b', router);`,
+      ),
+    });
+    expect(routes.filter((r: string) => r.startsWith('find '))).toEqual(['find GET /a/Widget', 'find GET /b/Widget']);
   });
 
   it('ignores a serve that is not the registrar', async () => {
@@ -277,12 +331,14 @@ describe('Feathers services mounted with app.use(path, service)', () => {
     const library = map.endpoints.filter((e: any) => e.entryKind === 'library-route');
     expect(library.map((e: any) => `${e.libraryRoute.operation} ${e.method} ${e.route}`).sort()).toEqual([
       'create POST /notes',
+      'create POST /notes/:id',
       'find GET /notes',
       'get GET /notes/:id',
       'patch PATCH /notes',
       'patch PATCH /notes/:id',
       'remove DELETE /notes',
       'remove DELETE /notes/:id',
+      'update PUT /notes',
       'update PUT /notes/:id',
     ]);
     const create = library.find((e: any) => e.libraryRoute.operation === 'create');
@@ -312,8 +368,80 @@ describe('Feathers services mounted with app.use(path, service)', () => {
         `app.use('/tags', tags);`,
       ]),
     });
-    expect(routes).toEqual(expect.arrayContaining(['find GET /reports', 'rebuild POST /reports', 'get GET /tags/:id']));
-    expect(routes.filter((r: string) => r.includes('/reports'))).toEqual(['find GET /reports', 'rebuild POST /reports']);
+    // The object only has `get`, and Feathers serves only the methods a service has.
+    expect(routes).toEqual(['find GET /reports', 'get GET /tags/:id', 'rebuild POST /reports']);
+  });
+
+  it('emits the methods a service visibly has when no methods option is given', async () => {
+    const routes = await libraryRoutes({
+      'app.ts': FEATHERS_APP([
+        `class Feed { async find() { return []; } async create(data: unknown) { return data; } static get() {} }`,
+        `class Store extends MemoryService { async archive() {} }`,
+        `app.use('/feed', new Feed());`,
+        `app.use('/store', new Store());`,
+      ]),
+    });
+    expect(routes.filter((r: string) => r.includes('/feed'))).toEqual(['create POST /feed', 'create POST /feed/:id', 'find GET /feed']);
+    // A class extending a database adapter has every standard method.
+    expect(routes.filter((r: string) => r.includes('/store'))).toHaveLength(LIBRARY_ROUTE_REGISTRARS[1].operations.length);
+  });
+
+  it('reads a methods list exported by another module, as generated apps declare it', async () => {
+    const routes = await libraryRoutes({
+      'users.shared.ts': lines(`export const userPath = 'users';`, `export const userMethods = ['find', 'get'] as const;`),
+      'app.ts': FEATHERS_APP([
+        `import { userPath, userMethods } from './users.shared';`,
+        `app.use(userPath, new MemoryService(), { methods: userMethods });`,
+      ]),
+    });
+    expect(routes).toEqual(['find GET /users', 'get GET /users/:id']);
+  });
+
+  it('gives the routes no path when the methods served cannot be read', async () => {
+    const map = await mapOf({
+      'app.ts': FEATHERS_APP([
+        `import { BlobService } from 'feathers-blob';`,
+        `const base = { events: [] };`,
+        `const methods = ['find'];`,
+        `methods.push('remove');`,
+        `app.use('/spread', new MemoryService(), { ...base });`,
+        `app.use('/mutated', new MemoryService(), { methods });`,
+        `app.use('/computed', new MemoryService(), { methods: process.env.METHODS as any });`,
+        `app.use('/blobs', new BlobService({}));`,
+      ]),
+    });
+    const library = map.endpoints.filter((e: any) => e.entryKind === 'library-route');
+    expect(library.length).toBe(4 * LIBRARY_ROUTE_REGISTRARS[1].operations.length);
+    for (const e of library) {
+      expect(e.route).toBeUndefined();
+      expect(e.libraryRoute.pathDynamic).toBe(true);
+    }
+  });
+
+  it('uses the fixed methods of a known service from another Feathers package', async () => {
+    const routes = await libraryRoutes({
+      'app.ts': FEATHERS_APP([
+        `import { AuthenticationService } from '@feathersjs/authentication';`,
+        `app.use('/authentication', new AuthenticationService(app));`,
+      ]),
+    });
+    expect(routes).toEqual(['create POST /authentication', 'create POST /authentication/:id', 'remove DELETE /authentication', 'remove DELETE /authentication/:id']);
+  });
+
+  it('reads an app built with require', async () => {
+    const routes = await libraryRoutes({
+      'app.js': lines(
+        `const feathers = require('@feathersjs/feathers');`,
+        `const express = require('@feathersjs/express');`,
+        `const memory = require('feathers-memory');`,
+        `const app = express(feathers());`,
+        `app.configure(express.rest());`,
+        `const notes = memory();`,
+        `app.use('/notes', notes);`,
+      ),
+    });
+    expect(routes).toContain('find GET /notes');
+    expect(routes).toContain('remove DELETE /notes/:id');
   });
 
   it('composes with the mount prefix of the Express app it is served under', async () => {
@@ -349,11 +477,46 @@ describe('Feathers services mounted with app.use(path, service)', () => {
       'app.ts': FEATHERS_APP([`app.use(process.env.SERVICE_PATH as string, new MemoryService());`]),
     });
     const library = map.endpoints.filter((e: any) => e.entryKind === 'library-route');
-    expect(library.length).toBe(8);
+    expect(library.length).toBe(LIBRARY_ROUTE_REGISTRARS[1].operations.length);
     for (const e of library) {
       expect(e.route).toBeUndefined();
       expect(e.libraryRoute).toMatchObject({ package: '@feathersjs/express', pathDynamic: true });
     }
+  });
+
+  it('does not take an object Express would treat as middleware, or a Koa app it could not start', async () => {
+    const routes = await libraryRoutes({
+      'app.ts': FEATHERS_APP([
+        `app.use('/settings', { async get() { return {}; }, set() {} });`,
+        `class Handler { find() { return []; } handle() {} }`,
+        `app.use('/handled', new Handler());`,
+      ]),
+      'koa-default.ts': lines(
+        `import { feathers } from '@feathersjs/feathers';`,
+        `import koa, { rest } from '@feathersjs/koa';`,
+        `import { MemoryService } from '@feathersjs/memory';`,
+        `const app = koa(feathers());`,
+        `app.configure(rest());`,
+        `app.use('one', new MemoryService());`,
+      ),
+      'koa-middleware.ts': lines(
+        `import { feathers } from '@feathersjs/feathers';`,
+        `import { koa, rest } from '@feathersjs/koa';`,
+        `import { MemoryService } from '@feathersjs/memory';`,
+        `const app = koa(feathers());`,
+        `app.configure(rest());`,
+        `app.use('two', async (ctx: any, next: any) => next(), new MemoryService());`,
+      ),
+    });
+    expect(routes).toEqual([]);
+  });
+
+  it('keeps routes registered directly on a Feathers app under the mount prefix of its parent', async () => {
+    const map = await mapOf({
+      'api.ts': FEATHERS_APP([`app.get('/health', (req: any, res: any) => res.send(req.query.q));`]),
+      'server.ts': lines(`import express from 'express';`, `import api from './api';`, `const server = express();`, `server.use('/v1', api);`),
+    });
+    expect(map.endpoints.map((e: any) => `${e.method} ${e.route}`)).toEqual(['GET /v1/health']);
   });
 
   it('does not take middleware, routers, or an app without the REST transport for a service', async () => {

@@ -189,3 +189,55 @@ describe('a coordinate the map emitted', () => {
     }
   });
 });
+
+/**
+ * A request namespace passed whole to a dependency carries the keyless `body` / `query` coordinate. Read
+ * out of a real map and used verbatim in a `deep_key` rule, it must address the field names the request
+ * carries: a polluting key is blocked, and a request without one is not.
+ */
+describe('a whole-namespace coordinate the map emitted', () => {
+  let whole: Record<string, { runtimeParameter: string; requiresCapability?: string }>;
+  let wholeDir: string;
+
+  beforeAll(async () => {
+    wholeDir = mkdtempSync(path.join(tmpdir(), 'ps-roundtrip-whole-'));
+    writeFileSync(path.join(wholeDir, 'package.json'), JSON.stringify({ name: 'x', dependencies: { express: '4.18.0', lodash: '4.17.21' } }));
+    writeFileSync(path.join(wholeDir, 'server.js'), [
+      "const express = require('express');",
+      "const _ = require('lodash');",
+      'const app = express();',
+      "app.post('/i', (req, res) => res.json(_.merge({}, req.body, req.query)));",
+      '',
+    ].join('\n'));
+    const { map } = await buildInputMap(wholeDir, {});
+    whole = Object.fromEntries((map?.endpoints?.[0]?.inputs ?? []).filter((i) => i.name === '*').map((i) => [i.source, i as any]));
+  });
+
+  afterAll(() => rmSync(wholeDir, { recursive: true, force: true }));
+
+  async function blocksKey(parameter: string, request: Request): Promise<boolean> {
+    const protection: any = await createProtection({
+      rules: { firewall: [{ id: 'round-trip-whole', category: 'test', rule_v2: [{ parameter, match: { type: 'deep_key', key: '__proto__' } }] }], whitelists: [], whitelist_keys: {} },
+      mode: 'block',
+    });
+    const response = await protection.fetchGuard()(request);
+    return response !== undefined && response !== null && response.status === 403;
+  }
+
+  const json = (body: string, query = '') => new Request(`${URL_BASE}${query}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+
+  it('emits body and query, each marked as needing the deep-key capability', () => {
+    expect(whole.body).toMatchObject({ runtimeParameter: 'body', requiresCapability: 'deep-key' });
+    expect(whole.query).toMatchObject({ runtimeParameter: 'query', requiresCapability: 'deep-key' });
+  });
+
+  it('resolves body in the engine: a nested polluting key is blocked, an ordinary body is not', async () => {
+    await expect(blocksKey(whole.body!.runtimeParameter, json('{"prefs":{"__proto__":{"admin":true}}}'))).resolves.toBe(true);
+    await expect(blocksKey(whole.body!.runtimeParameter, json('{"prefs":{"theme":"dark"}}'))).resolves.toBe(false);
+  });
+
+  it('resolves query in the engine: a polluting key is blocked, an ordinary query is not', async () => {
+    await expect(blocksKey(whole.query!.runtimeParameter, json('{}', '?a[__proto__][admin]=1'))).resolves.toBe(true);
+    await expect(blocksKey(whole.query!.runtimeParameter, json('{}', '?a[theme]=dark'))).resolves.toBe(false);
+  });
+});

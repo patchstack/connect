@@ -64,6 +64,7 @@ const packageSinkModels = () => {
 
 // The registrar catalogue is nested records built from shared constants, which a pattern cannot read
 // faithfully, so the module is transpiled (it has no imports) and the value read from it.
+if (/^\s*import\s/m.test(src)) throw new Error('src/map/capabilities.ts must not import anything: the emitter loads it on its own');
 const transpiled = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
 const compiled = await import(`data:text/javascript;base64,${Buffer.from(transpiled).toString('base64')}`);
 

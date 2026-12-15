@@ -215,15 +215,21 @@ export const RUNTIME_CAPABILITIES = ['deep-key'] as const;
 /** How a library builds the paths it registers, for `LIBRARY_ROUTE_REGISTRARS[].registration`. */
 export const LIBRARY_ROUTE_REGISTRATIONS = ['model-resource', 'service'] as const;
 
-/** What express-restify-mongoose parses from the query string on every route it registers. */
+/** What express-restify-mongoose parses from the query string on every route it registers, whatever the operation. */
 const MODEL_QUERY_KEYS = ['query', 'populate', 'select', 'sort', 'limit', 'skip', 'distinct'] as const;
 
-/** Feathers' REST transport: each service method on the collection or member path. The service receives the whole query string as `params.query`. */
+/**
+ * Feathers' REST transport: the HTTP method decides the service method, on the collection or member path
+ * alike (GET is `find` or `get` by whether an id is present). The service receives the whole query string as
+ * `params.query`.
+ */
 const SERVICE_OPERATIONS = [
   { operation: 'find', method: 'GET', at: 'collection', query: 'whole' },
   { operation: 'get', method: 'GET', at: 'member', query: 'whole' },
   { operation: 'create', method: 'POST', at: 'collection', query: 'whole', body: 'whole' },
+  { operation: 'create', method: 'POST', at: 'member', query: 'whole', body: 'whole' },
   { operation: 'update', method: 'PUT', at: 'member', query: 'whole', body: 'whole' },
+  { operation: 'update', method: 'PUT', at: 'collection', query: 'whole', body: 'whole' },
   { operation: 'patch', method: 'PATCH', at: 'member', query: 'whole', body: 'whole' },
   { operation: 'patch', method: 'PATCH', at: 'collection', query: 'whole', body: 'whole' },
   { operation: 'remove', method: 'DELETE', at: 'member', query: 'whole' },
@@ -240,8 +246,9 @@ const SERVICE_OPERATIONS = [
  *                   The member path is the collection path plus `/:id`, unless `version` already holds
  *                   `/:id`, in which case the collection path is the member path without it.
  *   service         `app.use(path, service, options?)` on an app the package built. The collection path
- *                   is `path` with its slashes trimmed, and the member path adds `/:id`. A literal
- *                   `options.methods` limits the service methods exposed.
+ *                   is `path` with its slashes trimmed, and the member path adds `/:id`. Only the service
+ *                   methods the app exposes are emitted: a literal `options.methods`, or else the methods
+ *                   the service visibly has. When neither can be read, the routes get no path.
  *
  * Each operation names the HTTP method, whether it is served on the collection or the member path (plus a
  * `suffix`), and what the library reads from the request for it: named `query` keys, or the whole query
@@ -261,12 +268,12 @@ export const LIBRARY_ROUTE_REGISTRARS = [
       { operation: 'count', method: 'GET', at: 'collection', suffix: '/count', query: MODEL_QUERY_KEYS },
       { operation: 'findById', method: 'GET', at: 'member', query: MODEL_QUERY_KEYS },
       { operation: 'findByIdShallow', method: 'GET', at: 'member', suffix: '/shallow', query: MODEL_QUERY_KEYS },
-      { operation: 'create', method: 'POST', at: 'collection', body: 'whole' },
-      { operation: 'update', method: 'POST', at: 'member', body: 'whole' },
-      { operation: 'update', method: 'PUT', at: 'member', body: 'whole' },
-      { operation: 'update', method: 'PATCH', at: 'member', body: 'whole' },
+      { operation: 'create', method: 'POST', at: 'collection', query: MODEL_QUERY_KEYS, body: 'whole' },
+      { operation: 'update', method: 'POST', at: 'member', query: MODEL_QUERY_KEYS, body: 'whole' },
+      { operation: 'update', method: 'PUT', at: 'member', query: MODEL_QUERY_KEYS, body: 'whole' },
+      { operation: 'update', method: 'PATCH', at: 'member', query: MODEL_QUERY_KEYS, body: 'whole' },
       { operation: 'deleteMany', method: 'DELETE', at: 'collection', query: MODEL_QUERY_KEYS },
-      { operation: 'deleteById', method: 'DELETE', at: 'member' },
+      { operation: 'deleteById', method: 'DELETE', at: 'member', query: MODEL_QUERY_KEYS },
     ],
   },
   {

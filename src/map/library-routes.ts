@@ -64,44 +64,95 @@ function constInitializer(id: any, ts: TsModule): any | undefined {
   const name = declarationOf(id, ts);
   const decl = name?.parent;
   if (!decl || !ts.isVariableDeclaration(decl) || decl.name !== name) return undefined;
+  return constDeclarationValue(decl, ts);
+}
+
+/**
+ * A `const` declaration's initializer. An object or array a `const` holds can still be changed through it
+ * (`opts.prefix = …`, `methods.push(…)`), so one that is written through anywhere in its file has no
+ * static value.
+ */
+function constDeclarationValue(decl: any, ts: TsModule): any | undefined {
   const list = decl.parent;
   if (!list || !ts.isVariableDeclarationList(list) || (list.flags & ts.NodeFlags.Const) === 0) return undefined;
+  const init = unwrap(decl.initializer, ts);
+  if (init && (ts.isObjectLiteralExpression(init) || ts.isArrayLiteralExpression(init)) && ts.isIdentifier(decl.name) && isWrittenThrough(decl.name, ts)) return undefined;
   return decl.initializer;
 }
 
-/** The expression a module exports under `exportName` (`default` for the module object). */
+const MUTATING_METHODS = new Set(['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse', 'fill', 'copyWithin']);
+const writtenThrough = new WeakMap<object, boolean>();
+
+/** Whether any reference to the binding `name` declares is a member write, a `delete`, a mutating array method, or `Object.assign` target. */
+function isWrittenThrough(name: any, ts: TsModule): boolean {
+  if (writtenThrough.has(name)) return writtenThrough.get(name)!;
+  let found = false;
+  const isAssignmentTarget = (n: any) => {
+    const parent = n.parent;
+    return parent && ts.isBinaryExpression(parent) && parent.left === n
+      && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+  };
+  const visit = (n: any) => {
+    if (found) return;
+    if (ts.isIdentifier(n) && n !== name && n.text === name.text && declarationOf(n, ts) === name) {
+      const member = n.parent;
+      if (member && (ts.isPropertyAccessExpression(member) || ts.isElementAccessExpression(member)) && member.expression === n) {
+        if (isAssignmentTarget(member) || ts.isDeleteExpression(member.parent)
+          || (ts.isPrefixUnaryExpression(member.parent) || ts.isPostfixUnaryExpression(member.parent))
+          || (ts.isPropertyAccessExpression(member) && MUTATING_METHODS.has(member.name.text) && ts.isCallExpression(member.parent) && member.parent.expression === member)) found = true;
+      }
+      const call = n.parent;
+      if (call && ts.isCallExpression(call) && call.arguments[0] === n && ts.isPropertyAccessExpression(call.expression)
+        && ts.isIdentifier(call.expression.expression) && call.expression.expression.text === 'Object'
+        && ['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'].includes(call.expression.name.text)) found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(name.getSourceFile());
+  writtenThrough.set(name, found);
+  return found;
+}
+
+/**
+ * The expression a module exports under `exportName` (`default` for the module object). Undefined when
+ * more than one statement assigns that export, since which value survives depends on execution order.
+ */
 function exportedExpression(mod: Module, exportName: string, ts: TsModule): any | undefined {
+  const found: any[] = [];
   for (const st of mod.sf.statements) {
-    if (exportName === 'default' && ts.isExportAssignment(st)) return st.expression;
+    if (exportName === 'default' && ts.isExportAssignment(st)) found.push(st.expression);
     const exported = st.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.ExportKeyword);
-    if (exported && ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.Const) !== 0) {
-      for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name) && d.name.text === exportName) return d.initializer;
+    if (exported && ts.isVariableStatement(st)) {
+      for (const d of st.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.name.text === exportName) found.push(constDeclarationValue(d, ts) ?? null);
+      }
     }
     if (exported && ts.isClassDeclaration(st)) {
       const isDefault = st.modifiers?.some((m: any) => m.kind === ts.SyntaxKind.DefaultKeyword);
-      if ((isDefault && exportName === 'default') || (!isDefault && st.name?.text === exportName)) return st;
+      if ((isDefault && exportName === 'default') || (!isDefault && st.name?.text === exportName)) found.push(st);
     }
     if (ts.isExportDeclaration(st) && !st.moduleSpecifier && st.exportClause && ts.isNamedExports(st.exportClause)) {
-      for (const el of st.exportClause.elements) if (el.name.text === exportName) return el.propertyName ?? el.name;
+      for (const el of st.exportClause.elements) if (el.name.text === exportName) found.push(el.propertyName ?? el.name);
     }
     if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
       const { left, right } = st.expression;
       if (!ts.isPropertyAccessExpression(left)) continue;
       const target = left.expression;
       const isModuleExports = ts.isIdentifier(target) && target.text === 'module' && left.name.text === 'exports';
-      if (isModuleExports && exportName === 'default') return right;
+      if (isModuleExports && exportName === 'default') found.push(right);
       if (isModuleExports && ts.isObjectLiteralExpression(right)) {
         for (const p of right.properties) {
-          if (ts.isShorthandPropertyAssignment(p) && p.name.text === exportName) return p.name;
-          if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === exportName) return p.initializer;
+          if (ts.isShorthandPropertyAssignment(p) && p.name.text === exportName) found.push(p.name);
+          else if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === exportName) found.push(p.initializer);
+          else if (!ts.isPropertyAssignment(p) && !ts.isShorthandPropertyAssignment(p)) found.push(null); // a spread may set it
         }
       }
       const isExportsMember = (ts.isIdentifier(target) && target.text === 'exports')
         || (ts.isPropertyAccessExpression(target) && ts.isIdentifier(target.expression) && target.expression.text === 'module' && target.name.text === 'exports');
-      if (isExportsMember && left.name.text === exportName) return right;
+      if (isExportsMember && left.name.text === exportName) found.push(right);
     }
   }
-  return undefined;
+  return found.length === 1 && found[0] !== null ? found[0] : undefined;
 }
 
 /**
@@ -147,27 +198,32 @@ function resolveValue(id: any, ts: TsModule, bindings: Bindings, ctx: SinkContex
 }
 
 /** A literal string, or undefined when any piece of it is computed at runtime. */
-export function staticString(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext, file: string, depth = 0): string | undefined {
+export function staticString(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext, file: string, depth = 0, inConcatenation = false): string | undefined {
   const n = unwrap(node, ts);
   if (!n || depth > MAX_RESOLVE_DEPTH) return undefined;
-  if (ts.isStringLiteralLike(n) || ts.isNumericLiteral(n)) return n.text;
+  if (ts.isStringLiteralLike(n)) return n.text;
+  // A number is text only once concatenated: on its own it is not a string value.
+  if (ts.isNumericLiteral(n)) return inConcatenation ? n.text : undefined;
   if (ts.isTemplateExpression(n)) {
     let out = n.head.text;
     for (const span of n.templateSpans) {
-      const part = staticString(span.expression, ts, bindings, ctx, file, depth + 1);
+      const part = staticString(span.expression, ts, bindings, ctx, file, depth + 1, true);
       if (part === undefined) return undefined;
       out += part + span.literal.text;
     }
     return out;
   }
   if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = staticString(n.left, ts, bindings, ctx, file, depth + 1);
-    const right = left === undefined ? undefined : staticString(n.right, ts, bindings, ctx, file, depth + 1);
-    return right === undefined ? undefined : left! + right;
+    // `1 + 2 + '/x'` adds numbers before concatenating, so at least one side must be a string itself.
+    const left = staticString(n.left, ts, bindings, ctx, file, depth + 1, true);
+    const right = left === undefined ? undefined : staticString(n.right, ts, bindings, ctx, file, depth + 1, true);
+    if (right === undefined) return undefined;
+    const isNumber = (x: any) => ts.isNumericLiteral(unwrap(x, ts));
+    return isNumber(n.left) && isNumber(n.right) ? undefined : left! + right;
   }
   if (ts.isIdentifier(n)) {
     const next = follow(n, ts, bindings, ctx, file);
-    return next ? staticString(next.node, ts, next.bindings, ctx, next.file, depth + 1) : undefined;
+    return next ? staticString(next.node, ts, next.bindings, ctx, next.file, depth + 1, inConcatenation) : undefined;
   }
   return undefined;
 }
@@ -260,6 +316,17 @@ export function libraryRoutes(node: any, ts: TsModule, bindings: Bindings, ctx: 
   return undefined;
 }
 
+/**
+ * Whether a `name` option replaces the model's name. The library uses it only when it is a string, so an
+ * absent option or a literal of another type (`5`, `null`, `false`) leaves the model's name in place.
+ */
+function namesResource(value: any, ts: TsModule): boolean {
+  const n = unwrap(value, ts);
+  if (n === undefined) return false;
+  if (ts.isNumericLiteral(n) || n.kind === ts.SyntaxKind.NullKeyword || n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword) return false;
+  return !(ts.isIdentifier(n) && n.text === 'undefined' && declarationOf(n, ts) === undefined);
+}
+
 function modelResourceRoutes(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext): LibraryRouteMatch | undefined {
   const reg = MODEL_REGISTRAR;
   const args = node.arguments;
@@ -276,7 +343,7 @@ function modelResourceRoutes(node: any, ts: TsModule, bindings: Bindings, ctx: S
   // `lowercase` and `plural` renamed the resource in earlier releases; with them the name is not certain.
   const renamed = fields !== null && (fields.has('lowercase') || fields.has('plural'));
   const resource = fields === null || renamed ? undefined
-    : fields.has('name') ? staticString(fields.get('name'), ts, bindings, ctx, ctx.file) : modelName(model, ts, bindings, ctx, ctx.file);
+    : namesResource(fields.get('name'), ts) ? staticString(fields.get('name'), ts, bindings, ctx, ctx.file) : modelName(model, ts, bindings, ctx, ctx.file);
   const prefix = read('prefix');
   const version = read('version');
   let paths: { collection: string; member: string } | undefined;
@@ -300,7 +367,8 @@ function serviceAppPackage(app: any, ts: TsModule, bindings: Bindings): string |
   const pkg = bindings.resolve(wrapper.text);
   if (!pkg || !SERVICE_REGISTRARS.has(pkg) || !isModuleScoped(wrapper, ts)) return undefined;
   const exported = bindings.isPackageMember(wrapper.text) ? (bindings.exportNameOf(wrapper.text) ?? wrapper.text) : 'default';
-  if (!['default', 'koa'].includes(exported)) return undefined;
+  // `@feathersjs/express` exports the wrapper as its default; `@feathersjs/koa` only as `koa`.
+  if (exported !== (pkg === '@feathersjs/koa' ? 'koa' : 'default')) return undefined;
   const core = unwrap(init.arguments[0], ts);
   if (!core || !ts.isCallExpression(core) || !ts.isIdentifier(core.expression)) return undefined;
   const coreName = core.expression;
@@ -337,53 +405,105 @@ function restConfigured(appDecl: any, pkg: string, ts: TsModule, bindings: Bindi
   return found;
 }
 
-/** Whether a class has a Feathers service method, or extends a class from a Feathers package. */
-function isServiceClass(cls: any, ts: TsModule, bindings: Bindings): boolean {
-  if (cls.members?.some((m: any) => (ts.isMethodDeclaration(m) || ts.isPropertyDeclaration(m)) && m.name && ts.isIdentifier(m.name) && SERVICE_METHODS.has(m.name.text))) return true;
-  for (const clause of cls.heritageClauses ?? []) {
-    if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
-    const root = rootIdentifier(clause.types[0]?.expression, ts);
-    if (root !== undefined && isFeathersPackage(bindings.resolve(root))) return true;
+/** The methods a service exposes over REST, `'unknown'` when they cannot be read, or null when it is not a service. */
+type ServiceMethods = ReadonlySet<string> | 'unknown' | null;
+
+/**
+ * Packages whose service classes and factories implement every standard method: the Feathers database
+ * adapters. Any other package's service exposes methods the map cannot list.
+ */
+const FULL_SERVICE_PACKAGES = new Set([
+  '@feathersjs/memory', '@feathersjs/mongodb', '@feathersjs/knex',
+  'feathers-memory', 'feathers-mongoose', 'feathers-mongodb', 'feathers-sequelize', 'feathers-knex', 'feathers-nedb', 'feathers-objection',
+]);
+/** Feathers services from other packages whose methods are fixed, by export name. */
+const KNOWN_SERVICE_EXPORTS: Record<string, Record<string, readonly string[]>> = {
+  '@feathersjs/authentication': { AuthenticationService: ['create', 'remove'] },
+};
+
+/** Feathers' Express transport hands an object with `set` or `handle` to Express as middleware, whatever else it has. */
+const MIDDLEWARE_MARKERS = new Set(['set', 'handle']);
+
+function memberMethods(members: readonly any[], ts: TsModule): { methods: Set<string>; middleware: boolean; opaque: boolean } {
+  const methods = new Set<string>();
+  let middleware = false;
+  let opaque = false;
+  for (const m of members) {
+    const key = m.name && (ts.isIdentifier(m.name) || ts.isStringLiteralLike(m.name)) ? m.name.text : undefined;
+    if (key === undefined) {
+      if (!ts.isConstructorDeclaration?.(m) && !ts.isClassStaticBlockDeclaration?.(m)) opaque = true; // a spread or computed key
+      continue;
+    }
+    if (m.modifiers?.some((x: any) => x.kind === ts.SyntaxKind.StaticKeyword)) continue;
+    if (SERVICE_METHODS.has(key)) methods.add(key);
+    if (MIDDLEWARE_MARKERS.has(key)) middleware = true;
   }
-  return false;
+  return { methods, middleware, opaque };
 }
 
-/** A Feathers package or a database adapter for it, by its published naming. */
-function isFeathersPackage(spec: string | undefined): boolean {
-  if (!spec) return false;
-  if (spec === '@feathersjs/express' || spec === '@feathersjs/koa') return false; // middleware live here too
-  return spec.startsWith('@feathersjs/') || /^feathers-[a-z0-9-]+$/.test(spec);
+/** What a package export used as a service exposes. */
+function packageServiceMethods(spec: string | undefined, exportName: string | undefined): ServiceMethods {
+  if (!spec || spec === '@feathersjs/express' || spec === '@feathersjs/koa') return null; // middleware live here
+  if (FULL_SERVICE_PACKAGES.has(spec)) return SERVICE_METHODS;
+  const known = exportName !== undefined ? KNOWN_SERVICE_EXPORTS[spec]?.[exportName] : undefined;
+  if (known) return new Set(known);
+  return spec.startsWith('@feathersjs/') || /^feathers-[a-z0-9-]+$/.test(spec) ? 'unknown' : null;
+}
+
+/** The export a callee names in its package: a named import, or a member of the module object. */
+function packageExportOf(callee: any, ts: TsModule, bindings: Bindings): { spec?: string; exportName?: string } {
+  if (ts.isIdentifier(callee)) {
+    return { spec: bindings.resolve(callee.text), exportName: bindings.isPackageMember(callee.text) ? (bindings.exportNameOf(callee.text) ?? callee.text) : 'default' };
+  }
+  if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && !bindings.isPackageMember(callee.expression.text)) {
+    return { spec: bindings.resolve(callee.expression.text), exportName: callee.name.text };
+  }
+  return { spec: bindings.resolve(rootIdentifier(callee, ts) ?? '') };
+}
+
+function classServiceMethods(cls: any, ts: TsModule, bindings: Bindings): ServiceMethods {
+  const own = memberMethods(cls.members ?? [], ts);
+  if (own.middleware) return null;
+  const parent = (cls.heritageClauses ?? []).find((c: any) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+  if (!parent) return own.methods.size > 0 ? own.methods : null;
+  const { spec, exportName } = packageExportOf(unwrap(parent, ts), ts, bindings);
+  const inherited = packageServiceMethods(spec, exportName);
+  if (inherited === 'unknown') return 'unknown';
+  if (inherited !== null) return new Set([...inherited, ...own.methods]);
+  // A parent the map cannot see may add methods, or the middleware markers.
+  return own.methods.size > 0 ? 'unknown' : null;
 }
 
 /**
- * Whether an `app.use` argument is a service rather than middleware or a router. Feathers decides at
- * runtime by looking for a service method; statically, only shapes that show one are accepted: an object
- * with a service method, an instance of a class with one, or what a Feathers adapter package returns.
+ * Whether an `app.use` argument is a service and which methods it serves. Feathers decides at runtime by
+ * looking for a service method; statically, only shapes that show one are accepted: an object with a
+ * service method, an instance of a class with one, or what a Feathers package returns.
  */
-function isService(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext, file: string, depth = 0): boolean {
+function serviceMethods(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext, file: string, depth = 0): ServiceMethods {
   const n = unwrap(node, ts);
-  if (!n || depth > MAX_RESOLVE_DEPTH || isFnLike(n, ts)) return false;
+  if (!n || depth > MAX_RESOLVE_DEPTH || isFnLike(n, ts)) return null;
   if (ts.isObjectLiteralExpression(n)) {
-    return n.properties.some((p: any) => p.name && ts.isIdentifier(p.name) && SERVICE_METHODS.has(p.name.text));
+    const own = memberMethods(n.properties, ts);
+    if (own.middleware || own.methods.size === 0) return null;
+    return own.opaque ? 'unknown' : own.methods;
   }
-  if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) return false; // a class, not an instance
   if (ts.isNewExpression(n) || ts.isCallExpression(n)) {
     const callee = unwrap(n.expression, ts);
-    const root = rootIdentifier(callee, ts);
-    if (root === undefined) return false;
-    if (isFeathersPackage(bindings.resolve(root))) return true;
-    if (!ts.isNewExpression(n) || !ts.isIdentifier(callee)) return false;
+    const { spec, exportName } = packageExportOf(callee, ts, bindings);
+    const fromPackage = packageServiceMethods(spec, exportName);
+    if (fromPackage !== null) return fromPackage;
+    if (!ts.isNewExpression(n) || !ts.isIdentifier(callee)) return null;
     const target = resolveValue(callee, ts, bindings, ctx, file);
-    return Boolean(target && (ts.isClassDeclaration(target.node) || ts.isClassExpression(target.node)) && isServiceClass(target.node, ts, target.bindings));
+    return target && (ts.isClassDeclaration(target.node) || ts.isClassExpression(target.node)) ? classServiceMethods(target.node, ts, target.bindings) : null;
   }
   if (ts.isIdentifier(n)) {
     const init = constInitializer(n, ts);
-    return init !== undefined && isService(init, ts, bindings, ctx, file, depth + 1);
+    return init !== undefined ? serviceMethods(init, ts, bindings, ctx, file, depth + 1) : null;
   }
-  return false;
+  return null;
 }
 
-/** A function or a list of them: what the Feathers Express and Koa `use` pass on as middleware. */
+/** A function or a list of them: what the Feathers Express `use` passes on as middleware. */
 function isMiddleware(node: any, ts: TsModule): boolean {
   const n = unwrap(node, ts);
   if (isFnLike(n, ts) || ts.isArrayLiteralExpression(n)) return true;
@@ -399,43 +519,84 @@ function serviceRoutes(node: any, app: any, ts: TsModule, bindings: Bindings, ct
   const reg = pkg ? SERVICE_REGISTRARS.get(pkg) : undefined;
   const appDecl = declarationOf(app, ts);
   if (!reg || !appDecl || !restConfigured(appDecl, pkg!, ts, bindings)) return undefined;
-  // `app.use(path, ...middleware, service, options?)`: middleware are functions or arrays.
   const [pathArg, ...rest] = node.arguments;
   if (!pathArg) return undefined;
-  const others = rest.filter((a: any) => !isMiddleware(a, ts));
-  const [service, options] = others;
-  if (!service || !isService(service, ts, bindings, ctx, ctx.file)) return undefined;
+  // Express: `app.use(path, ...middleware, service, options?)`, middleware being functions or arrays.
+  // Koa: `app.use(path, service, options?)`, with no middleware in between.
+  const [service, options] = pkg === '@feathersjs/express' ? rest.filter((a: any) => !isMiddleware(a, ts)) : rest;
+  const methods = service ? serviceMethods(service, ts, bindings, ctx, ctx.file) : null;
+  if (methods === null) return undefined;
 
-  const operations = exposedOperations(reg.operations, options, ts, bindings, ctx);
+  const operations = exposedOperations(reg.operations, methods, options, ts, bindings, ctx);
   const path = staticString(pathArg, ts, bindings, ctx, ctx.file);
   let paths: { collection: string; member: string } | undefined;
-  if (path !== undefined) {
+  if (path !== undefined && operations.known) {
     const collection = `/${path.replace(/^\/+|\/+$/g, '')}`;
     paths = { collection, member: joinPath(collection, ':id') };
   }
   return {
     receiver: receiverName(app, ts),
-    endpoints: operations.map((op) => routeEndpoint(reg, op, paths, node)),
+    endpoints: operations.list.map((op) => routeEndpoint(reg, op, paths, node)),
   };
 }
 
-/** `options.methods`, when literal, limits the methods served; a name outside the standard set is a custom method, served by POST. */
-function exposedOperations(all: readonly LibraryRouteOperation[], options: any, ts: TsModule, bindings: Bindings, ctx: SinkContext): readonly LibraryRouteOperation[] {
-  const methods = options ? staticObject(options, ts)?.get('methods') : undefined;
-  let list = methods === undefined ? undefined : unwrap(methods, ts);
-  if (list && ts.isIdentifier(list)) list = unwrap(constInitializer(list, ts), ts);
-  if (!list || !ts.isArrayLiteralExpression(list)) return all;
-  const names: string[] = [];
-  for (const el of list.elements) {
-    const value = staticString(el, ts, bindings, ctx, ctx.file);
-    if (value === undefined) return all;
-    names.push(value);
+/**
+ * The operations a service serves. A literal `options.methods` decides them, as in Feathers, and a name
+ * outside the standard set is a custom method, served by POST. Without the option, the service's own
+ * methods decide. When neither can be read, every operation is listed with `known: false`, so none of
+ * them gets a route.
+ */
+function exposedOperations(
+  all: readonly LibraryRouteOperation[],
+  methods: ServiceMethods,
+  options: any,
+  ts: TsModule,
+  bindings: Bindings,
+  ctx: SinkContext,
+): { list: readonly LibraryRouteOperation[]; known: boolean } {
+  const unknown = { list: all, known: false };
+  let names: string[] | undefined;
+  if (options !== undefined) {
+    const fields = staticObject(options, ts);
+    if (fields === null) return unknown;
+    const declared = fields.get('methods');
+    if (declared !== undefined) {
+      const list = staticArray(declared, ts, bindings, ctx);
+      if (!list) return unknown;
+      names = [];
+      for (const el of list.elements) {
+        const value = staticString(el, ts, list.bindings, ctx, list.file);
+        if (value === undefined) return unknown;
+        names.push(value);
+      }
+    }
+  }
+  if (names === undefined) {
+    if (methods === 'unknown' || methods === null) return unknown;
+    names = [...methods];
   }
   const custom = names.filter((m) => !SERVICE_METHODS.has(m));
-  return [
-    ...all.filter((op) => names.includes(op.operation)),
-    ...custom.map((operation): LibraryRouteOperation => ({ operation, method: 'POST', at: 'collection', query: 'whole', body: 'whole' })),
-  ];
+  return {
+    known: true,
+    list: [
+      ...all.filter((op) => names!.includes(op.operation)),
+      ...custom.map((operation): LibraryRouteOperation => ({ operation, method: 'POST', at: 'collection', query: 'whole', body: 'whole' })),
+    ],
+  };
+}
+
+/** An array literal, written in place or held by a `const` here or in a module this one imports. */
+function staticArray(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext): { elements: readonly any[]; bindings: Bindings; file: string } | undefined {
+  let cur: { node: any; bindings: Bindings; file: string } | undefined = { node, bindings, file: ctx.file };
+  for (let depth = 0; cur && depth <= MAX_RESOLVE_DEPTH; depth++) {
+    const n = unwrap(cur.node, ts);
+    if (ts.isArrayLiteralExpression(n)) {
+      return n.elements.some((e: any) => ts.isSpreadElement(e) || ts.isOmittedExpression(e)) ? undefined : { elements: n.elements, bindings: cur.bindings, file: cur.file };
+    }
+    if (!ts.isIdentifier(n)) return undefined;
+    cur = follow(n, ts, cur.bindings, ctx, cur.file);
+  }
+  return undefined;
 }
 
 function routeEndpoint(

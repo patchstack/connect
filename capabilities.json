@@ -487,24 +487,60 @@
           "operation": "create",
           "method": "POST",
           "at": "collection",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
           "body": "whole"
         },
         {
           "operation": "update",
           "method": "POST",
           "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
           "body": "whole"
         },
         {
           "operation": "update",
           "method": "PUT",
           "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
           "body": "whole"
         },
         {
           "operation": "update",
           "method": "PATCH",
           "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
           "body": "whole"
         },
         {
@@ -524,7 +560,16 @@
         {
           "operation": "deleteById",
           "method": "DELETE",
-          "at": "member"
+          "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
         }
       ]
     },
@@ -553,9 +598,23 @@
           "body": "whole"
         },
         {
+          "operation": "create",
+          "method": "POST",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
           "operation": "update",
           "method": "PUT",
           "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "collection",
           "query": "whole",
           "body": "whole"
         },
@@ -612,9 +671,23 @@
           "body": "whole"
         },
         {
+          "operation": "create",
+          "method": "POST",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
           "operation": "update",
           "method": "PUT",
           "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "collection",
           "query": "whole",
           "body": "whole"
         },

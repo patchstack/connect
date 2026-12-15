@@ -150,9 +150,10 @@ export interface LibraryRoute {
   /** The library's name for what the route does (`find`, `create`, …). */
   operation: string;
   /**
-   * A piece of the registered path is not a literal the map can read (a computed prefix, a model whose
-   * name could not be traced, a router mounted at an unknown path). The endpoint then has no `route`, and
-   * nothing may be scoped to it.
+   * The route could not be established statically: a piece of its path is not a literal the map can read
+   * (a computed prefix, a model whose name could not be traced), the router it is registered on cannot be
+   * traced or is mounted at an unknown path, or which methods the library serves there cannot be read. The
+   * endpoint then has no `route`, and nothing may be scoped to it.
    */
   pathDynamic?: true;
 }
@@ -586,6 +587,10 @@ export interface SiteInputMap {
    * v2 added: input `source` + `runtimeParameter`, sink/endpoint source spans, per-file `fingerprint`, and
    * `ruleGeneratable` on flows. Spans are **UTF-16 code-unit offsets** (JavaScript string indices), not
    * byte offsets; pair them with `fingerprint` so a server can reject stale coordinates after a deploy.
+   *
+   * Still version 3 with `library-route` endpoints and `InputField.requiresCapability`: both are additive.
+   * A consumer that compiles rules from `runtimeParameter` must honour `requiresCapability` — the keyless
+   * `body` / `query` coordinates resolve only on a guard that advertises that capability.
    */
   version: 3;
   /** e.g. "tanstack-start". */
