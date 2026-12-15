@@ -847,7 +847,9 @@ version it allows, and then runs that installed version's `setup` with the same 
 pnpm can also refuse every install in a project until someone decides whether certain packages may run
 their build scripts (`ERR_PNPM_IGNORED_BUILDS`; `esbuild`, which Vite uses, is the usual one). `setup`
 does not make that decision. It stops, names the packages and tells you to run `pnpm approve-builds`,
-after which `setup` can be run again.
+after which `setup` can be run again. pnpm writes the refused package into `pnpm-lock.yaml` but not into
+`package.json`, which makes `pnpm approve-builds` fail, so `setup` puts `pnpm-lock.yaml` back as it was
+before it stops.
 
 ## Configuration
 

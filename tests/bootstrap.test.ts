@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { createSiteProject, heldBuildsMessage, installArgs, isPlainHtmlSite, pnpmHeldBuilds, SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
+import { createSiteProject, heldBuildsMessage, installArgs, isPlainHtmlSite, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, SITE_BUILD_SCRIPT, snapshotBeforeAdd } from '../src/bootstrap.js';
 
 describe('bootstrap', () => {
   let cwd: string;
@@ -80,5 +80,40 @@ describe('bootstrap', () => {
     expect(named.split('\n').at(-1)).toBe('  pnpm approve-builds');
     expect(named).not.toContain('pnpm add');
     expect(heldBuildsMessage([])).toContain('some packages may run their build scripts');
+  });
+
+  it('puts pnpm-lock.yaml back when an add changed it and left package.json alone', () => {
+    const manifest = path.join(cwd, 'package.json');
+    const lockfile = path.join(cwd, 'pnpm-lock.yaml');
+    writeFileSync(manifest, '{"name":"shop"}');
+    writeFileSync(lockfile, "lockfileVersion: '9.0'\n");
+    const before = snapshotBeforeAdd(cwd);
+
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(false);
+
+    writeFileSync(lockfile, "lockfileVersion: '9.0'\npackages:\n  '@patchstack/connect@1.2.3': {}\n");
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(true);
+    expect(readFileSync(lockfile, 'utf8')).toBe("lockfileVersion: '9.0'\n");
+  });
+
+  it('removes a pnpm-lock.yaml the add created, since the project had none', () => {
+    writeFileSync(path.join(cwd, 'package.json'), '{"name":"shop"}');
+    const before = snapshotBeforeAdd(cwd);
+    writeFileSync(path.join(cwd, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n");
+
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(true);
+    expect(existsSync(path.join(cwd, 'pnpm-lock.yaml'))).toBe(false);
+  });
+
+  it('leaves pnpm-lock.yaml alone when package.json changed too, because the two may agree', () => {
+    const lockfile = path.join(cwd, 'pnpm-lock.yaml');
+    writeFileSync(path.join(cwd, 'package.json'), '{"name":"shop"}');
+    writeFileSync(lockfile, "lockfileVersion: '9.0'\n");
+    const before = snapshotBeforeAdd(cwd);
+    writeFileSync(path.join(cwd, 'package.json'), '{"name":"shop","dependencies":{"@patchstack/connect":"1.2.3"}}');
+    writeFileSync(lockfile, 'changed\n');
+
+    expect(restoreLockfileAfterFailedAdd(cwd, before)).toBe(false);
+    expect(readFileSync(lockfile, 'utf8')).toBe('changed\n');
   });
 });

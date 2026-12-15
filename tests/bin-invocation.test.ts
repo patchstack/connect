@@ -192,6 +192,8 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         [
           '#!/bin/sh',
           `echo "$@" >> '${calls}'`,
+          // pnpm records the package in the lockfile before it refuses, and leaves package.json without it.
+          'echo "  \'@patchstack/connect@0.0.0\': {}" >> pnpm-lock.yaml',
           'echo "Error: ERR_PNPM_IGNORED_BUILDS" >&2',
           'echo "  × adding a new package" >&2',
           'echo "  ╰─▶ Ignored build scripts: esbuild@0.25.12, @scope/native@1.2.3" >&2',
@@ -214,6 +216,9 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       // One attempt: asking again for a different version meets the same refusal.
       expect(readFileSync(calls, 'utf8').trim().split('\n')).toHaveLength(1);
       expect(result.stdout.trimEnd().split('\n').at(-1)).toMatch(/^Setup did not finish, so Patchstack is not set up/);
+      // A lockfile that names a package package.json does not makes `pnpm approve-builds` fail.
+      expect(readFileSync(path.join(project, 'pnpm-lock.yaml'), 'utf8')).toBe("lockfileVersion: '9.0'\n");
+      expect(result.stderr).toContain('setup put pnpm-lock.yaml back as it was');
     } finally {
       rmSync(project, { recursive: true, force: true });
       rmSync(fakeBin, { recursive: true, force: true });

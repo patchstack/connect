@@ -3,7 +3,7 @@
 // exist so that setup is one command — the one a person approves once — rather than a chain of them.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { PackageManager } from './guide.js';
 import { writeProjectFileSync } from './safe-file.js';
@@ -109,6 +109,46 @@ export function heldBuildsMessage(packages: string[]): string {
     'That choice belongs to the project\'s owner, so setup did not make it and did not finish. Run this, choose, then run setup again:',
     '  pnpm approve-builds',
   ].join('\n');
+}
+
+/** `package.json` and `pnpm-lock.yaml` as they are before an add; null for a file that is not there. */
+export interface AddSnapshot {
+  manifest: Buffer | null;
+  lockfile: Buffer | null;
+}
+
+function readOrNull(file: string): Buffer | null {
+  try {
+    return readFileSync(file);
+  } catch {
+    return null;
+  }
+}
+
+export function snapshotBeforeAdd(cwd: string): AddSnapshot {
+  return { manifest: readOrNull(path.join(cwd, 'package.json')), lockfile: readOrNull(path.join(cwd, 'pnpm-lock.yaml')) };
+}
+
+/**
+ * Put `pnpm-lock.yaml` back as it was before an add that pnpm did not complete. pnpm can record the new
+ * package in the lockfile and still leave `package.json` without it, and its frozen-lockfile installs,
+ * the one inside `pnpm approve-builds` among them, refuse a project whose two files disagree. Nothing is
+ * touched when `package.json` changed, because the lockfile may then be the one that matches it. Returns
+ * whether the lockfile was put back.
+ */
+export function restoreLockfileAfterFailedAdd(cwd: string, before: AddSnapshot): boolean {
+  const manifest = readOrNull(path.join(cwd, 'package.json'));
+  if (before.manifest === null || manifest === null || !manifest.equals(before.manifest)) return false;
+  const file = path.join(cwd, 'pnpm-lock.yaml');
+  const lockfile = readOrNull(file);
+  if (lockfile === null || (before.lockfile !== null && lockfile.equals(before.lockfile))) return false;
+  try {
+    if (before.lockfile === null) rmSync(file);
+    else writeProjectFileSync(cwd, file, before.lockfile);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The CLI of the `@patchstack/connect` installed in this project, or null when there is none to run. */

@@ -257,7 +257,10 @@ Only when the person asks you to publish the site. Start with `npx @patchstack/c
    names (often `esbuild`, which Vite uses) may run their build scripts, and it refuses every install in
    the project until that is decided. Running the install again fails the same way. The decision belongs
    to the project's owner: ask them, record it with `pnpm approve-builds`, then install again. `setup`
-   stops with the same instruction when it meets this.
+   stops with the same instruction when it meets this. After a refused `pnpm add`, allowing a build can
+   make `pnpm approve-builds` end with `ERR_PNPM_OUTDATED_LOCKFILE`, because pnpm wrote the refused
+   package into `pnpm-lock.yaml` but not into `package.json`. The choice is saved all the same, and
+   installing again fixes the lockfile.
 
 2. **Run bounded setup:**
 
@@ -561,7 +564,9 @@ It is server-only. Never put it in the widget tag, client bundles, or public env
    in the last day), `setup` lets it add the newest version it allows, and then runs that installed
    version's `setup` with the same arguments. If pnpm refuses the install because build scripts are
    waiting for a decision (`ERR_PNPM_IGNORED_BUILDS`), `setup` stops, names the packages and points to
-   `pnpm approve-builds`; it does not approve or deny them.
+   `pnpm approve-builds`; it does not approve or deny them. pnpm writes the refused package into
+   `pnpm-lock.yaml` but not into `package.json`, which makes `pnpm approve-builds` fail, so before it
+   stops `setup` puts `pnpm-lock.yaml` back as it was.
 
 5. **Commit** `.patchstackrc.json`, the updated `package.json`, the guard/framework source changes, and the layout/HTML file carrying the widget tag (and the production marker, when `scan` wrote one into a JSX root or Astro layout), so every developer and CI run reports to the same site.
 
