@@ -72,6 +72,70 @@ export function addEdge(graph: DependencyGraph, from: string, to: string): void 
   else if (!list.includes(to)) list.push(to);
 }
 
+export interface MemberScope {
+  /** `name@version` of every package the member's production dependencies reach. */
+  production: Set<string>;
+  /** `name@version` of every package its devDependencies, or the workspace root's, reach. */
+  development: Set<string>;
+  /** The names the lockfile records as the member's production dependencies. */
+  productionNames: Set<string>;
+}
+
+/**
+ * What one workspace member installs, read from the whole workspace's graph: its own declarations, and
+ * those of each workspace it depends on. A workspace a member links to ships with it, so the link carries
+ * that workspace's production dependencies and not its devDependencies. The root's devDependencies are
+ * tooling for every member, so they count as the member's development dependencies too.
+ *
+ * Null when the answer is not certain: the graph is incomplete, the lockfile lists no such importer, or
+ * the walk meets a declaration it cannot follow. A production package the walk missed would read as
+ * development-only, which is the direction that hides a finding.
+ */
+export function memberScope(graph: DependencyGraph, member: string): MemberScope | null {
+  const importers = graph.importers;
+  const own = importers?.get(member);
+  if (!graph.complete || importers === undefined || own === undefined || member === '') return null;
+
+  const closure = (nodes: string[], links: string[]): Set<string> | null => {
+    const reached = new Set<string>();
+    const visited = new Set<string>();
+    const queue = [...nodes];
+    const pending = [...links];
+    for (;;) {
+      const link = pending.pop();
+      if (link !== undefined) {
+        if (visited.has(link)) continue;
+        visited.add(link);
+        const importer = importers.get(link);
+        if (importer === undefined || !importer.complete) return null;
+        // A workspace the lockfile also lists as a package is part of what the member installs.
+        if (graph.nodes.has(link)) reached.add(link);
+        queue.push(...importer.production);
+        pending.push(...importer.productionLinks);
+        continue;
+      }
+      const node = queue.pop();
+      if (node === undefined) return reached;
+      if (reached.has(node)) continue;
+      if (!graph.nodes.has(node) || graph.unfollowed?.has(node)) return null;
+      reached.add(node);
+      queue.push(...(graph.edges.get(node) ?? []));
+    }
+  };
+
+  const root = importers.get('');
+  if (root !== undefined && !root.complete) return null;
+  const production = closure([], [member]);
+  const development = closure(
+    [...own.development, ...(root?.development ?? [])],
+    [...own.developmentLinks, ...(root?.developmentLinks ?? [])],
+  );
+  if (production === null || development === null) return null;
+
+  const identities = (ids: Set<string>) => new Set([...ids].map((id) => identityOf(graph.nodes.get(id)!)));
+  return { production: identities(production), development: identities(development), productionNames: own.productionNames };
+}
+
 /** A chain from a direct dependency down to a package's parent, by name. */
 export interface DependencyChain {
   /** Names from the direct dependency (first) to the package's immediate parent (last). */

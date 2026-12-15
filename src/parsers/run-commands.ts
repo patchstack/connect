@@ -687,8 +687,11 @@ export function startRunsDevTooling(cwd: string): boolean | null {
   return declaredRunCommands(cwd).some((command) => command === null || command.trim() === '' || reader.unsafe(command));
 }
 
-/** Names package.json lists for production, whatever a (possibly stale) lockfile says about them. */
-export function productionDependencyNames(cwd: string): Set<string> {
+/**
+ * Names package.json lists for production, whatever a (possibly stale) lockfile says about them. Peers
+ * can be left out: a lockfile records an importer's peer only when the package manager installed it.
+ */
+export function productionDependencyNames(cwd: string, { peers = true }: { peers?: boolean } = {}): Set<string> {
   const parsed = readJson(join(cwd, 'package.json'));
   if (typeof parsed !== 'object' || parsed === null) return new Set();
   const manifest = parsed as Manifest;
@@ -696,6 +699,6 @@ export function productionDependencyNames(cwd: string): Set<string> {
   return new Set([
     ...Object.keys(manifest.dependencies ?? {}),
     ...Object.keys(manifest.optionalDependencies ?? {}),
-    ...Object.keys(manifest.peerDependencies ?? {}),
+    ...(peers ? Object.keys(manifest.peerDependencies ?? {}) : []),
   ]);
 }

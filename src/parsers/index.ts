@@ -7,7 +7,7 @@ import { parseNpmLockfile } from './npm.js';
 import { walkNodeModules } from './node_modules.js';
 import { parsePnpmLockfile } from './pnpm.js';
 import { parseYarnLockfile } from './yarn.js';
-import { newGraph, type DependencyGraph } from './graph.js';
+import { identityOf, memberScope, newGraph, type DependencyGraph } from './graph.js';
 import { newReport, unreadableWarning, type ParseReport } from './report.js';
 import { productionDependencyNames, readText, startRunsDevTooling } from './run-commands.js';
 
@@ -92,20 +92,7 @@ export async function scanLockfile(cwd: string): Promise<Manifest> {
   } catch (error) {
     const root = error instanceof PatchstackError && error.code === 'LOCKFILE_NOT_FOUND' ? await workspaceRootAbove(cwd) : null;
     if (root === null) throw error;
-    // A workspace member (Vercel's "Root Directory = apps/web") has no lockfile of its own: the workspace
-    // root's covers it. That file lists every member's packages, so this over-reports rather than going
-    // silent, and which of them only devDependencies reach is left unsaid: the root's scope is not this
-    // member's.
-    // For the same reason the root's graph is left out: its direct dependencies are every member's.
-    const { graph: _graph, ...rootManifest } = await scanLockfileSources(root);
-    return {
-      ...rootManifest,
-      packages: rootManifest.packages.map(({ dev: _dev, ...entry }) => entry),
-      warnings: [
-        ...(rootManifest.warnings ?? []),
-        `No lockfile here; read the workspace's at ${path.relative(cwd, root) || '.'}, which lists every workspace member's packages.`,
-      ],
-    };
+    manifest = await scanWorkspaceMember(cwd, root);
   }
   const production = productionDependencyNames(cwd);
   // If a production dependency outgrew the lockfile's scope, its children can have outgrown it too.
@@ -120,6 +107,44 @@ export async function scanLockfile(cwd: string): Promise<Manifest> {
     };
   }
   return manifest;
+}
+
+/**
+ * A workspace member (Vercel's "Root Directory = apps/web") has no lockfile of its own: the workspace
+ * root's covers it. That file lists every member's packages, so this over-reports rather than going
+ * silent.
+ *
+ * Scope is the member's own, not the root's: a package is development-only when this member's
+ * production dependencies do not reach it, and either its devDependencies do (or the root's, which are
+ * tooling for every member) or no member installs it for production. A package another member ships and
+ * this one never declares is left as production, as it would be with no scope at all. When the member's
+ * scope cannot be read with certainty, no package gets one.
+ *
+ * The root's graph is left out: its direct dependencies are every member's.
+ */
+async function scanWorkspaceMember(cwd: string, root: string): Promise<Manifest> {
+  const { graph, ...rootManifest } = await scanLockfileSources(root);
+  const scope = graph === undefined ? null : memberScope(graph, path.relative(root, cwd).split(path.sep).join('/'));
+  // The lockfile's record of this member has to match its package.json: a production dependency added
+  // since would have its packages read as someone else's. And the root can declare the command that runs
+  // the member, so a root command that runs dev tooling leaves scope as unknown as the member's own would.
+  const trusted = scope !== null
+    && [...productionDependencyNames(cwd, { peers: false })].every((name) => scope.productionNames.has(name))
+    && startRunsDevTooling(root) === false;
+
+  return {
+    ...rootManifest,
+    packages: rootManifest.packages.map(({ dev: everywhere, ...entry }) => {
+      if (!trusted) return entry;
+      const identity = identityOf(entry);
+      // Development-only for the whole workspace is development-only for each member of it.
+      return { ...entry, dev: !scope.production.has(identity) && (everywhere === true || scope.development.has(identity)) };
+    }),
+    warnings: [
+      ...(rootManifest.warnings ?? []),
+      `No lockfile here; read the workspace's at ${path.relative(cwd, root) || '.'}, which lists every workspace member's packages.`,
+    ],
+  };
 }
 
 async function scanLockfileSources(cwd: string): Promise<Manifest> {
