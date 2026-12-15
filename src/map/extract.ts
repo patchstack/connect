@@ -24,6 +24,9 @@ import { localPackageBoundary, localPackageSourcesOutside } from './local-packag
 const MAX_DEPENDENCY_INPUT_FLOWS_PER_MAP = 500;
 // Unproven flows across the whole map; see `boundUnprovenFlows`.
 const MAX_UNPROVEN_FLOWS_PER_MAP = 1000;
+// Endpoints registered by library calls. Each registration expands into one endpoint per route the library
+// serves, so an app with hundreds of models would otherwise crowd out the endpoints written in its source.
+const MAX_LIBRARY_ROUTES_PER_MAP = 1000;
 
 // Framework-AGNOSTIC input-flow extractor. It doesn't gate on a specific stack — it walks any JS/TS
 // source and applies recognizer tables for (1) entry points, (2) inputs, (3) sinks, so it generalizes
@@ -75,6 +78,8 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // Per parsed file: its routers, their exports and mounts; and every route registration's receiver.
   const mountFacts = new Map<string, MountFacts>();
   const registered: { ep: Endpoint; file: string; receiver: string }[] = [];
+  let libraryRouteCount = 0;
+  let libraryRoutesOmitted = 0;
 
   for (const file of files) {
     try {
@@ -147,6 +152,10 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       // Keyed by absolute path: graph.resolveLocal answers absolute, and `--dir` may be relative.
       mountFacts.set(resolve(file), collectMountFacts(sf, ts, bindings));
       for (const ep of found) {
+        if (ep.entryKind === 'library-route' && libraryRouteCount++ >= MAX_LIBRARY_ROUTES_PER_MAP) {
+          libraryRoutesOmitted++;
+          continue;
+        }
         const added = addEndpoint(ep, relFile, fingerprint);
         const receiver = endpointReceiver.get(ep);
         if (receiver) registered.push({ ep: added, file: resolve(file), receiver });
@@ -263,14 +272,17 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     for (const { ep, file, receiver } of registered) {
       if (ep.route === undefined) continue;
       const prefixes = prefixesOf(file, receiver);
-      if (prefixes === undefined) {
+      // A library route's path is only as certain as the router it is registered on: one the map cannot
+      // trace may be mounted anywhere, so it gets no route rather than the bare registration path.
+      if (prefixes === undefined && !ep.libraryRoute) {
         untracedReceivers++;
         continue;
       }
-      if (prefixes === null) {
-        unknownMountRoutes++;
+      if (prefixes === null || prefixes === undefined) {
+        if (prefixes === null) unknownMountRoutes++;
         delete ep.route;
         delete ep.routeDynamic;
+        if (ep.libraryRoute) ep.libraryRoute.pathDynamic = true;
         for (const flow of ep.flows) {
           flow.ruleGeneratable = false;
           flow.ruleGeneratableReasons = [...(flow.ruleGeneratableReasons ?? []), 'router mount path is unknown'];
@@ -340,6 +352,14 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   }
   if (truncatedMountRoutes > 0) {
     notes.push(`${truncatedMountRoutes} route(s) have more than ${MAX_MOUNT_PREFIXES} mount paths. The map records the first ${MAX_MOUNT_PREFIXES} paths per route.`);
+  }
+  const libraryRoutes = endpoints.filter((e) => e.entryKind === 'library-route');
+  if (libraryRoutes.length > 0) {
+    const dynamic = libraryRoutes.filter((e) => e.libraryRoute?.pathDynamic).length;
+    notes.push(`${libraryRoutes.length} route(s) are registered by library calls rather than handlers in app source (\`entryKind: 'library-route'\`)${dynamic > 0 ? `; ${dynamic} of them have a route that could not be established statically and carry no route coordinate` : ''}.`);
+  }
+  if (libraryRoutesOmitted > 0) {
+    notes.push(`${libraryRoutesOmitted} more route(s) registered by library calls were left out: the map carries at most ${MAX_LIBRARY_ROUTES_PER_MAP}.`);
   }
   if (unresolvedHandlerRefs > 0) {
     notes.push(`${unresolvedHandlerRefs} route(s) have a handler that could not be traced statically, including unresolved references or wrappers. Their request inputs are unknown.`);

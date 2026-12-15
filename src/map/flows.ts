@@ -173,24 +173,23 @@ export function linkedFlows(body: any, params: any, inputs: InputField[], sinks:
 
 // A request namespace handed to a dependency whole (`_.merge({}, defaults, req.body)`): the classic
 // prototype-pollution shape, and invisible while inputs were only ever fields. Recorded as an input named
-// `*` with NO runtime parameter: the engine addresses fields, not namespaces, so no rule can pin it and
-// nothing downstream may treat the link as a coordinate. It is evidence for a reviewer, not a rule.
-const WHOLE_NAMESPACE: Partial<Record<AddressSpace, { source: InputSource; label: string }>> = {
-  post: { source: 'body', label: 'body' },
-  get: { source: 'query', label: 'query string' },
+// `*`. The body and the query string each have a keyless engine parameter (`body`, `query`) that answers
+// with the whole parsed structure, so those coordinates are emitted — marked as needing the `deep-key`
+// guard capability, since only a guard that advertises it resolves them. Cookies have no keyless
+// parameter, so a whole cookie jar stays unaddressable.
+const WHOLE_NAMESPACE: Partial<Record<AddressSpace, { source: InputSource; label: string; parameter?: string }>> = {
+  post: { source: 'body', label: 'body', parameter: 'body' },
+  get: { source: 'query', label: 'query string', parameter: 'query' },
   cookie: { source: 'cookie', label: 'cookies' },
 };
 
-function wholeNamespaceInput(space: AddressSpace): InputField | undefined {
+export function wholeNamespaceInput(space: AddressSpace): InputField | undefined {
   const ns = WHOLE_NAMESPACE[space];
   if (!ns) return undefined;
-  return {
-    id: `${space}:*`,
-    name: '*',
-    source: ns.source,
-    runtimeParameter: null,
-    runtimeParameterReason: `the whole request ${ns.label} is passed on: no single parameter names what reaches the call`,
-  };
+  const base = { id: `${space}:*`, name: '*', source: ns.source };
+  return ns.parameter
+    ? { ...base, runtimeParameter: ns.parameter, requiresCapability: 'deep-key' }
+    : { ...base, runtimeParameter: null, runtimeParameterReason: `the whole request ${ns.label} is passed on, and no engine parameter names it` };
 }
 
 function linkFlows(

@@ -1,6 +1,6 @@
 {
   "$comment": "GENERATED from src/map/capabilities.ts by scripts/emit-capabilities.mjs — do not edit by hand. The single versioned definition of what the input-flow map can describe, vendored by the reachability recipe schema/validator and by the server that binds coordinates into rules.",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "sinkKinds": [
     "db",
     "fs",
@@ -403,6 +403,314 @@
       "argumentRole": "code",
       "argumentIndex": 0,
       "candidateFamily": "code-injection"
+    }
+  ],
+  "runtimeCapabilities": [
+    "deep-key"
+  ],
+  "libraryRouteRegistrations": [
+    "model-resource",
+    "service"
+  ],
+  "libraryRouteRegistrars": [
+    {
+      "package": "express-restify-mongoose",
+      "api": "serve",
+      "registration": "model-resource",
+      "routerArgument": 0,
+      "modelArgument": 1,
+      "optionsArgument": 2,
+      "defaults": {
+        "prefix": "/api",
+        "version": "/v1"
+      },
+      "operations": [
+        {
+          "operation": "find",
+          "method": "GET",
+          "at": "collection",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
+        },
+        {
+          "operation": "count",
+          "method": "GET",
+          "at": "collection",
+          "suffix": "/count",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
+        },
+        {
+          "operation": "findById",
+          "method": "GET",
+          "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
+        },
+        {
+          "operation": "findByIdShallow",
+          "method": "GET",
+          "at": "member",
+          "suffix": "/shallow",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
+        },
+        {
+          "operation": "create",
+          "method": "POST",
+          "at": "collection",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "POST",
+          "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PATCH",
+          "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ],
+          "body": "whole"
+        },
+        {
+          "operation": "deleteMany",
+          "method": "DELETE",
+          "at": "collection",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
+        },
+        {
+          "operation": "deleteById",
+          "method": "DELETE",
+          "at": "member",
+          "query": [
+            "query",
+            "populate",
+            "select",
+            "sort",
+            "limit",
+            "skip",
+            "distinct"
+          ]
+        }
+      ]
+    },
+    {
+      "package": "@feathersjs/express",
+      "api": "use",
+      "registration": "service",
+      "operations": [
+        {
+          "operation": "find",
+          "method": "GET",
+          "at": "collection",
+          "query": "whole"
+        },
+        {
+          "operation": "get",
+          "method": "GET",
+          "at": "member",
+          "query": "whole"
+        },
+        {
+          "operation": "create",
+          "method": "POST",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "patch",
+          "method": "PATCH",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "patch",
+          "method": "PATCH",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "remove",
+          "method": "DELETE",
+          "at": "member",
+          "query": "whole"
+        },
+        {
+          "operation": "remove",
+          "method": "DELETE",
+          "at": "collection",
+          "query": "whole"
+        }
+      ]
+    },
+    {
+      "package": "@feathersjs/koa",
+      "api": "use",
+      "registration": "service",
+      "operations": [
+        {
+          "operation": "find",
+          "method": "GET",
+          "at": "collection",
+          "query": "whole"
+        },
+        {
+          "operation": "get",
+          "method": "GET",
+          "at": "member",
+          "query": "whole"
+        },
+        {
+          "operation": "create",
+          "method": "POST",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "patch",
+          "method": "PATCH",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "patch",
+          "method": "PATCH",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "remove",
+          "method": "DELETE",
+          "at": "member",
+          "query": "whole"
+        },
+        {
+          "operation": "remove",
+          "method": "DELETE",
+          "at": "collection",
+          "query": "whole"
+        },
+        {
+          "operation": "create",
+          "method": "POST",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        }
+      ]
     }
   ]
 }

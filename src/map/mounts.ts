@@ -197,6 +197,14 @@ function routerOf(init: any, ts: TsModule, bindings: Bindings): { kind: RouterKi
         return { kind: spec === 'fastify' ? 'fastify' : 'app', ownPrefix: '' };
       }
     }
+    // A Feathers app on its Express or Koa transport: `express(feathers())`, `koa(feathers())`.
+    if (ts.isIdentifier(callee) && isModuleLevelBinding(callee, ts)) {
+      const spec = from(callee.text);
+      const exported = bindings.isPackageMember(callee.text) ? (bindings.exportNameOf(callee.text) ?? callee.text) : 'default';
+      if ((spec === '@feathersjs/express' && exported === 'default') || (spec === '@feathersjs/koa' && ['default', 'koa'].includes(exported))) {
+        return { kind: 'app', ownPrefix: '' };
+      }
+    }
     if (ts.isCallExpression(callee) && isGlobal(callee.expression, 'require', ts) && callee.arguments.length === 1) {
       const specifier = callee.arguments[0];
       if (specifier && ts.isStringLiteralLike(specifier) && ['express', 'fastify'].includes(specifier.text)) {
