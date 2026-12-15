@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { PatchstackError, type PackageEntry } from '../types.js';
-import { addEdge, type DependencyGraph } from './graph.js';
+import { addEdge, newImporter, type DependencyGraph, type GraphImporter } from './graph.js';
 
 interface LockfileV2Package {
   name?: string;
@@ -191,15 +191,30 @@ function readV2Graph(packages: Record<string, LockfileV2Package>, graph: Depende
     if (isImporter(key)) graph.roots.push({ name, id: key, dev: false });
   }
 
+  const importers = new Map<string, GraphImporter>();
+  const unfollowed = new Set<string>();
+  graph.importers = importers;
+  graph.unfollowed = unfollowed;
+  // What the declaration being resolved belongs to: an importer and the scope it declares the name in.
+  let declaring: { importer: GraphImporter; dev: boolean } | null = null;
+
   const target = (from: string, dir: string, name: string, required: boolean): string | null => {
     const key = resolve(dir, name);
     if (key === null) {
       if (required) graph.complete = false;
+      if (declaring !== null && required) declaring.importer.complete = false;
       return null;
     }
     const entry = packages[key];
     // A link resolves to a workspace or local folder. Its declared dependencies are roots of their own.
-    if (isObject(entry) && entry.link === true) return null;
+    if (isObject(entry) && entry.link === true) {
+      const linked = typeof entry.resolved === 'string' ? entry.resolved : null;
+      if (declaring === null) unfollowed.add(from);
+      // A link to a folder the lockfile does not list as an importer leads nowhere this graph can follow.
+      else if (linked === null || !has(linked) || !isImporter(linked)) declaring.importer.complete = false;
+      else (declaring.dev ? declaring.importer.developmentLinks : declaring.importer.productionLinks).push(linked);
+      return null;
+    }
     if (!graph.nodes.has(key)) {
       if (required) graph.complete = false;
       return null;
@@ -216,10 +231,19 @@ function readV2Graph(packages: Record<string, LockfileV2Package>, graph: Depende
         ...Object.keys(group(pkg.optionalDependencies)),
         ...Object.keys(group(pkg.peerDependencies)),
       ]);
+      const own = newImporter();
+      own.productionNames = prod;
+      importers.set(key, own);
       for (const name of new Set([...prod, ...Object.keys(group(pkg.devDependencies))])) {
         const required = Object.hasOwn(group(pkg.dependencies), name) || !prod.has(name);
+        const dev = !prod.has(name);
+        declaring = { importer: own, dev };
         const id = target('', key, name, required);
-        if (id !== null) graph.roots.push({ name, id, dev: !prod.has(name) });
+        declaring = null;
+        if (id !== null) {
+          graph.roots.push({ name, id, dev });
+          (dev ? own.development : own.production).push(id);
+        }
       }
       continue;
     }
