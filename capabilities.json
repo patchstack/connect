@@ -598,13 +598,6 @@
           "body": "whole"
         },
         {
-          "operation": "create",
-          "method": "POST",
-          "at": "member",
-          "query": "whole",
-          "body": "whole"
-        },
-        {
           "operation": "update",
           "method": "PUT",
           "at": "member",
@@ -671,51 +664,51 @@
           "body": "whole"
         },
         {
+          "operation": "update",
+          "method": "PUT",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "update",
+          "method": "PUT",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "patch",
+          "method": "PATCH",
+          "at": "member",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "patch",
+          "method": "PATCH",
+          "at": "collection",
+          "query": "whole",
+          "body": "whole"
+        },
+        {
+          "operation": "remove",
+          "method": "DELETE",
+          "at": "member",
+          "query": "whole"
+        },
+        {
+          "operation": "remove",
+          "method": "DELETE",
+          "at": "collection",
+          "query": "whole"
+        },
+        {
           "operation": "create",
           "method": "POST",
           "at": "member",
           "query": "whole",
           "body": "whole"
-        },
-        {
-          "operation": "update",
-          "method": "PUT",
-          "at": "member",
-          "query": "whole",
-          "body": "whole"
-        },
-        {
-          "operation": "update",
-          "method": "PUT",
-          "at": "collection",
-          "query": "whole",
-          "body": "whole"
-        },
-        {
-          "operation": "patch",
-          "method": "PATCH",
-          "at": "member",
-          "query": "whole",
-          "body": "whole"
-        },
-        {
-          "operation": "patch",
-          "method": "PATCH",
-          "at": "collection",
-          "query": "whole",
-          "body": "whole"
-        },
-        {
-          "operation": "remove",
-          "method": "DELETE",
-          "at": "member",
-          "query": "whole"
-        },
-        {
-          "operation": "remove",
-          "method": "DELETE",
-          "at": "collection",
-          "query": "whole"
         }
       ]
     }

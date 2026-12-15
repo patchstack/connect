@@ -221,13 +221,13 @@ const MODEL_QUERY_KEYS = ['query', 'populate', 'select', 'sort', 'limit', 'skip'
 /**
  * Feathers' REST transport: the HTTP method decides the service method, on the collection or member path
  * alike (GET is `find` or `get` by whether an id is present). The service receives the whole query string as
- * `params.query`.
+ * `params.query`. These are the routes both the 4.x and 5.x Express transports serve; 4.x registers no POST
+ * on the member path, so that route is listed only for the Koa transport, which exists from 5.x on.
  */
 const SERVICE_OPERATIONS = [
   { operation: 'find', method: 'GET', at: 'collection', query: 'whole' },
   { operation: 'get', method: 'GET', at: 'member', query: 'whole' },
   { operation: 'create', method: 'POST', at: 'collection', query: 'whole', body: 'whole' },
-  { operation: 'create', method: 'POST', at: 'member', query: 'whole', body: 'whole' },
   { operation: 'update', method: 'PUT', at: 'member', query: 'whole', body: 'whole' },
   { operation: 'update', method: 'PUT', at: 'collection', query: 'whole', body: 'whole' },
   { operation: 'patch', method: 'PATCH', at: 'member', query: 'whole', body: 'whole' },
@@ -286,7 +286,7 @@ export const LIBRARY_ROUTE_REGISTRARS = [
     package: '@feathersjs/koa',
     api: 'use',
     registration: 'service',
-    operations: SERVICE_OPERATIONS,
+    operations: [...SERVICE_OPERATIONS, { operation: 'create', method: 'POST', at: 'member', query: 'whole', body: 'whole' }],
   },
 ] as const satisfies readonly LibraryRouteRegistrar[];
 

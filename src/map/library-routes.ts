@@ -317,14 +317,14 @@ export function libraryRoutes(node: any, ts: TsModule, bindings: Bindings, ctx: 
 }
 
 /**
- * Whether a `name` option replaces the model's name. The library uses it only when it is a string, so an
- * absent option or a literal of another type (`5`, `null`, `false`) leaves the model's name in place.
+ * The resource name a `name` option gives. Releases disagree on any value that is not a non-empty string:
+ * 7.x falls back to the model's name only when the option is falsy, while 8.x and later spread the options
+ * last, so a present `name` of any type wins (`/api/v1/null`). Only a non-empty string names the resource
+ * the same way everywhere; anything else gives no name.
  */
-function namesResource(value: any, ts: TsModule): boolean {
-  const n = unwrap(value, ts);
-  if (n === undefined) return false;
-  if (ts.isNumericLiteral(n) || n.kind === ts.SyntaxKind.NullKeyword || n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword) return false;
-  return !(ts.isIdentifier(n) && n.text === 'undefined' && declarationOf(n, ts) === undefined);
+function resourceName(value: any, ts: TsModule, bindings: Bindings, ctx: SinkContext): string | undefined {
+  const name = staticString(value, ts, bindings, ctx, ctx.file);
+  return name ? name : undefined;
 }
 
 function modelResourceRoutes(node: any, ts: TsModule, bindings: Bindings, ctx: SinkContext): LibraryRouteMatch | undefined {
@@ -343,7 +343,7 @@ function modelResourceRoutes(node: any, ts: TsModule, bindings: Bindings, ctx: S
   // `lowercase` and `plural` renamed the resource in earlier releases; with them the name is not certain.
   const renamed = fields !== null && (fields.has('lowercase') || fields.has('plural'));
   const resource = fields === null || renamed ? undefined
-    : namesResource(fields.get('name'), ts) ? staticString(fields.get('name'), ts, bindings, ctx, ctx.file) : modelName(model, ts, bindings, ctx, ctx.file);
+    : fields.has('name') ? resourceName(fields.get('name'), ts, bindings, ctx) : modelName(model, ts, bindings, ctx, ctx.file);
   const prefix = read('prefix');
   const version = read('version');
   let paths: { collection: string; member: string } | undefined;
@@ -377,12 +377,17 @@ function serviceAppPackage(app: any, ts: TsModule, bindings: Bindings): string |
   return ['default', 'feathers'].includes(coreExport) ? pkg : undefined;
 }
 
-/** Apps whose REST transport is configured: `app.configure(rest())`. Without it no service is served over HTTP. */
-const restApps = new WeakMap<object, boolean>();
+/**
+ * Where an app's REST transport is first configured (`app.configure(rest())`), or undefined when it never
+ * is. Without it no service is served over HTTP, and a service registered before it is not served either:
+ * the transport hooks each service in as it is registered, so one registered earlier is found by the
+ * router but has no REST handler (5.x answers with an error, 4.x never routes it).
+ */
+const restApps = new WeakMap<object, number | undefined>();
 
-function restConfigured(appDecl: any, pkg: string, ts: TsModule, bindings: Bindings): boolean {
-  if (restApps.has(appDecl)) return restApps.get(appDecl)!;
-  let found = false;
+function restConfiguredAt(appDecl: any, pkg: string, ts: TsModule, bindings: Bindings): number | undefined {
+  if (restApps.has(appDecl)) return restApps.get(appDecl);
+  let at: number | undefined;
   const isRest = (expr: any) => {
     const callee = unwrap(expr, ts);
     if (!callee || !ts.isCallExpression(callee)) return false;
@@ -392,17 +397,17 @@ function restConfigured(appDecl: any, pkg: string, ts: TsModule, bindings: Bindi
       && bindings.resolve(fn.expression.text) === pkg && !bindings.isPackageMember(fn.expression.text);
   };
   const visit = (n: any) => {
-    if (found) return;
+    if (at !== undefined) return;
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'configure'
       && ts.isIdentifier(n.expression.expression) && declarationOf(n.expression.expression, ts) === appDecl && isRest(n.arguments[0])) {
-      found = true;
+      at = n.getEnd();
       return;
     }
     ts.forEachChild(n, visit);
   };
   visit(appDecl.getSourceFile());
-  restApps.set(appDecl, found);
-  return found;
+  restApps.set(appDecl, at);
+  return at;
 }
 
 /** The methods a service exposes over REST, `'unknown'` when they cannot be read, or null when it is not a service. */
@@ -518,7 +523,9 @@ function serviceRoutes(node: any, app: any, ts: TsModule, bindings: Bindings, ct
   const pkg = serviceAppPackage(app, ts, bindings);
   const reg = pkg ? SERVICE_REGISTRARS.get(pkg) : undefined;
   const appDecl = declarationOf(app, ts);
-  if (!reg || !appDecl || !restConfigured(appDecl, pkg!, ts, bindings)) return undefined;
+  if (!reg || !appDecl) return undefined;
+  const restAt = restConfiguredAt(appDecl, pkg!, ts, bindings);
+  if (restAt === undefined || node.getStart() < restAt) return undefined;
   const [pathArg, ...rest] = node.arguments;
   if (!pathArg) return undefined;
   // Express: `app.use(path, ...middleware, service, options?)`, middleware being functions or arrays.

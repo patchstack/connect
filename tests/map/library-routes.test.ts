@@ -260,18 +260,21 @@ describe('model resources registered with serve(router, Model, options)', () => 
     for (const e of library) expect(e.route).toBeUndefined();
   });
 
-  it('falls back to the model name when the name option is not a string, as the library does', async () => {
-    const routes = await libraryRoutes({
-      'models/widget.js': WIDGET_MODEL,
-      'server.js': lines(
-        `const express = require('express');`,
-        `const { serve } = require('express-restify-mongoose');`,
-        `const Widget = require('./models/widget');`,
-        `const app = express();`,
-        `serve(app, Widget, { name: 5 });`,
-      ),
-    });
-    expect(routes).toContain('find GET /api/v1/Widget');
+  it('gives no route when the name option is not a non-empty string, since releases disagree on its meaning', async () => {
+    for (const name of ['5', 'null', 'false', `''`, 'undefined']) {
+      const routes = await libraryRoutes({
+        'models/widget.js': WIDGET_MODEL,
+        'server.js': lines(
+          `const express = require('express');`,
+          `const { serve } = require('express-restify-mongoose');`,
+          `const Widget = require('./models/widget');`,
+          `const app = express();`,
+          `serve(app, Widget, { name: ${name} });`,
+        ),
+      });
+      expect(routes).toContain('find GET <dynamic>');
+      expect(routes.some((r: string) => r.includes('/api/v1/'))).toBe(false);
+    }
   });
 
   it('emits the routes once per prefix when the router is mounted at several', async () => {
@@ -331,7 +334,6 @@ describe('Feathers services mounted with app.use(path, service)', () => {
     const library = map.endpoints.filter((e: any) => e.entryKind === 'library-route');
     expect(library.map((e: any) => `${e.libraryRoute.operation} ${e.method} ${e.route}`).sort()).toEqual([
       'create POST /notes',
-      'create POST /notes/:id',
       'find GET /notes',
       'get GET /notes/:id',
       'patch PATCH /notes',
@@ -381,7 +383,7 @@ describe('Feathers services mounted with app.use(path, service)', () => {
         `app.use('/store', new Store());`,
       ]),
     });
-    expect(routes.filter((r: string) => r.includes('/feed'))).toEqual(['create POST /feed', 'create POST /feed/:id', 'find GET /feed']);
+    expect(routes.filter((r: string) => r.includes('/feed'))).toEqual(['create POST /feed', 'find GET /feed']);
     // A class extending a database adapter has every standard method.
     expect(routes.filter((r: string) => r.includes('/store'))).toHaveLength(LIBRARY_ROUTE_REGISTRARS[1].operations.length);
   });
@@ -425,7 +427,7 @@ describe('Feathers services mounted with app.use(path, service)', () => {
         `app.use('/authentication', new AuthenticationService(app));`,
       ]),
     });
-    expect(routes).toEqual(['create POST /authentication', 'create POST /authentication/:id', 'remove DELETE /authentication', 'remove DELETE /authentication/:id']);
+    expect(routes).toEqual(['create POST /authentication', 'remove DELETE /authentication', 'remove DELETE /authentication/:id']);
   });
 
   it('reads an app built with require', async () => {
@@ -470,6 +472,22 @@ describe('Feathers services mounted with app.use(path, service)', () => {
       ),
     });
     expect(routes).toContain('find GET /items');
+    // The Koa transport is 5.x only, which also serves POST on the member path; the 4.x Express one does not.
+    expect(routes).toContain('create POST /items/:id');
+  });
+
+  it('emits no route for a service registered before the REST transport is configured', async () => {
+    const routes = await libraryRoutes({
+      'app.js': lines(
+        `const feathers = require('@feathersjs/feathers');`,
+        `const express = require('@feathersjs/express');`,
+        `const app = express(feathers());`,
+        `app.use('/early', { async find() { return []; } });`,
+        `app.configure(express.rest());`,
+        `app.use('/late', { async find() { return []; } });`,
+      ),
+    });
+    expect(routes).toEqual(['find GET /late']);
   });
 
   it('emits no route for a computed service path', async () => {
