@@ -1,22 +1,6 @@
 ---
 name: next
 description: Say where the project's Patchstack setup stands and the one thing to do now. Use after Patchstack setup when the person says "done", "next", "what now?", asks whether their Patchstack account is connected, asks what Patchstack found, or asks to see their Patchstack summary again.
-allowed-tools:
-  - Bash(npx @patchstack/connect next)
-  - Bash(npx @patchstack/connect vulns)
-  - Bash(npx @patchstack/connect summary)
-  - Bash(npx @patchstack/connect go-live --host vercel)
-  - Bash(npx @patchstack/connect go-live --host netlify)
-  - Bash(npx @patchstack/connect go-live --host cloudflare-pages)
-  - Bash(npx @patchstack/connect go-live --host cloudflare-workers)
-  - Bash(npx @patchstack/connect go-live --host render)
-  - Bash(npx @patchstack/connect go-live --host railway)
-  - Bash(npx @patchstack/connect go-live --host fly)
-  - Bash(npx @patchstack/connect go-live --host heroku)
-  - Bash(npx @patchstack/connect go-live --host amplify)
-  - Bash(npx @patchstack/connect go-live --host replit)
-  - Bash(npx @patchstack/connect go-live --host bolt)
-  - Bash(npx @patchstack/connect go-live --host lovable)
 ---
 
 # Patchstack: what's next

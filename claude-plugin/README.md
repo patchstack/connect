@@ -19,7 +19,7 @@ Then ask Claude to set up Patchstack. When you have connected your account, say 
 - **setup** runs `npx @patchstack/connect setup` in the project root, or `setup --widget` to also add the Patchstack Connector widget to the site. Ask Claude to set up Patchstack, or run `/patchstack:setup`.
 - **next** runs `next`, `vulns`, `summary` or `go-live --host <name>` when you say "done", "what now?", ask what Patchstack found, or name your host.
 
-Each skill pre-approves only those exact command lines, so Claude does not ask before running them. Anything else Claude runs asks you first, including those commands with any other option.
+The skills pre-approve nothing: Claude Code asks you before it runs each command, as it does for any other.
 
 ## What it changes, sends and fetches
 
