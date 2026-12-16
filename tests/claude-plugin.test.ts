@@ -23,28 +23,20 @@ describe('the Claude Code plugin', () => {
     expect(skills.sort()).toEqual(['next', 'setup']);
   });
 
-  it.each(skills)('%s names only commands the CLI has, and pre-approves only the ones it runs', (name) => {
+  it.each(skills)('%s names only commands the CLI has, and pre-approves none', (name) => {
     const text = skillText(name);
     const body = text.slice(text.indexOf('---', 4));
     const used = new Set([...body.matchAll(/npx (?:--yes )?@patchstack\/connect ([a-z-]+)/g)].map((match) => match[1]));
     expect(used.size).toBeGreaterThan(0);
     for (const command of used) expect(known, command).toContain(command);
-    const allowed = text.slice(text.indexOf('allowed-tools:'), text.indexOf('---', 4)).split('\n').filter((line) => line.trim().startsWith('- '));
-    expect(allowed.length).toBeGreaterThan(0);
-    // Each grant is one exact command line the skill runs. A wildcard would also cover flags the skill
-    // never passes, such as `--endpoint`, which sends the project's details somewhere else without the
-    // person being asked. No `npx` flags before the package either: `npx --yes …` reads as any npx command.
-    for (const line of allowed) {
-      const [, command, flags] = line.match(/^\s+- Bash\(npx @patchstack\/connect ([a-z-]+)((?: --[a-z-]+(?: [a-z-]+)?)*)\)$/) ?? [];
-      expect(command, line).toBeDefined();
-      expect(used, line).toContain(command);
-      for (const [, flag] of flags.matchAll(/--([a-z-]+)/g)) expect(['widget', 'host'], line).toContain(flag);
-    }
+    // The plugin directory blocks a plugin whose skills pre-approve shell commands unless its publisher
+    // is Verified, so each command goes through Claude Code's normal prompt.
+    expect(text.slice(0, text.indexOf('---', 4))).not.toContain('allowed-tools');
   });
 
-  it('pre-approves go-live for each host it knows, and nothing else after --host', () => {
-    const grants = [...skillText('next').matchAll(/Bash\(npx @patchstack\/connect go-live --host ([a-z-]+)\)/g)].map((match) => match[1]);
-    expect(grants.sort()).toEqual(Object.keys(HOST_NAMES).sort());
+  it('names each host go-live knows', () => {
+    const hosts = [...skillText('next').matchAll(/`([a-z-]+)`/g)].map((match) => match[1]);
+    for (const host of Object.keys(HOST_NAMES)) expect(hosts, host).toContain(host);
   });
 
   it('tells Claude not to run the app, and to show the summary as written', () => {
