@@ -34,7 +34,10 @@ export function functionNameFromPath(relFile: string): string | undefined {
 export function routeFromFilePath(relFile: string): { route?: string; dynamic?: boolean } {
   const segs = routeSegments(relFile);
   if (!segs) return {};
+  return routeFromSegments(segs);
+}
 
+export function routeFromSegments(segs: readonly string[]): { route: string; dynamic: boolean } {
   let dynamic = false;
   const mapped = segs.map((s) => {
     const m = /^\[+(\.{0,3})(.+?)\]+$/.exec(s); // [id], [...slug], [[...slug]]

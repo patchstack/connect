@@ -197,8 +197,8 @@ export interface Endpoint {
   name: string;
   /**
    * How it was recognized: server-fn | route-handler | route-registration | server-action | edge-function |
-   * library-route. A `library-route` is registered by a library call (see `libraryRoute`), not by a
-   * handler in app source, so it has no handler of its own: no sinks and no flows.
+   * library-route | framework-route. A `library-route` is registered by a library call (see `libraryRoute`).
+   * A `framework-route` is supplied by the framework (see `frameworkRoute`). Neither carries its own flows.
    */
   entryKind: string;
   /** HTTP method when known. */
@@ -212,6 +212,15 @@ export interface Endpoint {
   routeDynamic?: boolean;
   /** For a `library-route`: the library call that registered it. */
   libraryRoute?: LibraryRoute;
+  /** For a `framework-route`: a method supplied by the framework rather than an application export. */
+  frameworkRoute?: {
+    package: string;
+    api: string;
+    operation: string;
+    handlerMethod: string;
+    /** Positive evidence of a stream passed to a Response constructor. */
+    response?: 'streaming';
+  };
   /** For an endpoint whose handler is built by a call rather than written in app source. */
   handlerCall?: HandlerCall;
   /** Repo-relative source file. */

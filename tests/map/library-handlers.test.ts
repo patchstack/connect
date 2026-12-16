@@ -131,7 +131,8 @@ describe('Next.js route files whose method exports are not functions written in 
       ),
       'app/api/imported/impl.ts': `export async function handler(req: Request) { return new Response('ok'); }`,
     });
-    const eps = map.endpoints.map((e: any) => `${e.entryKind} ${e.method} ${e.route} ${e.file} ${e.handlerCall ? 'call' : 'fn'}`).sort();
+    const eps = map.endpoints.filter((e: any) => e.entryKind === 'route-handler')
+      .map((e: any) => `${e.entryKind} ${e.method} ${e.route} ${e.file} ${e.handlerCall ? 'call' : 'fn'}`).sort();
     expect(eps).toEqual([
       'route-handler GET /api/imported app/api/imported/impl.ts fn',
       'route-handler GET /api/local app/api/local/route.ts fn',

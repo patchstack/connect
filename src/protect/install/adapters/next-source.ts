@@ -54,7 +54,7 @@ function methodExportCount(ts: Compiler, sf: tsType.SourceFile): number {
 }
 
 /** A config that cannot alter URL normalization, established without running it. */
-export function standardNextRouting(ts: Compiler, file: string, source: string): boolean {
+export function standardNextRouting(ts: Compiler, file: string, source: string, kind: 'url' | 'app-route' = 'url'): boolean {
   const sf = parse(ts, file, source);
   if (!sf) return false;
   const objects = new Map<string, tsType.Expression>();
@@ -89,9 +89,16 @@ export function standardNextRouting(ts: Compiler, file: string, source: string):
     return false;
   };
   if (!literal(target) || ![...objects.values()].every(literal)) return false;
-  return target.properties.every(p => p.name && !['basePath', 'i18n', 'skipMiddlewareUrlNormalize', 'skipProxyUrlNormalize', 'pageExtensions', '__proto__'].includes(
-    ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : '',
-  ));
+  return target.properties.every(p => {
+    if (!ts.isPropertyAssignment(p) || !(ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) return false;
+    const name = p.name.text;
+    if (['basePath', 'i18n', 'skipMiddlewareUrlNormalize', 'skipProxyUrlNormalize', 'pageExtensions', '__proto__'].includes(name)) return false;
+    if (kind === 'url') return true;
+    if (name === 'rewrites' || name === 'redirects') return false;
+    const value = unwrap(p.initializer);
+    if (name === 'trailingSlash') return value.kind === ts.SyntaxKind.FalseKeyword;
+    return name !== 'output' || (ts.isStringLiteral(value) && value.text === 'standalone');
+  });
 }
 
 /** Only literal paths and a terminal catch-all are widened automatically. */

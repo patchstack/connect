@@ -23,6 +23,7 @@ import { collectFileImports, countUnresolvableImports, createImportInventory, re
 import { collectInvocations, createInvocationInventory } from './invocations.js';
 import { loadedByName } from './loaded-by-name.js';
 import { localPackageBoundary, localPackageSourcesOutside } from './local-packages.js';
+import { implicitNextHead, nextAppRoot } from './next-route-methods.js';
 
 const MAX_DEPENDENCY_INPUT_FLOWS_PER_MAP = 500;
 // Unproven flows across the whole map; see `boundUnprovenFlows`.
@@ -55,6 +56,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   let boundary = cwd;
   try { boundary = realpathSync(cwd); } catch { /* use cwd as-is */ }
 
+  const framework = detectFramework(cwd);
+  const appRoot = framework === 'next' ? nextAppRoot(cwd, ts) : undefined;
+  const frameworkRoutes: { endpoint: Omit<Endpoint, 'file'>; file: string; fingerprint: string }[] = [];
   const pathAliases = readPathAliases(cwd);
   const graph = createModuleGraph(ts, { cwd, boundary, followOutside: options.followSymlinks, pathAliases });
   const stats: WalkStats = { discovered: 0, unwalked: 0, skippedWithSource: [], skippedUnknown: 0 };
@@ -153,6 +157,8 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
       };
       const facts = collectMountFacts(sf, ts, bindings);
       const found = extractFromFile(sf, ts, localSinks, bindings, ctx, discovery, facts.routers);
+      const implicitHead = appRoot ? implicitNextHead(sf, ctx, appRoot, ts) : undefined;
+      if (implicitHead) frameworkRoutes.push({ endpoint: implicitHead, file: relFile, fingerprint });
       for (const ref of discovery.pending) pendingRefs.push({ ref, from: file });
       unresolvedHandlerRefs += discovery.unresolved;
       // Keyed by absolute path: graph.resolveLocal answers absolute, and `--dir` may be relative.
@@ -253,6 +259,9 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
     endpoints.push(added);
     return added;
   }
+
+  // Preserve explicit endpoints when a large map reaches its document budget.
+  for (const { endpoint, file, fingerprint } of frameworkRoutes) addEndpoint(endpoint, file, fingerprint);
 
   // --- router mount prefixes ----------------------------------------------------
   // Applied after every route is known, since a router and its mount usually live in different files.
@@ -594,7 +603,7 @@ export async function extractInputMap(cwd: string, ts: TsModule, options: Extrac
   // Fitted to the size the Patchstack API accepts, so a large app still sends a (bounded) map.
   return budgetDocument({
     version: 3,
-    framework: detectFramework(cwd),
+    framework,
     deploymentShapes,
     serverSurface,
     endpoints,
