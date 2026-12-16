@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.",
-  "version": "2.14",
+  "version": "2.15",
   "sources": {
     "raw": {
       "keyed": false
@@ -410,8 +410,18 @@
   },
   "when_keys": [
     "path",
-    "method"
+    "method",
+    "exact"
   ],
+  "exact_route_scope": {
+    "property": "when.exact",
+    "value": true,
+    "phase": "request",
+    "build_scope_required": true,
+    "method_pattern": "^[A-Z][A-Z0-9-]*(?![\\s\\S])",
+    "path_pattern": "^\\/(?:[A-Za-z0-9_~!$&'()+,;=@.-]+\\/)*[A-Za-z0-9_~!$&'()+,;=@.-]*(?![\\s\\S])",
+    "dot_segments": false
+  },
   "null_valued_properties": "refused",
   "null_exempt_properties": [
     "capture",

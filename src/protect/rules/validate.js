@@ -65,6 +65,10 @@ export function validateBundle(bundle, opts = {}) {
 
   const whitelists = [];
   for (const wl of inWhitelists.slice(0, LIMITS.maxWhitelists)) {
+    if (wl?.when && Object.hasOwn(wl.when, 'exact')) {
+      reject({ id: idOf(wl), reason: 'whitelist may not carry when.exact' });
+      continue;
+    }
     // A whitelist SUPPRESSES rules, so a malformed one is a protection risk, not a detection risk.
     // One with no `rule_id` applies to EVERY rule — a single tripped condition disables the whole
     // firewall for that request — so it must be opted into explicitly.
@@ -159,6 +163,10 @@ export function enforceableRuleProblem(rule, bundleBudget = null) {
   // authored to narrow a rule that instead widens it to everything.
   const scopeReason = whenProblem(rule.when);
   if (scopeReason) return scopeReason;
+  if (rule.when?.exact) {
+    if (!Object.hasOwn(rule, BUILD_SCOPE_PROPERTY)) return 'when.exact requires build_scope';
+    if (rule.phase !== undefined && rule.phase !== 'request') return 'when.exact requires the request phase';
+  }
 
   // The rule-level properties the RUNTIME reads by identity or coercion. `Number(x) > 0` used to stand in
   // for the cap check, and it accepted `Infinity` — which the cap calculation then ignores for not being

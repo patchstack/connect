@@ -9,6 +9,7 @@ const BUILD_VERDICT_HEADER = 'X-Patchstack-Build-Match';
 const BUILD_IDENTITY_HEADER = 'X-Patchstack-Build-ID';
 const PER_RULE_DRY_RUN_HEADER = 'X-Patchstack-Per-Rule-Dry-Run';
 const REQUEST_PATH_HEADER = 'X-Patchstack-Request-Path';
+const EXACT_ROUTE_SCOPE_HEADER = 'X-Patchstack-Exact-Route-Scope';
 const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 const DEEP_KEY_HEADER = 'X-Patchstack-Deep-Key';
 const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
@@ -115,6 +116,7 @@ export class PulseRuleClient {
       if (typeof auth.Authorization === 'string') {
         headers[PER_RULE_DRY_RUN_HEADER] = '1';
         headers[REQUEST_PATH_HEADER] = '1';
+        headers[EXACT_ROUTE_SCOPE_HEADER] = '1';
         headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
         headers[DEEP_KEY_HEADER] = '1';
         headers[RAW_REQUEST_HEADER] = '1';

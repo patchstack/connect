@@ -110,7 +110,7 @@ describe('the scope keys the contract publishes', () => {
   it('are the ones the engine evaluates', () => {
     expect(ENGINE).toContain('when.method');
     expect(ENGINE).toContain('when.path');
-    expect(ruleContract().when_keys).toEqual(['path', 'method']);
+    expect(ruleContract().when_keys).toEqual(['path', 'method', 'exact']);
   });
 });
 
@@ -118,7 +118,7 @@ describe('the build scope the contract publishes', () => {
   it('states the firewall-only, detect-only-on-unusable contract', () => {
     const contract = ruleContract();
 
-    expect(CONTRACT_VERSION).toBe('2.14');
+    expect(CONTRACT_VERSION).toBe('2.15');
     expect(contract.build_scope).toEqual({
       applies_to: ['firewall'],
       usable: {

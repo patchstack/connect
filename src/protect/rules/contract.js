@@ -12,7 +12,7 @@
 // `rule-contract.json` is the published form. `tests/protect/rule-contract.test.ts` reads the engine's own
 // source and asserts these descriptions match what it implements.
 
-export const CONTRACT_VERSION = '2.14';
+export const CONTRACT_VERSION = '2.15';
 
 /**
  * Every parameter source, and what it accepts after the dot.
@@ -396,12 +396,14 @@ export const RULE_PROPERTY_SHAPES = Object.freeze({
  */
 export const ENFORCEMENT_VALUES = Object.freeze(['dry-run']);
 
-export const WHEN_KEYS = Object.freeze(['path', 'method']);
+export const WHEN_KEYS = Object.freeze(['path', 'method', 'exact']);
+const EXACT_ROUTE_PATH = /^\/(?:[A-Za-z0-9_~!$&'()+,;=@.-]+\/)*[A-Za-z0-9_~!$&'()+,;=@.-]*(?![\s\S])/;
+const EXACT_ROUTE_METHOD = /^[A-Z][A-Z0-9-]*(?![\s\S])/;
 
 /**
  * Which mapped coordinate document a rule's coordinates belong to.
  *
- * Present only on a rule whose `rule_v2` addresses this app's OWN route and field names, derived from
+ * Present only on a rule that addresses this app's OWN route and any bound fields, derived from
  * an uploaded attack-surface map. Rename the field and the map identity changes; the old rule then
  * detects only instead of reporting protection for a coordinate that no longer exists.
  *
@@ -815,6 +817,17 @@ export function whenProblem(when) {
     }
   }
 
+  if ('exact' in when) {
+    if (when.exact !== true) return 'when.exact must be true when present';
+    if (typeof when.path !== 'string' || !EXACT_ROUTE_PATH.test(when.path) ||
+        when.path.split('/').some((part) => part === '.' || part === '..')) {
+      return 'when.exact requires a literal absolute path without a glob, query, escape, or dot segment';
+    }
+    if (typeof when.method !== 'string' || !EXACT_ROUTE_METHOD.test(when.method)) {
+      return 'when.exact requires one uppercase HTTP method';
+    }
+  }
+
   return null;
 }
 
@@ -946,6 +959,15 @@ export function ruleContract() {
       }]),
     ),
     when_keys: [...WHEN_KEYS],
+    exact_route_scope: {
+      property: 'when.exact',
+      value: true,
+      phase: 'request',
+      build_scope_required: true,
+      method_pattern: EXACT_ROUTE_METHOD.source,
+      path_pattern: EXACT_ROUTE_PATH.source,
+      dot_segments: false,
+    },
     null_valued_properties: NULL_VALUED_PROPERTIES,
     // Except these. They authorise collection rather than protection, so a malformed one costs evidence
     // and never the mitigation — a consumer deriving the general rule would otherwise refuse a document

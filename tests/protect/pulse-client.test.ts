@@ -38,6 +38,7 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer tok');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Per-Rule-Dry-Run']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Request-Path']).toBe('1');
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Exact-Route-Scope']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Response-Body-Framing']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Deep-Key']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Raw-Request']).toBe('1');
@@ -55,6 +56,7 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[0][1].headers.Authorization).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Per-Rule-Dry-Run']).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Request-Path']).toBeUndefined();
+    expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Exact-Route-Scope']).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Response-Body-Framing']).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Deep-Key']).toBeUndefined();
     expect(fetchMock.mock.calls[0][1].headers['X-Patchstack-Raw-Request']).toBeUndefined();

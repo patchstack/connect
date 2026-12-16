@@ -1,6 +1,6 @@
 import { RequestResolver } from './request.js';
 import { notify } from '../notify.js';
-import { normalizeRequest } from './normalizer.js';
+import { normalizeRequest, RAW_REQUEST } from './normalizer.js';
 import { base64DecodeUtf8 } from './request.js';
 
 // Catastrophic-backtracking shapes. Broad on purpose: a group whose inner content is quantified
@@ -1308,6 +1308,29 @@ function ruleAppliesTo(when, resolver) {
   }
 }
 
+function exactRouteApplies(when, req, resolver) {
+  const target = req[RAW_REQUEST]?.target;
+  if (typeof target !== 'string' || !target || typeof req.method !== 'string' || !req.method) {
+    resolver.noteSkip('exact-route-unavailable');
+    return false;
+  }
+  if (when.exact !== true || req.method.toUpperCase() !== when.method) return false;
+  // Unreserved encodings are equivalent in a URL path. Keep encoded delimiters and segment
+  // boundaries intact, and leave case and trailing slashes to the bound route.
+  const authority = /^https?:\/\/[^/?#]+/i.exec(target)?.[0];
+  const observed = target.slice(authority?.length ?? 0).split(/[?#]/, 1)[0];
+  const pathname = observed || (authority ? '/' : '');
+  if (!pathname.startsWith('/')) {
+    resolver.noteSkip('exact-route-unavailable');
+    return false;
+  }
+  const path = pathname.replace(/%([0-9a-f]{2})/gi, (escaped, hex) => {
+    const character = String.fromCharCode(parseInt(hex, 16));
+    return /^[A-Za-z0-9._~-]$/.test(character) ? character : escaped;
+  });
+  return path === when.path;
+}
+
 // A `when.path` scope names an ENDPOINT, and no HTTP router decides which endpoint a request reached by
 // comparing the target byte for byte. Measured over raw sockets (so nothing upstream normalized the
 // target first) against Express 4.22, Express 5.2 and Fastify 5, each with one handler on `/api/fetch`:
@@ -1723,8 +1746,11 @@ export class RuleEngine {
       try {
         // Route/method scope: a rule may declare `when: { method, path }` to apply only on matching
         // requests (so an auto-generated per-endpoint rule doesn't fire elsewhere).
-        if (rule.when && !ruleAppliesTo(rule.when, resolver)) {
-          continue;
+        if (rule.when) {
+          const applies = Object.hasOwn(rule.when, 'exact')
+            ? exactRouteApplies(rule.when, normalizedReq, resolver)
+            : ruleAppliesTo(rule.when, resolver);
+          if (!applies) continue;
         }
 
         const conditions = rule.rule_v2;

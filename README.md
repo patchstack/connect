@@ -1231,6 +1231,28 @@ Authenticated rules requests advertise `X-Patchstack-Request-Path: 1`. The rules
 rules using this source from clients without that capability, and vary its response and ETag by the
 resulting bundle. Update the rules service before distributing rules that require the new source.
 
+### Rules bound to one route and method
+
+Rule contract 2.15 adds `when.exact: true` for a request rule bound to a build. Set `build_scope`
+to the mapped build identity and provide one uppercase HTTP method and one literal absolute path:
+
+```json
+{
+  "build_scope": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "when": { "exact": true, "method": "HEAD", "path": "/api/events" },
+  "rule_v2": [{ "parameter": "server.REQUEST_METHOD", "match": { "type": "equals_strict", "value": "HEAD" } }]
+}
+```
+
+The binding matches the observed method and pathname. It ignores query strings, compares URL-encoded
+unreserved characters with their literal equivalents, and preserves case, slashes, and encoded path
+delimiters. Use separate bindings for any other path or method that the application actually serves.
+The guard needs the method and path to match. A build identity mismatch limits an otherwise matching
+rule to detection under the usual build-scoped rule policy.
+
+Authenticated site rules requests advertise `X-Patchstack-Exact-Route-Scope: 1`. Serve these rules
+only to clients advertising that capability, with the response and ETag reflecting the eligible rules.
+
 ### Rules that rewrite response bodies
 
 Rule contract 2.13 adds the response-only source `response.body_framing` with value `utf8`. Use it as a
