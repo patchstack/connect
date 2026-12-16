@@ -1039,6 +1039,25 @@ later hops in that chain. This applies when the Fetch guard follows the redirect
 that selects the next request itself, including SDKs with their own redirect handler,
 must apply its own credential policy at that point.
 
+Use `egressCredentialOrigins` to restrict a header on every guarded Fetch or Node HTTP request.
+This also applies when an SDK issues each redirect hop as a separate guarded request.
+
+```js
+const protection = await createProtection({
+  egress: true,
+  egressCredentialOrigins: {
+    'X-Service-Token': ['https://api.example.com'],
+  },
+});
+```
+
+List exact origins, including a non-default port when needed. Header names are case-insensitive.
+An empty list strips that header from every guarded request. When several active guards configure
+the same header, every policy for that header must permit the destination. Fetch's cross-origin
+redirect stripping still applies. The policy covers the global Fetch and Node HTTP/HTTPS entry
+points that Connect wraps. Transports that use their own dispatcher or socket outside those entry
+points need their own credential policy.
+
 ## Host-managed Node applications
 
 For one Patchstack site per Node application process, provision a site and set
