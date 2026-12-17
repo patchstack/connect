@@ -51,6 +51,7 @@ export function assertFormFieldBudget(fieldNames, limits) {
   let remaining = positiveLimit('maxPathSegments', limits?.maxPathSegments);
   let fields = 0;
 
+  if (typeof fieldNames === 'string') throw new TypeError('Pass an iterable of form field names, such as form.keys()');
   for (const name of fieldNames) {
     if (++fields > maxFields) throw new ValidationBudgetError('fields');
     if (typeof name !== 'string') throw new TypeError('Form field names must be strings');

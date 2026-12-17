@@ -63,6 +63,10 @@ describe('form field budget', () => {
     rejects(() => assertFormFieldBudget(['a..b'], { ...formLimits, maxDepth: 2 }), 'depth');
   });
 
+  it('rejects a scalar string in place of decoded form keys', () => {
+    expect(() => assertFormFieldBudget('profile.name', formLimits)).toThrow(TypeError);
+  });
+
   it('stops pulling field names once the configured limit has been reached', () => {
     let calls = 0;
     function* fields() {
