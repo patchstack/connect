@@ -1,6 +1,7 @@
 import { parseCookieHeader } from './cookies.js';
 import { decodeHtmlEntities, safeUrlDecode, MULTIPART_PARTS, RAW_REQUEST, REQUEST_PATH } from './normalizer.js';
 import { setOwn } from './own.js';
+import { VALIDATION_BUDGET } from '../validation-budget.js';
 
 // Resolvable DATA attributes of an uploaded file part (files.<name>.<attr>). The engine only exposes
 // the raw data — WHAT counts as a malicious upload (signatures, type-vs-content mismatch) is expressed
@@ -467,6 +468,12 @@ export class RequestResolver {
       case 'REQUEST_PATH':
         return Object.hasOwn(req, REQUEST_PATH) && typeof req[REQUEST_PATH] === 'string'
           ? [req[REQUEST_PATH]] : [];
+      case 'JSON_VALIDATION_BUDGET':
+        return req[VALIDATION_BUDGET] === 'json' ? ['exceeded'] : [];
+      case 'FORM_FIELD_BUDGET':
+        return req[VALIDATION_BUDGET] === 'form' ? ['exceeded'] : [];
+      case 'REQUEST_BODY_BUDGET':
+        return req[VALIDATION_BUDGET] === 'body' ? ['exceeded'] : [];
       case 'REQUEST_METHOD':
         return [req.method ?? 'GET'];
       case 'HTTP_USER_AGENT':

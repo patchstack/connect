@@ -46,10 +46,15 @@ import { createFirewallLogReporter, resolveApiBase, telemetryEnabled } from './f
 import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
+import {
+  assertFormFieldBudget, assertJsonValidationBudget, VALIDATION_BUDGET, VALIDATION_BUDGET_SOURCES,
+  ValidationBudgetError, usesValidationBudget,
+} from './validation-budget.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
-export { BodyReadError, readBoundedBody } from './bounded-body.js';
+import { BodyReadError, readBoundedBody } from './bounded-body.js';
+export { BodyReadError, readBoundedBody };
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 export { ValidationBudgetError, assertJsonValidationBudget, assertFormFieldBudget } from './validation-budget.js';
 export { createGraphQLBudget } from './graphql-budget.js';
@@ -517,6 +522,7 @@ export async function createProtection(options = {}) {
   let egressRules;
   let screenCap; // max body we'll buffer/screen (rules can raise it)
   let engine;
+  let validationEngines;
   let responseRuleSet;
   let egressRuleSet;
   let deliveredRuleCount = 0;
@@ -530,12 +536,20 @@ export async function createProtection(options = {}) {
     responseRules = [...configuredResponseRules, ...byPhase(incoming, 'response')];
     screenCap = responseScreenCap(responseRules);
     egressRules = [...configuredEgressRules, ...byPhase(incoming, 'egress')];
+    const jsonRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.json));
+    const formRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.form));
+    const bodyRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.body));
+    const budgetRules = new Set([...jsonRules, ...formRules, ...bodyRules]);
+    const whitelistOptions = { whitelists: delivered.whitelists, whitelist_keys: delivered.whitelist_keys, onError };
     engine = new RuleEngine({
-      firewall: requestRules,
-      whitelists: delivered.whitelists,
-      whitelist_keys: delivered.whitelist_keys,
-      onError,
+      ...whitelistOptions,
+      firewall: requestRules.filter((rule) => !budgetRules.has(rule)),
     });
+    validationEngines = {
+      json: jsonRules.length ? new RuleEngine({ ...whitelistOptions, firewall: jsonRules }) : null,
+      form: formRules.length ? new RuleEngine({ ...whitelistOptions, firewall: formRules }) : null,
+      body: bodyRules.length ? new RuleEngine({ ...whitelistOptions, firewall: bodyRules }) : null,
+    };
     // One engine per response rule so we can find ALL matches (to redact each). `action:
     // "redact"` masks the offending span(s); anything else withholds the whole response.
     responseRuleSet = responseRules.map((rule) => {
@@ -685,10 +699,10 @@ export async function createProtection(options = {}) {
    * A function rather than a value: the description costs a URL parse, a header read and an identity,
    * and most requests match nothing, so none of it is done until there is a detection to describe.
    */
-  const decide = (phase, result, block, allow, describe = () => ({})) => {
+  const decide = (phase, result, block, allow, describe = () => ({}), modeAtAdmission) => {
     if (!result || !result.blocked) return allow();
     const ctx = describe() ?? {};
-    const effectiveMode = ruleMode(result.rule);
+    const effectiveMode = modeAtAdmission ?? ruleMode(result.rule);
     onDetect({
       phase,
       // The mode this detection was actually handled under, not the site's: a consumer counting blocks
@@ -960,15 +974,19 @@ export async function createProtection(options = {}) {
    * Shared by `fetchGuard()` and `fetch(handler)` so the response phase can reuse the request phase's
    * resolution instead of making its own.
    */
+  const refreshForFetchRequest = async (request, hostArgs) => {
+    const refresh = requestRefresher?.check(Boolean(request?.headers?.get?.(SYNC_HEADER)));
+    if (refresh?.wait) await refresh.promise;
+    else if (refresh) hostWaitUntil(request, hostArgs)?.(refresh.promise);
+  };
+
   const screenFetchRequest = async (request, hostArgs = []) => {
     let result;
     let shaped;
     try {
       const activated = await answerActivation(request);
       if (activated) return {blocked:activated, client:undefined};
-      const refresh = requestRefresher?.check(Boolean(request?.headers?.get?.(SYNC_HEADER)));
-      if (refresh?.wait) await refresh.promise;
-      else if (refresh) hostWaitUntil(request, hostArgs)?.(refresh.promise);
+      await refreshForFetchRequest(request, hostArgs);
       await noteLive(request);
       shaped = await fromFetchRequest(request, {
         peer: peerOf(request, hostArgs),
@@ -1958,7 +1976,95 @@ export async function createProtection(options = {}) {
     trustedProxy: options.trustedProxy,
   });
 
+  const matchValidationBudget = async (kind, request, hostArgs, passOver) => {
+    const validationEngine = validationEngines[kind];
+    if (!validationEngine) return null;
+    try {
+      const shaped = await fromFetchRequest(request, {
+        inspectBody: false,
+        peer: peerOf(request, hostArgs),
+        trustedProxy: options.trustedProxy,
+      });
+      const client = clientByRequest.get(request);
+      if (client) {
+        shaped._clientIp = client;
+        shaped.ip = client.ip ?? '';
+      }
+      shaped[VALIDATION_BUDGET] = kind;
+      const result = validationEngine.evaluate(shaped, { inspectBody: false, passOver });
+      recordEvaluationSkips(result);
+      return { shaped, result };
+    } catch (error) {
+      notify(onError, error, 'onError');
+      return null;
+    }
+  };
+
+  const deliverBudgetDetection = async (blocked, request, hostArgs) => {
+    const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
+    if (keep) {
+      keep(detections.settle());
+      detectPendingSince = null;
+    } else {
+      await deliverInRequest(blocked);
+    }
+  };
+
+  const screenValidationBudget = async (kind, check, request, input, limits, hostArgs) => {
+    if (!validationEngines[kind]) return null;
+    try {
+      check(input, limits);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ValidationBudgetError)) throw error;
+    }
+
+    let observed;
+    const match = await matchValidationBudget(kind, request, hostArgs, mode === 'block' ? (rule, result) => {
+      if (ruleMode(rule) !== 'dry-run') return false;
+      observed ??= result;
+      return true;
+    } : undefined);
+    if (!match) return null;
+    const { shaped, result } = match;
+    const describe = () => requestMeta(shaped, request);
+    const allow = () => null;
+    decide('request', observed, allow, allow, describe);
+    const blocked = decide('request', result, () => blockResponse(result, request), allow, describe);
+    await deliverBudgetDetection(blocked, request, hostArgs);
+    return blocked;
+  };
+
   const protection = {
+    async screenRequestBodyBudget(request, limits, ...hostArgs) {
+      const pass = { request, response: null };
+      if (request.body === null) return pass;
+      await refreshForFetchRequest(request, hostArgs);
+      if (mode !== 'block') return pass;
+      const match = await matchValidationBudget('body', request, hostArgs, (rule) => ruleMode(rule) !== 'block');
+      if (!match?.result.blocked || ruleMode(match.result.rule) !== 'block') return pass;
+
+      // Once the original stream has been consumed or cancelled, we must honor the admission decision
+      // made for this request, even if a rule refresh changes the mode while the stream is being read.
+      try {
+        const bytes = await readBoundedBody(request.body, limits);
+        return { request: new Request(request, { body: bytes }), response: null };
+      } catch (error) {
+        if (!(error instanceof BodyReadError)) throw error;
+        const response = decide('request', match.result,
+          () => Response.json({ error: error.message }, { status: error.status }),
+          () => null, () => requestMeta(match.shaped, request), 'block');
+        await deliverBudgetDetection(response, request, hostArgs);
+        return { request: null, response };
+      }
+    },
+    screenJsonValidationBudget(request, parsed, limits, ...hostArgs) {
+      return screenValidationBudget('json', assertJsonValidationBudget, request, parsed, limits, hostArgs);
+    },
+    screenFormFieldBudget(request, fieldNames, limits, ...hostArgs) {
+      return screenValidationBudget('form', assertFormFieldBudget, request, fieldNames, limits, hostArgs);
+    },
+
     get mode() {
       return mode;
     },
