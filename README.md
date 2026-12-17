@@ -1054,9 +1054,14 @@ const protection = await createProtection({
 List exact origins, including a non-default port when needed. Header names are case-insensitive.
 An empty list strips that header from every guarded request. When several active guards configure
 the same header, every policy for that header must permit the destination. Fetch's cross-origin
-redirect stripping still applies. The policy covers the global Fetch and Node HTTP/HTTPS entry
-points that Connect wraps. Transports that use their own dispatcher or socket outside those entry
-points need their own credential policy.
+redirect stripping still applies. Connect checks the request origin and any explicit Host header
+at the global Fetch and Node HTTP/HTTPS entry points it wraps.
+
+A custom Fetch dispatcher or Node HTTP/HTTPS agent is trusted to honor the checked origin, even
+when passed directly to a guarded call. If the transport can change the destination, enforce an
+equivalent credential policy in that transport. Connect strips scoped headers on Node requests
+that use a Unix socket or pass a per-request `createConnection` callback. Clients that bypass the
+wrapped entry points need their own credential policy.
 
 ## Host-managed Node applications
 

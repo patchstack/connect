@@ -495,7 +495,9 @@ export interface CreateProtectionOptions {
    * Header names are case-insensitive. Active guards combine their configured names. */
   redirectSensitiveHeaders?: readonly string[];
   /** Exact destination origins allowed to receive a configured header on guarded Fetch or Node HTTP requests.
-   * Header names are case-insensitive. An empty origin list suppresses that header on every guarded call. */
+   * Header names are case-insensitive. An empty origin list suppresses that header on every guarded call.
+   * Custom Fetch dispatchers and Node HTTP/HTTPS agents are trusted to honor the checked origin.
+   * Node Unix sockets and per-request socket factories receive no scoped headers. */
   egressCredentialOrigins?: Readonly<Record<string, readonly string[]>>;
   /** Hosts exempt from egress screening. */
   allowHosts?: string[];
