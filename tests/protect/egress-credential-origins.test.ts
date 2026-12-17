@@ -74,9 +74,19 @@ it('scopes Node header options and headers added after creating a request', asyn
       request.end();
       return request;
     });
+    const standardAgent = new http.Agent();
+    const customAgent = new class extends http.Agent {}();
+    try {
+      await finish(() => http.get(origin, { agent: standardAgent, headers: { 'X-Label': 'standard agent' } }));
+      await finish(() => http.get(origin, { agent: customAgent, headers: { 'X-Label': 'fixture credential' } }));
+    } finally {
+      standardAgent.destroy();
+      customAgent.destroy();
+    }
     expect(calls.map((entry) => [entry['x-token'], entry['x-label'], entry.authorization])).toEqual([
       [undefined, 'array', undefined], [undefined, 'late', undefined], [undefined, undefined, undefined],
       [undefined, undefined, undefined],
+      [undefined, 'standard agent', undefined], [undefined, undefined, undefined],
     ]);
     expect(raw).toEqual(['Host', new URL(origin).host, 'X-Token', 'synthetic', 'X-Label', 'array']);
   } finally {

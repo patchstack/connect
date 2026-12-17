@@ -1057,11 +1057,9 @@ the same header, every policy for that header must permit the destination. Fetch
 redirect stripping still applies. Connect checks the request origin and any explicit Host header
 at the global Fetch and Node HTTP/HTTPS entry points it wraps.
 
-A custom Fetch dispatcher or Node HTTP/HTTPS agent is trusted to honor the checked origin, even
-when passed directly to a guarded call. If the transport can change the destination, enforce an
-equivalent credential policy in that transport. Connect strips scoped headers on Node requests
-that use a Unix socket or pass a per-request `createConnection` callback. Clients that bypass the
-wrapped entry points need their own credential policy.
+Connect strips scoped headers when a Node request uses a custom agent, Unix socket or per-request
+`createConnection` callback because it cannot confirm the destination. A custom Fetch dispatcher and
+clients that bypass the wrapped entry points need to enforce the credential policy in their transport.
 
 ## Host-managed Node applications
 

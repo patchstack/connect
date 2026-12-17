@@ -812,6 +812,15 @@ function patchHttpModule(http, registry, protocol) {
   const originalRequest = http.request;
   const originalGet = http.get;
   const OriginalClientRequest = typeof http.ClientRequest === 'function' ? http.ClientRequest : null;
+  const agentPrototype = http.Agent?.prototype;
+  const createConnection = agentPrototype?.createConnection;
+  const addRequest = agentPrototype?.addRequest;
+  const transportVerifiable = (options) => {
+    const agent = options.agent === false ? (options._defaultAgent ?? http.globalAgent)
+      : (options.agent ?? options._defaultAgent ?? http.globalAgent);
+    return agent != null && Object.getPrototypeOf(agent) === agentPrototype
+      && agent.createConnection === createConnection && agent.addRequest === addRequest;
+  };
 
   // The arguments to hand on, after screening them. Throws when the destination is refused.
   const guardArgs = (args) => {
@@ -849,7 +858,7 @@ function patchHttpModule(http, registry, protocol) {
       const screened = guardArgs(args);
       const policies = activeCredentialPolicies(registry.screens);
       if (!policies.length) return original.apply(this, screened);
-      const scoped = scopeHttpArguments(screened, protocol, policies);
+      const scoped = scopeHttpArguments(screened, protocol, policies, transportVerifiable);
       return scopeHttpInstance(original.apply(this, scoped.args), scoped.origin, policies);
     };
 
@@ -871,7 +880,7 @@ function patchHttpModule(http, registry, protocol) {
     GuardedClientRequest = function ClientRequest(...args) {
       const screened = guardArgs(args);
       const policies = activeCredentialPolicies(registry.screens);
-      const scoped = policies.length ? scopeHttpArguments(screened, protocol, policies) : { args: screened };
+      const scoped = policies.length ? scopeHttpArguments(screened, protocol, policies, transportVerifiable) : { args: screened };
       const request = new.target
         ? Reflect.construct(OriginalClientRequest, scoped.args, new.target)
         : Reflect.construct(OriginalClientRequest, scoped.args);
@@ -935,7 +944,7 @@ function stripScopedHeaders(headers, policies, origin) {
   return changed;
 }
 
-function scopeHttpArguments(args, defaultProtocol, policies) {
+function scopeHttpArguments(args, defaultProtocol, policies, transportVerifiable) {
   const input = args[0];
   const hasUrl = typeof input === 'string' || input instanceof URL;
   const index = hasUrl ? 1 : 0;
@@ -951,7 +960,8 @@ function scopeHttpArguments(args, defaultProtocol, policies) {
   const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const path = effective.path;
   // A custom socket factory can connect independently of the supplied authority.
-  const unverifiedTransport = options.socketPath || typeof options.createConnection === 'function';
+  const unverifiedTransport = options.socketPath || typeof options.createConnection === 'function'
+    || !transportVerifiable(options);
   let origin = unverifiedTransport || options.method?.toUpperCase() === 'CONNECT' || (path && !String(path).startsWith('/'))
     ? null
     : httpOrigin(protocol, `${authority}:${port}`);
