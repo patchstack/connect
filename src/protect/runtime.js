@@ -54,6 +54,7 @@ import {
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
 import { BodyReadError, readBoundedBody } from './bounded-body.js';
+import { compileErrorBodies, jsonErrorEligible, normalizedErrorHeaders, NORMALIZED_ERROR_HEADERS } from './error-normalization.js';
 export { BodyReadError, readBoundedBody };
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 export { ValidationBudgetError, assertJsonValidationBudget, assertFormFieldBudget } from './validation-budget.js';
@@ -162,6 +163,7 @@ export function createVitePlugin(options = {}) {
 }
 
 export async function createProtection(options = {}) {
+  const errorBodies = compileErrorBodies(options.errorResponseBodies);
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
   if (options.rules && !Array.isArray(options.rules) && !Array.isArray(options.rules.firewall)
     && options.rules.bundle && Array.isArray(options.rules.bundle.firewall)) {
@@ -738,6 +740,7 @@ export async function createProtection(options = {}) {
   // block mode (dry-run records via onDetect but returns 'pass').
   const screenText = (text, meta, reqCtx, only) => {
     let blockRule = null;
+    let normalizedBody;
     const redactions = [];
     const headerMutations = [];
     let lowerText = null; // lazily lowercased body and header values, only if a rule uses a prefilter
@@ -749,6 +752,9 @@ export async function createProtection(options = {}) {
       // `not_contains` matches everything when there is nothing there, so that is not an undecided rule
       // but a wrongly decided one.
       if (only && !only(rule, entry)) continue;
+      const normalizeError = rule.action === 'normalize-error';
+      if (normalizeError && (!reqCtx?.method || reqCtx.method === 'HEAD'
+          || !rule.when?.method || !rule.when?.path || !jsonErrorEligible(meta))) continue;
       // Cheap pre-filter: if none of the rule's literal anchors is in the response, its regex can't
       // match — skip the full scan (the common no-secret case) before touching the engine.
       if (prefilter) {
@@ -771,6 +777,10 @@ export async function createProtection(options = {}) {
         recordSkip('response', reason);
       }
       if (!result.blocked) continue;
+      if (normalizeError && !errorBodies.has(rule.id)) {
+        recordSkip('response', 'error-body-not-configured');
+        continue;
+      }
       // Per-rule enforcement applies to every phase, not just the request. A generated response rule in
       // dry-run must not redact or withhold a body either: "detect until justified" is meaningless if the
       // rule still rewrites what the user sees.
@@ -791,7 +801,9 @@ export async function createProtection(options = {}) {
         capture: evidenceFrom(result),
       });
       if (responseMode !== 'block') continue; // dry-run: observe only
-      if (redactors && redactors.length) {
+      if (normalizeError) {
+        normalizedBody ??= errorBodies.get(rule.id);
+      } else if (redactors && redactors.length) {
         // Span redactors on a mutation-decoded rule can't map back to the raw body → fail closed.
         const spanRedactors = redactors.filter((r) => !r.jsonPath);
         if (mutatedSpan && spanRedactors.length) {
@@ -802,13 +814,15 @@ export async function createProtection(options = {}) {
       } else if (isHeaderMutation(rule.action)) headerMutations.push(rule);
       else if (!blockRule) blockRule = rule;
     }
-    if (mode !== 'block' || (!blockRule && !redactions.length && !headerMutations.length)) return { verdict: 'pass' };
+    if (mode !== 'block' || (!blockRule && normalizedBody === undefined && !redactions.length && !headerMutations.length)) {
+      return { verdict: 'pass' };
+    }
     if (blockRule) return { verdict: 'block' };
-    let body = text;
+    let body = normalizedBody ?? text;
     // Each span redactor masks where its condition read (`redactorScope`): a body condition the body and
     // every (string) header value — so a secret that leaks in a header (Set-Cookie, an echoed X-Api-Key,
     // …) is masked too — and a header condition only the header it read.
-    const headers = { ...(meta.headers || {}) };
+    const headers = normalizedBody === undefined ? { ...(meta.headers || {}) } : normalizedErrorHeaders(meta.headers);
     // Whether the response is a JSON document, asked only once a span rewrite needs it, and the lexed
     // structure of the body as it stands — reused by the next span rewrite while the body is unchanged.
     let responseIsJson;
@@ -821,13 +835,15 @@ export async function createProtection(options = {}) {
       const transform = rule.action === 'encode' ? htmlEscape : null;
       const pathRedactors = redactors.filter((r) => r.jsonPath);
       const spanRedactors = redactors.filter((r) => !r.jsonPath);
-      if (pathRedactors.length) body = applyPathRedactors(body, pathRedactors, mask, screenCap, transform);
+      if (normalizedBody === undefined && pathRedactors.length) {
+        body = applyPathRedactors(body, pathRedactors, mask, screenCap, transform);
+      }
       if (!spanRedactors.length) continue;
       const beforeSpan = body;
       // A redactor masks the body only when its condition read the body; one that read only a header
       // leaves the body unchanged, and so never reaches the structure check below.
       const bodySpans = spanRedactors.filter((r) => r.scope.body === true);
-      if (bodySpans.length) body = applyRedactors(body, bodySpans, mask, transform);
+      if (normalizedBody === undefined && bodySpans.length) body = applyRedactors(body, bodySpans, mask, transform);
       // Span rewrites may change JSON string values, but not keys, containers or other values, and a
       // rewrite that would produce an invalid document is withheld rather than sent. Each result is
       // checked before it becomes input to another transformation. A response that was a JSON document
@@ -858,8 +874,11 @@ export async function createProtection(options = {}) {
         }
       }
     }
+    if (normalizedBody !== undefined) Object.assign(headers, NORMALIZED_ERROR_HEADERS);
     for (const rule of headerMutations) applyHeaderMutation(headers, rule);
-    return { verdict: 'redact', body, headers };
+    return normalizedBody === undefined
+      ? { verdict: 'redact', body, headers }
+      : { verdict: 'redact', body, headers, normalizedError: true };
   };
 
   // Minimal request context for the response phase: what a response rule's `when` scope and any
@@ -1101,6 +1120,7 @@ export async function createProtection(options = {}) {
     const text = readJsonEscapes(read.text);
     const headers = headerObject(response.headers);
     const r = screenText(text, { status: response.status, headers }, reqCtx);
+    if (r.normalizedError) return rebuildResponse(response, r.headers, r.body, '');
     if (r.verdict === 'block' || (r.verdict === 'redact' && outgrowsCharset(read.ascii, r.body))) return leakResponse();
     if (r.verdict === 'redact') {
       if (r.body !== text) return rebuildResponse(response, r.headers, withBom(read.bom, r.body));
@@ -1571,7 +1591,7 @@ export async function createProtection(options = {}) {
       // own headers, which Node merges with them — so a name the arguments do not carry still goes out.
       const headerAt = writeHeadHeaderIndex(args);
       if (headerAt !== -1 && merged.size) args[headerAt] = rewriteWriteHeadHeaders(args[headerAt], merged);
-      applyToResponse({ headers: merged });
+      applyToResponse({ headers: merged, resetStatusMessage: changes?.resetStatusMessage });
       origWriteHead(...args);
     };
 
@@ -1598,6 +1618,7 @@ export async function createProtection(options = {}) {
     /** Header changes onto the response's own header state, for the head Node writes implicitly. */
     const applyToResponse = (changes) => {
       if (changes.status !== undefined) res.statusCode = changes.status;
+      if (changes.resetStatusMessage) res.statusMessage = undefined;
       for (const [name, value] of changes.headers ?? []) {
         try {
           if (value === null || value === undefined) removeHeaderNow?.(name);
@@ -1718,14 +1739,16 @@ export async function createProtection(options = {}) {
       const text = readJsonEscapes(buffer.toString('utf8', reading.bom ? 3 : 0));
       let r;
       try {
-        r = screenText(text, head, reqCtx, notYetAnswered);
+        const eligible = (rule, entry) =>
+          notYetAnswered(rule, entry) && !(reallySent() && rule.action === 'normalize-error');
+        r = screenText(text, head, reqCtx, eligible);
       } catch (err) {
         notify(onError, err, 'onError');
 
         return passThrough();
       }
-      if (r.verdict === 'redact' && outgrowsCharset(reading.ascii, r.body)) r = { verdict: 'block' };
-      if (r.verdict === 'redact') r = { ...r, body: withBom(reading.bom, r.body) };
+      if (r.verdict === 'redact' && !r.normalizedError && outgrowsCharset(reading.ascii, r.body)) r = { verdict: 'block' };
+      if (r.verdict === 'redact' && !r.normalizedError) r = { ...r, body: withBom(reading.bom, r.body) };
       if (r.verdict !== 'block' && r.verdict !== 'redact') return passThrough();
 
       // The body is about to change, so the head must describe the new one. If the head has already
@@ -1771,7 +1794,11 @@ export async function createProtection(options = {}) {
           changed.set('content-length', String(Buffer.byteLength(r.body)));
           changed.set('transfer-encoding', null);
         }
-        sendHead({ headers: changed });
+        if (r.normalizedError) {
+          changed.set('content-length', String(Buffer.byteLength(r.body)));
+          changed.set('transfer-encoding', null);
+        }
+        sendHead({ headers: changed, ...(r.normalizedError ? { status: head.status, resetStatusMessage: true } : {}) });
       } else if (changed.size) {
         // The body is still redacted, but header values cannot follow a head that has gone.
         recordSkip('response', 'headers-sent', { headers: [...changed.keys()] });
@@ -3439,7 +3466,7 @@ function hardenCookie(cookie, { httpOnly = true, secure = true, sameSite = 'Lax'
   return out;
 }
 
-function rebuildResponse(response, redactedHeaders, rewrittenBody) {
+function rebuildResponse(response, redactedHeaders, rewrittenBody, statusText = response.statusText) {
   const headers = new Headers(response.headers);
   if (redactedHeaders) {
     for (const [name, value] of Object.entries(redactedHeaders)) {
@@ -3469,7 +3496,7 @@ function rebuildResponse(response, redactedHeaders, rewrittenBody) {
   // Null-body statuses (204/205/304/101) must not carry a body, or the Response constructor throws.
   const nullBody = response.status === 101 || response.status === 204 || response.status === 205 || response.status === 304;
   const body = nullBody ? null : (rewrittenBody ?? response.body);
-  return new Response(body, { status: response.status, statusText: response.statusText, headers });
+  return new Response(body, { status: response.status, statusText, headers });
 }
 
 function leakResponse() {
