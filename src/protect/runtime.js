@@ -1981,6 +1981,7 @@ export async function createProtection(options = {}) {
 
     let shaped;
     let result;
+    let observed;
     try {
       shaped = await fromFetchRequest(request, {
         inspectBody: false,
@@ -1993,20 +1994,25 @@ export async function createProtection(options = {}) {
         shaped.ip = client.ip ?? '';
       }
       shaped[VALIDATION_BUDGET] = kind;
-      result = validationEngine.evaluate(shaped, { inspectBody: false });
+      result = validationEngine.evaluate(shaped, {
+        inspectBody: false,
+        // Report the first observation while still looking for an enforcing match.
+        passOver: mode === 'block' ? (rule, match) => {
+          if (ruleMode(rule) !== 'dry-run') return false;
+          observed ??= match;
+          return true;
+        } : undefined,
+      });
       recordEvaluationSkips(result);
     } catch (error) {
       notify(onError, error, 'onError');
       return null;
     }
 
-    const blocked = decide(
-      'request',
-      result,
-      () => blockResponse(result, request),
-      () => null,
-      () => requestMeta(shaped, request),
-    );
+    const describe = () => requestMeta(shaped, request);
+    const allow = () => null;
+    decide('request', observed, allow, allow, describe);
+    const blocked = decide('request', result, () => blockResponse(result, request), allow, describe);
     const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
     if (keep) {
       keep(detections.settle());

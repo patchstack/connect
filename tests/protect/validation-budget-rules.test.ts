@@ -68,6 +68,27 @@ describe('validation budget rules', () => {
     }
   });
 
+  it.each([
+    ['observe first', 'block', true, true, ['dry-run', 'block']],
+    ['block first', 'block', false, true, ['block']],
+    ['site observes only', 'dry-run', true, false, ['dry-run']],
+  ] as const)('preserves validation budget enforcement with %s', async (_label, mode, observeFirst, shouldBlock, modes) => {
+    const onDetect = vi.fn();
+    const observe = { ...jsonRule, id: 'json-observe', enforcement: 'dry-run' };
+    const firewall = observeFirst ? [observe, jsonRule] : [jsonRule, observe];
+    const protection = await guard({ onDetect, mode, rules: { firewall } });
+    try {
+      const response = await protection.screenJsonValidationBudget(request(), ['a', 'b', 'c'], jsonLimits);
+      expect(response?.status ?? null).toBe(shouldBlock ? 403 : null);
+      expect(onDetect.mock.calls.map(([event]) => event.mode)).toEqual(modes);
+      expect(onDetect.mock.calls.map(([event]) => event.rule.id)).toEqual(
+        modes.map((effectiveMode) => effectiveMode === 'block' ? jsonRule.id : observe.id),
+      );
+    } finally {
+      await protection.stop();
+    }
+  });
+
   it('cannot be activated by request headers or unrelated conditions on the ordinary request path', async () => {
     const onDetect = vi.fn();
     const protection = await guard({

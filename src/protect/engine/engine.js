@@ -1701,9 +1701,8 @@ export class RuleEngine {
 
   /**
    * `inspectBody: false` evaluates only what request metadata can decide (see canScreenWithoutBody).
-   * `passOver(rule)`, when given, names rules this evaluation steps past: the caller has already
-   * reported that rule for this same request and it would not block it, so returning it again would
-   * only repeat the report and hide the rules after it. Every other rule is evaluated as usual.
+   * `passOver(rule, match)`, when given, lets the caller continue past a matching rule and keep its
+   * evidence for reporting. Only non-enforcing matches should be passed over.
    */
   evaluate(req, { inspectBody = true, passOver } = {}) {
     let normalizedReq;
@@ -1743,21 +1742,18 @@ export class RuleEngine {
             continue;
           }
 
-          if (typeof passOver === 'function' && passOver(rule)) {
-            continue;
-          }
-
-          return {
+          const match = {
             blocked: true,
             rule,
             message: rule.message ?? `Blocked by Patchstack WAF rule: ${rule.title ?? rule.id}`,
-            // The resolver this match was decided by, for whatever needs to report on it. A consumer
-            // that re-read the request instead would be reading it a second time: a getter, a stream or
-            // anything else that answers once can give a different value, and evidence that disagrees
-            // with the match it belongs to is worse than none.
+            // Keep the resolver that made the decision so reporting reads the same evidence.
             resolver,
-            ...skipsOf(resolver)
           };
+          if (typeof passOver === 'function' && passOver(rule, match)) {
+            continue;
+          }
+
+          return { ...match, ...skipsOf(resolver) };
         }
       } catch (err) {
         // Skip this rule and keep evaluating the rest — one bad rule never blocks a
