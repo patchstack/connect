@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.",
-  "version": "2.14",
+  "version": "2.15",
   "sources": {
     "raw": {
       "keyed": false
@@ -66,7 +66,9 @@
         "CONTENT_LENGTH",
         "REQUEST_URI_RAW",
         "REQUEST_TARGET_SOURCE",
-        "RAW_HEADER_NAMES"
+        "RAW_HEADER_NAMES",
+        "JSON_VALIDATION_BUDGET",
+        "FORM_FIELD_BUDGET"
       ],
       "key_prefixes": [
         "HTTP_",

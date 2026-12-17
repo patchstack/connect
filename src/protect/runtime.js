@@ -46,6 +46,10 @@ import { createFirewallLogReporter, resolveApiBase, telemetryEnabled } from './f
 import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
+import {
+  assertFormFieldBudget, assertJsonValidationBudget, VALIDATION_BUDGET, VALIDATION_BUDGET_SOURCES,
+  ValidationBudgetError, usesValidationBudget,
+} from './validation-budget.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -517,6 +521,7 @@ export async function createProtection(options = {}) {
   let egressRules;
   let screenCap; // max body we'll buffer/screen (rules can raise it)
   let engine;
+  let validationEngines;
   let responseRuleSet;
   let egressRuleSet;
   let deliveredRuleCount = 0;
@@ -530,12 +535,18 @@ export async function createProtection(options = {}) {
     responseRules = [...configuredResponseRules, ...byPhase(incoming, 'response')];
     screenCap = responseScreenCap(responseRules);
     egressRules = [...configuredEgressRules, ...byPhase(incoming, 'egress')];
+    const jsonRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.json));
+    const formRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.form));
+    const budgetRules = new Set([...jsonRules, ...formRules]);
+    const whitelistOptions = { whitelists: delivered.whitelists, whitelist_keys: delivered.whitelist_keys, onError };
     engine = new RuleEngine({
-      firewall: requestRules,
-      whitelists: delivered.whitelists,
-      whitelist_keys: delivered.whitelist_keys,
-      onError,
+      ...whitelistOptions,
+      firewall: requestRules.filter((rule) => !budgetRules.has(rule)),
     });
+    validationEngines = {
+      json: jsonRules.length ? new RuleEngine({ ...whitelistOptions, firewall: jsonRules }) : null,
+      form: formRules.length ? new RuleEngine({ ...whitelistOptions, firewall: formRules }) : null,
+    };
     // One engine per response rule so we can find ALL matches (to redact each). `action:
     // "redact"` masks the offending span(s); anything else withholds the whole response.
     responseRuleSet = responseRules.map((rule) => {
@@ -1958,7 +1969,62 @@ export async function createProtection(options = {}) {
     trustedProxy: options.trustedProxy,
   });
 
+  const screenValidationBudget = async (kind, check, request, input, limits, hostArgs) => {
+    const validationEngine = validationEngines[kind];
+    if (!validationEngine) return null;
+    try {
+      check(input, limits);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ValidationBudgetError)) throw error;
+    }
+
+    let shaped;
+    let result;
+    try {
+      shaped = await fromFetchRequest(request, {
+        inspectBody: false,
+        peer: peerOf(request, hostArgs),
+        trustedProxy: options.trustedProxy,
+      });
+      const client = clientByRequest.get(request);
+      if (client) {
+        shaped._clientIp = client;
+        shaped.ip = client.ip ?? '';
+      }
+      shaped[VALIDATION_BUDGET] = kind;
+      result = validationEngine.evaluate(shaped, { inspectBody: false });
+      recordEvaluationSkips(result);
+    } catch (error) {
+      notify(onError, error, 'onError');
+      return null;
+    }
+
+    const blocked = decide(
+      'request',
+      result,
+      () => blockResponse(result, request),
+      () => null,
+      () => requestMeta(shaped, request),
+    );
+    const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
+    if (keep) {
+      keep(detections.settle());
+      detectPendingSince = null;
+    } else {
+      await deliverInRequest(blocked);
+    }
+    return blocked;
+  };
+
   const protection = {
+    screenJsonValidationBudget(request, parsed, limits, ...hostArgs) {
+      return screenValidationBudget('json', assertJsonValidationBudget, request, parsed, limits, hostArgs);
+    },
+    screenFormFieldBudget(request, fieldNames, limits, ...hostArgs) {
+      return screenValidationBudget('form', assertFormFieldBudget, request, fieldNames, limits, hostArgs);
+    },
+
     get mode() {
       return mode;
     },

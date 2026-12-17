@@ -39,7 +39,7 @@ export async function fromFetchRequest(request, options = {}) {
   let bodyInspectionSkip = null;
   let bodyEncoding = null;
   let receivedBody = null;
-  if (method !== 'GET' && method !== 'HEAD') {
+  if (options.inspectBody !== false && method !== 'GET' && method !== 'HEAD') {
     const read = await readCappedText(request, maxBodyBytes, requestCodings(headers['content-encoding']));
     rawBody = read.text;
     bodyInspectionSkip = read.skip;

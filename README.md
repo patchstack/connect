@@ -559,6 +559,21 @@ Repeated names count as separate fields. Each segment of a decoded name contribu
 path budget. Set limits from the individual route's expected input and handle budget errors at
 that route or in the application's error handler.
 
+For rules delivered by your protection service, call the matching hook before the same
+validator or form expansion. The application still sets the limits and enforces the request
+body byte limit. These hooks return the configured firewall response or `null` to proceed:
+
+```js
+const blocked = await protection.screenJsonValidationBudget(request, parsed, jsonLimits);
+if (blocked) return blocked;
+return handleValidatedInput(schema.parse(parsed));
+```
+
+For forms, call `protection.screenFormFieldBudget(c.req.raw, form.keys(), formLimits)`
+after the byte-bounded form read. Use the same decoded form for the later expansion.
+Only a matching rule can block. Use the assertion helpers where an application must always
+enforce its limits, including when its firewall runs in dry-run.
+
 ### Budget GraphQL work before execution
 
 Create a budget for one schema or endpoint. After the server parses and validates the documents,

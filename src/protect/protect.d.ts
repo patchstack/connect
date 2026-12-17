@@ -33,6 +33,10 @@ export interface Protection {
   /** (request, ...hostArgs) => Response (403 when blocked) | null (allow / dry-run). Request phase only.
    *  Any further arguments are the host's handler arguments, passed on to `peerAddress`. */
   fetchGuard(): (request: Request, ...hostArgs: unknown[]) => Promise<Response | null>;
+  /** Screen the app's byte-bounded, parsed JSON before schema validation. */
+  screenJsonValidationBudget(request: Request, parsed: unknown, limits: JsonValidationBudgetLimits, ...hostArgs: unknown[]): Promise<Response | null>;
+  /** Screen every decoded field name, including repeats, before the app expands paths. */
+  screenFormFieldBudget(request: Request, fieldNames: Iterable<string>, limits: FormFieldBudgetLimits, ...hostArgs: unknown[]): Promise<Response | null>;
   /** Screens the request, then the response (secret-leak redaction / withhold). */
   fetch<This, Args extends unknown[]>(handler: (this: This, request: Request, ...rest: Args) => Response | Promise<Response>): (this: This, request: Request, ...rest: Args) => Promise<Response>;
   /**

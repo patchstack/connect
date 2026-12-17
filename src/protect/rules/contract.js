@@ -12,7 +12,7 @@
 // `rule-contract.json` is the published form. `tests/protect/rule-contract.test.ts` reads the engine's own
 // source and asserts these descriptions match what it implements.
 
-export const CONTRACT_VERSION = '2.14';
+export const CONTRACT_VERSION = '2.15';
 
 /**
  * Every parameter source, and what it accepts after the dot.
@@ -58,6 +58,7 @@ export const SOURCES = Object.freeze({
       'REQUEST_URI', 'REQUEST_PATH', 'REQUEST_METHOD', 'HTTP_USER_AGENT', 'HTTP_REFERER', 'HTTP_HOST',
       'REMOTE_ADDR', 'ip', 'CONTENT_TYPE', 'CONTENT_LENGTH',
       'REQUEST_URI_RAW', 'REQUEST_TARGET_SOURCE', 'RAW_HEADER_NAMES',
+      'JSON_VALIDATION_BUDGET', 'FORM_FIELD_BUDGET',
     ]),
     key_prefixes: Object.freeze(['HTTP_', 'RAW_HTTP_']),
   }),

@@ -1,3 +1,15 @@
+// Only application hooks can attach this verdict to an engine request.
+export const VALIDATION_BUDGET = Symbol('patchstack.validationBudget');
+export const VALIDATION_BUDGET_SOURCES = Object.freeze({
+  json: 'server.JSON_VALIDATION_BUDGET',
+  form: 'server.FORM_FIELD_BUDGET',
+});
+
+export function usesValidationBudget(conditions, source) {
+  return Array.isArray(conditions) && conditions.some((condition) =>
+    [condition?.parameter].flat().includes(source) || usesValidationBudget(condition?.rules, source));
+}
+
 export class ValidationBudgetError extends Error {
   constructor(reason) {
     super('Input exceeds the configured validation budget');
