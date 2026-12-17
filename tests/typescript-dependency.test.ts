@@ -8,9 +8,9 @@ describe('typescript is not installed with Connect', () => {
     expect(pkg.dependencies?.typescript).toBeUndefined();
   });
 
-  it('is an optional peer, so installs skip it', () => {
-    expect(pkg.peerDependencies?.typescript).toBeDefined();
-    expect(pkg.peerDependenciesMeta?.typescript?.optional).toBe(true);
+  it('declares no peer range that could conflict with the app\'s own typescript', () => {
+    expect(pkg.peerDependencies?.typescript).toBeUndefined();
+    expect(pkg.peerDependenciesMeta?.typescript).toBeUndefined();
   });
 
   it('is kept external to the bundles', () => {

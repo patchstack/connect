@@ -34,7 +34,7 @@ export default defineConfig([
     target: 'node20',
     banner: { js: '#!/usr/bin/env node' },
     // `map` parses the target app's source with a TypeScript compiler resolved at RUNTIME (the app's
-    // own `typescript`, which Connect declares as an optional peer). Keep it external to the bundles: the runtime
+    // own `typescript`, which Connect does not install). Keep it external to the bundles: the runtime
     // guard does not import the compiler.
     external: ['typescript'],
   },

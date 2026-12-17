@@ -124,14 +124,6 @@
     "ws": "8.23.2",
     "yaml": "^2.9.0"
   },
-  "peerDependencies": {
-    "typescript": ">=5.0.0 <7"
-  },
-  "peerDependenciesMeta": {
-    "typescript": {
-      "optional": true
-    }
-  },
   "overrides": {
     "esbuild": "^0.28.1"
   },
