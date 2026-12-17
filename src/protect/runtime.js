@@ -51,6 +51,7 @@ import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
 export { BodyReadError, readBoundedBody } from './bounded-body.js';
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
+export { ValidationBudgetError, assertJsonValidationBudget, assertFormFieldBudget } from './validation-budget.js';
 export { createGraphQLBudget } from './graphql-budget.js';
 export { createResolvedRouteGuard } from './resolved-route.js';
 export { createRedirectPolicy } from './redirect-policy.js';

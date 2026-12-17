@@ -55,6 +55,7 @@ describe('edge conditional-export resolution', () => {
       export {
         createProtection, createResolvedRouteGuard, createGraphQLBudget, readBoundedBody,
         createRedirectPolicy, createOutputProjection, OutputProjectionError,
+        assertFormFieldBudget, assertJsonValidationBudget, ValidationBudgetError,
       }
       from '@patchstack/connect/protect';
     `);
@@ -85,6 +86,11 @@ describe('edge conditional-export resolution', () => {
     const project = edge.createOutputProjection({ fields: { id: true } }, { maxNodes: 2 });
     expect(project({ id: 1, secret: 'x' })).toEqual({ id: 1 });
     expect(() => edge.createOutputProjection({ items: true }, { maxNodes: 2 })([1, 2])).toThrow(edge.OutputProjectionError);
+    edge.assertJsonValidationBudget([1], { maxDepth: 1, maxEntries: 1, maxCollectionEntries: 1 });
+    expect(() => edge.assertJsonValidationBudget([1, 2], { maxDepth: 1, maxEntries: 1, maxCollectionEntries: 1 }))
+      .toThrow(edge.ValidationBudgetError);
+    expect(() => edge.assertFormFieldBudget(['profile.name'], { maxDepth: 1, maxFields: 1, maxPathSegments: 2 }))
+      .toThrow(edge.ValidationBudgetError);
   }, 60_000);
 
   it('CONTROL: without an edge condition it resolves to the Node build, which is not edge-bundleable', async () => {

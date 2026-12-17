@@ -37,7 +37,10 @@ it('typechecks admission guards through both package exports', () => {
   const source = `
     import { Readable } from 'node:stream';
     import { parse } from 'graphql';
-    import { createGraphQLBudget, createResolvedRouteGuard, readBoundedBody, readBoundedJsonBody, type ResolvedRouteAccess } from '@patchstack/connect/protect';
+    import {
+      assertFormFieldBudget, assertJsonValidationBudget, createGraphQLBudget, createResolvedRouteGuard,
+      readBoundedBody, readBoundedJsonBody, type ResolvedRouteAccess,
+    } from '@patchstack/connect/protect';
 
     const limits = { maxBytes: 100, maxDepth: 2, maxTokens: 16 };
     export function fromFetch(request: Request) {
@@ -54,6 +57,10 @@ it('typechecks admission guards through both package exports', () => {
     }
     export const exactBytes: (request: Request) => Promise<Uint8Array<ArrayBuffer>> = request =>
       readBoundedBody(request.body, { maxBytes: 16 });
+    export const budgetJson = (value: unknown) =>
+      assertJsonValidationBudget(value, { maxDepth: 2, maxEntries: 10, maxCollectionEntries: 5 });
+    export const budgetForm = (form: FormData) =>
+      assertFormFieldBudget(form.keys(), { maxDepth: 3, maxFields: 6, maxPathSegments: 12 });
     const inspect = createGraphQLBudget({ maxCost: 4, maxDepth: 2, maxOperations: 1 });
     export const verdict = inspect([{ document: parse('{ title }') }]);
     const protectRoute = createResolvedRouteGuard({
@@ -87,7 +94,7 @@ it('typechecks admission guards through both package exports', () => {
   const program = ts.createProgram(consumers, {
     module: ts.ModuleKind.NodeNext,
     target: ts.ScriptTarget.ES2022,
-    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
     types: ['node'],
     typeRoots: [join(root, 'node_modules', '@types')],
     strict: true,
