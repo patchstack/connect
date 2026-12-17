@@ -54,7 +54,7 @@ import {
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
 import { BodyReadError, readBoundedBody } from './bounded-body.js';
-import { compileErrorBodies, jsonErrorEligible, normalizedErrorHeaders } from './error-normalization.js';
+import { compileErrorBodies, jsonErrorEligible, normalizedErrorHeaders, NORMALIZED_ERROR_HEADERS } from './error-normalization.js';
 export { BodyReadError, readBoundedBody };
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 export { ValidationBudgetError, assertJsonValidationBudget, assertFormFieldBudget } from './validation-budget.js';
@@ -827,7 +827,7 @@ export async function createProtection(options = {}) {
     // structure of the body as it stands — reused by the next span rewrite while the body is unchanged.
     let responseIsJson;
     let structure;
-    for (const { rule, redactors } of normalizedBody === undefined ? redactions : []) {
+    for (const { rule, redactors } of redactions) {
       const mask = maskFn(rule.category);
       // action `encode` HTML-escapes the matched value in place (neutralize stored XSS at output);
       // `redact` masks it. jsonPath redactors act on a structural JSON location, span redactors on
@@ -835,13 +835,15 @@ export async function createProtection(options = {}) {
       const transform = rule.action === 'encode' ? htmlEscape : null;
       const pathRedactors = redactors.filter((r) => r.jsonPath);
       const spanRedactors = redactors.filter((r) => !r.jsonPath);
-      if (pathRedactors.length) body = applyPathRedactors(body, pathRedactors, mask, screenCap, transform);
+      if (normalizedBody === undefined && pathRedactors.length) {
+        body = applyPathRedactors(body, pathRedactors, mask, screenCap, transform);
+      }
       if (!spanRedactors.length) continue;
       const beforeSpan = body;
       // A redactor masks the body only when its condition read the body; one that read only a header
       // leaves the body unchanged, and so never reaches the structure check below.
       const bodySpans = spanRedactors.filter((r) => r.scope.body === true);
-      if (bodySpans.length) body = applyRedactors(body, bodySpans, mask, transform);
+      if (normalizedBody === undefined && bodySpans.length) body = applyRedactors(body, bodySpans, mask, transform);
       // Span rewrites may change JSON string values, but not keys, containers or other values, and a
       // rewrite that would produce an invalid document is withheld rather than sent. Each result is
       // checked before it becomes input to another transformation. A response that was a JSON document
@@ -872,6 +874,7 @@ export async function createProtection(options = {}) {
         }
       }
     }
+    if (normalizedBody !== undefined) Object.assign(headers, NORMALIZED_ERROR_HEADERS);
     for (const rule of headerMutations) applyHeaderMutation(headers, rule);
     return normalizedBody === undefined
       ? { verdict: 'redact', body, headers }

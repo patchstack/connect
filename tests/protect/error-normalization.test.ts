@@ -51,6 +51,26 @@ it('normalizes two forbidden JSON responses without changing status or exposing 
   } finally { await protection.stop(); }
 });
 
+it('applies existing redaction to retained headers on a normalized response', async () => {
+  const protection = await started({
+    responseRules: [{
+      phase: 'response', action: 'redact', category: 'secret-exposure',
+      rule_v2: [{
+        parameter: 'response.header.www-authenticate',
+        match: { type: 'contains', value: 'private-label' },
+      }],
+    }],
+  });
+  try {
+    const original = error('{"message":"Internal detail"}');
+    original.headers.set('www-authenticate', 'Basic realm="private-label"');
+    const response = await protection.screenResponse(original, req());
+    expect(response.status).toBe(403);
+    expect(response.headers.get('www-authenticate')).toBe('Basic realm="[REDACTED]"');
+    expect(await response.text()).toBe(JSON.stringify(canonical));
+  } finally { await protection.stop(); }
+});
+
 it('preserves successes, unrelated errors, non-JSON, and dry-run or unconfigured responses', async () => {
   const onDetect = vi.fn();
   const configured = await started();

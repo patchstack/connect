@@ -28,9 +28,13 @@ export function jsonErrorEligible({ status, headers = {} }) {
 }
 
 export function normalizedErrorHeaders(headers = {}) {
-  const changes = Object.fromEntries(Object.keys(headers).filter((name) => !PRESERVED.has(name)).map((name) => [name, null]));
-  changes['content-type'] = 'application/json; charset=utf-8';
-  changes['cache-control'] = 'no-store';
-  changes['x-content-type-options'] = 'nosniff';
-  return changes;
+  return Object.fromEntries(Object.entries(headers).map(
+    ([name, value]) => [name, PRESERVED.has(name) ? value : null],
+  ));
 }
+
+export const NORMALIZED_ERROR_HEADERS = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+};
