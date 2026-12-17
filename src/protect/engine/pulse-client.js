@@ -119,7 +119,7 @@ export class PulseRuleClient {
         headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
         headers[DEEP_KEY_HEADER] = '1';
         headers[RAW_REQUEST_HEADER] = '1';
-        headers[VALIDATION_BUDGET_HEADER] = '1';
+        headers[VALIDATION_BUDGET_HEADER] = '2';
       }
       if (this.#etag) headers['If-None-Match'] = this.#etag;
       const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(this.#timeoutMs) });

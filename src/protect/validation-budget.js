@@ -3,6 +3,7 @@ export const VALIDATION_BUDGET = Symbol('patchstack.validationBudget');
 export const VALIDATION_BUDGET_SOURCES = Object.freeze({
   json: 'server.JSON_VALIDATION_BUDGET',
   form: 'server.FORM_FIELD_BUDGET',
+  body: 'server.REQUEST_BODY_BUDGET',
 });
 
 export function usesValidationBudget(conditions, source) {

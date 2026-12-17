@@ -68,7 +68,8 @@
         "REQUEST_TARGET_SOURCE",
         "RAW_HEADER_NAMES",
         "JSON_VALIDATION_BUDGET",
-        "FORM_FIELD_BUDGET"
+        "FORM_FIELD_BUDGET",
+        "REQUEST_BODY_BUDGET"
       ],
       "key_prefixes": [
         "HTTP_",

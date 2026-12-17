@@ -490,6 +490,28 @@ Call the helper before any body parser or framework decoder reads the stream. On
 
 ### Bound raw request bodies before parsing or verification
 
+To let a delivered `server.REQUEST_BODY_BUDGET` rule activate an application-owned stream limit, call
+`protection.screenRequestBodyBudget(request, { maxBytes, timeoutMs })` before any guard or application code
+clones, buffers or decodes the request. The app supplies the limit from valid traffic for the route.
+
+```js
+async function handleWebhook(request) {
+  const admission = await protection.screenRequestBodyBudget(request, {
+    maxBytes: 64 * 1024,
+    timeoutMs: 2_000,
+  });
+  if (admission.response) return admission.response;
+  return verifyAndHandleWebhook(admission.request);
+}
+```
+
+With a matching enforcing rule, Connect counts bytes on the supplied Fetch stream and returns 413 on
+overflow or 408 at the configured deadline. The forwarded Request preserves the complete accepted bytes,
+including signed webhook bodies. The limit covers the bytes on this stream. Applications that decompress
+the body need a separate decoded-size limit, and applications that process JSON collections need a
+separate collection limit. A missing, nonmatching or dry-run rule leaves the original stream unread.
+Call this hook with a standard Fetch Request before a framework consumes it.
+
 Use `readBoundedBody` in a route that owns the request stream, including signed webhooks and other
 non-JSON inputs. It returns the original bytes and can enforce a deadline for the entire read.
 

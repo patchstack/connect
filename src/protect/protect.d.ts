@@ -33,6 +33,10 @@ export interface Protection {
   /** (request, ...hostArgs) => Response (403 when blocked) | null (allow / dry-run). Request phase only.
    *  Any further arguments are the host's handler arguments, passed on to `peerAddress`. */
   fetchGuard(): (request: Request, ...hostArgs: unknown[]) => Promise<Response | null>;
+  /** Apply an enforcing body-budget rule before the app clones, buffers or decodes this Fetch request. */
+  screenRequestBodyBudget(request: Request, limits: BodyReadLimits, ...hostArgs: unknown[]): Promise<
+    { request: Request; response: null } | { request: null; response: Response }
+  >;
   /** Screen the app's byte-bounded, parsed JSON before schema validation. */
   screenJsonValidationBudget(request: Request, parsed: unknown, limits: JsonValidationBudgetLimits, ...hostArgs: unknown[]): Promise<Response | null>;
   /** Screen every decoded field name, including repeats, before the app expands paths. */

@@ -53,7 +53,8 @@ import {
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
-export { BodyReadError, readBoundedBody } from './bounded-body.js';
+import { BodyReadError, readBoundedBody } from './bounded-body.js';
+export { BodyReadError, readBoundedBody };
 export { JsonBodyError, readBoundedJsonBody } from './bounded-json-body.js';
 export { ValidationBudgetError, assertJsonValidationBudget, assertFormFieldBudget } from './validation-budget.js';
 export { createGraphQLBudget } from './graphql-budget.js';
@@ -537,7 +538,8 @@ export async function createProtection(options = {}) {
     egressRules = [...configuredEgressRules, ...byPhase(incoming, 'egress')];
     const jsonRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.json));
     const formRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.form));
-    const budgetRules = new Set([...jsonRules, ...formRules]);
+    const bodyRules = requestRules.filter((rule) => usesValidationBudget(rule.rule_v2, VALIDATION_BUDGET_SOURCES.body));
+    const budgetRules = new Set([...jsonRules, ...formRules, ...bodyRules]);
     const whitelistOptions = { whitelists: delivered.whitelists, whitelist_keys: delivered.whitelist_keys, onError };
     engine = new RuleEngine({
       ...whitelistOptions,
@@ -546,6 +548,7 @@ export async function createProtection(options = {}) {
     validationEngines = {
       json: jsonRules.length ? new RuleEngine({ ...whitelistOptions, firewall: jsonRules }) : null,
       form: formRules.length ? new RuleEngine({ ...whitelistOptions, firewall: formRules }) : null,
+      body: bodyRules.length ? new RuleEngine({ ...whitelistOptions, firewall: bodyRules }) : null,
     };
     // One engine per response rule so we can find ALL matches (to redact each). `action:
     // "redact"` masks the offending span(s); anything else withholds the whole response.
@@ -696,10 +699,10 @@ export async function createProtection(options = {}) {
    * A function rather than a value: the description costs a URL parse, a header read and an identity,
    * and most requests match nothing, so none of it is done until there is a detection to describe.
    */
-  const decide = (phase, result, block, allow, describe = () => ({})) => {
+  const decide = (phase, result, block, allow, describe = () => ({}), modeAtAdmission) => {
     if (!result || !result.blocked) return allow();
     const ctx = describe() ?? {};
-    const effectiveMode = ruleMode(result.rule);
+    const effectiveMode = modeAtAdmission ?? ruleMode(result.rule);
     onDetect({
       phase,
       // The mode this detection was actually handled under, not the site's: a consumer counting blocks
@@ -1969,21 +1972,11 @@ export async function createProtection(options = {}) {
     trustedProxy: options.trustedProxy,
   });
 
-  const screenValidationBudget = async (kind, check, request, input, limits, hostArgs) => {
+  const matchValidationBudget = async (kind, request, hostArgs, passOver) => {
     const validationEngine = validationEngines[kind];
     if (!validationEngine) return null;
     try {
-      check(input, limits);
-      return null;
-    } catch (error) {
-      if (!(error instanceof ValidationBudgetError)) throw error;
-    }
-
-    let shaped;
-    let result;
-    let observed;
-    try {
-      shaped = await fromFetchRequest(request, {
+      const shaped = await fromFetchRequest(request, {
         inspectBody: false,
         peer: peerOf(request, hostArgs),
         trustedProxy: options.trustedProxy,
@@ -1994,25 +1987,16 @@ export async function createProtection(options = {}) {
         shaped.ip = client.ip ?? '';
       }
       shaped[VALIDATION_BUDGET] = kind;
-      result = validationEngine.evaluate(shaped, {
-        inspectBody: false,
-        // Report the first observation while still looking for an enforcing match.
-        passOver: mode === 'block' ? (rule, match) => {
-          if (ruleMode(rule) !== 'dry-run') return false;
-          observed ??= match;
-          return true;
-        } : undefined,
-      });
+      const result = validationEngine.evaluate(shaped, { inspectBody: false, passOver });
       recordEvaluationSkips(result);
+      return { shaped, result };
     } catch (error) {
       notify(onError, error, 'onError');
       return null;
     }
+  };
 
-    const describe = () => requestMeta(shaped, request);
-    const allow = () => null;
-    decide('request', observed, allow, allow, describe);
-    const blocked = decide('request', result, () => blockResponse(result, request), allow, describe);
+  const deliverBudgetDetection = async (blocked, request, hostArgs) => {
     const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
     if (keep) {
       keep(detections.settle());
@@ -2020,10 +2004,54 @@ export async function createProtection(options = {}) {
     } else {
       await deliverInRequest(blocked);
     }
+  };
+
+  const screenValidationBudget = async (kind, check, request, input, limits, hostArgs) => {
+    if (!validationEngines[kind]) return null;
+    try {
+      check(input, limits);
+      return null;
+    } catch (error) {
+      if (!(error instanceof ValidationBudgetError)) throw error;
+    }
+
+    let observed;
+    const match = await matchValidationBudget(kind, request, hostArgs, mode === 'block' ? (rule, result) => {
+      if (ruleMode(rule) !== 'dry-run') return false;
+      observed ??= result;
+      return true;
+    } : undefined);
+    if (!match) return null;
+    const { shaped, result } = match;
+    const describe = () => requestMeta(shaped, request);
+    const allow = () => null;
+    decide('request', observed, allow, allow, describe);
+    const blocked = decide('request', result, () => blockResponse(result, request), allow, describe);
+    await deliverBudgetDetection(blocked, request, hostArgs);
     return blocked;
   };
 
   const protection = {
+    async screenRequestBodyBudget(request, limits, ...hostArgs) {
+      const pass = { request, response: null };
+      if (mode !== 'block' || request.body === null) return pass;
+      const match = await matchValidationBudget('body', request, hostArgs, (rule) => ruleMode(rule) !== 'block');
+      if (!match?.result.blocked || ruleMode(match.result.rule) !== 'block') return pass;
+
+      // Once the original stream has been consumed or cancelled, we must honor the admission decision
+      // made for this request, even if a rule refresh changes the mode while the stream is being read.
+      try {
+        const bytes = await readBoundedBody(request.body, limits);
+        return { request: new Request(request, { body: bytes }), response: null };
+      } catch (error) {
+        if (!(error instanceof BodyReadError)) throw error;
+        const response = decide('request', match.result,
+          () => Response.json({ error: error.message }, { status: error.status }),
+          () => null, () => requestMeta(match.shaped, request), 'block');
+        await deliverBudgetDetection(response, request, hostArgs);
+        return { request: null, response };
+      }
+    },
     screenJsonValidationBudget(request, parsed, limits, ...hostArgs) {
       return screenValidationBudget('json', assertJsonValidationBudget, request, parsed, limits, hostArgs);
     },

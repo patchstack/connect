@@ -472,6 +472,8 @@ export class RequestResolver {
         return req[VALIDATION_BUDGET] === 'json' ? ['exceeded'] : [];
       case 'FORM_FIELD_BUDGET':
         return req[VALIDATION_BUDGET] === 'form' ? ['exceeded'] : [];
+      case 'REQUEST_BODY_BUDGET':
+        return req[VALIDATION_BUDGET] === 'body' ? ['exceeded'] : [];
       case 'REQUEST_METHOD':
         return [req.method ?? 'GET'];
       case 'HTTP_USER_AGENT':
