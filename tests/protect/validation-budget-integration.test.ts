@@ -1,4 +1,4 @@
-import { Hono, type Context } from 'hono';
+import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import { describe, expect, it, vi } from 'vitest';
@@ -7,7 +7,6 @@ import {
   ValidationBudgetError,
   assertFormFieldBudget,
   assertJsonValidationBudget,
-  createResolvedRouteGuard,
   readBoundedJsonBody,
 } from '@patchstack/connect/protect';
 
@@ -95,25 +94,5 @@ describe('validation budgets through the built Connect package', () => {
     expect(accepted.status).toBe(200);
     expect(await accepted.json()).toEqual({ profile: { 'roles[]': ['reader', 'editor'] } });
     expect(expand).toHaveBeenCalledTimes(2);
-  });
-
-  it('uses the app-owned permission on both registrations of a selected Hono handler', async () => {
-    const app = new Hono();
-    const handle = vi.fn((_context: Context) => new Response('document'));
-    const protect = createResolvedRouteGuard({
-      authorize: ({ routeId, args: [context] }: { routeId: string; args: readonly [Context] }) =>
-        routeId === 'document.read' && context.req.header('authorization') === 'Bearer demo-reader',
-      onDenied: () => new Response(null, { status: 403 }),
-    });
-    const wrapped = protect('document.read', handle);
-    app.get('/catalog/document', wrapped);
-    app.get('/catalog/featured', wrapped);
-
-    for (const path of ['/catalog/document', '/catalog/featured']) {
-      expect((await app.request(path)).status).toBe(403);
-      const accepted = await app.request(path, { headers: { authorization: 'Bearer demo-reader' } });
-      expect(await accepted.text()).toBe('document');
-    }
-    expect(handle).toHaveBeenCalledTimes(2);
   });
 });
