@@ -353,6 +353,8 @@ export interface CreateProtectionOptions {
   /** Maximum wait for a request-triggered refresh. Default 2500ms; clamped to 50–3000ms.
    * Last-known-good rules remain in use on timeout. */
   requestRefreshTimeoutMs?: number;
+  /** Static JSON error objects by delivered rule ID. Only matching normalize-error rules use them. */
+  errorResponseBodies?: Record<string, Record<string, unknown>>;
   /** Answer a signed read-only OPTIONS activation challenge using the resolved Patchstack for JavaScript credential.
    * No credential is sent by the caller; ordinary requests and invalid challenges keep app routing.
    * Set false to disable. Does not trigger a rules fetch or expose configuration/credentials. */

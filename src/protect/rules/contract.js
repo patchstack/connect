@@ -12,7 +12,7 @@
 // `rule-contract.json` is the published form. `tests/protect/rule-contract.test.ts` reads the engine's own
 // source and asserts these descriptions match what it implements.
 
-export const CONTRACT_VERSION = '2.15';
+export const CONTRACT_VERSION = '2.16';
 
 /**
  * Every parameter source, and what it accepts after the dot.
@@ -338,7 +338,7 @@ export const MUTATIONS = Object.freeze([
 export const PHASES = Object.freeze(['request', 'response', 'egress']);
 
 export const ACTIONS = Object.freeze([
-  'block', 'redact', 'encode', 'set-header', 'remove-header', 'harden-cookie',
+  'block', 'redact', 'encode', 'set-header', 'remove-header', 'harden-cookie', 'normalize-error',
 ]);
 
 /**
@@ -509,6 +509,7 @@ export const ACTION_PROPERTIES = Object.freeze({
   block: Object.freeze({ required: Object.freeze([]), defaulted: Object.freeze([]), phases: Object.freeze(['request', 'response', 'egress']) }),
   redact: Object.freeze({ required: Object.freeze([]), defaulted: Object.freeze([]), phases: Object.freeze(['response']) }),
   encode: Object.freeze({ required: Object.freeze([]), defaulted: Object.freeze([]), phases: Object.freeze(['response']) }),
+  'normalize-error': Object.freeze({ required: Object.freeze([]), defaulted: Object.freeze([]), phases: Object.freeze(['response']) }),
   'set-header': Object.freeze({
     required: Object.freeze(['set_headers']),
     defaulted: Object.freeze(['ensure']),

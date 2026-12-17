@@ -1090,6 +1090,22 @@ The Patchstack Connector is a floating control whose form follows the site's cla
 
 - **Turning the widget off:** run `npx @patchstack/connect widget --remove`, or set `"widget": false` in `.patchstackrc.json`. Only the widget tag stops; the production marker stays, because Patchstack needs it to recognise your live build. `setup` saves `"widget": false` itself when it sets up a new project without `--widget`.
 
+## Normalize JSON error responses
+
+Set `errorResponseBodies` to an object keyed by the delivered rule ID. Give each rule the static
+JSON error envelope that clients of its route already understand. An enforcing response rule with
+action `normalize-error`, a method and a path can use that envelope on a matching buffered JSON
+4xx or 5xx response. The application status is preserved. Its original body, custom status text
+and representation headers are replaced. Connect preserves standard auth, retry and CORS headers
+and sets `Cache-Control: no-store`.
+
+For example, configure `errorResponseBodies: { [ruleId]: { error: "Access denied" } }`.
+On Fetch, screen the response through `protection.fetch(handler)` or `screenResponse` with the
+originating request. On Express or Node use `screenResponses: true` before the affected handler
+sends the response. Streaming, already-sent and out-of-scope responses are left to the application.
+Use identical retained headers for errors that should be indistinguishable and separate controls
+for differences in status or processing time.
+
 ## Protect credentials on outbound redirects
 
 When Connect follows a Fetch redirect, a change in scheme, hostname or port strips

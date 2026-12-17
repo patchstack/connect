@@ -1,6 +1,6 @@
 {
   "$comment": "Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.",
-  "version": "2.15",
+  "version": "2.16",
   "sources": {
     "raw": {
       "keyed": false
@@ -343,7 +343,8 @@
     "encode",
     "set-header",
     "remove-header",
-    "harden-cookie"
+    "harden-cookie",
+    "normalize-error"
   ],
   "action_properties": {
     "block": {
@@ -365,6 +366,14 @@
       "shapes": {}
     },
     "encode": {
+      "required": [],
+      "defaulted": [],
+      "phases": [
+        "response"
+      ],
+      "shapes": {}
+    },
+    "normalize-error": {
       "required": [],
       "defaulted": [],
       "phases": [

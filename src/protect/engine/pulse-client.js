@@ -13,6 +13,7 @@ const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 const DEEP_KEY_HEADER = 'X-Patchstack-Deep-Key';
 const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
 const VALIDATION_BUDGET_HEADER = 'X-Patchstack-Validation-Budget';
+const ERROR_NORMALIZATION_HEADER = 'X-Patchstack-Error-Normalization';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
@@ -120,6 +121,7 @@ export class PulseRuleClient {
         headers[DEEP_KEY_HEADER] = '1';
         headers[RAW_REQUEST_HEADER] = '1';
         headers[VALIDATION_BUDGET_HEADER] = '2';
+        headers[ERROR_NORMALIZATION_HEADER] = '1';
       }
       if (this.#etag) headers['If-None-Match'] = this.#etag;
       const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(this.#timeoutMs) });
