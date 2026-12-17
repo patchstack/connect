@@ -103,6 +103,23 @@ describe("postManifestWithEnvironmentFallback without a key", () => {
     expect(environmentUsed).toBe("production");
   });
 
+  it("says a build is published only once its output was stamped", async () => {
+    const say = async (marker: "stamped" | null) => {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(jsonResponse(200, { result: "recorded" })));
+      const { response } = await postManifestWithEnvironmentFallback(
+        config(),
+        { packages } as never,
+        marker,
+      );
+      return response.message;
+    };
+
+    expect(await say("stamped")).toContain("was published");
+    const atInstall = await say(null);
+    expect(atInstall).toContain("production build");
+    expect(atInstall).not.toContain("published");
+  });
+
   it("sends nothing for a build that is not production and has no key", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);

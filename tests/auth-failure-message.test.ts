@@ -112,6 +112,7 @@ describe('the write paths report a refusal in those terms', () => {
 
     expect(fetchMock).not.toHaveBeenCalled();
     expect(outcome.result).toBe('skipped');
+    expect((outcome as { message: string }).message).toContain('optional');
     expect((outcome as { message: string }).message).toContain('PATCHSTACK_API_KEY');
   });
 
