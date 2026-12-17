@@ -69,6 +69,27 @@ describe('a server runtime, when something positively shows one', () => {
     })).toBe('server-runtime-detected');
   });
 
+  it('reports a server built on Node\'s own http module as a runtime', async () => {
+    const files = {
+      'package.json': JSON.stringify({ dependencies: { typescript: '5' } }),
+    };
+    expect(await stateOf({
+      ...files,
+      'server.js': 'import http from "node:http";\nhttp.createServer((req, res) => res.end("ok")).listen(3000);',
+    })).toBe('server-runtime-detected');
+    expect(await stateOf({
+      ...files,
+      'src/server.js': 'const https = require("https");\nhttps.createServer({}, (req, res) => res.end()).listen(443);',
+    })).toBe('server-runtime-detected');
+  });
+
+  it('does not take a file that only names createServer, or comments it, for a server', async () => {
+    expect(await stateOf({
+      ...VITE_APP,
+      'server.js': '// import http from "node:http"; http.createServer(() => {})\nexport const createServer = () => null;',
+    })).not.toBe('server-runtime-detected');
+  });
+
   it('carries the evidence that produced the state', async () => {
     const map = await mapOf({
       ...VITE_APP,
