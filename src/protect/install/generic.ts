@@ -145,6 +145,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     // wrong for `require()`, which never guesses `.cjs`.
     `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "${dir}/${target.specifier}"`,
     `  • Node / Connect:   app.use(patchstackMiddleware)                          // before any body parser`,
+    `  • Node http:        http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res)))`,
     entries.length
       ? `Likely server ${entries.length === 1 ? 'entry' : 'entries'}: ${entries.join(', ')}${express ? '  (Express detected)' : ''}.`
       : 'Could not locate a server entry — wire it wherever requests enter your app.',

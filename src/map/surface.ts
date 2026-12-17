@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, normalize, relative } from 'node:path';
 import { stripComments } from '../protect/install/source-scope.js';
 import { SITE_BUILD_SCRIPT } from '../site-build.js';
 import type { DeploymentShape, ServerSurface, SurfaceSignal, TsModule } from './types.js';
@@ -275,6 +275,54 @@ export function clientOnlyBundle(cwd: string): string | null {
 /** Astro and Next ship both modes, so the adapter or the output setting decides. */
 export const SSR_ADAPTERS = ['@astrojs/node', '@astrojs/vercel', '@astrojs/cloudflare', '@astrojs/netlify', '@astrojs/deno'];
 
+/**
+ * Where a hand-written server usually lives. The same list the generic installer's wiring plan reads, so
+ * the file this rules on is the file that plan would have told the reader to wire.
+ */
+export const SERVER_ENTRY_CANDIDATES = [
+  'server.ts', 'server.js', 'server.mjs', 'server.cjs',
+  'src/server.ts', 'src/server.js', 'src/server.mjs',
+  'index.ts', 'index.js', 'index.mjs', 'index.cjs',
+  'src/index.ts', 'src/index.js', 'src/index.mjs',
+  'app.ts', 'app.js', 'app.mjs',
+  'src/app.ts', 'src/app.js', 'src/app.mjs',
+  'src/main.ts', 'src/main.js',
+];
+
+/** A module that brings in Node's built-in HTTP server, whichever way the file loads it. */
+const NODE_HTTP_IMPORT = /(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*)(['"])(?:node:)?(?:https?|http2)\1/;
+/** A call that creates the server: `createServer(...)`, bare or as a member. */
+const NODE_HTTP_CREATE = /\bcreate(?:Secure)?Server\s*\(/;
+const MAX_ENTRY_BYTES = 256 * 1024;
+
+/**
+ * Hand-written servers built on Node's own `http`, `https` or `http2`, which no framework dependency or
+ * parsed endpoint gives away. Both the import and the call are required, so a file that merely names
+ * `createServer` does not count. Returns the entry files that serve, project-relative.
+ */
+export function nodeHttpServerEntries(cwd: string): string[] {
+  const manifest = readManifest(cwd);
+  const candidates = new Set(SERVER_ENTRY_CANDIDATES);
+  const main = manifest?.main;
+  if (typeof main === 'string' && main !== '' && !isAbsolute(main) && !normalize(main).startsWith('..')) {
+    candidates.add(normalize(main));
+  }
+
+  const found: string[] = [];
+  for (const relative of candidates) {
+    try {
+      const file = join(cwd, relative);
+      if (!existsSync(file) || !statSync(file).isFile()) continue;
+      const code = stripComments(readFileSync(file, 'utf8').slice(0, MAX_ENTRY_BYTES));
+      if (NODE_HTTP_IMPORT.test(code) && NODE_HTTP_CREATE.test(code)) found.push(relative);
+    } catch {
+      // Unreadable is not evidence either way.
+    }
+  }
+
+  return found;
+}
+
 /** How each deployment-evidence level appears in the surface evidence list. */
 const SHAPE_SIGNAL: Record<DeploymentShape['evidence'], SurfaceSignal['signal']> = {
   'runtime-entry': 'runtime-entry',
@@ -286,6 +334,7 @@ interface Manifest {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   scripts?: Record<string, string>;
+  main?: unknown;
 }
 
 function readManifest(cwd: string): Manifest | null {
@@ -489,7 +538,9 @@ export function classifyServerSurface(
   // `netlify.toml` and no server — and a `layout` folder does not either, since `api/client.ts` is an
   // ordinary front-end helper. Both remain in the evidence, and both still block a static claim below.
   const servesRequests = deploymentShapes.some((shape) => shape.evidence === 'runtime-entry');
-  if (endpointCount > 0 || servesRequests) {
+  const nodeHttp = nodeHttpServerEntries(cwd);
+  for (const entry of nodeHttp) evidence.push({ signal: 'runtime-entry', source: `node-http (${entry})` });
+  if (endpointCount > 0 || servesRequests || nodeHttp.length > 0) {
     return { state: 'server-runtime-detected', evidence };
   }
 
