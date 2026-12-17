@@ -1,6 +1,6 @@
 import http, { type IncomingHttpHeaders } from 'node:http';
 import { once } from 'node:events';
-import { type AddressInfo } from 'node:net';
+import { createConnection, type AddressInfo } from 'node:net';
 import { expect, it, vi } from 'vitest';
 import { installEgressGuard } from '../../src/protect/egress.js';
 
@@ -65,8 +65,18 @@ it('scopes Node header options and headers added after creating a request', asyn
       request.end();
       return request;
     });
+    await finish(() => {
+      const request = http.request(origin, {
+        createConnection: () => createConnection(Number(new URL(origin).port), '127.0.0.1'),
+        headers: { 'X-Label': 'synthetic custom connection' },
+      });
+      request.setHeader('X-Label', 'synthetic late credential');
+      request.end();
+      return request;
+    });
     expect(calls.map((entry) => [entry['x-token'], entry['x-label'], entry.authorization])).toEqual([
       [undefined, 'array', undefined], [undefined, 'late', undefined], [undefined, undefined, undefined],
+      [undefined, undefined, undefined],
     ]);
     expect(raw).toEqual(['Host', new URL(origin).host, 'X-Token', 'synthetic', 'X-Label', 'array']);
   } finally {

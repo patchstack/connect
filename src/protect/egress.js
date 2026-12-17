@@ -950,8 +950,9 @@ function scopeHttpArguments(args, defaultProtocol, policies) {
   const host = effective.hostname || options.host || 'localhost';
   const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   const path = effective.path;
-  // An absolute request target, tunnel, or Unix socket has no verified HTTP origin here.
-  let origin = options.socketPath || options.method?.toUpperCase() === 'CONNECT' || (path && !String(path).startsWith('/'))
+  // A custom socket factory can connect independently of the supplied authority.
+  const unverifiedTransport = options.socketPath || typeof options.createConnection === 'function';
+  let origin = unverifiedTransport || options.method?.toUpperCase() === 'CONNECT' || (path && !String(path).startsWith('/'))
     ? null
     : httpOrigin(protocol, `${authority}:${port}`);
 
