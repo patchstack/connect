@@ -18,7 +18,7 @@ function service() {
     return Response.json({firewall:rules},{headers:{'X-Patchstack-Build-Match':'match','X-Patchstack-Build-ID':build,'X-Patchstack-Map-Rules':readiness}});
   });
   vi.stubGlobal('fetch',fetch);
-  return {fetch, publish:()=>{rules=[rule];readiness='ready';},offline:()=>{offline=true;}};
+  return {fetch, publish:(next = rule as unknown)=>{rules=[next];readiness='ready';},offline:()=>{offline=true;}};
 }
 
 it('refreshes before evaluating resumed Fetch requests and shares a concurrent burst', async () => {
@@ -44,6 +44,22 @@ it('refreshes before evaluating resumed Fetch requests and shares a concurrent b
     await p.refresh();
     expect(api.fetch.mock.calls.length).toBe(stopped+1);
   } finally { await p.stop(); }
+});
+
+it('refreshes before a request body budget decides on a resumed Fetch stream', async () => {
+  vi.useFakeTimers();
+  const api = service();
+  const protection = await createProtection({ ...options, requestRefreshMs: 1000 });
+  try {
+    api.publish({ id: 'synthetic-body-limit', phase: 'request',
+      when: { path: '/catalog', method: 'POST' },
+      rule_v2: [{ parameter: 'server.REQUEST_BODY_BUDGET', match: { type: 'equals_strict', value: 'exceeded' } }],
+    });
+    vi.setSystemTime(Date.now() + 2000);
+    const request = new Request('https://app.example.test/catalog', { method: 'POST', body: 'ordinary catalogue data' });
+    const admission = await protection.screenRequestBodyBudget(request, { maxBytes: 8 });
+    expect(admission.response?.status).toBe(413);
+  } finally { await protection.stop(); }
 });
 
 it.each(['express','node'] as const)('refreshes a resumed %s request before screening', async adapter => {

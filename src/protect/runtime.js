@@ -974,15 +974,19 @@ export async function createProtection(options = {}) {
    * Shared by `fetchGuard()` and `fetch(handler)` so the response phase can reuse the request phase's
    * resolution instead of making its own.
    */
+  const refreshForFetchRequest = async (request, hostArgs) => {
+    const refresh = requestRefresher?.check(Boolean(request?.headers?.get?.(SYNC_HEADER)));
+    if (refresh?.wait) await refresh.promise;
+    else if (refresh) hostWaitUntil(request, hostArgs)?.(refresh.promise);
+  };
+
   const screenFetchRequest = async (request, hostArgs = []) => {
     let result;
     let shaped;
     try {
       const activated = await answerActivation(request);
       if (activated) return {blocked:activated, client:undefined};
-      const refresh = requestRefresher?.check(Boolean(request?.headers?.get?.(SYNC_HEADER)));
-      if (refresh?.wait) await refresh.promise;
-      else if (refresh) hostWaitUntil(request, hostArgs)?.(refresh.promise);
+      await refreshForFetchRequest(request, hostArgs);
       await noteLive(request);
       shaped = await fromFetchRequest(request, {
         peer: peerOf(request, hostArgs),
@@ -2034,7 +2038,9 @@ export async function createProtection(options = {}) {
   const protection = {
     async screenRequestBodyBudget(request, limits, ...hostArgs) {
       const pass = { request, response: null };
-      if (mode !== 'block' || request.body === null) return pass;
+      if (request.body === null) return pass;
+      await refreshForFetchRequest(request, hostArgs);
+      if (mode !== 'block') return pass;
       const match = await matchValidationBudget('body', request, hostArgs, (rule) => ruleMode(rule) !== 'block');
       if (!match?.result.blocked || ruleMode(match.result.rule) !== 'block') return pass;
 
