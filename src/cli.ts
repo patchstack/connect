@@ -1689,12 +1689,12 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     }
     if (heldBuilds !== null || !installed.ok || before.installed === null) {
       const lockfileNote = before.packageManager === 'pnpm' ? lockfileRestoreMessage(restoreLockfileAfterFailedAdd(cwd, beforeAdd)) : null;
-      if (lockfileNote !== null) console.error(lockfileNote);
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)
           : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`,
       );
+      if (lockfileNote !== null) console.error(lockfileNote);
       if (quiet) console.log(SETUP_NOT_FINISHED);
       return 1;
     }
