@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { runVerify } from '../src/protect/install/index.js';
 import { reportingChecks } from '../src/protect/install/reporting.js';
 // @ts-expect-error -- plain ESM runtime module
 import { REPORTING_STATES } from '../src/protect/reporting-state.js';
@@ -184,6 +185,25 @@ describe('what it refuses to answer', () => {
       expect(health.hint).toContain('protection.detectionHealth()');
       expect(health.hint).toMatch(/not evidence that anything arrived/);
     }
+  });
+
+  it('leaves out delivery health for a project with no guard', () => {
+    const checks = reportingChecks(project({ siteUuid: UUID }), withCredential, { hasGuard: false });
+
+    expect(checks.some((c) => c.label.includes('delivery health'))).toBe(false);
+    expect(checks.some((c) => c.label.includes('enrolled'))).toBe(true);
+  });
+
+  it('leaves delivery health out of `protect --check` on a static site, and keeps it on a server app', () => {
+    const staticDir = project({ siteUuid: UUID });
+    writeFileSync(join(staticDir, 'package.json'), JSON.stringify({ name: 'app', devDependencies: { '@11ty/eleventy': '^3.0.0' } }));
+    const staticReport = runVerify(staticDir);
+    expect(staticReport.applicable).toBe(false);
+    expect(staticReport.checks.some((c) => c.label.includes('delivery health'))).toBe(false);
+
+    const serverDir = project({ siteUuid: UUID });
+    writeFileSync(join(serverDir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '^4.19.0' } }));
+    expect(runVerify(serverDir).checks.some((c) => c.label.includes('delivery health'))).toBe(true);
   });
 
   it('marks every question it cannot answer, rather than omitting it', () => {

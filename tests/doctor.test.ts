@@ -109,6 +109,29 @@ describe('doctor', () => {
     expect(findings.filter((f) => /connected/i.test(f.text))).toHaveLength(1);
   });
 
+  it('gives an app with no server a reason that fits for being unconnected', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'ps-doctor-static-'));
+    dirs.push(cwd);
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({
+      name: 'static-fixture',
+      scripts: { build: 'eleventy', postinstall: 'patchstack-connect scan' },
+      dependencies: { '@patchstack/connect': '^0.5.68' },
+      devDependencies: { '@11ty/eleventy': '^3.0.0' },
+    }));
+    writeFileSync(join(cwd, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID, widget: false }));
+    const findings = await doctor(cwd, { claimPreview: async () => ({ state: 'unclaimed', summary: null }) });
+    const texts = findings.map((f) => f.text);
+    expect(texts).toContain("Not connected to a Patchstack account, so you can't see what Patchstack found");
+    expect(texts.join('\n')).not.toMatch(/does not block them/);
+  });
+
+  it('keeps the report-only reason for an app with a server', async () => {
+    const cwd = project();
+    writeFileSync(join(cwd, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID, widget: false }));
+    const findings = await doctor(cwd, { claimPreview: async () => ({ state: 'unclaimed', summary: null }) });
+    expect(findings.map((f) => f.text)).toContain('Not connected to a Patchstack account, so Patchstack only reports attacks and does not block them');
+  });
+
   it('flags a rules file without the read-only credential, and one Patchstack refuses', async () => {
     expect(problems(await doctor(project({ build_id: 'b'.repeat(64) })))).toEqual([
       "The guard's rules file has no read-only rules credential, so the published app cannot fetch rule updates or report attacks without the site key",
