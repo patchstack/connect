@@ -20,7 +20,7 @@ export async function buildInputMap(
       map: null,
       error:
         'Could not resolve a TypeScript compiler to parse the app. `map` uses your project’s own ' +
-        '`typescript` (already a devDependency of a TypeScript app) — install it and retry.',
+        '`typescript` (already a devDependency of a TypeScript app) — install TypeScript 5 or 6 and retry.',
     };
   }
   const map = await extractInputMap(cwd, ts, options);
