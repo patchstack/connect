@@ -15,6 +15,7 @@
  */
 import { notify } from './notify.js';
 import { HEADER_NAME } from './rules/contract.js';
+import { httpOrigin, originWithHost, parseCredentialOrigins, restrictedCredentials } from './credential-origins.js';
 
 // fetch and node:http(s) are process-wide, so the guard on them is too: one wrapper per surface, shared
 // by every protection in the process (including another copy of this package), each registering its own
@@ -308,9 +309,11 @@ function credentialHeaderNames(names = []) {
 
 export async function installEgressGuard({
   shouldBlock, onBlock, onSkip, onWarning, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
+  egressCredentialOrigins,
 } = {}) {
   if (typeof shouldBlock !== 'function') return () => {};
   const sensitiveHeaders = credentialHeaderNames(redirectSensitiveHeaders);
+  const credentialOrigins = parseCredentialOrigins(egressCredentialOrigins);
   const exempt = new Set((allowHosts ?? []).map((h) => String(h).toLowerCase()));
 
   const block = (url, host, method) => {
@@ -384,11 +387,14 @@ export async function installEgressGuard({
     });
 
   const registry = egressRegistry();
-  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders };
+  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders, credentialOrigins };
   registry.screens.add(own);
 
   // 1. global fetch — synchronous install, so it's active the instant this returns (no startup race).
   const originalFetch = globalThis.fetch;
+  if (credentialOrigins.size && originalFetch?.__patchstackGuarded && !originalFetch.__patchstackCredentialOrigins) {
+    notify(onWarning, '[patchstack] An earlier Connect Fetch guard does not apply egressCredentialOrigins. Use one Connect version throughout the process.', 'onWarning');
+  }
   if (
     sensitiveHeaders.size > 0 &&
     typeof originalFetch === 'function' &&
@@ -488,15 +494,28 @@ export async function installEgressGuard({
 
     const guarded = async (input, init) => {
       const callerRedirect = (init && init.redirect) || (input && input.redirect) || 'follow';
+      const policies = activeCredentialPolicies(registry.screens);
 
-      // Caller manages redirects itself (manual/error) → screen once, and the call goes on exactly as it
-      // came. The destination is read off the arguments rather than off a Request built from them:
-      // building one takes the body of a caller's Request, and that Request is the one to send.
+      const scopeHeaders = (url, values) => {
+        if (!policies.length || values === undefined) return undefined;
+        const headers = new Headers(values);
+        const origin = originWithHost(url ? new URL(url).origin : null, headers.get('host'));
+        return stripScopedHeaders(headers, policies, origin) ? headers : undefined;
+      };
+
+      const sendOriginal = (url) => {
+        if (!policies.length) return originalFetch(input, init);
+        const headers = scopeHeaders(url, init?.headers === undefined ? input?.headers : init.headers);
+        return originalFetch(input, headers ? { ...init, headers } : init);
+      };
+
+      // Caller-managed redirects need one destination check. Read the destination from the arguments:
+      // constructing a new Request can consume the body of the Request the caller needs to send.
       if (callerRedirect !== 'follow') {
         const destination = readableDestination(input, init);
         if (destination) {
           await screenUrl(destination.url, destination.method);
-          return originalFetch(input, init);
+          return sendOriginal(destination.url);
         }
       }
 
@@ -514,14 +533,14 @@ export async function installEgressGuard({
         const destination = readableDestination(input, init);
         if (destination) await screenUrl(destination.url, destination.method);
         else for (const each of registry.screens) each.skip('unrecognised-request', {});
-        return originalFetch(input, init);
+        return sendOriginal(destination?.url);
       }
       let url = cur.url;
       let method = cur.method;
       await screenUrl(url, method);
 
       // A caller managing redirects whose destination could only be read through a Request.
-      if (callerRedirect !== 'follow') return originalFetch(input, init);
+      if (callerRedirect !== 'follow') return sendOriginal(url);
 
       // Otherwise follow redirects ourselves so EVERY hop is screened. Native `follow` re-resolves
       // internally and would let a 3xx to an internal address slip past the initial check — SSRF via
@@ -534,6 +553,8 @@ export async function installEgressGuard({
       // alongside the first request: most calls never redirect, so their first byte must not wait for a
       // complete request body.
       const headers = new Headers(cur.headers);
+      const firstHeaders = policies.length && stripScopedHeaders(headers, policies,
+        originWithHost(new URL(url).origin, headers.get('host'))) ? { headers } : {};
       // A guard present at dispatch keeps its credential policy for this entire redirect chain.
       const credentials = new Set(DEFAULT_REDIRECT_CREDENTIALS);
       for (const screen of registry.screens) {
@@ -612,8 +633,8 @@ export async function installEgressGuard({
                   signal,
                 })
               : sendAsItCame
-                ? await originalFetch(input, { ...(init || {}), ...referrerOptions, ...noIntegrity, redirect: 'manual' })
-                : await originalFetch(cur, { ...callerOptions, ...referrerOptions, ...noIntegrity, redirect: 'manual' });
+                ? await originalFetch(input, { ...(init || {}), ...referrerOptions, ...noIntegrity, ...firstHeaders, redirect: 'manual' })
+                : await originalFetch(cur, { ...callerOptions, ...referrerOptions, ...noIntegrity, ...firstHeaders, redirect: 'manual' });
         } catch (error) {
           replay.cancel();
           throw error;
@@ -661,6 +682,7 @@ export async function installEgressGuard({
           // drops it; the next hop then carries the Host of its own URL.
           headers.delete('host');
         }
+        if (policies.length) stripScopedHeaders(headers, policies, originWithHost(new URL(next).origin, headers.get('host')));
         // Every policy the request may now carry, kept along the chain; the next hop sends the least
         // any of them sends.
         referrerPolicies = referrerPoliciesAfterRedirect(referrerPolicies, resp.headers.get('referrer-policy'));
@@ -674,6 +696,7 @@ export async function installEgressGuard({
     // Marks a wrapper that applies each registered screen's `sensitiveHeaders`. A wrapper installed by
     // an earlier copy of this package without it strips only its own fixed credential headers.
     guarded.__patchstackRedirectCredentials = true;
+    guarded.__patchstackCredentialOrigins = true;
     // Next.js 14 patches the global fetch again unless that fetch carries its mark, and reads its
     // request store off the same function. Both are answered from the fetch beneath, so a framework
     // that has already patched leaves this guard on top, and a call goes through the framework's fetch
@@ -712,8 +735,12 @@ export async function installEgressGuard({
   for (const moduleName of ['node:http', 'node:https']) {
     try {
       const mod = await import(moduleName);
+      const http = mod.default ?? mod;
+      if (credentialOrigins.size && http.__patchstackGuarded && !http.request?.__patchstackCredentialOrigins) {
+        notify(onWarning, '[patchstack] An earlier Connect HTTP guard does not apply egressCredentialOrigins. Use one Connect version throughout the process.', 'onWarning');
+      }
       if (registry.surfaces.has(moduleName)) continue;
-      const release = patchHttpModule(mod.default ?? mod, registry);
+      const release = patchHttpModule(http, registry, moduleName === 'node:https' ? 'https:' : 'http:');
       if (release) {
         patchedAny = true;
         registry.surfaces.set(moduleName, {
@@ -780,11 +807,20 @@ function markRedirected(response, crossOrigin) {
 
 // Wrap http(s).request/get — and, on node:http, the ClientRequest constructor they build — so a
 // blocked destination throws before the socket opens.
-function patchHttpModule(http, registry) {
+function patchHttpModule(http, registry, protocol) {
   if (!http || typeof http.request !== 'function' || http.__patchstackGuarded) return null;
   const originalRequest = http.request;
   const originalGet = http.get;
   const OriginalClientRequest = typeof http.ClientRequest === 'function' ? http.ClientRequest : null;
+  const agentPrototype = http.Agent?.prototype;
+  const createConnection = agentPrototype?.createConnection;
+  const addRequest = agentPrototype?.addRequest;
+  const transportVerifiable = (options) => {
+    const agent = options.agent === false ? (options._defaultAgent ?? http.globalAgent)
+      : (options.agent ?? options._defaultAgent ?? http.globalAgent);
+    return agent != null && Object.getPrototypeOf(agent) === agentPrototype
+      && agent.createConnection === createConnection && agent.addRequest === addRequest;
+  };
 
   // The arguments to hand on, after screening them. Throws when the destination is refused.
   const guardArgs = (args) => {
@@ -819,10 +855,15 @@ function patchHttpModule(http, registry) {
 
   const wrap = (original) =>
     function (...args) {
-      return original.apply(this, guardArgs(args));
+      const screened = guardArgs(args);
+      const policies = activeCredentialPolicies(registry.screens);
+      if (!policies.length) return original.apply(this, screened);
+      const scoped = scopeHttpArguments(screened, protocol, policies, transportVerifiable);
+      return scopeHttpInstance(original.apply(this, scoped.args), scoped.origin, policies);
     };
 
   const guardedRequest = wrap(originalRequest);
+  guardedRequest.__patchstackCredentialOrigins = true;
   http.request = guardedRequest;
   let guardedGet;
   if (typeof originalGet === 'function') {
@@ -838,10 +879,12 @@ function patchHttpModule(http, registry) {
   if (OriginalClientRequest) {
     GuardedClientRequest = function ClientRequest(...args) {
       const screened = guardArgs(args);
-
-      return new.target
-        ? Reflect.construct(OriginalClientRequest, screened, new.target)
-        : Reflect.construct(OriginalClientRequest, screened);
+      const policies = activeCredentialPolicies(registry.screens);
+      const scoped = policies.length ? scopeHttpArguments(screened, protocol, policies, transportVerifiable) : { args: screened };
+      const request = new.target
+        ? Reflect.construct(OriginalClientRequest, scoped.args, new.target)
+        : Reflect.construct(OriginalClientRequest, scoped.args);
+      return policies.length ? scopeHttpInstance(request, scoped.origin, policies) : request;
     };
     GuardedClientRequest.prototype = OriginalClientRequest.prototype;
     Object.setPrototypeOf(GuardedClientRequest, OriginalClientRequest);
@@ -885,6 +928,86 @@ function extractHttpTarget(args) {
     /* fall through */
   }
   return null;
+}
+
+function activeCredentialPolicies(screens) {
+  return Array.from(screens, (screen) => screen.credentialOrigins).filter((policy) => policy?.size);
+}
+
+function stripScopedHeaders(headers, policies, origin) {
+  let changed = false;
+  for (const name of restrictedCredentials(policies, origin)) {
+    if (!headers.has(name)) continue;
+    headers.delete(name);
+    changed = true;
+  }
+  return changed;
+}
+
+function scopeHttpArguments(args, defaultProtocol, policies, transportVerifiable) {
+  const input = args[0];
+  const hasUrl = typeof input === 'string' || input instanceof URL;
+  const index = hasUrl ? 1 : 0;
+  const options = args[index] && typeof args[index] === 'object' ? args[index] : {};
+  const source = hasUrl ? new URL(input) : null;
+  const sourceOptions = source ? optionsFromUrl(source) : {};
+  const effective = { ...sourceOptions, ...options };
+  const protocol = effective.protocol || options._defaultAgent?.protocol || defaultProtocol;
+  const fallbackPort = (options._defaultAgent?.protocol || defaultProtocol) === 'https:' ? 443 : 80;
+  const defaultPort = options.agent?.defaultPort || options._defaultAgent?.defaultPort || fallbackPort;
+  const port = effective.port || options.defaultPort || defaultPort;
+  const host = effective.hostname || options.host || 'localhost';
+  const authority = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  const path = effective.path;
+  // A custom socket factory can connect independently of the supplied authority.
+  const unverifiedTransport = options.socketPath || typeof options.createConnection === 'function'
+    || !transportVerifiable(options);
+  let origin = unverifiedTransport || options.method?.toUpperCase() === 'CONNECT' || (path && !String(path).startsWith('/'))
+    ? null
+    : httpOrigin(protocol, `${authority}:${port}`);
+
+  const configured = options.headers;
+  let entries = [];
+  if (Array.isArray(configured)) {
+    for (let i = 0; i < configured.length; i += 2) entries.push(configured.slice(i, i + 2));
+  } else if (configured) {
+    entries = Object.entries(configured);
+  }
+  for (const [name, value] of entries) {
+    if (typeof name === 'string' && name.toLowerCase() === 'host') origin = originWithHost(origin, value);
+  }
+  const denied = restrictedCredentials(policies, origin);
+  if (!denied.size) return { args, origin };
+  const filtered = entries.filter(([name]) => typeof name !== 'string' || !denied.has(name.toLowerCase()));
+  const stripAuth = denied.has('authorization') && (options.auth || source?.username || source?.password);
+  if (entries.length === filtered.length && !stripAuth) return { args, origin };
+  const scoped = { ...options };
+  if (filtered.length !== entries.length) scoped.headers = Array.isArray(configured) ? filtered.flat() : Object.fromEntries(filtered);
+  if (stripAuth) scoped.auth = undefined;
+  const result = [...args];
+  if (args[index] === options) result[index] = scoped;
+  else result.splice(index, 0, scoped);
+  return { args: result, origin };
+}
+
+function scopeHttpInstance(request, origin, policies) {
+  let denied = restrictedCredentials(policies, origin);
+  for (const method of ['setHeader', 'appendHeader']) {
+    const original = request[method];
+    if (typeof original !== 'function') continue;
+    request[method] = function (name, value) {
+      const key = typeof name === 'string' ? name.toLowerCase() : undefined;
+      if (denied.has(key)) return this;
+      const result = original.call(this, name, value);
+      if (key === 'host' && origin !== null && (method === 'appendHeader' || originWithHost(origin, value) === null)) {
+        origin = null;
+        denied = restrictedCredentials(policies, origin);
+        for (const header of denied) this.removeHeader(header);
+      }
+      return result;
+    };
+  }
+  return request;
 }
 
 /** A URL's fields as the options Node derives from it. */
