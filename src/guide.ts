@@ -702,9 +702,10 @@ export function renderGuideChecklist(
       paint(ANSI.bold, 'Missing'),
       ` ${paint(ANSI.yellow, '✘')} No package.json here.`,
       '   For a JS/Node app, run this from its package directory.',
-      '   For a plain HTML site, follow "Plain HTML sites" in AGENT-INSTALL.md. It gets the widget only: no dependency scan or runtime protection.',
-      '   Do not create a Node project just to add the widget.',
-      '   Use the site UUID or widget snippet from the Patchstack dashboard. Never invent one.',
+      '   For a plain HTML site, follow "Plain HTML sites" in AGENT-INSTALL.md.',
+      '   If the person asked to install or set up Connect, run `npx @patchstack/connect setup --widget` in the site folder.',
+      '   It adds the small Node project the site needs and leaves the pages where they are. It gets the widget only: no runtime protection.',
+      '   To add only the widget without a Node project, use the site UUID or widget snippet from the Patchstack dashboard. Never invent one.',
     ].join('\n');
   }
 
