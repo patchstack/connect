@@ -524,9 +524,10 @@ describe('guide', () => {
 
       expect(state.hasPackageJson).toBe(false);
       expect(output).toContain('Plain HTML sites');
-      expect(output).toContain('Do not create a Node project');
+      expect(output).toContain('run `npx @patchstack/connect setup --widget`');
+      expect(output).not.toContain('Do not create a Node project');
       expect(output).toContain('site UUID or widget snippet from the Patchstack dashboard');
-      expect(output).toContain('no dependency scan or runtime protection');
+      expect(output).toContain('no runtime protection');
       expect(output).not.toContain('npm install');
       expect(output).not.toContain('Runtime protection');
       expect(output).not.toContain('prebuild');

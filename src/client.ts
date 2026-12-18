@@ -317,8 +317,8 @@ export async function postInputMap(
   // the key (setup, or the development sync) uploads the same map under the same identity.
   if (!hasSiteCredential(config)) {
     const message = restoresKeyWithLogin(config)
-      ? 'no API key here, so this build did not send it. The workspace sends it with its key; if this is the workspace, run npx @patchstack/connect login to restore the key.'
-      : 'no API key here, so this build did not send it. The copy of the project that has the key sends it, or set PATCHSTACK_API_KEY here.';
+      ? 'this build has no API key, which is optional, so it did not send it. The workspace sends it with its key; if this is the workspace, run npx @patchstack/connect login to restore the key.'
+      : 'this build has no API key, which is optional, so it did not send it. The copy of the project that has the key sends it, or set PATCHSTACK_API_KEY here.';
     return { result: 'skipped', message };
   }
 
@@ -889,8 +889,10 @@ export async function postBuildReport(
     reason: 'build-reported',
     message:
       result === 'already-reported'
-        ? 'Patchstack already knew this build was published'
-        : 'Told Patchstack this build was published. There is no API key here, so the package list was not sent again',
+        ? 'Patchstack already knew about this production build'
+        : marker === 'stamped'
+          ? 'Told Patchstack this build was published. There is no API key here, so the package list was not sent again'
+          : 'Told Patchstack this is a production build. There is no API key here, so the package list was not sent again',
   };
 }
 
