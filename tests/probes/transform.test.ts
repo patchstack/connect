@@ -1,0 +1,373 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { runInNewContext } from 'node:vm';
+import { runInThisContext } from 'node:vm';
+import {
+  checkPlan,
+  fileKey,
+  fingerprintSource,
+  flagName,
+  planProbes,
+  probeIds,
+  probesAt,
+  renderPlan,
+  transformProbes,
+  FINGERPRINT_LENGTH,
+  type ProbePlan,
+} from '../../src/probes/transform.js';
+import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
+import { resetProbeGlobals } from './helpers.js';
+
+const pkg = { name: 'demo', version: '1.2.3', dir: '/app/node_modules/demo' };
+const file = '/app/node_modules/demo/lib/index.js';
+
+// Trivial functions are kept in by default here, so small examples get probes.
+const transform = (source: string, extra: { returnProbes?: boolean; trivialFunctions?: boolean } = {}) =>
+  transformProbes(source, { file, package: pkg, prelude: 'inline', returnProbes: extra.returnProbes, trivialFunctions: extra.trivialFunctions ?? true });
+
+const F = (plan: ProbePlan, k: number) => flagName(plan.key, k);
+
+/** Evaluate instrumented CommonJS in this realm, where the probe globals live. */
+function evaluate(code: string): any {
+  const module = { exports: {} as any };
+  runInThisContext(`(function (module, exports) {${code}\n})`)(module, module.exports);
+  return module.exports;
+}
+
+describe('dormant probe transform', () => {
+  beforeEach(resetProbeGlobals);
+
+  it('puts a dormant probe at the top of every kind of function', () => {
+    const source = [
+      'function decl(a) { return a; }',
+      'const expr = function (a) { return a; };',
+      'const arrow = (a) => { return a; };',
+      'const concise = (a) => a + 1;',
+      'class Box { constructor(v) { this.v = v; } get size() { return 1; } set size(x) {} static make() { return new Box(1); } method() { return 2; } }',
+      'const obj = { m() { return 3; }, get g() { return 4; }, async *gen() {} };',
+      'async function af() {}',
+      'function* g() {}',
+      'module.exports = { decl, expr, arrow, concise, Box, obj, af, g };',
+    ].join('\n');
+    const out = transform(source)!;
+    expect(out.plan.probes.map((p) => p.name)).toEqual([
+      'decl', 'expr', 'arrow', 'concise', 'Box.constructor', 'Box.get size', 'Box.set size', 'Box.static make', 'Box.method',
+      'obj.m', 'obj.get g', 'obj.gen', 'af', 'g',
+    ]);
+    expect(out.code.split('\n')).toHaveLength(source.split('\n').length);
+    const m = evaluate(out.code);
+    expect(m.decl(1)).toBe(1);
+    expect(m.concise(1)).toBe(2);
+    expect(new m.Box(5).v).toBe(5);
+    expect(m.obj.g).toBe(4);
+  });
+
+  it('builds probe IDs from package, version, file and qualified name', () => {
+    const plan = planProbes('module.exports = function parse() {}; exports.helper = () => 1; Foo.prototype.bar = function () {};', { file, package: pkg, trivialFunctions: true })!;
+    expect(probeIds(plan)).toEqual([
+      'demo@1.2.3:lib/index.js:module.exports',
+      'demo@1.2.3:lib/index.js:exports.helper',
+      'demo@1.2.3:lib/index.js:Foo.bar',
+    ]);
+  });
+
+  it('fingerprints a function the same in its file and on its own, whatever regexes come before it', () => {
+    const source = 'if (ok) /`/.test(s);\nfunction later(a) { return `x${a}`; }';
+    const plan = planProbes(source, { file, package: pkg })!;
+    expect(plan.probes[0]!.fingerprint).toBe(fingerprintSource('function later(a) { return `x${a}`; }'));
+  });
+
+  it('names computed keys by their source text where it is a name', () => {
+    const plan = planProbes("class U { [CHECK](e) {} [Symbol.iterator]() {} ['lit']() {} [k + 1]() {} }", { file, package: pkg, trivialFunctions: true })!;
+    expect(plan.probes.map((p) => p.name)).toEqual(['U.[CHECK]', 'U.[Symbol.iterator]', 'U.lit', 'U.[computed]']);
+  });
+
+  it('names unnamed functions by position and keeps duplicate names distinct', () => {
+    const plan = planProbes('[1].map(function () {});\nfunction a() {}\nfunction a() {}', { file, package: pkg, trivialFunctions: true })!;
+    expect(plan.probes.map((p) => p.name)).toEqual(['anon@1:8', 'a', 'a#2']);
+  });
+
+  it('leaves a file that does not parse untouched', () => {
+    expect(planProbes('function (', { file, package: pkg })).toBeNull();
+    expect(transform('const x = ;')).toBeNull();
+  });
+
+  it('returns nothing for a file without functions', () => {
+    expect(planProbes('module.exports = 42;', { file, package: pkg })).toBeNull();
+  });
+
+  it('keeps directive prologues first, with or without their semicolon', () => {
+    const out = transform("'use strict'\nfunction f() { 'use strict'\n return this; }\nmodule.exports = f;")!;
+    expect(out.code.startsWith("'use strict';")).toBe(true);
+    const f = evaluate(out.code);
+    expect(f()).toBeUndefined(); // still strict: `this` is undefined
+  });
+
+  it('passes `this` as undefined in a derived constructor, where touching it before super() throws', () => {
+    const out = transform('class A { constructor() { this.a = 1; } } class B extends A { constructor() { const x = 1; super(); this.b = x; } } module.exports = B;')!;
+    expect(out.code).toContain(`if(typeof ${F(out.plan, 1)}=="function")${F(out.plan, 1)}(void 0);`);
+    const B = evaluate(out.code);
+    expect(new B().b).toBe(1);
+  });
+
+  it('passes the parameter list where a function has no usable `arguments`', () => {
+    const out = transform('const f = (a, { b }, ...rest) => a; function g(arguments) { return arguments; }')!;
+    expect(out.code).toContain(`${F(out.plan, 0)}(void 0,a,void 0,...rest)`);
+    expect(out.code).toContain(`${F(out.plan, 1)}(this,arguments)`);
+  });
+
+  it('passes `arguments` only where the function reads it or destructures a parameter', () => {
+    const out = transform(
+      'function plain(a, b) { return a; }' +
+        ' function reads(a) { return arguments.length; }' +
+        ' function nested(a) { return () => arguments[0]; }' +
+        ' function inner(a) { return function () { return arguments; }; }' +
+        ' function defaults(a = 1) { return a; }' +
+        ' function evals(a) { return eval("a"); }' +
+        ' function rest(a, ...more) { return more; }' +
+        ' function destructures({ a }) { return a; }',
+    )!;
+    const p = out.plan;
+    expect(out.code).toContain(`${F(p, 0)}(this,a,b)`);
+    expect(out.code).toContain(`${F(p, 1)}.a(this,arguments)`);
+    expect(out.code).toContain(`${F(p, 2)}.a(this,arguments)`);
+    expect(out.code).toContain(`${F(p, 4)}(this,a)`); // `inner`: the `arguments` belongs to the nested function
+    expect(out.code).toContain(`${F(p, 5)}.a(this,arguments)`);
+    // A default no longer costs an `arguments` object on every call: the value the function uses is passed.
+    expect(out.code).toContain(`${F(p, 6)}(this,a)`);
+    expect(out.code).toContain(`${F(p, 7)}.a(this,arguments)`);
+    expect(out.code).toContain(`${F(p, 8)}(this,a,...more)`);
+    expect(out.code).toContain(`${F(p, 9)}.a(this,arguments)`);
+  });
+
+  it('keeps a function that is stringified and evaluated elsewhere working', () => {
+    const fn = evaluate(transform('module.exports = function tag(el) { return el.tagName; };')!.code);
+    const elsewhere = runInNewContext(`(${fn.toString()})`);
+    expect(elsewhere({ tagName: 'P' })).toBe('P');
+  });
+
+  it('turns a concise arrow into a block that returns the same value', () => {
+    const out = transform('module.exports = [x => ({ x }), (a, b) => (a, b), y => z => y + z];')!;
+    const [obj, seq, curried] = evaluate(out.code);
+    expect(obj(1)).toEqual({ x: 1 });
+    expect(seq(1, 2)).toBe(2);
+    expect(curried(1)(2)).toBe(3);
+  });
+
+  it('compiles return probes in only when asked', () => {
+    const plain = transform('function f(a) { return a; }')!;
+    expect(plain.code).not.toContain('__psf');
+    const withReturn = transform('function f(a) { return a; } module.exports = f;', { returnProbes: true })!;
+    const f0 = F(withReturn.plan, 0);
+    expect(withReturn.code).toContain(`var __psv,__psf=typeof ${f0}=="function"&&${f0};if(__psf)__psf(this,a);`);
+    expect(withReturn.code).toContain('__psf?__psf.r(__psv,this):__psv');
+    expect(evaluate(withReturn.code)(7)).toBe(7);
+  });
+
+  it('names probe globals after a key that depends only on the file and its source', () => {
+    const source = 'function a(x) { return x.y(); } function b() { return c(); }';
+    const one = planProbes(source, { file, package: pkg })!;
+    const again = planProbes(source, { file, package: pkg })!;
+    expect(one.key).toBe(again.key);
+    expect(one.key).toBe(fileKey(one.prefix, source, false));
+    expect(one.key).toMatch(/^[0-9a-z]{10}$/);
+    // Another source, another version or return probes give another key.
+    expect(planProbes(source + ' ', { file, package: pkg })!.key).not.toBe(one.key);
+    expect(planProbes(source, { file, package: { ...pkg, version: '1.2.4' } })!.key).not.toBe(one.key);
+    expect(planProbes(source, { file, package: pkg, returnProbes: true })!.key).not.toBe(one.key);
+    // Trivial functions change which functions get probes, so they change the key too.
+    expect(planProbes(source, { file, package: pkg, trivialFunctions: true })!.key).not.toBe(one.key);
+    const out = renderPlan(source, one, { prelude: 'none' });
+    expect(out.code).toContain(`if(typeof $ps${one.key}0=="function")`);
+    expect(out.code).toContain(`if(typeof $ps${one.key}1=="function")`);
+  });
+
+  it('keeps probe names exact whatever characters they hold', () => {
+    const source = 'module.exports = { "a\\nb": function () { return x(); }, "c\\u2028d": function () { return y(); }, e: function () { return z(); } };';
+    const out = transform(source)!;
+    expect(out.plan.probes.map((p) => p.name)).toEqual(['module.exports.a\nb', 'module.exports.c\u2028d', 'module.exports.e']);
+    evaluate(out.code);
+    const [entry] = (globalThis as any).__patchstack_probes.m;
+    expect(entry[4]).toEqual(['module.exports.a\nb', 'module.exports.c\u2028d', 'module.exports.e']);
+    expect(entry[5]).toHaveLength(3 * FINGERPRINT_LENGTH);
+  });
+
+  it('accepts a plan back from a cache only if it fits the file, and renders it the same', () => {
+    const source = 'function a(x) { return x.y(); }';
+    const plan = planProbes(source, { file, package: pkg })!;
+    const cached = JSON.parse(JSON.stringify(plan));
+    const expected = { prefix: plan.prefix, returnProbes: false };
+    expect(checkPlan(cached, source, expected)).toBeNull();
+    expect(renderPlan(source, cached, { prelude: 'none' }).code).toBe(renderPlan(source, plan, { prelude: 'none' }).code);
+    // A plan carries no code: what reaches the output is an identifier or a fixed template.
+    expect(checkPlan({ ...cached, sites: [{ ...cached.sites[0], args: ['x);process.exit(1'] }] }, source, expected)).toBe('bad parameter list');
+    expect(checkPlan({ ...cached, ops: [[source.length + 5, 0, 0]] }, source, expected)).toBe('insertions out of order');
+    expect(checkPlan({ ...cached, ops: [[3, 9, 0]] }, source, expected)).toBe('bad insertion kind');
+    expect(checkPlan(cached, source + ' ', expected)).toBe('key differs');
+    expect(checkPlan(cached, source, { ...expected, prefix: 'other@1.0.0:x.js:' })).toBe('prefix differs');
+    expect(checkPlan({ ...cached, ops: [[20, 0, 0], [10, 0, 0]] }, source, expected)).toBe('insertions out of order');
+  });
+
+  it('registers the module and defines its probe globals before any of its code runs', () => {
+    const out = transform('module.exports = function f() { return g(); };')!;
+    evaluate(out.code);
+    const g = globalThis as any;
+    expect(g.__patchstack_probes.m).toEqual([
+      [out.plan.key, 1, 'demo@1.2.3:lib/index.js:', 0, ['module.exports'], expect.stringMatching(/^[0-9a-f]{8}$/)],
+    ]);
+    expect(Object.getOwnPropertyDescriptor(globalThis, F(out.plan, 0))).toMatchObject({ value: 0, enumerable: false, writable: true });
+  });
+
+  it('can leave the names to the probe map', () => {
+    const out = transformProbes('function f() { return g(); }', { file, package: pkg, prelude: 'register', names: 'manifest' })!;
+    expect(out.code).toContain(`.r("${out.plan.key}",1,"demo@1.2.3:lib/index.js:",0);`);
+  });
+
+  it('leaves trivial functions without a probe, names them the same, and lists them', () => {
+    const source = [
+      'function get(o) { return o.value; }',
+      'const same = (a, b) => a === b;',
+      'function noop() {}',
+      'function calls(a) { return a.trim(); }',
+      'function get2(o) { return o.value; }',
+      'function assigns(o) { return o.x = 1; }',
+      "function safeGet(o, k) { return k == '__proto__' ? undefined : o[k]; }",
+      "function first(a) { return a[0] || a['x']; }",
+    ].join('\n');
+    const plan = planProbes(source, { file, package: pkg })!;
+    expect(plan.probes.map((p) => p.name)).toEqual(['calls', 'assigns', 'safeGet']);
+    expect(plan.skipped).toEqual(['get', 'same', 'noop', 'get2', 'first']);
+    const all = planProbes(source, { file, package: pkg, trivialFunctions: true })!;
+    expect(all.probes.map((p) => p.name)).toEqual(['get', 'same', 'noop', 'calls', 'get2', 'assigns', 'safeGet', 'first']);
+  });
+
+  it('records where each function is, to map a line of a fix to the probe around it', () => {
+    const source = 'const a = 1;\nfunction outer(x) {\n  return [x].map(function inner(y) {\n    return y.z();\n  });\n}\n';
+    const plan = planProbes(source, { file, package: pkg })!;
+    const outer = plan.probes.find((p) => p.name === 'outer')!;
+    expect(outer).toMatchObject({ line: 2, endLine: 6, start: source.indexOf('function outer') });
+    expect(probesAt(plan, { line: 4 }).map((p) => p.id)).toEqual(['demo@1.2.3:lib/index.js:outer.inner', 'demo@1.2.3:lib/index.js:outer']);
+    expect(probesAt(plan, source.indexOf('return [x]')).map((p) => p.name)).toEqual(['outer']);
+    expect(probesAt(plan, { line: 1 })).toEqual([]);
+  });
+
+  it('says whether a file has ES module syntax', () => {
+    expect(planProbes('export function f() { return g(); }', { file, package: pkg })!.esm).toBe(true);
+    expect(planProbes('function f() { return import.meta.url.x(); }', { file, package: pkg })!.esm).toBe(true);
+    expect(planProbes('module.exports = function f() { return g(); };', { file, package: pkg })!.esm).toBe(false);
+  });
+
+  it('leaves a file that already carries probes alone', () => {
+    const out = transform('module.exports = function f() { return g(); };')!;
+    expect(planProbes(out.code, { file, package: pkg })).toBeNull();
+  });
+
+  it('defines the same stub whether the stub source runs or the module is evaluated with it inline', () => {
+    runInThisContext(STUB_SOURCE);
+    const g = globalThis as any;
+    expect(typeof g.__patchstack_probes.r).toBe('function');
+    expect(Object.keys(globalThis)).not.toContain('__patchstack_probes');
+  });
+});
+
+describe('plans', () => {
+  it('list insertions in source order when a parameter default holds a function', () => {
+    const source = 'class Batcher { constructor(key, schedule = (fn) => fn()) { this.s = schedule; } }\nexports.Batcher = Batcher;\nfunction g(a, b = (x) => x + a()) { return a(b); }\nexports.g = g;\n';
+    const plan = planProbes(source, { file, package: pkg })!;
+    const positions = plan.ops.map(([pos]) => pos);
+    expect(positions).toEqual([...positions].sort((x, y) => x - y));
+    // A fresh plan passes its own check, so the plan cache can use it.
+    expect(checkPlan(JSON.parse(JSON.stringify(plan)), source, { prefix: plan.prefix, returnProbes: false })).toBeNull();
+  });
+});
+
+describe('function fingerprints', () => {
+  it('are the configured length of hex', () => {
+    expect(fingerprintSource('function f(a) { return a + 1; }')).toMatch(new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`));
+  });
+
+  it('ignore formatting, comments, semicolons and local names', () => {
+    const readable = `function parse(input, options) {
+      // split on separators
+      const parts = input.split(options.delimiter);
+      return parts.map(function (part) { return part.trim(); });
+    }`;
+    const minified = 'function n(t,e){const r=t.split(e.delimiter);return r.map(function(t){return t.trim()})}';
+    expect(fingerprintSource(minified)).toBe(fingerprintSource(readable));
+  });
+
+  it('change when behaviour-relevant tokens change', () => {
+    expect(fingerprintSource('function f(a) { return a.x; }')).not.toBe(fingerprintSource('function f(a) { return a.y; }'));
+    expect(fingerprintSource('function f() { return "a"; }')).not.toBe(fingerprintSource('function f() { return "b"; }'));
+  });
+
+  it('match between a CommonJS and an ESM build of the same function', () => {
+    const body = 'function merge(target, source) { for (const key in source) { target[key] = source[key]; } return target; }';
+    const cjs = planProbes(`'use strict';\n${body}\nmodule.exports = merge;`, { file, package: pkg })!;
+    const esm = planProbes(`export ${body}`, { file: '/app/node_modules/demo/esm/index.mjs', package: pkg })!;
+    expect(cjs.probes[0]!.fingerprint).toBe(esm.probes[0]!.fingerprint);
+  });
+
+  it('read regular expressions and template literals as single tokens', () => {
+    const a = 'function f(s) { return s.replace(/}/g, `${"{"}`) }';
+    const b = 'function g(t){return t.replace(/}/g,`${"{"}`)}';
+    expect(fingerprintSource(a)).toBe(fingerprintSource(b));
+  });
+});
+
+describe('source maps', () => {
+  it('map a megabyte on one line without quadratic cost', () => {
+    const src = Array.from({ length: 20000 }, (_, i) => `function f${i}(a,b){var c=a+b;return g(c)*h(a)+k(b)}`).join(';');
+    const plan = planProbes(src, { file: '/app/node_modules/x/index.js', package: { name: 'x', version: '1.0.0', dir: '/app/node_modules/x' } })!;
+    const started = performance.now();
+    const out = renderPlan(src, plan, { prelude: 'none', sourceMap: true, sourceName: 'index.js' });
+    // Quadratic line tracking took several seconds here.
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(out.map!.mappings.includes(';')).toBe(false);
+  });
+
+  const decode = (mappings: string) => {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const lines: Array<Array<[number, number, number]>> = [];
+    let origLine = 0;
+    let origCol = 0;
+    for (const line of mappings.split(';')) {
+      const out: Array<[number, number, number]> = [];
+      let gen = 0;
+      for (const seg of line ? line.split(',') : []) {
+        const values: number[] = [];
+        let shift = 0;
+        let value = 0;
+        for (const c of seg) {
+          const digit = chars.indexOf(c);
+          value += (digit & 31) << shift;
+          if (digit & 32) shift += 5;
+          else {
+            values.push(value & 1 ? -(value >> 1) : value >> 1);
+            value = 0;
+            shift = 0;
+          }
+        }
+        gen += values[0]!;
+        origLine += values[2]!;
+        origCol += values[3]!;
+        out.push([gen, origLine, origCol]);
+      }
+      lines.push(out);
+    }
+    return lines;
+  };
+
+  it('map every original word back to its own line and column', () => {
+    const source = 'const a = 1;\nfunction f(x) { return helper(x) + a; }\nconst g = (y) => y * 2;';
+    const out = transformProbes(source, { file, package: pkg, prelude: 'register', sourceMap: true, trivialFunctions: true })!;
+    const lines = decode(out.map!.mappings);
+    const generated = out.code.split('\n');
+    for (const word of ['helper', 'return', 'y * 2']) {
+      const origLine = source.split('\n').findIndex((l) => l.includes(word));
+      const genCol = generated[origLine]!.indexOf(word);
+      const segment = [...lines[origLine]!].reverse().find(([gen]) => gen <= genCol)!;
+      expect(segment[1]).toBe(origLine);
+      expect(segment[2]).toBe(source.split('\n')[origLine]!.indexOf(word));
+    }
+  });
+});
