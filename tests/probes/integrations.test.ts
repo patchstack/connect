@@ -551,6 +551,28 @@ describe('TypeScript and JSX dependencies', () => {
   });
 });
 
+describe("Deno's npm cache", () => {
+  it('name packages by their folder in the cache, and instrument them when a build bundles them', async () => {
+    const session = new ProbeBuildSession();
+    expect(session.wants('/home/u/.cache/deno/npm/registry.npmjs.org/@scope/lib/2.1.0/dist/index.js')).not.toBeNull();
+    expect(session.wants('/app/src/npm/vendor/lib.js')).toBeNull();
+    const { dir, remove } = scratchDir('deno-cache');
+    try {
+      const pkg = join(dir, 'deno', 'npm', 'registry.npmjs.org', 'lib', '1.0.0');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+      writeFileSync(join(pkg, 'index.js'), 'export function parse(s) { return String(s).split("&"); }\n');
+      writeFileSync(join(dir, 'entry.mjs'), `import { parse } from ${JSON.stringify(join(pkg, 'index.js'))}; console.log(parse('a&b').length);`);
+      const esbuild = await import('esbuild');
+      await esbuild.build({ entryPoints: [join(dir, 'entry.mjs')], bundle: true, platform: 'node', format: 'esm', outfile: join(dir, 'out.mjs'), logLevel: 'silent', plugins: [patchstackProbesEsbuild({ include: ['lib'] })] });
+      expect(readFileSync(join(dir, 'out.mjs'), 'utf8')).toMatch(/\$ps[0-9a-z]{11}/);
+      expect(runNode([join(dir, 'out.mjs')], { cwd: dir }).trim()).toBe('2');
+    } finally {
+      remove();
+    }
+  });
+});
+
 describe('Bun.build', () => {
   const bun = (() => {
     try {

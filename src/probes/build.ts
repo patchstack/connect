@@ -49,7 +49,13 @@ export interface ProbeBuildOptions {
 
 export const DEFAULT_MANIFEST = PROBE_MAP_FILE;
 
-const DEPENDENCY = /[\\/]node_modules[\\/]/;
+/** Deno's npm cache: the package name, from a path with no `node_modules` below the version folder. */
+const DENO_NPM_CACHE = /\/npm\/[^/]+\.[^/]+\/((?:@[^/]+\/)?[^/]+)\/\d[^/]*\/(?!.*\/node_modules\/)/;
+/**
+ * A dependency file: under `node_modules`, or in Deno's npm cache, which keeps each package at
+ * `<DENO_DIR>/npm/<registry host>/<name>/<version>/` (what a Deno build resolves `npm:` imports to).
+ */
+export const DEPENDENCY = /[\\/]node_modules[\\/]|[\\/]npm[\\/][^\\/]+\.[^\\/]+[\\/](?:@[^\\/]+[\\/])?[^\\/]+[\\/]\d[^\\/]*[\\/]/;
 /** Scripts a dependency may ship: JavaScript, and TypeScript or JSX sources (JSR, Bun- and Deno-first packages). */
 export const DEPENDENCY_SCRIPT = /\.(?:(?:c|m)?js|jsx|tsx|(?:c|m)?ts)$/;
 const SCRIPT = DEPENDENCY_SCRIPT;
@@ -89,11 +95,19 @@ export interface ProbeMap {
   modules: Record<string, ProbeMapModule>;
 }
 
-/** The package a dependency path belongs to, from the folder after its last `node_modules`. */
+/**
+ * The package a dependency path belongs to: the folder after its last `node_modules`, or, in Deno's npm
+ * cache, the folder after the registry host.
+ */
 export function packageNameOf(file: string): string | null {
   const parts = file.replace(/\\/g, '/').split('/');
   const at = parts.lastIndexOf('node_modules');
-  if (at === -1 || at + 1 >= parts.length) return null;
+  if (at === -1) {
+    const match = DENO_NPM_CACHE.exec(parts.join('/'));
+    if (!match) return null;
+    return match[1]!;
+  }
+  if (at + 1 >= parts.length) return null;
   const first = parts[at + 1]!;
   if (first.startsWith('@')) return at + 2 < parts.length ? `${first}/${parts[at + 2]}` : null;
   return first;

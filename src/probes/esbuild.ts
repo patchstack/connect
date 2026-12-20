@@ -146,7 +146,7 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
       build.onStart(() => {
         session = new ProbeBuildSession(sessionOptions, target);
       });
-      build.onLoad({ filter: /[\\/]node_modules[\\/].*\.(?:(?:c|m)?js|jsx|tsx|(?:c|m)?ts)$/, namespace: 'file' }, async (args) => {
+      build.onLoad({ filter: /[\\/](?:node_modules|npm)[\\/].*\.(?:(?:c|m)?js|jsx|tsx|(?:c|m)?ts)$/, namespace: 'file' }, async (args) => {
         const file = session.wants(args.path);
         if (!file) {
           // Another build's output carries its own probes; its probe map is carried into this one.
