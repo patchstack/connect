@@ -101,11 +101,32 @@ With `probes: true`, probe rules delivered in the rule bundle's `experimental_pr
 the rest of the rules. Without it, that field is not read at all: not validated and not reported.
 
 A blocking rule throws only while the protection handles a request (`express()`, `node()` or
-`fetch(handler)`), where the error reaches the handler: `fetch(handler)` answers it with the same 403 as
-any other block, and express passes it to the error middleware. A call outside a request (a socket
-listener, a stream callback, a timer set up at start) is reported with `outsideRequest: true` and
-continues, since a throw there would reach nothing that answers it and could stop the process. Timers and
-promises started inside a request belong to that request. In monitor mode rules only report.
+`fetch(handler)`), and only where the error reaches code that answers it; everywhere else the call is
+reported with `outsideRequest: true` and continues. A block must never stop the process:
+
+- While the handler runs synchronously, a throw always reaches it. `express()` and `node()` answer a
+  block that comes back out of the next handler, thrown or as a rejected promise, with 403 themselves;
+  `fetch(handler)` answers it like any other block.
+- After that, in Node, a throw is allowed only in the request's own continuation: the resource the
+  request began in, or (for `fetch(handler)`, the Next.js server seam and other requests started with `awaited`,
+  whose caller awaits the handler) a promise continuation. A throw there rejects that promise, never stops the process. A timer or
+  stream callback the request started, an event listener, code still running after the response went
+  out, and a promise nobody awaits get a report instead.
+- A block that still ends up as an unhandled rejection (an Express 4 async route, whose promise Express
+  never looks at) is answered with 403 on its request. Other unhandled rejections in the same moment are
+  left to the application's own `unhandledRejection` listeners or, without any, handled the way Node's
+  `--unhandled-rejections` mode says. `--unhandled-rejections=strict` raises before any listener runs, so
+  under it such a block stops the process: do not combine it with blocking probe rules.
+- Where `async_hooks.executionAsyncResource` gives the same object everywhere (Bun, Deno) or does not
+  exist, the request's continuation cannot be told apart: a throw is allowed only while the handler runs
+  synchronously, and later calls are reported. On Cloudflare Workers and Vercel Edge, where an uncaught
+  error ends only the request, a throw is allowed while the request is open.
+
+In monitor mode rules only report. While no rule can block (none is active, all are in monitor mode, or
+`forceMonitor` is set), requests run without a request context or any listener, so they cost nothing; the
+events those rules report then carry no request method or path. On Node versions without
+`process.getBuiltinModule` (before 20.16 and 22.3), `createProtection({ probes: true })` passes
+`node:async_hooks` to the runtime itself, so blocking works there too.
 
 `probes: { onProbe(event) {} }` receives every probe event; `protection.probeStatus()` lists the active rules,
 the request-context support, and any key conflicts. Probe hits also travel the detection path request
@@ -120,23 +141,39 @@ The same API is available directly, for tests and for applications that manage r
 `activateProbeRules(rules, { owner })`, `deactivateProbeRules({ owner })`, `probeStatus()`,
 `configureProbes({ report, onError, forceMonitor, blockOutsideRequests, manifest })`,
 `runInProbeRequest(request, fn)` and `findProbes(idOrFingerprint)`, all exported from
-`@patchstack/connect/protect`.
+`@patchstack/connect/protect`. `runInProbeRequest` takes it that the caller handles what `fn` returns, so
+a block may reject `fn`'s promise in its own promise chain; pass `awaited: false` in `request` where the
+caller does not. `onBlock(error)` in `request` is called before a block is thrown inside the request, for a
+server that catches errors itself and would otherwise answer something else.
 
 ### Instrumentation
 
 | Environment | How |
 |---|---|
-| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. Uses `module.registerHooks`; Node 24 or later. Plans (where the probes go, never code) are cached in one file, `node_modules/.cache/patchstack-probes/plans-v2.json`; a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
-| Vite, SvelteKit, Nuxt, Astro, Remix | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser); dependencies Vite leaves external are not instrumented (`ssr.noExternal`). Works under plain Rollup. |
+| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. Node 24 and later: `module.registerHooks`. Node 18.19 to 23: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v3.json`, and `plans-v3-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
+| Vite, SvelteKit, Astro, Remix, TanStack Start | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser). On `vite build` it lists the packages in `include` (by default those with published advisories, `ADVISORY_PACKAGES`) in `ssr.noExternal`, so they are bundled and get probes, unless the config sets `ssr.noExternal` itself or `bundleDependencies: false`; packages in `ssr.external` stay external. Not every dependency: some packages do not survive being bundled. The rest get probes from the load-time hooks or `probes instrument`. If a build that bundled dependencies fails, the plugin says how to turn that off. Works under plain Rollup. |
+| Nuxt, Nitro | `modules: [patchstackProbesNuxt()]` in the Nuxt config, or `modules: [patchstackProbesNitro()]` in the Nitro config. Adds the plugin to Nitro's own Rollup build; presets that run outside Node get the edge target; Node presets bundle their dependencies (`noExternals`) unless `bundleDependencies: false`. |
 | esbuild | `patchstackProbesEsbuild()` in `plugins`. Node and neutral platforms; `client: true` for `platform: 'browser'`, or `target: 'edge'` for a Worker built as a browser bundle. Put it before plugins that load files themselves: it instruments files in the `file` namespace only. |
-| webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. |
-| Next.js (webpack) | `export default withPatchstackProbes(nextConfig)`. Server and edge builds. Turbopack is not supported yet. |
+| Bun | `Bun.build({ plugins: [patchstackProbesEsbuild()] })`: the same plugin. The banner goes through Bun's `banner` option and the probe map beside `outdir`. |
+| Deno, Supabase Edge Functions | Pre-bundle with esbuild and the plugin (`target: 'edge'`); files in Deno's npm cache (`<DENO_DIR>/npm/<registry>/<name>/<version>/`) count as dependencies, as do files in a `node_modules` folder (`nodeModulesDir`). Deploy the bundle as the function. |
+| webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
+| Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). Sets `bundlePagesRouterDependencies: true` unless the config sets it or `bundleDependencies: false`. Packages in `serverExternalPackages` stay external. |
+| No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed ones. Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
+| Any of the above, from the installer | `npx @patchstack/connect protect --probes` adds the plugin, module or wrapper to a Vite, Next.js or Nuxt config it can read, and prints the line to add otherwise. Off unless asked for. |
+
+TypeScript and JSX sources in dependencies (`.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`; never `.d.ts`) are
+instrumented by the build plugins, each parsed as its extension says. The load-time and on-disk paths
+instrument JavaScript only.
 
 Options common to every integration: `include` (package names to instrument, or `'*'`), `exclude`,
 `returnProbes` (`true` or a list of packages), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
-`manifest` (file name, or `false`). Edge targets instrument only packages with published advisories by
-default (`ADVISORY_PACKAGES`), since each probe costs a global and bundle bytes where both are scarce;
-`include: '*'` instruments everything.
+`manifest` (file name, or `false`), and for the build plugins `cacheDir` (the plan cache they share with
+the load-time hooks, `plans-v3-build.json`; `false` turns it off). Edge targets instrument only packages
+with published advisories by default (`ADVISORY_PACKAGES`), since each probe costs a global and bundle
+bytes where both are scarce; `include: '*'` instruments everything. Everywhere, framework internals are
+left out unless `include` names them or is `'*'`: `next`, `react`, `react-dom`, `react-server-dom-webpack`,
+`react-server-dom-turbopack`, `scheduler`, `@swc/helpers` and `styled-jsx` (`FRAMEWORK_PACKAGES`). They are
+most of a Next.js server build and rarely where an advisory's fix lands.
 
 Return-value probes also let a rule check what a function returns. They rewrite every `return`, so they are
 off by default and can be switched on per package.
@@ -178,6 +215,11 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and never
   blocks. `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
+- `scope`: `request` (default) or `caller`. With `request`, a block throws only where the request's
+  handler receives the error, as above, and is reported everywhere else. `caller` says the target's callers
+  are known to catch what it throws (a parser that runs inside a library callback that catches, such as a
+  form-field listener inside a request-body decoder), so a block throws outside a request too. It is the
+  per-rule form of `blockOutsideRequests`, for code where that is known to be safe.
 - `action`: `block` (default) or `log`. `mode`: `monitor` (default) or `block`. A rule blocks only when its
   action is `block`, its mode is `block`, protection runs in block mode, and the call happens inside a
   request.
@@ -187,22 +229,25 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
 
 ## Limits
 
-- Code that is not bundled or loaded through the hooks is not instrumented: dependencies a bundler leaves
-  external, or packages loaded before the hooks are installed.
+- Code that is not bundled, loaded through the hooks or instrumented on disk gets no probes: packages a
+  config keeps external (`ssr.external`, `serverExternalPackages`), or packages loaded before the hooks are
+  installed.
 - A blocked call throws. In an async function that is a rejected promise; in a generator it surfaces on the
   first `next()`, not at the call.
 - Blocking needs a request context. Without `AsyncLocalStorage` (it is global on Workers with Node
   compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so.
-- Each probe is a global of its own, about 85 bytes of heap. A bundle with tens of thousands of functions in
+- Each probe is a global of its own, about 115-120 bytes of heap. A bundle with tens of thousands of functions in
   `node_modules` holds megabytes of them; `include` limits that to the packages that matter.
 - Where the global object is frozen or does not accept new properties, the stub leaves everything dormant
   rather than fail. A registry that is not the stub's own (an element with that `id` on a page, a value
   set by other code) is never adopted.
 - Fingerprints survive renaming and reformatting, but not syntax rewrites (an arrow turned into a function,
   `const` downlevelled to `var`).
-- Node 22 module hooks fail one mixed CommonJS/ES module loading pattern, so the hook path is skipped before
-  Node 24 unless `allowBeforeNode24` is set. Use a build plugin there.
-- Turbopack has no plugin API for this yet.
+- While any `module.registerHooks` load hook is registered on Node 22, a CommonJS module that requires an ES
+  module fails inside Node, whatever the hook returns. So before Node 24 the load-time path uses Node's
+  CommonJS compiler and an off-thread loader instead (`allowBeforeNode24` takes the hook path anyway).
+- Turbopack has no hook to add a stub to its output, so under Turbopack each instrumented module carries
+  the stub and its names: a few hundred bytes more per module than under webpack.
 
 ### Stable programmatic API
 
@@ -297,8 +342,9 @@ Without the optimising compilers, dormant probes cost 1-3%. The load-time hooks 
 every file on the first start (about a quarter of a second here); after that the plan cache brings start-up
 within about 15%. webpack's first build pays for the transform; rebuilds read instrumented modules from its
 cache like any other. No input takes one check past about 35 ms, and what a check cannot finish within its
-budget is inconclusive. Size: under Node the names go to the probe map and a bundle grows about 6-7% gzip;
-an edge bundle instruments only packages with advisories by default.
+budget is inconclusive. Size: under Node the names go to the probe map and a bundle grows about 6-16% gzip
+(6-7% for the React bundle above, about 16% for a Nitro server that bundles its dependencies); an edge
+bundle instruments only packages with advisories by default.
 <!-- bench:end -->
 
 ## Coverage against published advisories
