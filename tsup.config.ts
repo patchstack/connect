@@ -88,6 +88,26 @@ export default defineConfig([
     external: ['typescript'],
   },
   {
+    // `node --import @patchstack/connect/probes/register`: the load-time path on its own.
+    entry: { 'probes-register': 'src/probes/register.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node20',
+    external: ['typescript'],
+  },
+  {
+    // The off-thread loader the load-time path registers before Node 24, for ES modules.
+    entry: { 'probes-loader': 'src/probes/loader.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node20',
+    external: ['typescript'],
+  },
+  {
     // Vendored runtime protection engine (node-waf + createProtection + Supabase guard),
     // exported as @patchstack/connect/protect. The scaffolded app guard imports this.
     entry: { protect: 'src/protect/runtime.js' },

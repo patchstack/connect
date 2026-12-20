@@ -56,6 +56,9 @@
         "default": "./dist/probes.cjs"
       }
     },
+    "./probes/register": {
+      "import": "./dist/probes-register.js"
+    },
     "./protect": {
       "workerd": "./dist/protect.edge.js",
       "worker": "./dist/protect.edge.js",

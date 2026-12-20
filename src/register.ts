@@ -18,6 +18,15 @@ if (configuredRulesUrl !== undefined && (!pulseRulesUrl || /[?#]/.test(pulseRule
   throw new Error('PATCHSTACK_PULSE_RULES_URL must be an HTTPS or loopback HTTP base URL without a query or fragment.');
 }
 
+// Experimental and opt-in: instrument dependencies with dormant probes as they load, and apply the probe
+// rules delivered with the rule bundle. Installed here, before the application's own modules load.
+const probes = process.env.PATCHSTACK_PROBES === '1';
+if (probes) {
+  const { installProbeHooks } = await import('./probes/node-hooks.js');
+  const hooks = installProbeHooks({ returnProbes: process.env.PATCHSTACK_PROBES_RETURN === '1' });
+  if (!hooks.installed) console.warn(`[patchstack] dormant probes are not installed: ${hooks.reason}`);
+}
+
 const deploymentFile = process.env.PATCHSTACK_DEPLOYMENT_FILE;
 const deployment = deploymentFile === undefined ? undefined : readHostedDeployment(deploymentFile, siteUuid.toLowerCase());
 
@@ -40,6 +49,7 @@ export const protection: Protection = await createProtection({
   refreshMs: process.env.PATCHSTACK_ENVIRONMENT === 'sandbox' ? 15_000 : 300_000,
   reportManifest: false,
   cacheDir: join(process.cwd(), '.patchstack'),
+  probes,
 });
 
 export const expressProtection = protection.express({ screenResponses: true });
