@@ -6,6 +6,7 @@
 export { patchstackProbes, type ViteProbeOptions, type ProbePlugin } from './vite.js';
 export { patchstackProbesEsbuild, type EsbuildProbePlugin, type EsbuildProbeOptions } from './esbuild.js';
 export { PatchstackProbesWebpackPlugin, withPatchstackProbes, WEBPACK_LOADER, type WebpackProbeOptions } from './webpack.js';
+export { instrumentOnDisk, restoreOnDisk, DISK_JOURNAL_DIR, type DiskProbeOptions, type DiskProbeResult } from './disk.js';
 export { installProbeHooks, probeHookSupport, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
 export {
   ProbeBuildSession,

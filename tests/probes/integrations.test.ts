@@ -201,13 +201,29 @@ describe('Vite plugin', () => {
       await vite.build({ configFile: false, root: dir, logLevel: 'silent', plugins: [plugin as never], ssr, build: { ssr: join(dir, 'entry.js'), outDir: join(dir, out), minify: false } });
       return readdirSync(join(dir, out)).filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, out, f), 'utf8')).join('');
     };
-    const bundled = await build('default', patchstackProbes(), { external: ['kept'] });
+    // Only the listed packages (by default, those with advisories) are bundled: some packages do not
+    // survive being bundled, and the rest get probes at load time or on disk.
+    const bundled = await build('default', patchstackProbes({ include: ['edgecases', 'kept'] }), { external: ['kept'] });
     expect(bundled).toContain('edgecases@1.0.0:index.js:');
     // What the config keeps external stays external.
     expect(bundled).toMatch(/from ["']kept["']/);
+    expect(await build('unlisted', patchstackProbes({ include: ['other'] }))).toMatch(/from ["']edgecases["']/);
+    expect(patchstackProbes().config({}, { command: 'build' })).toEqual({ ssr: { noExternal: [...ADVISORY_PACKAGES] } });
     const external = await build('external', patchstackProbes({ bundleDependencies: false }));
     expect(external).not.toContain('edgecases@1.0.0');
     expect(patchstackProbes().config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();
+    // A failed build that bundled dependencies says how to keep them external.
+    const warned: string[] = [];
+    const warn = console.warn;
+    console.warn = (message: string) => warned.push(message);
+    try {
+      const plugin = patchstackProbes();
+      plugin.config({}, { command: 'build' });
+      plugin.buildEnd(new Error('MISSING_EXPORT'));
+    } finally {
+      console.warn = warn;
+    }
+    expect(warned[0]).toContain('bundleDependencies: false');
     expect(patchstackProbes().config({}, { command: 'serve' })).toBeNull();
   }, 60_000);
 

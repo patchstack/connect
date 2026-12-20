@@ -67,7 +67,7 @@ export function probeHookSupport(options: Pick<ProbeHookOptions, 'allowBeforeNod
   if (hasRegister && typeof compile === 'function') return { installed: true, mode: 'compile' };
   return {
     installed: false,
-    reason: 'this Node version has neither module.registerHooks nor module.register; use a build plugin',
+    reason: 'this Node version has neither module.registerHooks nor module.register; use a build plugin or `patchstack-connect probes instrument`',
   };
 }
 

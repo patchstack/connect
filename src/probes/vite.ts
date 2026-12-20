@@ -6,10 +6,14 @@
 //
 // Only `vite build` is instrumented, and only code built for the server (SSR and server environments such as
 // a Cloudflare Worker); under plain Rollup every build counts as a server build. A dependency Vite leaves
-// external is not part of the build and gets no probes, so the plugin asks Vite to bundle the SSR build's
-// dependencies (`ssr.noExternal: true`) unless the config already says what to bundle or
-// `bundleDependencies` is false. Packages the config keeps external (`ssr.external`) stay external: load
-// them through the Node load-time hooks or instrument them on disk.
+// external is not part of the build and gets no probes, so the plugin asks Vite to bundle the packages that
+// matter into the SSR build (`ssr.noExternal`): those `include` lists, or by default the packages with
+// published advisories. Not everything: some packages do not survive being bundled. It leaves a config that
+// already says what to bundle as it is, and does nothing with `bundleDependencies: false`. Packages that
+// stay external get probes from the Node load-time hooks or `probes instrument`.
+//
+// A client build takes the originals of dependencies `probes instrument` changed on disk, so no probe
+// reaches a browser bundle.
 //
 // Every output chunk's code starts with the probe registry stub, so every module can register its probes
 // before it runs, and a Node build writes `patchstack-probes.json`, the map from probe globals to probe
@@ -20,7 +24,9 @@
 // bundled into two of them shares its probes when both load into one process.
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { ADVISORY_PACKAGES } from './advisory-packages.js';
 import { ProbeBuildSession, probesDisabled, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
+import { onDiskOriginal } from './disk.js';
 
 export interface ViteProbeOptions extends ProbeBuildOptions {
   /** Also instrument client builds. Off by default: probe rules run on the server. */
@@ -28,9 +34,10 @@ export interface ViteProbeOptions extends ProbeBuildOptions {
   /** Where the server code runs. Default: `edge` for an environment that resolves `workerd`, `worker` or `edge-light`, or targets `webworker`; otherwise `node`. */
   target?: ProbeTarget;
   /**
-   * Bundle the SSR build's dependencies so they get probes (`ssr.noExternal: true`). Default true, unless
-   * the config sets `ssr.noExternal` itself. Set false for a server that must load its dependencies from
-   * `node_modules` at run time, and use the load-time hooks or the on-disk path for them.
+   * Bundle the packages `include` lists (by default, those with published advisories) into the SSR build
+   * so they get probes (`ssr.noExternal`). Default true, unless the config sets `ssr.noExternal` itself.
+   * Set false for a server that must load its dependencies from `node_modules` at run time, and use the
+   * load-time hooks or the on-disk path for them.
    */
   bundleDependencies?: boolean;
 }
@@ -64,7 +71,8 @@ export interface ProbePlugin {
   name: string;
   enforce: 'pre';
   apply: 'build';
-  config(config: UserConfigLike, env: { command?: string }): { ssr: { noExternal: true } } | null;
+  config(config: UserConfigLike, env: { command?: string }): { ssr: { noExternal: string[] } } | null;
+  buildEnd(error?: unknown): void;
   configResolved(config: ResolvedConfigLike): void;
   buildStart(this: PluginContextLike): void;
   transform(
@@ -83,6 +91,8 @@ const EDGE_CONDITIONS = ['workerd', 'worker', 'edge-light'];
 
 export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
   const sessions = new Map<string, ProbeBuildSession>();
+  // The packages this plugin asked Vite to bundle, if it did.
+  let bundling: readonly string[] | null = null;
   const formats = new Map<string, 'esm' | 'cjs' | null>();
   let config: ResolvedConfigLike = {};
   const envKey = (ctx: PluginContextLike) => ctx.environment?.name ?? 'default';
@@ -117,7 +127,13 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
     config(user, env) {
       if (probesDisabled() || options.bundleDependencies === false || env?.command !== 'build') return null;
       if (user?.ssr?.noExternal !== undefined) return null;
-      return { ssr: { noExternal: true } };
+      bundling = Array.isArray(options.include) ? options.include : ADVISORY_PACKAGES;
+      return { ssr: { noExternal: [...bundling] } };
+    },
+    buildEnd(error) {
+      if (error && bundling) {
+        console.warn('[patchstack] dormant probes: this build bundled dependencies the server build would otherwise load at run time; if that is what failed, pass `bundleDependencies: false` and give those packages probes at load time or on disk instead');
+      }
     },
     configResolved(resolved) {
       config = resolved ?? {};
@@ -129,7 +145,13 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       session(this);
     },
     transform(code, id, transformOptions) {
-      if (probesDisabled() || !isServer(this, transformOptions)) return null;
+      if (probesDisabled()) return null;
+      if (!isServer(this, transformOptions)) {
+        // A dependency `probes instrument` changed on disk goes into a browser bundle as it was.
+        if (!code.includes('__patchstack_probes') || !/[\\/]node_modules[\\/]/.test(id)) return null;
+        const original = onDiskOriginal(id.split('?')[0]!);
+        return original === null ? null : { code: original, map: null, meta: {} };
+      }
       const s = session(this);
       const file = s.wants(id);
       if (!file) {

@@ -13,10 +13,12 @@
 // meaning), on the prologue's own line, so no line moves and the source maps stay valid. A Node build
 // writes `patchstack-probes.json`, the map from probe globals to probe IDs, next to the output.
 //
-// Builds for the browser platform are left alone unless `client` is set: probe rules run on the server.
+// Builds for the browser platform get no probes unless `client` is set: probe rules run on the server.
+// They take the originals of dependencies `probes instrument` changed on disk.
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { ProbeBuildSession, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeTarget } from './build.js';
+import { onDiskOriginal } from './disk.js';
 
 const PLACEHOLDER = '/*__patchstack_probes__*/';
 
@@ -115,7 +117,16 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
             : initial.platform === 'node'
               ? 'node'
               : 'browser');
-      if (target === 'browser' && options.client !== true) return;
+      if (target === 'browser' && options.client !== true) {
+        // A dependency `probes instrument` changed on disk goes into a browser bundle as it was.
+        build.onLoad({ filter: /[\\/]node_modules[\\/].*\.(?:c|m)?js$/, namespace: 'file' }, async (args) => {
+          const source = await readFile(args.path);
+          if (!source.includes('__patchstack_probes')) return undefined;
+          const original = onDiskOriginal(args.path);
+          return original === null ? undefined : { contents: original, loader: 'js' };
+        });
+        return;
+      }
       const format = initial.format === 'esm' || (bun && initial.format === undefined)
         ? 'esm'
         : initial.format === 'cjs' || (initial.format === undefined && initial.platform === 'node') ? 'cjs' : null;

@@ -199,6 +199,12 @@ Usage:
                                                      (or --url), using the deployment metadata.
                                                      --timeout <seconds> defaults to 60. --require-block
                                                      also requires blocking mode
+  patchstack-connect probes instrument [dir]         Experimental: write dormant probes into dir's
+                                                     node_modules (default: here), for runtimes with no
+                                                     build plugin or load-time hooks. Safe to run again.
+                                                     --include a,b  --exclude a,b  --return-probes
+                                                     --dry-run
+  patchstack-connect probes restore [dir]            Put back every file probes instrument changed
   patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstackrc.json
                                                      with an existing site UUID
   patchstack-connect status [options]                Show current configuration and whether the
@@ -383,7 +389,7 @@ Examples:
   npx @patchstack/connect demo-guide node-serialize
 `;
 
-const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url']);
+const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url', 'include', 'exclude']);
 
 /** Set from `--verbose`. The default output is a plain status report; this adds the technical lines. */
 let verbose = false;
@@ -2522,6 +2528,7 @@ async function main(): Promise<number> {
     }
     return prepareDeploy(out);
   }
+  if (args.command === 'probes') return runProbesCommand(args);
   if (args.command === 'verify-deploy') {
     const url = getStringFlag(args.flags, 'url');
     const rawTimeout = getStringFlag(args.flags, 'timeout');
@@ -2546,6 +2553,56 @@ async function main(): Promise<number> {
   } finally {
     await noticeUnloggedRun(args, code);
   }
+}
+
+/**
+ * `probes instrument|restore [dir]`: dormant probes on disk. Local only: it reads and writes the
+ * dependency folder and sends nothing.
+ */
+async function runProbesCommand(args: ParsedArgs): Promise<number> {
+  const [action, dir = '.'] = args.positional;
+  const list = (name: string) => {
+    const value = getStringFlag(args.flags, name);
+    return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  };
+  const { instrumentOnDisk, restoreOnDisk } = await import('./probes/disk.js');
+  if (action === 'instrument') {
+    let result;
+    try {
+      result = instrumentOnDisk(dir, {
+        include: args.flags.has('all') ? '*' : list('include'),
+        exclude: list('exclude'),
+        returnProbes: args.flags.has('return-probes'),
+        dryRun: args.flags.has('dry-run'),
+      });
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+    if (result.roots.length === 0) {
+      console.error(`No node_modules folder in ${dir}.`);
+      return 1;
+    }
+    const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
+    console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+    console.log('Run this after any build step: a bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin.');
+    if (result.failed.length > 0) console.error(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`);
+    return result.failed.length > 0 ? 1 : 0;
+  }
+  if (action === 'restore') {
+    let result;
+    try {
+      result = restoreOnDisk(dir);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+    console.log(`Restored ${result.restored} files.`);
+    if (result.failed.length > 0) console.error(`Could not restore ${result.failed.length} files, first: ${result.failed[0]}`);
+    return result.failed.length > 0 ? 1 : 0;
+  }
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] | restore [dir]');
+  return 1;
 }
 
 /** Commands `runCommand` dispatches; anything else is an unknown command and sends no notice. */

@@ -1,0 +1,413 @@
+// Dormant probes written into `node_modules` on disk, for runtimes that load dependencies with neither a
+// bundler nor load-time hooks: Node before 18.19, Bun, Deno with a `node_modules` folder, and output that
+// a tool copied from `node_modules` as it was (Lambda zips, Docker images, unbundled serverless functions).
+//
+//   npx @patchstack/connect probes instrument [dir]     after install and after any build, before the app starts
+//   npx @patchstack/connect probes restore [dir]        puts every original file back
+//
+// Each instrumented file carries the registry stub and its probe names, so it registers itself wherever
+// it runs, whether or not Connect's runtime has loaded yet. Running it again is safe: a file that already
+// carries probes is left as it is. By default only the application's production dependencies are
+// instrumented (the closure of `dependencies` in the package.json beside `node_modules`), not its build
+// tools, and not framework internals.
+//
+// Every original is kept, and recorded in an append-only journal before its file is replaced, so
+// `restore` gives back the files byte for byte even after an interrupted run. A lock file keeps two runs
+// from working on one folder at once. A file is never written in place: the new content goes to a fresh
+// file that then replaces the old one, so a hard link into a shared store (pnpm's content-addressable
+// store) is replaced by the new file rather than written through, and other projects keep their copy.
+//
+// A build that bundles these files for the browser would carry the probes. The build plugins put the
+// originals back for browser builds; other bundlers should run before `probes instrument`.
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  appendFileSync,
+  chmodSync,
+  chownSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { excludedPackages, packageNameOf } from './build.js';
+import { compiler, planProbes, renderPlan } from './transform.js';
+
+/** Where the journal and the originals live, inside the `node_modules` folder they describe. */
+export const DISK_JOURNAL_DIR = '.patchstack-probes';
+const JOURNAL_FILE = 'journal.ndjson';
+const LOCK_FILE = 'lock';
+const ORIGINALS = 'originals';
+const SCRIPT = /\.(c|m)?js$/;
+const MARKER = '__patchstack_probes';
+const HASH = /^[0-9a-f]{64}$/;
+
+export interface DiskProbeOptions {
+  /**
+   * Only instrument these packages; `'*'` for every package in `node_modules`. Default: the production
+   * dependencies of the package.json beside `node_modules`, or every package where there is none.
+   */
+  include?: string[] | '*';
+  /** Package names never to instrument, in addition to Connect itself and its compiler. */
+  exclude?: string[];
+  /** Also compile return-value probes in — for every package, or only the listed ones. */
+  returnProbes?: boolean | string[];
+  /** Also instrument trivial functions. */
+  trivialFunctions?: boolean;
+  /** Report what would change without writing anything. */
+  dryRun?: boolean;
+}
+
+export interface DiskProbeResult {
+  /** The `node_modules` folders walked. */
+  roots: string[];
+  /** Files instrumented by this run. */
+  instrumented: number;
+  /** Probes those files carry. */
+  probes: number;
+  /** Files that already carried probes. */
+  already: number;
+  /** Files with nothing to instrument, that do not parse, are not UTF-8, or belong to no package. */
+  unchanged: number;
+  /** Files that could not be written (read-only file systems, permissions). */
+  failed: string[];
+}
+
+/**
+ * Instrument the dependency scripts under `dir/node_modules` (or under `dir` itself when it is a
+ * `node_modules` folder). Symlinked folders are not followed, so a pnpm layout is walked once, through
+ * `node_modules/.pnpm`; Yarn Plug'n'Play zips are not on disk as files and are not touched.
+ */
+export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
+  const roots = nodeModulesRoots(dir);
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [] };
+  if (roots.length > 0 && !compiler()) throw new Error('the TypeScript compiler could not be loaded; install the `typescript` package');
+  const excluded = excludedPackages(options.include, options.exclude);
+  for (const root of roots) {
+    const included = options.include === '*' ? null : options.include ? new Set(options.include) : productionPackages(root);
+    const release = options.dryRun ? () => {} : lock(root);
+    try {
+      for (const file of scripts(root)) {
+        const name = packageNameOf(file);
+        if (name === null || name.startsWith('.') || excluded.has(name) || (included && !included.has(name))) continue;
+        let bytes: Buffer;
+        try {
+          bytes = readFileSync(file);
+        } catch {
+          continue;
+        }
+        if (bytes.includes(MARKER)) {
+          result.already++;
+          continue;
+        }
+        const source = utf8(bytes);
+        const returnProbes = Array.isArray(options.returnProbes) ? options.returnProbes.includes(name) : options.returnProbes === true;
+        let plan;
+        try {
+          plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true });
+        } catch {
+          plan = null;
+        }
+        if (!plan || source === null || plan.prefix.startsWith('(unknown)@')) {
+          result.unchanged++;
+          continue;
+        }
+        const code = renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code;
+        result.instrumented++;
+        result.probes += plan.probes.length;
+        if (options.dryRun) continue;
+        try {
+          // The file carries no probes, so this is its original, even where a reinstall replaced one the
+          // journal already kept. It is recorded before the file changes.
+          const hash = keepOriginal(root, bytes);
+          appendFileSync(join(root, DISK_JOURNAL_DIR, JOURNAL_FILE), `${JSON.stringify({ file: relative(root, file).split(sep).join('/'), hash })}\n`);
+          replaceFile(file, code);
+        } catch {
+          result.failed.push(file);
+        }
+      }
+    } finally {
+      release();
+    }
+  }
+  return result;
+}
+
+/** Put back every file `instrumentOnDisk` changed under `dir`, and remove the journal. Returns how many. */
+export function restoreOnDisk(dir: string): { restored: number; failed: string[] } {
+  const out = { restored: 0, failed: [] as string[] };
+  for (const root of nodeModulesRoots(dir)) {
+    if (!existsSync(join(root, DISK_JOURNAL_DIR))) continue;
+    const release = lock(root);
+    let failed = false;
+    try {
+      for (const [rel, hash] of readJournal(root)) {
+        const file = join(root, ...rel.split('/'));
+        try {
+          // Only a path inside this folder, and only from an original whose content still matches its hash.
+          if (!resolve(file).startsWith(resolve(root) + sep)) throw new Error('outside');
+          // A file a reinstall has since replaced, or one an interrupted run never reached, carries no
+          // probes and is already what should be there.
+          if (!existsSync(file) || !readFileSync(file).includes(MARKER)) continue;
+          const original = readFileSync(join(root, DISK_JOURNAL_DIR, ORIGINALS, hash));
+          if (sha256(original) !== hash) throw new Error('changed');
+          replaceFile(file, original);
+          out.restored++;
+        } catch {
+          failed = true;
+          out.failed.push(file);
+        }
+      }
+    } finally {
+      release();
+    }
+    if (!failed) rmSync(join(root, DISK_JOURNAL_DIR), { recursive: true, force: true });
+  }
+  return out;
+}
+
+/**
+ * The original of a file `probes instrument` changed, for builds that must not carry probes (a browser
+ * bundle). Null for any other file, or where the original is gone or does not match its hash.
+ */
+export function onDiskOriginal(file: string): string | null {
+  try {
+    const parts = resolve(file).split(sep);
+    for (let i = parts.length - 2; i >= 0; i--) {
+      if (parts[i] !== 'node_modules') continue;
+      const root = parts.slice(0, i + 1).join(sep) || sep;
+      const journal = journalFor(root);
+      const hash = journal?.get(parts.slice(i + 1).join('/'));
+      if (!hash) continue;
+      // A reinstall since may have put a new file there, which is what the build should take.
+      if (!readFileSync(file).includes(MARKER)) return null;
+      const original = readFileSync(join(root, DISK_JOURNAL_DIR, ORIGINALS, hash));
+      return sha256(original) === hash ? original.toString('utf8') : null;
+    }
+  } catch {
+    // No original to give.
+  }
+  return null;
+}
+
+/** Whether `probes instrument` has changed files in the `node_modules` folder of `dir`. */
+export function instrumentedOnDisk(dir: string = process.cwd()): boolean {
+  return existsSync(join(resolve(dir), 'node_modules', DISK_JOURNAL_DIR, JOURNAL_FILE));
+}
+
+const journals = new Map<string, { mtimeMs: number; entries: Map<string, string> } | null>();
+
+function journalFor(root: string): Map<string, string> | null {
+  const path = join(root, DISK_JOURNAL_DIR, JOURNAL_FILE);
+  let mtimeMs: number;
+  try {
+    mtimeMs = statSync(path).mtimeMs;
+  } catch {
+    return null;
+  }
+  const known = journals.get(root);
+  if (known && known.mtimeMs === mtimeMs) return known.entries;
+  const entries = readJournal(root);
+  journals.set(root, { mtimeMs, entries });
+  return entries;
+}
+
+function nodeModulesRoots(dir: string): string[] {
+  const at = resolve(dir);
+  if (basename(at) === 'node_modules') return existsSync(at) ? [at] : [];
+  const nested = join(at, 'node_modules');
+  return existsSync(nested) ? [nested] : [];
+}
+
+/**
+ * The names of the packages the application needs at run time: `dependencies`, `optionalDependencies`
+ * and `peerDependencies` of the package.json beside `node_modules`, and theirs, resolved the way Node
+ * resolves them. Null where there is no such package.json, which means every package.
+ */
+function productionPackages(root: string): Set<string> | null {
+  let manifest: Record<string, unknown>;
+  try {
+    manifest = JSON.parse(readFileSync(join(dirname(root), 'package.json'), 'utf8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const runtimeDeps = (pkg: Record<string, unknown>) => [
+    ...Object.keys((pkg.dependencies as object | undefined) ?? {}),
+    ...Object.keys((pkg.optionalDependencies as object | undefined) ?? {}),
+    ...Object.keys((pkg.peerDependencies as object | undefined) ?? {}),
+  ];
+  const names = new Set<string>();
+  const seen = new Set<string>();
+  const queue: Array<[string, string]> = runtimeDeps(manifest).map((name) => [dirname(root), name]);
+  while (queue.length > 0) {
+    const [from, name] = queue.pop()!;
+    const dir = resolvePackage(from, name);
+    names.add(name);
+    if (dir === null || seen.has(dir)) continue;
+    seen.add(dir);
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      for (const dep of runtimeDeps(pkg)) queue.push([dir, dep]);
+    } catch {
+      // A package without a readable package.json brings nothing else in.
+    }
+  }
+  return names;
+}
+
+/** Where `name` resolves from `from`, through `node_modules` folders up the tree; its real path. */
+function resolvePackage(from: string, name: string): string | null {
+  for (let dir = from; ; dir = dirname(dir)) {
+    const candidate = join(dir, 'node_modules', ...name.split('/'));
+    if (existsSync(join(candidate, 'package.json'))) {
+      try {
+        return realpathSync(candidate);
+      } catch {
+        return null;
+      }
+    }
+    if (dirname(dir) === dir) return null;
+  }
+}
+
+/** Every script below a `node_modules` folder, without following symlinks or entering tool folders. */
+function* scripts(root: string): Generator<string> {
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        // Dot folders hold tool output (`.cache`, `.vite`, our own journal), except pnpm's package store.
+        if (entry.name.startsWith('.') && entry.name !== '.pnpm') continue;
+        stack.push(path);
+      } else if (entry.isFile() && SCRIPT.test(entry.name)) {
+        yield path;
+      }
+    }
+  }
+}
+
+/** The text of a file that is valid UTF-8, its byte order mark kept; null for any other bytes. */
+function utf8(bytes: Buffer): string | null {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Write `content` to a new file beside `file` and move it over `file`, keeping its mode and, when run as
+ * root, its owner. The new file is created exclusively, so nothing already at its path (a link placed
+ * there) is written through.
+ */
+function replaceFile(file: string, content: string | Buffer): void {
+  const stat = statSync(file);
+  const mode = stat.mode & 0o777;
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.patchstack-tmp`;
+  try {
+    writeFileSync(temp, content, { mode, flag: 'wx' });
+    chmodSync(temp, mode);
+    if (typeof process.getuid === 'function' && process.getuid() === 0) chownSync(temp, stat.uid, stat.gid);
+    renameSync(temp, file);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * Take the folder's lock, or say who holds it. Returns the release. A lock left by a run that died (its
+ * process is gone) is taken over.
+ */
+function lock(root: string): () => void {
+  const dir = join(root, DISK_JOURNAL_DIR);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, LOCK_FILE);
+  let fd: number | undefined;
+  for (let attempt = 0; fd === undefined; attempt++) {
+    try {
+      fd = openSync(path, 'wx');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (attempt === 0 && !holderAlive(path)) {
+        rmSync(path, { force: true });
+        continue;
+      }
+      throw new Error(`another \`probes instrument\` or \`probes restore\` is working on ${root}; if none is, remove ${path}`);
+    }
+  }
+  try {
+    writeFileSync(fd, String(process.pid));
+  } finally {
+    closeSync(fd);
+  }
+  return () => rmSync(path, { force: true });
+}
+
+function holderAlive(path: string): boolean {
+  let pid: number;
+  try {
+    pid = Number(readFileSync(path, 'utf8'));
+  } catch {
+    return true;
+  }
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: alive, owned by someone else.
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function keepOriginal(root: string, bytes: Buffer): string {
+  const hash = sha256(bytes);
+  const dir = join(root, DISK_JOURNAL_DIR, ORIGINALS);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, hash);
+  if (!existsSync(path)) writeFileSync(path, bytes, { flag: 'wx' });
+  return hash;
+}
+
+/** The journal: each line one changed file. A later line for the same file replaces an earlier one. */
+function readJournal(root: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  try {
+    const path = join(root, DISK_JOURNAL_DIR, JOURNAL_FILE);
+    if (!lstatSync(path).isFile()) return entries;
+    for (const line of readFileSync(path, 'utf8').split('\n')) {
+      if (line === '') continue;
+      try {
+        const entry = JSON.parse(line) as { file?: unknown; hash?: unknown };
+        if (typeof entry.file === 'string' && typeof entry.hash === 'string' && HASH.test(entry.hash)) entries.set(entry.file, entry.hash);
+      } catch {
+        // A line cut off by an interrupted run: its file was not changed yet.
+      }
+    }
+  } catch {
+    // No journal yet.
+  }
+  return entries;
+}
+
+function sha256(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
