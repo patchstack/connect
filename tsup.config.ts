@@ -63,6 +63,31 @@ export default defineConfig([
     external: ['@patchstack/connect/protect'],
   },
   {
+    // Dormant probes, build and load time (`@patchstack/connect/probes`). Node-only: it parses dependency
+    // source with Connect's TypeScript dependency, which stays external. `shims` gives the CommonJS build an
+    // `import.meta.url`, which it uses to find the compiler and the webpack loader beside it.
+    entry: { probes: 'src/probes/index.ts' },
+    format: ['esm', 'cjs'],
+    dts: true,
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node20',
+    external: ['typescript'],
+  },
+  {
+    // The webpack loader the probes plugin installs, as CommonJS so every webpack version can load it.
+    entry: { 'probes-webpack-loader': 'src/probes/webpack-loader.ts' },
+    format: ['cjs'],
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node20',
+    external: ['typescript'],
+  },
+  {
     // Vendored runtime protection engine (node-waf + createProtection + Supabase guard),
     // exported as @patchstack/connect/protect. The scaffolded app guard imports this.
     entry: { protect: 'src/protect/runtime.js' },

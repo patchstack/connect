@@ -1,0 +1,503 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { ProbeBuildSession, prologueEnd } from '../../src/probes/build.js';
+import { patchstackProbesEsbuild, placeBanner } from '../../src/probes/esbuild.js';
+import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
+import { TRANSFORM_VERSION } from '../../src/probes/transform.js';
+import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
+import { patchstackProbes } from '../../src/probes/vite.js';
+import { PatchstackProbesWebpackPlugin, withPatchstackProbes } from '../../src/probes/webpack.js';
+import { execFileSync } from 'node:child_process';
+import { bundleForNode, fixturesRoot, repoRoot, runNode, scratchDir } from './helpers.js';
+import { webpackLoader } from './webpack-loader-build.js';
+
+const fixture = join(fixturesRoot, 'edgecases');
+
+describe('build sessions', () => {
+  it('instrument dependency scripts only, never Connect or its compiler', () => {
+    const session = new ProbeBuildSession({ exclude: ['@scope/skip'] });
+    expect(session.wants('/app/node_modules/qs/lib/parse.js')).toBe('/app/node_modules/qs/lib/parse.js');
+    expect(session.wants('/app/node_modules/qs/lib/parse.js?commonjs-proxy')).toBe('/app/node_modules/qs/lib/parse.js');
+    expect(session.wants('/app/src/server.js')).toBeNull();
+    expect(session.wants('/app/node_modules/qs/package.json')).toBeNull();
+    expect(session.wants('\u0000virtual:/node_modules/x.js')).toBeNull();
+    expect(session.wants('/app/node_modules/@patchstack/connect/dist/protect.js')).toBeNull();
+    expect(session.wants('/app/node_modules/typescript/lib/typescript.js')).toBeNull();
+    expect(session.wants('/app/node_modules/@scope/skip/index.js')).toBeNull();
+  });
+
+  it('skip tool output under node_modules, files of no package, and files that already carry probes', () => {
+    const session = new ProbeBuildSession();
+    expect(session.wants('/app/node_modules/.nitro/vite/services/ssr/index.js')).toBeNull();
+    expect(session.wants('/app/node_modules/.vite/deps/qs.js')).toBeNull();
+    expect(session.wants('/app/node_modules/.cache/x/index.js')).toBeNull();
+    // pnpm keeps packages under node_modules/.pnpm, inside a node_modules of their own.
+    expect(session.wants('/app/node_modules/.pnpm/qs@6.0.0/node_modules/qs/lib/parse.js')).toBe('/app/node_modules/.pnpm/qs@6.0.0/node_modules/qs/lib/parse.js');
+    expect(session.wants('/app/node_modules/@scope/pkg/index.js')).toBe('/app/node_modules/@scope/pkg/index.js');
+    // No package.json with a name and version above it: nothing a rule could name.
+    expect(session.transform('function a() { return b(); }', '/nowhere/node_modules/ghost/a.js')).toBeNull();
+    const pkgFile = join(fixture, 'node_modules', 'edgecases', 'index.js');
+    const once = session.transform(readFileSync(pkgFile, 'utf8'), pkgFile)!;
+    expect(once).not.toBeNull();
+    expect(session.transform(once.code, pkgFile)).toBeNull();
+  });
+
+  it('instrument only the listed packages, and by default only packages with advisories on edge targets', () => {
+    const listed = new ProbeBuildSession({ include: ['qs'] });
+    expect(listed.wants('/app/node_modules/qs/lib/parse.js')).not.toBeNull();
+    expect(listed.wants('/app/node_modules/react/index.js')).toBeNull();
+    const edge = new ProbeBuildSession({}, 'edge');
+    expect(edge.wants('/app/node_modules/qs/lib/parse.js')).not.toBeNull();
+    expect(edge.wants('/app/node_modules/react/index.js')).toBeNull();
+    expect(new ProbeBuildSession({ include: '*' }, 'edge').wants('/app/node_modules/react/index.js')).not.toBeNull();
+    expect(ADVISORY_PACKAGES).toContain('qs');
+  });
+
+  it('leave framework internals out unless include names them', () => {
+    const session = new ProbeBuildSession({}, 'node');
+    for (const file of ['next/dist/server/next-server.js', 'react-dom/cjs/react-dom.production.js', '@swc/helpers/esm/_extends.js', 'styled-jsx/index.js']) {
+      expect(session.wants(`/app/node_modules/${file}`)).toBeNull();
+    }
+    expect(session.wants('/app/node_modules/qs/lib/parse.js')).not.toBeNull();
+    expect(new ProbeBuildSession({ include: ['next'] }, 'node').wants('/app/node_modules/next/dist/server/next-server.js')).not.toBeNull();
+    expect(new ProbeBuildSession({ include: '*' }, 'node').wants('/app/node_modules/react/index.js')).not.toBeNull();
+  });
+
+  it('compile return probes in for the listed packages only', () => {
+    const session = new ProbeBuildSession({ returnProbes: ['a'] });
+    const file = join(fixture, 'node_modules', 'edgecases', 'index.js');
+    expect(session.plan(readFileSync(file, 'utf8'), file)!.returnProbes).toBe(false);
+    expect(new ProbeBuildSession({ returnProbes: ['edgecases'] }).plan(readFileSync(file, 'utf8'), file)!.returnProbes).toBe(true);
+  });
+
+  it('describe every module by key in the probe map, and keep names out of the code for Node targets', () => {
+    const session = new ProbeBuildSession();
+    const file = join(fixture, 'node_modules', 'edgecases', 'index.js');
+    const out = session.transform(readFileSync(file, 'utf8'), file)!;
+    const [key, entry] = out.record;
+    expect(session.manifest()).toEqual({ version: 2, transform: expect.any(Number), modules: { [key]: entry } });
+    expect(entry.prefix).toBe('edgecases@1.0.0:index.js:');
+    expect(entry.fingerprints).toHaveLength(entry.names.length * 8);
+    expect(out.code).not.toContain(JSON.stringify(entry.names[0]));
+    expect(session.banner('cjs')).toBe(`${STUB_SOURCE}typeof __patchstack_probes=="object"&&__patchstack_probes&&__patchstack_probes.v===2&&__patchstack_probes.u(__filename);`);
+    const edge = new ProbeBuildSession({ include: '*' }, 'edge');
+    expect(edge.transform(readFileSync(file, 'utf8'), file)!.code).toContain(JSON.stringify(entry.names[0]));
+    expect(edge.banner('esm')).toBe(STUB_SOURCE);
+    expect(new ProbeBuildSession({}, 'browser').manifestName()).toBeNull();
+  });
+
+  it('find where code can go without moving a line or a directive', () => {
+    expect(prologueEnd('"use strict";\nvar a;')).toBe(13);
+    expect(prologueEnd("#!/usr/bin/env node\n'use strict'\nvar a;")).toBe(32);
+    expect(prologueEnd('#!/usr/bin/env node\nvar a;')).toBe(20);
+    expect(prologueEnd('/* c */ "use strict"; "use asm";\nx')).toBe(32);
+    expect(prologueEnd('var a = "x";')).toBe(0);
+    expect(prologueEnd('"a" + b;')).toBe(0);
+    const text = '#!/usr/bin/env node\n/*__patchstack_probes__*/\n"use strict";\nmodule.exports = 1;\n';
+    const placed = placeBanner(text, 'STUB');
+    expect(placed).toBe('#!/usr/bin/env node\n\n"use strict";;STUB\nmodule.exports = 1;\n');
+    expect(placed.split('\n')).toHaveLength(text.split('\n').length);
+  });
+});
+
+describe('esbuild plugin', () => {
+  let cleanup = () => {};
+  afterEach(() => cleanup());
+
+  it('replaces its banner placeholder, writes the probe map, and maps back to the sources', async () => {
+    const { dir, remove } = scratchDir('esbuild-plugin');
+    cleanup = remove;
+    cpSync(fixture, dir, { recursive: true });
+    writeFileSync(join(dir, 'entry.js'), "module.exports = require('edgecases');");
+    const esbuild = await import('esbuild');
+    await esbuild.build({
+      entryPoints: [join(dir, 'entry.js')], bundle: true, platform: 'node', format: 'cjs', outdir: join(dir, 'out'),
+      sourcemap: true, logLevel: 'silent', absWorkingDir: dir, plugins: [patchstackProbesEsbuild()],
+    });
+    const code = readFileSync(join(dir, 'out', 'entry.js'), 'utf8');
+    expect(code.startsWith(';(function(g){var o=Object.prototype.hasOwnProperty')).toBe(true);
+    expect(code).not.toContain('/*__patchstack_probes__*/');
+    const map = JSON.parse(readFileSync(join(dir, 'out', 'patchstack-probes.json'), 'utf8'));
+    expect(Object.values(map.modules).map((m: any) => m.prefix)).toContain('edgecases@1.0.0:index.js:');
+    const sourceMap = JSON.parse(readFileSync(join(dir, 'out', 'entry.js.map'), 'utf8'));
+    expect(sourceMap.sources.some((s: string) => s.endsWith('node_modules/edgecases/index.js'))).toBe(true);
+    // Written by esbuild exactly as it writes the application's own files: the map the transform hands it
+    // names each file relative to itself, so no path of ours reaches the output.
+    const entrySource = sourceMap.sources.find((s: string) => s.endsWith('entry.js'));
+    const base = entrySource.slice(0, -'entry.js'.length);
+    expect(sourceMap.sources).toContain(`${base}node_modules/edgecases/index.js`);
+  });
+
+  it("keeps a CommonJS bundle's 'use strict' and hashbang first", async () => {
+    const { dir, remove } = scratchDir('esbuild-strict');
+    cleanup = remove;
+    mkdirSync(join(dir, 'node_modules', 'strictdep'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'strictdep', 'package.json'), JSON.stringify({ name: 'strictdep', version: '1.0.0' }));
+    writeFileSync(join(dir, 'node_modules', 'strictdep', 'index.js'), "exports.mode = function mode() { try { undeclared = 1; return 'sloppy'; } catch { return 'strict'; } };\n");
+    writeFileSync(join(dir, 'entry.js'), "#!/usr/bin/env node\n'use strict';\nconsole.log(require('strictdep').mode());\n");
+    const esbuild = await import('esbuild');
+    const run = async (plugins: unknown[], out: string) => {
+      await esbuild.build({
+        entryPoints: [join(dir, 'entry.js')], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir, out, 'entry.cjs'),
+        logLevel: 'silent', absWorkingDir: dir, plugins: plugins as never,
+      });
+      const code = readFileSync(join(dir, out, 'entry.cjs'), 'utf8');
+      return { result: runNode([join(dir, out, 'entry.cjs')], { cwd: dir }).trim(), code };
+    };
+    const plain = await run([], 'plain');
+    const probes = await run([patchstackProbesEsbuild()], 'probes');
+    expect(plain.result).toBe('strict');
+    expect(probes.result).toBe('strict');
+    // The stub goes on the directive's own line, after it; the reserved banner line stays, empty.
+    const lines = probes.code.split('\n');
+    expect(lines[0]).toBe('#!/usr/bin/env node');
+    expect(lines[1]).toBe('');
+    expect(lines[2]!.startsWith('"use strict";;(function(g){')).toBe(true);
+  });
+
+  it('leaves browser builds alone unless asked', async () => {
+    const esbuild = await import('esbuild');
+    const result = await esbuild.build({
+      entryPoints: [join(fixture, 'node_modules', 'edgecases', 'index.js')], bundle: true, write: false, platform: 'browser',
+      logLevel: 'silent', plugins: [patchstackProbesEsbuild()],
+    });
+    expect(result.outputFiles[0]!.text).not.toContain('patchstack_probes');
+  });
+
+  it('does nothing with PATCHSTACK_PROBES=off', async () => {
+    const { dir, remove } = scratchDir('esbuild-off');
+    cleanup = remove;
+    cpSync(fixture, dir, { recursive: true });
+    process.env.PATCHSTACK_PROBES = 'off';
+    try {
+      const esbuild = await import('esbuild');
+      const result = await esbuild.build({
+        entryPoints: [join(dir, 'node_modules', 'edgecases', 'index.js')], bundle: true, write: false, platform: 'node',
+        logLevel: 'silent', plugins: [patchstackProbesEsbuild()],
+      });
+      expect(result.outputFiles[0]!.text).not.toContain('patchstack_probes');
+    } finally {
+      delete process.env.PATCHSTACK_PROBES;
+    }
+  });
+});
+
+describe('Vite plugin', () => {
+  let cleanup = () => {};
+  afterEach(() => cleanup());
+
+  it('bundles the SSR build dependencies so they get probes, unless told not to', async () => {
+    const { dir, remove } = scratchDir('vite-externals');
+    cleanup = remove;
+    cpSync(fixture, dir, { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'edgecases', 'params-named-arguments.js'), "module.exports = 'param-named-arguments';");
+    mkdirSync(join(dir, 'node_modules', 'kept'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'kept', 'package.json'), JSON.stringify({ name: 'kept', version: '1.0.0', main: 'index.js' }));
+    writeFileSync(join(dir, 'node_modules', 'kept', 'index.js'), 'exports.f = function f(x) { return String(x).trim(); };');
+    writeFileSync(join(dir, 'entry.js'), "import E from 'edgecases'; import { f } from 'kept'; export default [E, f];");
+    const vite = await import('vite');
+    const build = async (out: string, plugin: unknown, ssr: Record<string, unknown> = {}) => {
+      await vite.build({ configFile: false, root: dir, logLevel: 'silent', plugins: [plugin as never], ssr, build: { ssr: join(dir, 'entry.js'), outDir: join(dir, out), minify: false } });
+      return readdirSync(join(dir, out)).filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, out, f), 'utf8')).join('');
+    };
+    const bundled = await build('default', patchstackProbes(), { external: ['kept'] });
+    expect(bundled).toContain('edgecases@1.0.0:index.js:');
+    // What the config keeps external stays external.
+    expect(bundled).toMatch(/from ["']kept["']/);
+    const external = await build('external', patchstackProbes({ bundleDependencies: false }));
+    expect(external).not.toContain('edgecases@1.0.0');
+    expect(patchstackProbes().config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();
+    expect(patchstackProbes().config({}, { command: 'serve' })).toBeNull();
+  }, 60_000);
+
+  it('instruments the server build and leaves the client build alone', async () => {
+    const { dir, remove } = scratchDir('vite-plugin');
+    cleanup = remove;
+    cpSync(fixture, dir, { recursive: true });
+    writeFileSync(join(dir, 'entry.js'), "import E from 'edgecases'; export default E;");
+    // Rolldown refuses a parameter named `arguments` with or without probes.
+    writeFileSync(join(dir, 'node_modules', 'edgecases', 'params-named-arguments.js'), "module.exports = 'param-named-arguments';");
+    const vite = await import('vite');
+    const common = { configFile: false as const, root: dir, logLevel: 'silent' as const, plugins: [patchstackProbes()] };
+    await vite.build({ ...common, ssr: { noExternal: true }, build: { ssr: join(dir, 'entry.js'), outDir: join(dir, 'server'), minify: false } });
+    await vite.build({ ...common, build: { lib: { entry: join(dir, 'entry.js'), formats: ['es'], fileName: 'client' }, outDir: join(dir, 'client'), minify: false } });
+    const server = readdirSync(join(dir, 'server'));
+    expect(server).toContain('patchstack-probes.json');
+    const serverCode = server.filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, 'server', f), 'utf8')).join('');
+    // Rolldown reprints the code, so look for the stub's first statement rather than its exact text, and
+    // check it comes before the first probe.
+    const stub = serverCode.search(/\(function\s*\(g\)\s*\{\s*var o = Object\.prototype\.hasOwnProperty/);
+    const probe = serverCode.search(/if \(typeof \$ps[0-9a-z]{9,} == "function"\) \$ps[0-9a-z]{9,}\(/);
+    expect(stub).toBeGreaterThanOrEqual(0);
+    expect(probe).toBeGreaterThan(stub);
+    const clientCode = readdirSync(join(dir, 'client')).filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, 'client', f), 'utf8')).join('');
+    expect(clientCode).not.toContain('patchstack_probes');
+    expect(existsSync(join(dir, 'client', 'patchstack-probes.json'))).toBe(false);
+  }, 60_000);
+
+  it('does not instrument a server bundle a framework builds again from node_modules', async () => {
+    const { dir, remove } = scratchDir('vite-twice');
+    cleanup = remove;
+    cpSync(fixture, dir, { recursive: true });
+    writeFileSync(join(dir, 'entry.js'), "import E from 'edgecases'; export default E;");
+    writeFileSync(join(dir, 'node_modules', 'edgecases', 'params-named-arguments.js'), "module.exports = 'param-named-arguments';");
+    const vite = await import('vite');
+    const common = { configFile: false as const, root: dir, logLevel: 'silent' as const, plugins: [patchstackProbes()], ssr: { noExternal: true } };
+    // The first pass writes where a framework keeps its intermediate server build; the second bundles that.
+    const first = join(dir, 'node_modules', '.nitro', 'vite', 'services', 'ssr');
+    await vite.build({ ...common, build: { ssr: join(dir, 'entry.js'), outDir: first, minify: false, rollupOptions: { output: { entryFileNames: 'index.js' } } } });
+    writeFileSync(join(dir, 'second.js'), "export { default } from './node_modules/.nitro/vite/services/ssr/index.js';");
+    await vite.build({ ...common, build: { ssr: join(dir, 'second.js'), outDir: join(dir, 'final'), minify: false } });
+    const before = JSON.parse(readFileSync(join(first, 'patchstack-probes.json'), 'utf8'));
+    const after = JSON.parse(readFileSync(join(dir, 'final', 'patchstack-probes.json'), 'utf8'));
+    expect(Object.keys(after.modules)).toEqual(Object.keys(before.modules));
+    const code = readdirSync(join(dir, 'final')).filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, 'final', f), 'utf8')).join('');
+    expect(code).not.toMatch(/\(unknown\)@0\.0\.0/);
+    const firstCode = readdirSync(first).filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(first, f), 'utf8')).join('');
+    const count = (text: string) => (text.match(/=="function"\)|== "function"\)/g) ?? []).length;
+    expect(count(code)).toBe(count(firstCode));
+  }, 60_000);
+
+  it("keeps a CommonJS chunk's 'use strict' first", async () => {
+    const { dir, remove } = scratchDir('vite-cjs');
+    cleanup = remove;
+    mkdirSync(join(dir, 'node_modules', 'strictdep'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'strictdep', 'package.json'), JSON.stringify({ name: 'strictdep', version: '1.0.0', type: 'module', main: 'index.js' }));
+    writeFileSync(
+      join(dir, 'node_modules', 'strictdep', 'index.js'),
+      "export function mode() { try { undeclared = 1; return 'sloppy'; } catch { return 'strict'; } }\n",
+    );
+    writeFileSync(join(dir, 'entry.js'), "import { mode } from 'strictdep'; console.log(mode());");
+    const vite = await import('vite');
+    const run = async (plugins: unknown[], out: string) => {
+      await vite.build({
+        configFile: false, root: dir, logLevel: 'silent', plugins: plugins as never, ssr: { noExternal: true },
+        build: { ssr: join(dir, 'entry.js'), outDir: join(dir, out), minify: false, rollupOptions: { output: { format: 'cjs', entryFileNames: 'entry.cjs', strict: true } } },
+      });
+      return runNode([join(dir, out, 'entry.cjs')], { cwd: dir }).trim();
+    };
+    expect(await run([], 'plain')).toBe('strict');
+    expect(await run([patchstackProbes()], 'probes')).toBe('strict');
+  }, 60_000);
+});
+
+describe('the build plan cache', () => {
+  it('keep the plans a build made for the next one', async () => {
+    const { dir, remove } = scratchDir('build-cache');
+    try {
+      const pkg = join(dir, 'node_modules', 'lib');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+      const source = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      const cacheDir = join(dir, 'cache');
+      const first = new ProbeBuildSession({ cacheDir }, 'node').transform(source, join(pkg, 'index.js'))!;
+      await new Promise((r) => setTimeout(r, 300));
+      const cached = JSON.parse(readFileSync(join(cacheDir, `plans-v${TRANSFORM_VERSION}-build.json`), 'utf8')) as { entries: Record<string, unknown> };
+      expect(Object.values(cached.entries)).toHaveLength(1);
+      expect(new ProbeBuildSession({ cacheDir }, 'node').transform(source, join(pkg, 'index.js'))!.code).toBe(first.code);
+    } finally {
+      remove();
+    }
+  });
+});
+
+describe('webpack and Next.js', () => {
+  it('add the plugin to server and edge builds only, the edge build as an edge target', () => {
+    const wrapped = withPatchstackProbes({ reactStrictMode: true });
+    const server = wrapped.webpack!({ plugins: [] }, { isServer: true, nextRuntime: 'nodejs' }) as { plugins: unknown[] };
+    const edge = wrapped.webpack!({ plugins: [] }, { isServer: true, nextRuntime: 'edge' }) as { plugins: unknown[] };
+    const client = wrapped.webpack!({ plugins: [] }, { isServer: false }) as { plugins: unknown[] };
+    expect((server.plugins[0] as PatchstackProbesWebpackPlugin).options.target).toBe('node');
+    expect((edge.plugins[0] as PatchstackProbesWebpackPlugin).options.target).toBe('edge');
+    expect(client.plugins).toEqual([]);
+    expect(wrapped.reactStrictMode).toBe(true);
+  });
+
+  it('rebuild correctly from a persistent cache after a dependency changes', async () => {
+    const { dir, remove } = scratchDir('webpack-cache');
+    try {
+      for (const [name, body] of [['a', 'return Math.abs(x) + 1;'], ['b', 'return Math.abs(x) * 2;']]) {
+        mkdirSync(join(dir, 'node_modules', name!), { recursive: true });
+        writeFileSync(join(dir, 'node_modules', name!, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+        writeFileSync(join(dir, 'node_modules', name!, 'index.js'), `exports.f = function f(x) { ${body} };\n`);
+      }
+      // Prints the result and the registered module keys.
+      const entry = (tag: string) =>
+        `const sum = require('a').f(1) + require('b').f(2); // ${tag}\n` +
+        'console.log(JSON.stringify({ sum, keys: globalThis.__patchstack_probes.m.map((m) => m[0]) }));';
+      writeFileSync(join(dir, 'entry.js'), entry('first'));
+      const loader = await webpackLoader();
+      const { default: webpack } = await import('webpack');
+      const build = async () => {
+        const compiler = webpack({
+          mode: 'production', target: 'node', context: dir, entry: join(dir, 'entry.js'),
+          output: { path: join(dir, 'dist'), filename: 'main.cjs' },
+          cache: { type: 'filesystem', cacheDirectory: join(dir, '.cache') },
+          plugins: [new PatchstackProbesWebpackPlugin({ loader }) as never],
+        });
+        const stats = await new Promise<import('webpack').Stats>((resolve, reject) =>
+          compiler.run((error, result) => (error || !result ? reject(error) : resolve(result))),
+        );
+        await new Promise((resolve) => compiler.close(resolve));
+        expect(stats.hasErrors()).toBe(false);
+        // Which dependency modules webpack built this time rather than took from its cache.
+        const built = (stats.toJson({ modules: true }).modules ?? [])
+          .filter((m) => m.built && /node_modules/.test(m.name ?? ''))
+          .map((m) => m.name!.replace(/.*node_modules\//, ''))
+          .sort();
+        const { sum, keys } = JSON.parse(runNode([join(dir, 'dist', 'main.cjs')], { cwd: dir }).trim());
+        const map = JSON.parse(readFileSync(join(dir, 'dist', 'patchstack-probes.json'), 'utf8'));
+        expect([...keys].sort()).toEqual(Object.keys(map.modules).sort());
+        expect(keys).toHaveLength(2);
+        return { sum, built };
+      };
+      expect(await build()).toEqual({ sum: 6, built: ['a/index.js', 'b/index.js'] });
+      writeFileSync(join(dir, 'entry.js'), entry('second')); // only application code changes
+      // Instrumented dependencies come from the cache, and the probe map still lists them.
+      expect(await build()).toEqual({ sum: 6, built: [] });
+      writeFileSync(join(dir, 'node_modules', 'b', 'index.js'), 'exports.f = function f(x) { return Math.abs(x) * 3; };\n');
+      expect(await build()).toEqual({ sum: 8, built: ['b/index.js'] });
+    } finally {
+      remove();
+    }
+  }, 120_000);
+
+  it("keep the bundle strict when output is not wrapped in a function", async () => {
+    const { dir, remove } = scratchDir('webpack-strict');
+    try {
+      mkdirSync(join(dir, 'node_modules', 'strictdep'), { recursive: true });
+      writeFileSync(join(dir, 'node_modules', 'strictdep', 'package.json'), JSON.stringify({ name: 'strictdep', version: '1.0.0', type: 'module' }));
+      writeFileSync(join(dir, 'node_modules', 'strictdep', 'index.js'), "export function mode() { try { undeclared = 1; return 'sloppy'; } catch { return 'strict'; } }\n");
+      writeFileSync(join(dir, 'entry.mjs'), "import { mode } from 'strictdep'; console.log(mode());\n");
+      const loader = await webpackLoader();
+      const { default: webpack } = await import('webpack');
+      const build = async (plugins: unknown[], out: string) => {
+        const compiler = webpack({
+          mode: 'none', target: 'node', context: dir, entry: join(dir, 'entry.mjs'),
+          output: { path: join(dir, out), filename: 'main.cjs', iife: false },
+          plugins: plugins as never,
+        });
+        await new Promise((resolve, reject) => compiler.run((error, result) => (error || result?.hasErrors() ? reject(error ?? result?.toString()) : resolve(result))));
+        await new Promise((resolve) => compiler.close(resolve));
+        return runNode([join(dir, out, 'main.cjs')], { cwd: dir }).trim();
+      };
+      expect(await build([], 'plain')).toBe('strict');
+      expect(await build([new PatchstackProbesWebpackPlugin({ loader })], 'probes')).toBe('strict');
+    } finally {
+      remove();
+    }
+  }, 120_000);
+
+  it('leave builds for the browser alone unless asked', () => {
+    const rules: unknown[] = [];
+    const compiler = { options: { module: { rules }, target: 'web' }, hooks: { thisCompilation: { tap() {} } } };
+    new PatchstackProbesWebpackPlugin().apply(compiler as never);
+    expect(rules).toEqual([]);
+    new PatchstackProbesWebpackPlugin({ client: true }).apply({ ...compiler, webpack: {} } as never);
+    expect(rules).toHaveLength(1);
+  });
+
+  it('keep a webpack function the config already has', () => {
+    const seen: string[] = [];
+    const wrapped = withPatchstackProbes({ webpack: (config: { plugins?: unknown[] }) => { seen.push('own'); return config; } });
+    wrapped.webpack!({ plugins: [] }, { isServer: true });
+    expect(seen).toEqual(['own']);
+  });
+
+  it('fall back to self-contained modules on webpack 4, where no banner can be added', () => {
+    const rules: any[] = [];
+    let tapped = false;
+    const compiler = { options: { module: { rules }, target: 'node' }, hooks: { thisCompilation: { tap() { tapped = true; } } } };
+    new PatchstackProbesWebpackPlugin().apply(compiler as never);
+    expect(rules).toHaveLength(1);
+    expect(rules[0].use[0].options).toMatchObject({ target: 'node', standalone: true });
+    expect(tapped).toBe(false);
+  });
+
+  it('load as webpack 4 loads it, with options on `query`, and give each module its own stub', async () => {
+    const { default: load } = await import('../../src/probes/webpack-loader.js');
+    const file = join(fixture, 'node_modules', 'edgecases', 'index.js');
+    let out = '';
+    load.call({ resourcePath: file, query: { target: 'node', standalone: true }, callback: (_e: unknown, code?: string) => { out = code!; } } as never, readFileSync(file, 'utf8'));
+    expect(out.startsWith(';(function(g){') || out.includes(STUB_SOURCE)).toBe(true);
+    expect(out).toContain('"edgecases@1.0.0:index.js:"');
+  });
+});
+
+describe('TypeScript and JSX dependencies', () => {
+  it('instrument .ts, .tsx and .jsx sources with the parser their extension needs, and skip declarations', async () => {
+    const session = new ProbeBuildSession();
+    const { dir, remove } = scratchDir('ts-deps');
+    try {
+      const pkg = join(dir, 'node_modules', 'tsdep');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'tsdep', version: '1.0.0' }));
+      const ts = 'export function cast(this: Window, x: unknown): number { return Number(<number>x) + Number(String(x)); }\nexport const id = <T,>(v: T): T => v ?? (null as T);\n';
+      const tsx = 'export function View(props: { name: string }) { return <b>{props.name.trim()}</b>; }\n';
+      expect(session.wants(join(pkg, 'index.d.ts'))).toBeNull();
+      const out = session.transform(ts, join(pkg, 'index.ts'))!;
+      // The `this` parameter only types `this`; the probe passes the real parameters.
+      expect(out.code).toMatch(/\$ps[0-9a-z]{11}\(this,x\)/);
+      expect(session.transform(tsx, join(pkg, 'view.tsx'))).not.toBeNull();
+      // Instrumented TypeScript still compiles, and behaves the same.
+      const esbuild = await import('esbuild');
+      const compiled = esbuild.transformSync(out.code, { loader: 'ts', format: 'cjs' }).code;
+      const module = { exports: {} as any };
+      new Function('module', 'exports', compiled)(module, module.exports);
+      expect(module.exports.cast.call({}, '2')).toBe(4);
+      writeFileSync(join(pkg, 'index.ts'), ts);
+      writeFileSync(join(dir, 'entry.ts'), "import { cast } from 'tsdep'; console.log(cast.call({} as never, '2'));");
+      await esbuild.build({ entryPoints: [join(dir, 'entry.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir, 'out.cjs'), absWorkingDir: dir, logLevel: 'silent', plugins: [patchstackProbesEsbuild()] });
+      const bundled = readFileSync(join(dir, 'out.cjs'), 'utf8');
+      expect(bundled).toMatch(/\$ps[0-9a-z]{11}/);
+      expect(runNode([join(dir, 'out.cjs')], { cwd: dir }).trim()).toBe('4');
+    } finally {
+      remove();
+    }
+  });
+});
+
+describe('Bun.build', () => {
+  const bun = (() => {
+    try {
+      return execFileSync('bun', ['--version'], { encoding: 'utf8' }).trim();
+    } catch {
+      return null;
+    }
+  })();
+  it.skipIf(bun === null)('builds with the esbuild plugin, and the bundle blocks under Bun and Node', async () => {
+    const { dir, remove } = scratchDir('bun-build');
+    try {
+      const pkg = join(dir, 'node_modules', 'lib');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+      writeFileSync(join(pkg, 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      // The output is an ES module in a .js file: say so, for Node versions that do not detect module syntax.
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ type: 'module' }));
+      const runtime = join(repoRoot, 'src', 'protect', 'probes', 'runtime.js');
+      writeFileSync(join(dir, 'entry.js'), [
+        `import { activateProbeRules, configureProbes, runInProbeRequest } from ${JSON.stringify(runtime)};`,
+        "import lib from 'lib';",
+        'configureProbes({ report: () => {} });',
+        "activateProbeRules([{ id: 'r', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'maxLength', value: 5 }, action: 'block', mode: 'block' }]);",
+        "let outcome = 'passed';",
+        "try { runInProbeRequest({}, () => lib.parse('too long')); } catch (e) { outcome = e.code; }",
+        "console.log(JSON.stringify({ ok: lib.parse('a&b'), outcome }));",
+      ].join('\n'));
+      const plugin = await bundleForNode(join(repoRoot, 'src', 'probes', 'esbuild.ts'), 'esbuild-plugin-for-bun');
+      writeFileSync(join(dir, 'build.ts'), [
+        `import { patchstackProbesEsbuild } from ${JSON.stringify(plugin)};`,
+        "const r = await Bun.build({ entrypoints: ['./entry.js'], outdir: './out', target: 'node', plugins: [patchstackProbesEsbuild()] });",
+        'if (!r.success) throw new Error(String(r.logs));',
+      ].join('\n'));
+      execFileSync('bun', ['build.ts'], { cwd: dir, encoding: 'utf8', env: { ...process.env, NODE_PATH: join(repoRoot, 'node_modules') } });
+      expect(readdirSync(join(dir, 'out'))).toContain('patchstack-probes.json');
+      const expected = { ok: ['a', 'b'], outcome: 'PATCHSTACK_PROBE_BLOCKED' };
+      expect(JSON.parse(execFileSync('bun', [join(dir, 'out', 'entry.js')], { cwd: dir, encoding: 'utf8' }).trim())).toEqual(expected);
+      expect(JSON.parse(runNode([join(dir, 'out', 'entry.js')], { cwd: dir }).trim())).toEqual(expected);
+    } finally {
+      remove();
+    }
+  }, 60_000);
+});
