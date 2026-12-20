@@ -9,6 +9,7 @@ import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
 import { patchstackProbes } from '../../src/probes/vite.js';
 import { PatchstackProbesWebpackPlugin, withPatchstackProbes } from '../../src/probes/webpack.js';
+import { patchstackProbesNitro, patchstackProbesNuxt } from '../../src/probes/nitro.js';
 import { execFileSync } from 'node:child_process';
 import { bundleForNode, fixturesRoot, repoRoot, runNode, scratchDir } from './helpers.js';
 import { webpackLoader } from './webpack-loader-build.js';
@@ -548,6 +549,52 @@ describe('TypeScript and JSX dependencies', () => {
     } finally {
       remove();
     }
+  });
+});
+
+describe('Nitro and Nuxt modules', () => {
+  const fakeNitro = (options: Record<string, unknown>) => {
+    const hooks: Record<string, (...args: any[]) => unknown> = {};
+    return { nitro: { options, hooks: { hook: (name: string, fn: (...args: any[]) => unknown) => (hooks[name] = fn) } }, hooks };
+  };
+
+  it("add the plugin to Nitro's Rollup build, and bundle dependencies on Node presets", () => {
+    const { nitro, hooks } = fakeNitro({ node: true });
+    patchstackProbesNitro().setup(nitro);
+    expect(nitro.options.noExternals).toBe(true);
+    const config = { plugins: [{ name: 'other' }] as any[] };
+    hooks['rollup:before']!(nitro, config);
+    expect(config.plugins.map((p) => p.name)).toEqual(['other', 'patchstack:probes']);
+  });
+
+  it('leave an edge preset, which inlines everything, and an opt-out, as they are', () => {
+    const edge = fakeNitro({ node: false });
+    patchstackProbesNitro().setup(edge.nitro);
+    expect(edge.nitro.options.noExternals).toBeUndefined();
+    const config: { plugins?: unknown } = {};
+    edge.hooks['rollup:before']!(edge.nitro, config);
+    expect(config.plugins).toHaveLength(1);
+    const kept = fakeNitro({ node: true });
+    patchstackProbesNitro({ bundleDependencies: false }).setup(kept.nitro);
+    expect(kept.nitro.options.noExternals).toBeUndefined();
+  });
+
+  it("leave Nitro's externals to a config that says something about them", () => {
+    const off = fakeNitro({ node: true, noExternals: false });
+    patchstackProbesNitro().setup(off.nitro);
+    expect(off.nitro.options.noExternals).toBe(false);
+    const listed = fakeNitro({ node: true, externals: { external: ['sharp'] } });
+    patchstackProbesNitro().setup(listed.nitro);
+    expect(listed.nitro.options.noExternals).toBeUndefined();
+  });
+
+  it('set Nitro up from Nuxt once Nitro starts', () => {
+    const nuxtHooks: Record<string, (...args: any[]) => unknown> = {};
+    const module = patchstackProbesNuxt();
+    module({}, { hook: (name, fn) => (nuxtHooks[name] = fn) });
+    const { nitro, hooks } = fakeNitro({ node: true });
+    nuxtHooks['nitro:init']!(nitro);
+    expect(hooks['rollup:before']).toBeTypeOf('function');
   });
 });
 
