@@ -12,12 +12,20 @@
 // and the options, so webpack caches it like any other module; each instrumented module carries its probe
 // names in its build info, and the probe map is assembled from the modules in the compilation, cached or
 // not. webpack 4 has no hook to add that stub to emitted files, so there each instrumented module carries
-// its own copy of the stub and its names instead. Next.js server and edge builds go through webpack when
-// built with `next build --webpack`.
+// its own copy of the stub and its names instead.
+//
+// The Next.js wrapper covers both of its bundlers: webpack (`next build --webpack`, and Next.js before 16)
+// through the plugin, and Turbopack (the default from Next.js 16) through the same loader as a
+// `turbopack.rules` entry, in the self-contained form, since Turbopack has no hook for a stub either. It
+// also asks Next.js to bundle Pages Router dependencies; packages listed in `serverExternalPackages` stay
+// external and need the load-time hooks or `patchstack-connect probes instrument`.
 //
 // Builds for a browser target are left alone unless `client` is set: probe rules run on the server.
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEPENDENCY_SCRIPT, ProbeBuildSession, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
+import { instrumentedOnDisk } from './disk.js';
 
 /** Where the loader leaves a module's probe map entry. */
 export const BUILD_INFO_KEY = 'patchstackProbes';
@@ -74,9 +82,11 @@ export interface ProbeLoaderOptions extends ProbeBuildOptions {
   target: ProbeTarget;
   /**
    * Each module carries the registry stub and its probe names itself: for bundlers where no plugin adds a
-   * banner or collects a probe map (webpack 4).
+   * banner or collects a probe map (Turbopack, webpack 4).
    */
   standalone?: boolean;
+  /** Add no probes: give back the originals of dependencies `probes instrument` changed on disk (browser builds). */
+  originals?: boolean;
 }
 
 function targetOf(target: unknown): ProbeTarget {
@@ -96,7 +106,17 @@ export class PatchstackProbesWebpackPlugin {
   apply(compiler: Compiler): void {
     if (probesDisabled()) return;
     const target = this.options.target ?? targetOf(compiler.options.target);
-    if (target === 'browser' && this.options.client !== true) return;
+    if (target === 'browser' && this.options.client !== true) {
+      // A dependency `probes instrument` changed on disk goes into a browser bundle as it was.
+      if (!instrumentedOnDisk(typeof compiler.options.context === 'string' ? compiler.options.context : undefined)) return;
+      compiler.options.module.rules.push({
+        test: DEPENDENCY_SCRIPT,
+        include: /[\\/]node_modules[\\/]/,
+        enforce: 'pre',
+        use: [{ loader: this.options.loader ?? WEBPACK_LOADER, options: { target, originals: true } satisfies ProbeLoaderOptions }],
+      });
+      return;
+    }
     const name = 'PatchstackProbes';
     const { loader, client: _client, target: _target, ...build } = this.options;
     // webpack 4 has no `processAssets` to put the stub at the top of each chunk, so every module carries
@@ -150,20 +170,114 @@ interface NextWebpackContext {
 }
 type NextWebpack = (config: { plugins?: unknown[] } & Record<string, unknown>, context: NextWebpackContext) => unknown;
 
+type TurbopackRule = Record<string, unknown> | string;
+interface NextConfigLike {
+  webpack?: NextWebpack | null;
+  turbopack?: { rules?: Record<string, TurbopackRule | TurbopackRule[]> } & Record<string, unknown>;
+  bundlePagesRouterDependencies?: boolean;
+}
+
+export interface NextProbeOptions extends WebpackProbeOptions {
+  /**
+   * Bundle Pages Router dependencies (`bundlePagesRouterDependencies`), so they pass through the build and
+   * get probes. Default true unless the config sets it. Packages Next.js keeps external
+   * (`serverExternalPackages` and its built-in list) are not bundled: load them through the Node hooks or
+   * instrument them on disk (`patchstack-connect probes instrument`).
+   */
+  bundleDependencies?: boolean;
+  /** Add the Turbopack loader rules. Default: when the installed Next.js is 16 or later. */
+  turbopack?: boolean;
+}
+
+/** The major version of the Next.js the application resolves, or 0 when it cannot be read. */
+function nextMajor(): number {
+  try {
+    const require = createRequire(join(process.cwd(), 'package.json'));
+    const version = (require('next/package.json') as { version?: string }).version;
+    return Number(String(version).split('.')[0]) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Extensions Turbopack rules are keyed by: one glob each. */
+const TURBOPACK_GLOBS = ['*.js', '*.cjs', '*.mjs', '*.jsx', '*.ts', '*.cts', '*.mts', '*.tsx'];
+
 /**
- * Wrap a Next.js config so its server and edge webpack builds are instrumented. Client builds are left
- * alone. The edge build carries probe names inline and instruments the packages with known advisories
- * unless `include` says otherwise.
+ * Wrap a Next.js config so its server and edge builds are instrumented, with webpack (`next build
+ * --webpack`) or Turbopack (the default from Next.js 16). Client builds are left alone. The edge build
+ * carries probe names inline and instruments the packages with known advisories unless `include` says
+ * otherwise.
+ *
+ * Under Turbopack the loader runs in several worker processes and no plugin can add a chunk banner or
+ * collect a probe map, so each module carries the registry stub and its own probe names. Probe globals
+ * are named after each file's content, so every worker names a file's probes the same way.
  */
-export function withPatchstackProbes<T extends { webpack?: NextWebpack | null }>(nextConfig: T, options: WebpackProbeOptions = {}): T {
+type NextConfigInput<T> = T | Promise<T> | ((...args: any[]) => T | Promise<T>);
+
+export function withPatchstackProbes<T extends NextConfigLike>(nextConfig: T, options?: NextProbeOptions): T;
+export function withPatchstackProbes<T extends NextConfigLike>(nextConfig: Promise<T>, options?: NextProbeOptions): Promise<T>;
+export function withPatchstackProbes<T extends NextConfigLike, A extends unknown[]>(
+  nextConfig: (...args: A) => T | Promise<T>,
+  options?: NextProbeOptions,
+): (...args: A) => T | Promise<T>;
+export function withPatchstackProbes<T extends NextConfigLike>(nextConfig: NextConfigInput<T>, options: NextProbeOptions = {}): NextConfigInput<T> {
+  if (probesDisabled()) return nextConfig;
+  // A config can be a function of the phase (`(phase, { defaultConfig }) => config`), and either form
+  // may be a promise: wrap what it gives, never copy the function or the promise itself.
+  if (typeof nextConfig === 'function') {
+    const configFor = nextConfig;
+    return (...args: unknown[]) => {
+      const out = configFor(...args);
+      return isPromise(out) ? out.then((config) => wrapNextConfig(config, options)) : wrapNextConfig(out, options);
+    };
+  }
+  if (isPromise(nextConfig)) return nextConfig.then((config) => wrapNextConfig(config, options));
+  return wrapNextConfig(nextConfig, options);
+}
+
+function isPromise<T>(value: unknown): value is Promise<T> {
+  return typeof (value as { then?: unknown } | null)?.then === 'function';
+}
+
+function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextProbeOptions): T {
+  if (nextConfig === null || typeof nextConfig !== 'object') return nextConfig;
+  const { bundleDependencies, turbopack: _turbopack, ...pluginOptions } = options;
   const previous = nextConfig.webpack;
   const webpack: NextWebpack = (config, context) => {
     const out = (typeof previous === 'function' ? previous(config, context) : config) as typeof config;
-    if (context.isServer) {
-      const target: ProbeTarget = options.target ?? (context.nextRuntime === 'edge' ? 'edge' : 'node');
-      (out.plugins ??= []).push(new PatchstackProbesWebpackPlugin({ ...options, target }));
-    }
+    const target: ProbeTarget = context.isServer ? pluginOptions.target ?? (context.nextRuntime === 'edge' ? 'edge' : 'node') : 'browser';
+    (out.plugins ??= []).push(new PatchstackProbesWebpackPlugin({ ...pluginOptions, target }));
     return out;
   };
-  return { ...nextConfig, webpack };
+  const { loader, client: _client, target, ...build } = pluginOptions;
+  const turbopackLoader = (runtime: ProbeTarget) => ({
+    loader: loader ?? WEBPACK_LOADER,
+    options: { ...build, target: target ?? runtime, standalone: true } satisfies ProbeLoaderOptions,
+  });
+  // Dependencies only (`foreign`), on the server only: Node.js and the edge runtime each get their target.
+  const ours: TurbopackRule[] = [
+    { condition: { all: ['foreign', 'node'] }, loaders: [turbopackLoader('node')] },
+    { condition: { all: ['foreign', 'edge-light'] }, loaders: [turbopackLoader('edge')] },
+  ];
+  // The browser gets the originals of dependencies `probes instrument` changed on disk. Only then: a
+  // loader on every client dependency would slow the client build for nothing.
+  if (instrumentedOnDisk()) {
+    ours.push({ condition: { all: ['foreign', 'browser'] }, loaders: [{ loader: loader ?? WEBPACK_LOADER, options: { target: 'browser', originals: true } satisfies ProbeLoaderOptions }] });
+  }
+  const rules: Record<string, TurbopackRule | TurbopackRule[]> = { ...(nextConfig.turbopack?.rules ?? {}) };
+  // Rule conditions (`foreign`, `node`, `edge-light`) arrived in Next.js 16; an older config schema
+  // refuses them, so older versions build with `--webpack` to get probes.
+  const turbopack = options.turbopack ?? nextMajor() >= 16;
+  for (const glob of turbopack ? TURBOPACK_GLOBS : []) {
+    const existing = rules[glob];
+    rules[glob] = existing === undefined ? ours : [...(Array.isArray(existing) ? existing : [existing]), ...ours];
+  }
+  const bundle = bundleDependencies !== false && nextConfig.bundlePagesRouterDependencies === undefined;
+  return {
+    ...nextConfig,
+    webpack,
+    ...(turbopack ? { turbopack: { ...nextConfig.turbopack, rules } } : {}),
+    ...(bundle ? { bundlePagesRouterDependencies: true } : {}),
+  };
 }

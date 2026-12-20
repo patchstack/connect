@@ -4,6 +4,7 @@
 // probe map needs is left in the module's build info, which webpack caches with the module. Used without
 // the plugin, the loader inlines the registry stub and the probe names in each module.
 import { ProbeBuildSession, probesDisabled } from './build.js';
+import { onDiskOriginal } from './disk.js';
 import type { ProbeLoaderOptions } from './webpack.js';
 
 const BUILD_INFO_KEY = 'patchstackProbes';
@@ -26,6 +27,10 @@ export default function patchstackProbesLoader(this: LoaderContext, source: stri
   if (probesDisabled()) return this.callback(null, source, map);
   const options: Partial<ProbeLoaderOptions> =
     this.getOptions?.() ?? (this.query !== null && typeof this.query === 'object' ? (this.query as Partial<ProbeLoaderOptions>) : {});
+  if (options.originals === true) {
+    const original = source.includes('__patchstack_probes') ? onDiskOriginal(this.resourcePath) : null;
+    return original === null ? this.callback(null, source, map) : this.callback(null, original);
+  }
   // Without the plugin (no options), and where no plugin adds a banner (Turbopack, webpack 4), each module
   // carries the registry stub and its probe names itself.
   const standalone = options.standalone === true || options.target === undefined;
@@ -47,7 +52,8 @@ export default function patchstackProbesLoader(this: LoaderContext, source: stri
     if (this._module?.buildInfo && Object.keys(adopted).length > 0) this._module.buildInfo[ADOPTED_KEY] = adopted;
     return this.callback(null, source, map);
   }
-  const out = session.transform(source, file, standalone ? 'inline' : 'register');
+  // A map only where webpack asks for one: building it costs more than the transform on long lines.
+  const out = session.transform(source, file, standalone ? 'inline' : 'register', this.sourceMap === true && settings.sourceMap !== false);
   if (!out) return this.callback(null, source, map);
   if (this._module?.buildInfo) this._module.buildInfo[BUILD_INFO_KEY] = out.record;
   this.callback(null, out.code, this.sourceMap ? out.map : undefined);

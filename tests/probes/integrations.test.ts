@@ -5,6 +5,7 @@ import { ProbeBuildSession, prologueEnd } from '../../src/probes/build.js';
 import { patchstackProbesEsbuild, placeBanner } from '../../src/probes/esbuild.js';
 import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
 import { TRANSFORM_VERSION } from '../../src/probes/transform.js';
+import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
 import { patchstackProbes } from '../../src/probes/vite.js';
 import { PatchstackProbesWebpackPlugin, withPatchstackProbes } from '../../src/probes/webpack.js';
@@ -98,6 +99,38 @@ describe('build sessions', () => {
     const placed = placeBanner(text, 'STUB');
     expect(placed).toBe('#!/usr/bin/env node\n\n"use strict";;STUB\nmodule.exports = 1;\n');
     expect(placed.split('\n')).toHaveLength(text.split('\n').length);
+  });
+});
+
+describe('dependencies instrumented on disk, in builds for the browser', () => {
+  it('go into the bundle as they were, through the esbuild plugin and the webpack loader', async () => {
+    const { dir, remove } = scratchDir('disk-browser');
+    try {
+      const pkg = join(dir, 'node_modules', 'lib');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0', main: 'index.js' }));
+      const original = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      writeFileSync(join(pkg, 'index.js'), original);
+      writeFileSync(join(dir, 'entry.js'), "import { parse } from 'lib'; console.log(parse('a&b'));");
+      instrumentOnDisk(dir);
+      expect(readFileSync(join(pkg, 'index.js'), 'utf8')).toContain('__patchstack_probes');
+      const esbuild = await import('esbuild');
+      const bundle = async (plugins: never[]) =>
+        (await esbuild.build({ entryPoints: [join(dir, 'entry.js')], bundle: true, platform: 'browser', write: false, plugins, logLevel: 'silent' })).outputFiles[0]!.text;
+      expect(await bundle([])).toContain('__patchstack_probes');
+      const clean = await bundle([patchstackProbesEsbuild() as never]);
+      expect(clean).not.toContain('__patchstack_probes');
+      expect(clean).toContain('String(s).split("&")');
+      // The loader, as the webpack and Turbopack browser rules run it.
+      let out: unknown;
+      const loader = (await import('../../src/probes/webpack-loader.js')).default;
+      loader.call({ resourcePath: join(pkg, 'index.js'), getOptions: () => ({ target: 'browser', originals: true }), callback: (_e: unknown, code: unknown) => (out = code) }, readFileSync(join(pkg, 'index.js'), 'utf8'));
+      expect(out).toBe(original);
+      // Without a journal the browser rule is not added at all.
+      expect(withPatchstackProbes({}, { turbopack: true }).turbopack!.rules!['*.js']).toHaveLength(2);
+    } finally {
+      remove();
+    }
   });
 });
 
@@ -319,14 +352,15 @@ describe('the build plan cache', () => {
 });
 
 describe('webpack and Next.js', () => {
-  it('add the plugin to server and edge builds only, the edge build as an edge target', () => {
+  it('add probes to server and edge builds only, the edge build as an edge target', () => {
     const wrapped = withPatchstackProbes({ reactStrictMode: true });
     const server = wrapped.webpack!({ plugins: [] }, { isServer: true, nextRuntime: 'nodejs' }) as { plugins: unknown[] };
     const edge = wrapped.webpack!({ plugins: [] }, { isServer: true, nextRuntime: 'edge' }) as { plugins: unknown[] };
     const client = wrapped.webpack!({ plugins: [] }, { isServer: false }) as { plugins: unknown[] };
     expect((server.plugins[0] as PatchstackProbesWebpackPlugin).options.target).toBe('node');
     expect((edge.plugins[0] as PatchstackProbesWebpackPlugin).options.target).toBe('edge');
-    expect(client.plugins).toEqual([]);
+    // The client build gets the plugin as a browser target, which adds probes to nothing.
+    expect((client.plugins[0] as PatchstackProbesWebpackPlugin).options.target).toBe('browser');
     expect(wrapped.reactStrictMode).toBe(true);
   });
 
@@ -419,6 +453,49 @@ describe('webpack and Next.js', () => {
     const wrapped = withPatchstackProbes({ webpack: (config: { plugins?: unknown[] }) => { seen.push('own'); return config; } });
     wrapped.webpack!({ plugins: [] }, { isServer: true });
     expect(seen).toEqual(['own']);
+  });
+
+  it('add Turbopack rules for dependencies on the server, beside rules the config already has', () => {
+    const own = { loaders: ['svg-loader'], as: '*.js' };
+    const wrapped = withPatchstackProbes({ turbopack: { rules: { '*.js': own } } } as never, { turbopack: true, include: ['qs'] }) as any;
+    const rules = wrapped.turbopack.rules;
+    expect(Object.keys(rules).sort()).toEqual(['*.cjs', '*.cts', '*.js', '*.jsx', '*.mjs', '*.mts', '*.ts', '*.tsx']);
+    expect(rules['*.js'][0]).toBe(own);
+    const [node, edge] = rules['*.mjs'];
+    expect(node.condition).toEqual({ all: ['foreign', 'node'] });
+    expect(edge.condition).toEqual({ all: ['foreign', 'edge-light'] });
+    expect(node.loaders[0].options).toEqual({ include: ['qs'], target: 'node', standalone: true });
+    expect(edge.loaders[0].options.target).toBe('edge');
+    // Loader options must survive Next.js serialising them for its workers.
+    expect(JSON.parse(JSON.stringify(rules))).toEqual(rules);
+    expect(withPatchstackProbes({}, { turbopack: false })).not.toHaveProperty('turbopack');
+  });
+
+  it('bundle Pages Router dependencies unless the config or the options say otherwise', () => {
+    expect(withPatchstackProbes({}, { turbopack: false }).bundlePagesRouterDependencies).toBe(true);
+    expect(withPatchstackProbes({ bundlePagesRouterDependencies: false }, { turbopack: false }).bundlePagesRouterDependencies).toBe(false);
+    expect(withPatchstackProbes({}, { turbopack: false, bundleDependencies: false })).not.toHaveProperty('bundlePagesRouterDependencies');
+  });
+
+  it('wrap what a config function or promise gives, keeping every setting', async () => {
+    const fromFunction = withPatchstackProbes((phase: string, { defaultConfig }: { defaultConfig: object }) => ({ ...defaultConfig, phase, reactStrictMode: true }), { turbopack: false });
+    const config = fromFunction('phase-production-build', { defaultConfig: { poweredByHeader: false } }) as any;
+    expect(config).toMatchObject({ phase: 'phase-production-build', reactStrictMode: true, poweredByHeader: false, bundlePagesRouterDependencies: true });
+    expect(config.webpack).toBeTypeOf('function');
+    const asyncFunction = withPatchstackProbes(async () => ({ reactStrictMode: true }), { turbopack: false });
+    expect(await asyncFunction()).toMatchObject({ reactStrictMode: true, bundlePagesRouterDependencies: true });
+    const promised = await withPatchstackProbes(Promise.resolve({ reactStrictMode: true }), { turbopack: false });
+    expect(promised).toMatchObject({ reactStrictMode: true, bundlePagesRouterDependencies: true });
+  });
+
+  it('change nothing with PATCHSTACK_PROBES=off', () => {
+    process.env.PATCHSTACK_PROBES = 'off';
+    try {
+      const config = { reactStrictMode: true };
+      expect(withPatchstackProbes(config)).toBe(config);
+    } finally {
+      delete process.env.PATCHSTACK_PROBES;
+    }
   });
 
   it('fall back to self-contained modules on webpack 4, where no banner can be added', () => {
