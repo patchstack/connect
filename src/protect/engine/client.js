@@ -101,7 +101,9 @@ export class PatchstackRuleClient {
         variant,
         firewall: data.firewall,
         whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
-        whitelist_keys: data.whitelist_keys ?? {}
+        whitelist_keys: data.whitelist_keys ?? {},
+        // Experimental probe rules, carried only when the API sends them; validated with the bundle.
+        ...(data.experimental_probes !== undefined ? { experimental_probes: data.experimental_probes } : {})
       };
 
       this.#cache = result;

@@ -1,0 +1,109 @@
+// Probe rules: the experimental rule kind that switches dormant probes on.
+//
+// EXPERIMENTAL. Probe rules are not part of the published rule contract. They travel in a separate bundle
+// field, `experimental_probes`, which every existing consumer of the contract ignores, and their schema and
+// limits live in `probe-contract.json`, apart from `rule-contract.json`, until a contract version adopts
+// them. The shape below may change until then.
+//
+//   {
+//     "id": "PSP-1",
+//     "kind": "probe",
+//     "probe": { "package": "qs", "versions": "<6.10.3", "file": "lib/parse.js",
+//                "function": "parseObject", "fingerprint": "1a2b3c4d" },
+//     "check": { "on": "arg:0", "type": "deniedKeys", "value": ["__proto__"] },
+//     "action": "block",
+//     "mode": "monitor",
+//     "scope": "request"
+//   }
+//
+// `probe` names the target: the package, optionally a version range and a file, and the function by its
+// qualified name, by the fingerprint of its source, or both. A fingerprint finds the same function in a
+// package's CommonJS and ESM builds and in minified or unnamed code. `action` is what a violation does
+// (`block` throws, `log` only reports). `mode` starts at `monitor`, where a `block` rule only reports what
+// it would have blocked. `scope` says where a block may throw: `request` (the default) only where the
+// request handler receives the error; `caller` also outside a request, for a target whose callers are
+// known to catch what it throws (a parser called inside a library's own try/catch).
+import { checkProblem } from './checks.js';
+import { isReadableRange } from './semver.js';
+import { PROBE_CONTRACT } from './probe-contract.js';
+
+export const PROBE_RULE_ACTIONS = PROBE_CONTRACT.actions;
+export const PROBE_RULE_MODES = PROBE_CONTRACT.modes;
+export const PROBE_RULE_SCOPES = PROBE_CONTRACT.scopes;
+export const PROBE_RULE_FIELDS = PROBE_CONTRACT.rule_fields;
+export const PROBE_TARGET_FIELDS = PROBE_CONTRACT.target_fields;
+export const PROBE_FINGERPRINT = new RegExp(`^[0-9a-f]{${PROBE_CONTRACT.fingerprint.length}}$`);
+export const PROBE_RULE_LIMITS = PROBE_CONTRACT.rule_limits;
+
+/** Why a probe rule cannot be used, or null. */
+export function probeRuleProblem(rule) {
+  if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return 'probe rule must be an object';
+  for (const key of Object.keys(rule)) {
+    if (!PROBE_RULE_FIELDS.includes(key)) return `unknown probe rule field "${key.slice(0, 64)}"`;
+  }
+  if (!(typeof rule.id === 'string' && rule.id !== '' && rule.id.length <= 128) && !Number.isSafeInteger(rule.id)) {
+    return 'probe rule needs an id';
+  }
+  if (rule.kind !== undefined && rule.kind !== 'probe') return 'kind must be "probe"';
+  if (rule.action !== undefined && !PROBE_RULE_ACTIONS.includes(rule.action)) return 'action must be block or log';
+  if (rule.mode !== undefined && !PROBE_RULE_MODES.includes(rule.mode)) return 'mode must be monitor or block';
+  if (rule.scope !== undefined && !PROBE_RULE_SCOPES.includes(rule.scope)) return 'scope must be request or caller';
+  if (rule.title !== undefined && (typeof rule.title !== 'string' || rule.title.length > PROBE_RULE_LIMITS.maxFieldLength)) {
+    return 'title must be a string';
+  }
+  const target = rule.probe;
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return 'probe must be an object';
+  for (const key of Object.keys(target)) {
+    if (!PROBE_TARGET_FIELDS.includes(key)) return `unknown probe field "${key.slice(0, 64)}"`;
+  }
+  for (const key of PROBE_TARGET_FIELDS) {
+    const value = target[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value === '' || value.length > PROBE_RULE_LIMITS.maxFieldLength) {
+      return `probe.${key} must be a non-empty string`;
+    }
+  }
+  if (target.package === undefined) return 'probe.package is required';
+  if (target.function === undefined && target.fingerprint === undefined) return 'probe needs a function, a fingerprint, or both';
+  if (target.fingerprint !== undefined && !PROBE_FINGERPRINT.test(target.fingerprint)) {
+    return `probe.fingerprint must be ${PROBE_CONTRACT.fingerprint.length} hex characters`;
+  }
+  if (target.versions !== undefined && !isReadableRange(target.versions)) return 'probe.versions is not a readable version range';
+  return checkProblem(rule.check);
+}
+
+/** Split delivered probe rules into the usable ones and the rejected, with reasons. Never throws. */
+export function validateProbeRules(rules) {
+  const accepted = [];
+  const rejected = [];
+  if (rules === undefined || rules === null) return { accepted, rejected };
+  if (!Array.isArray(rules)) return { accepted, rejected: [{ id: '(experimental_probes)', reason: 'must be a list' }] };
+  const seen = new Set();
+  for (const rule of rules.slice(0, PROBE_RULE_LIMITS.maxRules)) {
+    let reason;
+    try {
+      reason = probeRuleProblem(rule);
+    } catch {
+      reason = 'probe rule could not be read';
+    }
+    const id = idOf(rule);
+    if (!reason && seen.has(id)) reason = 'duplicate probe rule id';
+    if (reason) rejected.push({ id, reason });
+    else {
+      seen.add(id);
+      accepted.push(rule);
+    }
+  }
+  if (rules.length > PROBE_RULE_LIMITS.maxRules) {
+    rejected.push({ id: '(experimental_probes)', reason: `more than ${PROBE_RULE_LIMITS.maxRules} probe rules` });
+  }
+  return { accepted, rejected };
+}
+
+function idOf(rule) {
+  try {
+    return rule && (typeof rule.id === 'string' || typeof rule.id === 'number') ? String(rule.id).slice(0, 128) : '(unidentified)';
+  } catch {
+    return '(unidentified)';
+  }
+}

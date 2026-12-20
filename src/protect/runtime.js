@@ -47,6 +47,8 @@ import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
+import { linkProbes, probeCapability } from './probes/link.js';
+import { PROBE_BLOCKED_CODE } from './probes/runtime.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -64,6 +66,20 @@ export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
 // Per-site live rule client (Patchstack for JavaScript). Re-exported for callers/tests that want to use it directly.
 export { PulseRuleClient };
 export { createSseSerializer } from './sse-serializer.js';
+// Dormant probes (experimental, opt-in): the runtime that switches probes inside instrumented dependencies
+// on and off. See `probes/runtime.js`; the instrumentation itself is `@patchstack/connect/probes`.
+export {
+  activateProbeRules,
+  configureProbes,
+  deactivateProbeRules,
+  findProbes,
+  installProbeRuntime,
+  probeStatus,
+  runInProbeRequest,
+  ProbeBlockedError,
+  PROBE_BLOCKED_CODE,
+  PROBE_MAP_FILE,
+} from './probes/runtime.js';
 
 // Server-function guard. Modern Lovable apps mutate data through TanStack server functions
 // (browser → server fn → server-side Supabase client), which bypass the browser-side tunnel the
@@ -208,6 +224,40 @@ export async function createProtection(options = {}) {
   // WOULD have stopped, which is otherwise unobservable for a rule carrying `enforcement: dry-run`.
   // Minimal payload by design; see `detections.js`.
   let detections = null;
+  // Dormant probes, when `probes` is set (linked once the first bundle is in). A downstream handler runs as
+  // part of its request, so a blocking probe rule throws only where a request handler can answer it.
+  let probes = null;
+  //
+  // `fetch(handler)` awaits the handler (`awaited`). On the Node and Express path the caller may not:
+  // there a block that comes back out of `next` is answered with the 403 here rather than thrown on.
+  const probeRequest = (method, url, fn, response) => {
+    if (!probes) return fn();
+    let path = null;
+    try {
+      path = typeof url === 'string' ? (url.startsWith('/') ? url : new URL(url).pathname).split('?')[0].slice(0, 512) : null;
+    } catch {
+      path = null;
+    }
+    const described = { method: typeof method === 'string' ? method : null, path };
+    if (!response) return probes.run({ ...described, awaited: true }, fn);
+    const answered = (err) => {
+      if (err?.code !== PROBE_BLOCKED_CODE) throw err;
+      answerProbeBlock(response);
+      return undefined;
+    };
+    let result;
+    try {
+      result = probes.run({ ...described, response }, fn);
+    } catch (err) {
+      return answered(err);
+    }
+    return result && typeof result.then === 'function' ? Promise.resolve(result).then(undefined, answered) : result;
+  };
+  // What a rule fetch says about probes: the capability while probes are installed and enabled, and which
+  // probe rules took effect. Nothing without `probes`.
+  const probeFetchState = () => (options.probes
+    ? { capability: probeCapability(), state: probes?.activationState() ?? null }
+    : null);
   // How long a detect-only detection may sit on the request seam before a request delivers it rather than
   // the background flush (see DETECTION_STALE_MS). Configurable so a test need not wait out the real window.
   const detectionStaleMs = Number.isFinite(options.detectionStaleMs) ? Math.max(0, options.detectionStaleMs) : DETECTION_STALE_MS;
@@ -269,6 +319,9 @@ export async function createProtection(options = {}) {
   // Node's own HTTP module where there is one, so a held `writeHead` can be judged by Node itself. Loaded
   // here rather than imported: this module also runs on runtimes that have no `node:http`.
   const nodeHttp = await import('node:http').then((m) => m.default ?? m, () => null);
+  // Node's request-context primitives for probe rules, imported rather than looked up:
+  // `process.getBuiltinModule` arrived only in Node 20.16 and 22.3.
+  const nodeAsyncHooks = options.probes ? await import('node:async_hooks').then((m) => m.default ?? m, () => null) : null;
 
   // One tiered store (memory → filesystem/pluggable) shared by the initial load and every refresh.
   const store = makeStore(options);
@@ -343,6 +396,7 @@ export async function createProtection(options = {}) {
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
   let bundle = await resolveRules(options, store, {
+    probes: probeFetchState(),
     timeoutMs: bootBudget(),
     pulseAuth: rulesAuth,
     detectionState: preFetchState,
@@ -363,6 +417,7 @@ export async function createProtection(options = {}) {
     pulseAuth = undefined;
     rulesAuth = reader;
     bundle = await resolveRules(options, store, {
+      probes: probeFetchState(),
       timeoutMs: bootBudget(),
       pulseAuth: rulesAuth,
       detectionState: stateFor(await cachedOrigin()).state,
@@ -532,6 +587,8 @@ export async function createProtection(options = {}) {
   // Mode is mutable so a Patchstack for JavaScript refresh can flip dry-run ↔ block when SaaS enables production.
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
+  // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
+  probes = options.probes ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -638,6 +695,7 @@ export async function createProtection(options = {}) {
       rule,
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
+    probes?.apply(delivered.experimental_probes, mode);
   };
 
   applyBundle(bundle);
@@ -2003,6 +2061,10 @@ export async function createProtection(options = {}) {
     get mode() {
       return mode;
     },
+    /** Dormant-probe state, or null when the guard was created without `probes`. */
+    probeStatus() {
+      return probes ? probes.status() : null;
+    },
     get rules() {
       return { request: requestRules, response: responseRules, egress: egressRules };
     },
@@ -2087,7 +2149,18 @@ export async function createProtection(options = {}) {
 
           return blocked;
         }
-        const response = await handler.call(this, request, ...rest);
+        let response;
+        try {
+          response = await probeRequest(request.method, request.url, () => handler.call(this, request, ...rest));
+        } catch (err) {
+          // A probe rule blocked a call the handler made: answered as any other block, with no detail.
+          if (err?.code !== PROBE_BLOCKED_CODE) throw err;
+          await deliver(true);
+          return new Response(JSON.stringify({ error: BLOCK_MESSAGE, message: BLOCK_MESSAGE }), {
+            status: 403,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
         const screened = await screenResp(response, reqContextFromFetch(request, client));
         await deliver(false);
 
@@ -2110,7 +2183,7 @@ export async function createProtection(options = {}) {
         } catch (err) {
           notify(onError, err, 'onError');
           if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-          return next();
+          return probeRequest(req.method, req.originalUrl || req.url, next, res);
         }
         decide(
           'request',
@@ -2124,7 +2197,7 @@ export async function createProtection(options = {}) {
           },
           () => {
             if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-            next();
+            probeRequest(req.method, req.originalUrl || req.url, next, res);
           },
           () => nodeRequestMeta(req, client),
         );
@@ -2158,7 +2231,7 @@ export async function createProtection(options = {}) {
         readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
             notify(onError, err, 'onError');
-            next();
+            probeRequest(req.method, req.originalUrl || req.url, next, res);
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
@@ -2180,7 +2253,7 @@ export async function createProtection(options = {}) {
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
-          return next();
+          return probeRequest(req.method, req.originalUrl || req.url, next, res);
         }
         decide(
           'request',
@@ -2204,7 +2277,7 @@ export async function createProtection(options = {}) {
             if (!inspectBody && result?.blocked) recordMetadataReport(req, result.rule, ruleMode(result.rule));
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
-            next();
+            probeRequest(req.method, req.originalUrl || req.url, next, res);
           },
           () => nodeRequestMeta(req, shaped?._clientIp),
         );
@@ -2308,6 +2381,7 @@ export async function createProtection(options = {}) {
     // in a binding because the acknowledgement below compares against exactly what this request carried.
     const declaredState = stateFor(currentOrigin).state;
     const next = await resolveRules(options, store, {
+    probes: probeFetchState(),
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
       pulseAuth: rulesAuth,
       detectionState: declaredState,
@@ -2395,6 +2469,8 @@ export async function createProtection(options = {}) {
     recovery?.stop();
     // This protection's outbound screen leaves the shared guard; other protections keep theirs.
     protection.uninstallEgress?.();
+    // This protection's probe rules leave the runtime; other protections keep theirs.
+    probes?.detach();
     // Both reporters, because the promise says every buffer this reaches is finished with. Waiting only
     // for one would resolve while the other still had records outstanding — and resolve immediately in a
     // configuration where the one being waited for was never built.
@@ -3449,6 +3525,18 @@ function leakResponse() {
 // Client-facing block text — deliberately generic: no WAF narrative, no rule title. The reason
 // detail stays in the server-side log via onDetect.
 const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
+
+/** A probe block that came back out of a Node or Express handler: the usual 403, unless already answered. */
+function answerProbeBlock(res) {
+  try {
+    if (res.headersSent || res.writableEnded) return;
+    res.statusCode = 403;
+    res.setHeader?.('content-type', 'application/json');
+    res.end(JSON.stringify({ error: BLOCK_MESSAGE, message: BLOCK_MESSAGE }));
+  } catch {
+    // A response that cannot be written to is left as it is.
+  }
+}
 
 function blockBody(result) {
   // Human text is masked (no WAF narrative, no rule title). The opaque rule id stays for machine

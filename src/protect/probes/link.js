@@ -1,0 +1,131 @@
+// Connects a protection created with `probes` to the probe runtime: every rule bundle the guard applies —
+// at startup and on each refresh — replaces this protection's probe rules, and the guard's mode decides
+// whether a `block` rule may block. Several protections in one process each keep their own rules; the
+// runtime applies them together.
+import { notify } from '../notify.js';
+import { installProbeRuntime, probeStatus } from './runtime.js';
+import { PROBE_CONTRACT } from './probe-contract.js';
+
+/** Sent on rule fetches while probes are installed and enabled: the probe rule format this guard reads. */
+export const PROBE_CAPABILITY = PROBE_CONTRACT.version;
+
+/** One detection per rule and probe in this window; later violations in it are counted into the next one. */
+export const PROBE_DETECTION_INTERVAL_MS = 60_000;
+const MAX_THROTTLED = 4096;
+/** The activation state header stays well under common header size limits. */
+const MAX_STATE_CHARS = 2048;
+
+/** The capability to claim on a rule fetch, or null while no instrumented module is loaded or probes are off. */
+export function probeCapability() {
+  const status = probeStatus();
+  return status && !status.disabled && status.modules > 0 ? PROBE_CAPABILITY : null;
+}
+
+let owners = 0;
+// Every linked protection, by owner: an event goes to the protection whose rule raised it, an error to all.
+const links = new Map();
+
+function dispatchReport(event, owner) {
+  links.get(owner)?.report(event);
+}
+
+function dispatchError(error) {
+  for (const link of links.values()) link.error(error);
+}
+
+/**
+ * @param {true | { onProbe?: (event: object) => void, manifest?: object }} config
+ * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number, asyncHooks?: object | null }} hooks
+ */
+export function linkProbes(config, { onError, record, now = Date.now, asyncHooks = null } = {}) {
+  const ps = installProbeRuntime();
+  if (ps && asyncHooks) ps.useAsyncHooks(asyncHooks);
+  const owner = `protection-${++owners}`;
+  const onProbe = config && typeof config === 'object' && typeof config.onProbe === 'function' ? config.onProbe : null;
+  const throttled = new Map();
+  let last = { active: [], pending: [], rejected: [], unsupported: [] };
+
+  // Probe detections travel the detection path request rules use, at most one per rule and probe a minute.
+  const detect = (event) => {
+    if (typeof record !== 'function') return;
+    const key = `${event.ruleId}\u0000${event.probe}`;
+    const t = now();
+    const seen = throttled.get(key);
+    if (seen !== undefined && t - seen < PROBE_DETECTION_INTERVAL_MS) return;
+    if (throttled.size >= MAX_THROTTLED) throttled.delete(throttled.keys().next().value);
+    throttled.set(key, t);
+    record({
+      rule: { id: event.ruleId, category: 'probe', action: event.action },
+      phase: 'probe',
+      mode: event.blocked ? 'block' : 'dry-run',
+      method: typeof event.request?.method === 'string' ? event.request.method : null,
+      path: typeof event.request?.path === 'string' ? event.request.path : null,
+    });
+  };
+
+  links.set(owner, {
+    report(event) {
+      try {
+        detect(event);
+      } catch {
+        // Reporting never changes what the call does.
+      }
+      if (onProbe) notify(onProbe, event, 'onProbe');
+    },
+    error: (error) => notify(onError, error, 'onError'),
+  });
+  if (ps) {
+    ps.configure({
+      reportWithOwner: dispatchReport,
+      onError: dispatchError,
+      ...(config && typeof config === 'object' && config.manifest !== undefined ? { manifest: config.manifest } : {}),
+    });
+  }
+
+  return {
+    apply(rules, mode) {
+      if (!ps) return last;
+      // A guard in dry-run detects and never blocks; that holds for probes too.
+      // Without `onProbe`, events only feed the detection report, one per rule and probe a minute: the
+      // runtime then skips building the rest.
+      last = ps.activate(Array.isArray(rules) ? rules : [], {
+        owner,
+        forceMonitor: mode !== 'block',
+        reportEveryMs: onProbe ? 0 : PROBE_DETECTION_INTERVAL_MS,
+        now,
+      });
+      for (const entry of [...last.rejected, ...last.unsupported]) {
+        notify(onError, new Error(`Patchstack probe rule ${entry.id} is not active: ${entry.reason}`), 'onError');
+      }
+      return last;
+    },
+    /** Run part of a request — a downstream handler — where a blocking probe rule may throw. */
+    run(request, fn, ...args) {
+      return ps ? ps.runInRequest(request, fn, ...args) : fn(...args);
+    },
+    status: () => probeStatus(),
+    capability: probeCapability,
+    /**
+     * Which delivered probe rules took effect — the package is instrumented and the version matched — for
+     * the rule fetch: `active=…;pending=…;unsupported=…;rejected=…`, ids URL-encoded, shortened to a bound.
+     */
+    activationState() {
+      if (!ps) return null;
+      const ids = (list) => list.map((e) => encodeURIComponent(typeof e === 'string' ? e : e.id)).join(',');
+      const parts = [
+        `active=${ids(last.active)}`,
+        `pending=${ids(last.pending)}`,
+        `unsupported=${ids(last.unsupported)}`,
+        `rejected=${ids(last.rejected)}`,
+      ];
+      let text = parts.join(';');
+      if (text.length > MAX_STATE_CHARS) text = `${text.slice(0, MAX_STATE_CHARS).replace(/[,;=][^,;=]*$/, '')};truncated=1`;
+      return text;
+    },
+    detach() {
+      if (ps) ps.activate([], { owner });
+      links.delete(owner);
+      last = { active: [], pending: [], rejected: [], unsupported: [] };
+    },
+  };
+}

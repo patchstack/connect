@@ -13,6 +13,7 @@ import { PatchstackRuleClient } from '../engine/index.js';
 import { PulseRuleClient } from '../engine/pulse-client.js';
 import { isUnsupportedVocabulary, validateBundle } from './validate.js';
 import { notify } from '../notify.js';
+import { validateProbeRules } from '../probes/rules.js';
 
 // A LIVE update is accepted ATOMICALLY. Dropping individual invalid rules is fine for a bundle we
 // already trust (a cache entry, a bundled fallback), but for a fresh remote response it would let a
@@ -296,6 +297,7 @@ export async function resolveRules(options, store, ctx = {}) {
       fetchImpl: options.ruleFetchImpl,
       detectionState: ctx.detectionState,
       buildId: identity.id,
+      probes: ctx.probes ?? null,
     });
     const res = await client.getRules();
     const now = Date.now();
@@ -475,11 +477,22 @@ export function normalizeBundle(b, options = {}) {
       );
     }
   }
+  // Experimental probe rules ride along in their own field. They are read only by a guard created with
+  // `probes`: without it the field is dropped unread, so nothing about probes runs or is reported. With
+  // it they are validated by the probe runtime's rules, and a bundle without them normalises as before.
+  const probes = b?.experimental_probes === undefined || !options.probes ? null : validateProbeRules(b.experimental_probes);
+  if (probes && probes.rejected.length > 0) {
+    const report = options.onRuleRejected;
+    for (const r of probes.rejected) {
+      if (typeof report === 'function') notify(report, r, 'onRuleRejected');
+    }
+  }
   return {
     firewall: checked.firewall,
     whitelists: checked.whitelists,
     whitelist_keys: checked.whitelist_keys,
     ...(enforcement === 'block' || enforcement === 'dry-run' ? { enforcement } : {}),
+    ...(probes ? { experimental_probes: probes.accepted } : {}),
   };
 }
 

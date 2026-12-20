@@ -17,7 +17,7 @@ import * as esbuild from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 
-const NODE_ONLY = /^(node:)?(fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
+const NODE_ONLY = /^(node:)?(async_hooks|fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
 // `refresh-manifest` pulls in the lockfile scanner (node:fs/promises) — Node-only by nature.
 const NODE_ONLY_LOCAL = /refresh-manifest(\.js)?$/;
 // `node-servers` screens Node HTTP servers (WebSocket upgrades, the Vite plugin). It is imported

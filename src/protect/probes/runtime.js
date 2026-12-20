@@ -1,0 +1,957 @@
+// The dormant-probe runtime: turns probes on and off by rule data, and runs their checks.
+//
+// Instrumented code (see `src/probes/transform.ts`) reads one global per function, `$ps<key><k>`, where
+// `key` identifies the file and `k` the function in it:
+//   - every function starts with `if (typeof $ps… == "function") $ps…(this, …args)`;
+//   - with return probes compiled in, `return x` passes `x` through `$ps….r(x, this)`;
+//   - every module registers itself with `__patchstack_probes.r(key, count, prefix, flags[, names, fingerprints])`.
+// This file upgrades that registry in place. Turning a probe on writes a function into its global and
+// nothing else, so no module is reloaded and the application keeps running; turning it off writes 0 back.
+//
+// Edge-safe by construction: no static imports of Node modules, no network, and no code generation — a
+// rule supplies data that selects one of the checks in `checks.js`, never code. On Node the runtime can
+// read a build's probe map from disk to learn the names of its probes. Loading this module twice (a
+// bundled copy and a Node copy, or the ESM and CommonJS builds) installs the runtime once; every copy then
+// works on the same registry and the same rules.
+import { ensureRegistry, FLAG_PREFIX } from './stub.js';
+import { CHECK_LIMITS, compileCheck } from './checks.js';
+import { PROBE_RULE_LIMITS, validateProbeRules } from './rules.js';
+import { parseVersion, satisfies } from './semver.js';
+
+export const PROBE_RUNTIME_VERSION = 2;
+
+export const PROBE_BLOCKED_CODE = 'PATCHSTACK_PROBE_BLOCKED';
+
+/** File name of the probe map a build writes next to its output. */
+export const PROBE_MAP_FILE = 'patchstack-probes.json';
+
+const KEY_LENGTH = 10;
+const FINGERPRINT_LENGTH = 8;
+/** Directories searched upwards from a chunk for its probe map. */
+const PROBE_MAP_SEARCH_DEPTH = 6;
+const PROBE_MAP_MAX_BYTES = 64 * 1024 * 1024;
+
+/**
+ * What a blocking probe throws. Express, Koa, Fastify and most frameworks turn `status`/`statusCode` into
+ * the response status, so a blocked call becomes a 403 rather than a 500. Inside an async function it is a
+ * rejection; inside a generator it is thrown from the first `next()`.
+ *
+ * Its message, and every enumerable field, are safe to show a client: frameworks that honour `expose`
+ * send them. The rule and the probe — which name a dependency — are kept in non-enumerable fields, for
+ * the application's own logs.
+ */
+export class ProbeBlockedError extends Error {
+  constructor(ruleId, probe) {
+    super('Blocked by Patchstack');
+    this.name = 'ProbeBlockedError';
+    this.code = PROBE_BLOCKED_CODE;
+    this.status = 403;
+    this.statusCode = 403;
+    this.expose = true;
+    Object.defineProperty(this, 'ruleId', { value: ruleId, enumerable: false, configurable: true });
+    Object.defineProperty(this, 'probe', { value: probe, enumerable: false, configurable: true });
+  }
+}
+
+function disabledByEnvironment() {
+  try {
+    const value = typeof process !== 'undefined' ? process.env?.PATCHSTACK_PROBES : undefined;
+    return typeof value === 'string' && /^(0|off|false|no)$/i.test(value.trim());
+  } catch {
+    return false;
+  }
+}
+
+function defaultReport(event) {
+  // Once per rule and probe: a hot function can fire thousands of times a second.
+  const key = `${event.ruleId}\u0000${event.probe}\u0000${event.blocked}\u0000${event.inconclusive === true}`;
+  const seen = defaultReport.seen ?? (defaultReport.seen = new Set());
+  if (seen.has(key) || seen.size > 1000) return;
+  seen.add(key);
+  let verb = event.blocked ? 'blocked' : event.action === 'block' ? 'would block' : 'flagged';
+  if (event.inconclusive) verb = 'could not finish checking';
+  else if (event.outsideRequest) verb = 'flagged (outside a request, so not blocked)';
+  console.warn(`[patchstack] probe rule ${event.ruleId} ${verb} a call to ${event.probe}`);
+}
+
+/** `node:async_hooks` where the runtime offers it without a static import (Node 20.16 and 22.3 on). */
+function builtinAsyncHooks() {
+  try {
+    return typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function'
+      ? process.getBuiltinModule('node:async_hooks') ?? null
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Node's `AsyncLocalStorage` where the runtime offers one (Node, Workers with Node compatibility, Next.js edge). */
+function createRequestContext(Als = globalThis.AsyncLocalStorage ?? builtinAsyncHooks()?.AsyncLocalStorage) {
+  try {
+    return typeof Als === 'function' ? new Als() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether an error nobody catches ends the process (Node, Bun, Deno), rather than one request (Cloudflare
+ * Workers, Vercel Edge), and whether unhandled rejections can be watched (`process.on`).
+ */
+function uncaughtIsFatal() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator?.userAgent === 'Cloudflare-Workers') return false;
+    if (typeof globalThis.EdgeRuntime === 'string') return false;
+    return typeof process !== 'undefined' && typeof process.on === 'function';
+  } catch {
+    return false;
+  }
+}
+
+/** Node itself, not a runtime that offers Node's modules (Bun, Deno), whose `async_hooks` may only look alike. */
+function isNode() {
+  try {
+    return typeof process !== 'undefined' && typeof process.versions?.node === 'string'
+      && process.versions.bun === undefined && typeof globalThis.Deno === 'undefined';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Start tracking which resource's callback is running (`async_hooks.executionAsyncResource`): a timer, a
+ * socket, a promise. Only a function that tells them apart is used. Node's is trusted. Elsewhere it must
+ * first show a different resource inside a timer, and inside a promise continuation there, than at the
+ * top level: Bun's returns one object everywhere, and unenv's (Cloudflare Workers) a new object per call.
+ * Until then, and where it never does, only the request's lifetime counts.
+ */
+function trackResources(state, get) {
+  try {
+    if (typeof get !== 'function' || state.tracking !== null) return;
+    const first = get();
+    if (first === null || typeof first !== 'object' || get() !== first) return;
+    if (isNode()) {
+      state.tracking = get;
+      // Where AsyncLocalStorage needs no promise hooks (Node 24 and later), a promise continuation runs
+      // with one shared resource instead of its promise: remember it, to know a continuation by it.
+      Promise.resolve().then(() => {
+        try {
+          const inPromise = get();
+          if (inPromise !== null && typeof inPromise === 'object' && !(inPromise instanceof Promise)) state.continuation = inPromise;
+        } catch {
+          // Continuations are then known by their promise only.
+        }
+      });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        const inTimer = get();
+        Promise.resolve().then(() => {
+          try {
+            const inPromise = get();
+            if (inTimer !== first && inPromise !== first && inPromise !== inTimer) state.tracking ??= get;
+          } catch {
+            // Not usable.
+          }
+        });
+      } catch {
+        // Not usable.
+      }
+    }, 0);
+    timer?.unref?.();
+  } catch {
+    // Not usable.
+  }
+}
+
+const BLOCKED_MESSAGE = 'This request has been blocked by Patchstack.';
+
+/** Answer a Node response with the usual 403, unless something was already sent. */
+function answerBlocked(response) {
+  try {
+    if (!response || response.headersSent || response.writableEnded) return;
+    response.statusCode = 403;
+    response.setHeader?.('content-type', 'application/json');
+    response.end(JSON.stringify({ error: BLOCKED_MESSAGE, message: BLOCKED_MESSAGE }));
+  } catch {
+    // A response that cannot be written to is left as it is.
+  }
+}
+
+/** `--unhandled-rejections`, from the command line or NODE_OPTIONS; Node's default is `throw`. */
+function unhandledRejectionMode() {
+  try {
+    const flags = [...(process.execArgv ?? []), ...String(process.env?.NODE_OPTIONS ?? '').split(/\s+/)];
+    for (let i = flags.length - 1; i >= 0; i--) {
+      const m = /^--unhandled-rejections=([a-z-]+)$/.exec(flags[i]);
+      if (m) return m[1];
+    }
+  } catch {
+    // The default.
+  }
+  return 'throw';
+}
+
+/**
+ * What Node does with an unhandled rejection when no `unhandledRejection` listener is installed. Used
+ * for any other rejection that arrives while the probe guard below is listening, so that listening
+ * changes nothing for them.
+ */
+function asNodeWould(reason) {
+  const mode = unhandledRejectionMode();
+  if (mode === 'none') return;
+  if (mode === 'warn' || mode === 'warn-with-error-code') {
+    try {
+      process.emitWarning(reason instanceof Error ? reason : String(reason), 'UnhandledPromiseRejectionWarning');
+    } catch {
+      // Nothing to warn with.
+    }
+    if (mode === 'warn-with-error-code') process.exitCode = 1;
+    return;
+  }
+  const error = reason instanceof Error
+    ? reason
+    : Object.assign(
+      new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${String(reason)}".`),
+      { code: 'ERR_UNHANDLED_REJECTION' },
+    );
+  process.nextTick(() => {
+    throw error;
+  });
+}
+
+/** Node's file system and path helpers, when this runtime has them, without a static import. */
+function nodeFiles() {
+  try {
+    if (typeof process === 'undefined' || typeof process.getBuiltinModule !== 'function') return null;
+    const fs = process.getBuiltinModule('node:fs');
+    const path = process.getBuiltinModule('node:path');
+    const url = process.getBuiltinModule('node:url');
+    return fs && path && url ? { fs, path, url } : null;
+  } catch {
+    return null;
+  }
+}
+
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const KEY = new RegExp(`^[0-9a-z]{${KEY_LENGTH}}$`);
+const FINGERPRINTS = /^(?:[0-9a-f]{8})*$/;
+
+/** Install the runtime (once per global scope) and return the registry, or null if the scope refuses it. */
+export function installProbeRuntime() {
+  const ps = ensureRegistry();
+  if (!ps) return null;
+  if (ps.full) return ps;
+  const g = globalThis;
+  const state = {
+    // Modules by key, and by package name for rule resolution.
+    modules: new Map(),
+    byPackage: new Map(),
+    conflicts: new Set(),
+    seen: 0,
+    // Names from probe maps, by key; and how many chunk locations have been searched.
+    mapped: new Map(),
+    located: 0,
+    searchedDirs: new Set(),
+    // Rule sets by owner (each protection linked to the runtime has its own), and their compiled rules.
+    owners: new Map(),
+    rules: [],
+    compiledChecks: new Map(),
+    entry: new Map(),
+    exit: new Map(),
+    hooks: new Map(),
+    written: new Set(),
+    report: defaultReport,
+    onError: null,
+    forceMonitor: false,
+    blockOutsideRequests: false,
+    context: createRequestContext(),
+    tracking: null,
+    continuation: null,
+    fatalUncaught: uncaughtIsFatal(),
+    // Compiled rules that may block; with none, requests run without a request context at all.
+    enforcing: 0,
+    warnedNoContext: false,
+    busy: 0,
+    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0 },
+    errorsReported: new Set(),
+  };
+  trackResources(state, builtinAsyncHooks()?.executionAsyncResource);
+  const Blocked = ProbeBlockedError;
+  const stubRegister = ps.r;
+
+  const define = (name, value) => Object.defineProperty(ps, name, { value, writable: true, configurable: true, enumerable: false });
+
+  const safeError = (error) => {
+    try {
+      state.onError?.(error);
+    } catch {
+      // A failing error callback must not affect loading a module or calling a function.
+    }
+  };
+
+  // ---- modules ----
+
+  const addModule = (entry) => {
+    const [key, count, prefix, flags, names, fingerprints] = entry;
+    if (typeof key !== 'string' || !KEY.test(key) || !Number.isSafeInteger(count) || count < 0 || typeof prefix !== 'string') return;
+    const known = state.modules.get(key);
+    if (known) {
+      if (known.prefix !== prefix || known.count !== count) conflict(key, known.prefix, prefix);
+      return;
+    }
+    const colon = prefix.indexOf(':');
+    const pkg = colon === -1 ? prefix : prefix.slice(0, colon);
+    const at = pkg.lastIndexOf('@');
+    const mod = {
+      key,
+      count,
+      prefix,
+      returnProbes: (flags & 1) === 1,
+      name: at > 0 ? pkg.slice(0, at) : pkg,
+      version: at > 0 ? pkg.slice(at + 1) : '',
+      parsedVersion: null,
+      file: colon === -1 ? '' : prefix.slice(colon + 1, -1),
+      names: null,
+      fingerprints: null,
+      byName: null,
+      byFingerprint: null,
+    };
+    mod.parsedVersion = parseVersion(mod.version);
+    if (names !== undefined) setNames(mod, names, fingerprints);
+    state.modules.set(key, mod);
+    const list = state.byPackage.get(mod.name);
+    if (list) list.push(mod);
+    else state.byPackage.set(mod.name, [mod]);
+    return mod;
+  };
+
+  /** Accept a module's names only when there is exactly one per probe: anything else would misplace rules. */
+  const setNames = (mod, names, fingerprints) => {
+    if (mod.names) return true;
+    const ok = Array.isArray(names) && names.length === mod.count && names.every((n) => typeof n === 'string')
+      && typeof fingerprints === 'string' && fingerprints.length === mod.count * FINGERPRINT_LENGTH && FINGERPRINTS.test(fingerprints);
+    if (!ok) {
+      safeError(new Error(`Patchstack probe names for ${mod.prefix} do not match its ${mod.count} probes; rules cannot target it.`));
+      return false;
+    }
+    mod.names = names;
+    mod.fingerprints = fingerprints;
+    return true;
+  };
+
+  /** Two files that claim one key: a rule meant for one would run in the other, so neither gets probes. */
+  const conflict = (key, a, b) => {
+    if (state.conflicts.has(key)) return;
+    state.conflicts.add(key);
+    for (const table of [state.entry, state.exit]) {
+      for (const q of [...table.keys()]) if (q.startsWith(FLAG_PREFIX + key)) table.delete(q);
+    }
+    commit();
+    safeError(new Error(`Patchstack probes of ${a} and ${b} share the key ${key}; their probes stay off.`));
+  };
+
+  const syncModules = () => {
+    for (; state.seen < ps.m.length; state.seen++) addModule(ps.m[state.seen]);
+  };
+  syncModules();
+
+  /** Names for a module: carried inline, given in a probe map, or read from the map next to its chunk. */
+  const namesOf = (mod) => {
+    if (mod.names) return true;
+    const mapped = state.mapped.get(mod.key);
+    if (mapped && setNames(mod, mapped.names, mapped.fingerprints)) return true;
+    if (state.located < ps.l.length) {
+      readProbeMaps();
+      const found = state.mapped.get(mod.key);
+      if (found && setNames(mod, found.names, found.fingerprints)) return true;
+    }
+    return false;
+  };
+
+  const addProbeMap = (map) => {
+    const modules = map && typeof map === 'object' && map.version === 2 && map.modules && typeof map.modules === 'object' ? map.modules : null;
+    if (!modules) return false;
+    for (const key of Object.keys(modules)) {
+      const entry = modules[key];
+      if (!KEY.test(key) || !entry || typeof entry !== 'object' || state.mapped.has(key)) continue;
+      state.mapped.set(key, { names: entry.names, fingerprints: entry.fingerprints });
+    }
+    return true;
+  };
+
+  const readProbeMaps = () => {
+    const files = nodeFiles();
+    const locations = ps.l.slice(state.located);
+    state.located = ps.l.length;
+    if (!files) return;
+    const { fs, path, url } = files;
+    for (const location of locations) {
+      let dir;
+      try {
+        dir = path.dirname(location.startsWith('file:') ? url.fileURLToPath(location) : location);
+      } catch {
+        continue;
+      }
+      for (let i = 0; i < PROBE_MAP_SEARCH_DEPTH; i++) {
+        if (state.searchedDirs.has(dir)) break;
+        state.searchedDirs.add(dir);
+        const file = path.join(dir, PROBE_MAP_FILE);
+        try {
+          const stat = fs.statSync(file, { throwIfNoEntry: false });
+          if (stat?.isFile() && stat.size <= PROBE_MAP_MAX_BYTES) {
+            addProbeMap(JSON.parse(fs.readFileSync(file, 'utf8')));
+            break;
+          }
+        } catch (error) {
+          safeError(new Error(`Patchstack probe map ${file} could not be read: ${error?.message ?? error}`));
+          break;
+        }
+        const up = path.dirname(dir);
+        if (up === dir || path.basename(dir) === 'node_modules') break;
+        dir = up;
+      }
+    }
+  };
+
+  const nameIndex = (mod) => {
+    if (mod.byName) return;
+    mod.byName = new Map();
+    mod.byFingerprint = new Map();
+    for (let k = 0; k < mod.count; k++) {
+      mod.byName.set(mod.names[k], k);
+      const fp = mod.fingerprints.slice(k * FINGERPRINT_LENGTH, (k + 1) * FINGERPRINT_LENGTH);
+      const list = mod.byFingerprint.get(fp);
+      if (list) list.push(k);
+      else mod.byFingerprint.set(fp, [k]);
+    }
+  };
+
+  const flagOf = (mod, k) => FLAG_PREFIX + mod.key + k.toString(36);
+
+  // A probe's ID, kept once its module's names are known: a key names one file's content, so it never changes.
+  const ids = new Map();
+  const idOf = (q) => {
+    const known = ids.get(q);
+    if (known !== undefined) return known;
+    const key = q.slice(FLAG_PREFIX.length, FLAG_PREFIX.length + KEY_LENGTH);
+    const k = parseInt(q.slice(FLAG_PREFIX.length + KEY_LENGTH), 36);
+    const mod = state.modules.get(key);
+    if (!mod) return q;
+    if (!mod.names) return `${mod.prefix}#${k}`;
+    const id = mod.prefix + mod.names[k];
+    if (ids.size < 65536) ids.set(q, id);
+    return id;
+  };
+
+  // ---- flags ----
+
+  const setFlag = (q, value) => {
+    try {
+      if (!hasOwn(g, q)) Object.defineProperty(g, q, { value, writable: true, configurable: true });
+      else if (g[q] !== value) g[q] = value;
+    } catch {
+      // A global scope that refuses the write leaves this probe dormant.
+    }
+  };
+
+  const hookFor = (q) => {
+    let hook = state.hooks.get(q);
+    if (hook) return hook;
+    hook = function patchstackProbe(self, ...args) {
+      enter(q, args, self);
+    };
+    hook.a = (self, args) => enter(q, args, self);
+    hook.r = (value, self) => leave(q, value, self);
+    state.hooks.set(q, hook);
+    return hook;
+  };
+
+  /**
+   * Make every probe global match the rule tables, checking the globals themselves rather than what was
+   * last written, so a refresh also repairs a global something else overwrote. Writing a global
+   * deoptimises the functions that read it, so one that already holds the right value is left alone.
+   */
+  function commit() {
+    const wanted = new Set([...state.entry.keys(), ...state.exit.keys()]);
+    for (const q of wanted) setFlag(q, hookFor(q));
+    for (const q of state.written) {
+      if (wanted.has(q)) continue;
+      setFlag(q, 0);
+      state.hooks.delete(q);
+    }
+    state.written = wanted;
+  }
+
+  // ---- rules ----
+
+  const compile = (rule, owner) => {
+    let signature;
+    try {
+      signature = JSON.stringify(rule.check);
+    } catch {
+      signature = null;
+    }
+    let checked = signature === null ? null : state.compiledChecks.get(signature);
+    if (!checked) {
+      checked = compileCheck(rule.check);
+      if (signature !== null) state.compiledChecks.set(signature, checked);
+    }
+    return {
+      id: String(rule.id),
+      owner,
+      target: rule.probe,
+      action: rule.action ?? 'block',
+      mode: rule.mode ?? 'monitor',
+      scope: rule.scope ?? 'request',
+      phase: checked.phase,
+      test: checked.test,
+      probes: new Set(),
+      unsupported: null,
+      unnamed: null,
+    };
+  };
+
+  /** Probes in one module that a compiled rule targets. */
+  const targetsIn = (compiled, mod) => {
+    const t = compiled.target;
+    if (state.conflicts.has(mod.key)) return [];
+    if (t.file !== undefined && mod.file !== t.file) return [];
+    if (t.versions !== undefined && !(mod.parsedVersion && satisfies(mod.parsedVersion, t.versions))) return [];
+    if (compiled.phase === 'return' && !mod.returnProbes) {
+      compiled.unsupported = 'the build that instrumented this package did not compile return probes in';
+      return [];
+    }
+    if (!namesOf(mod)) {
+      compiled.unnamed = `the names of the probes in ${mod.prefix} are not available (pass the build's probe map)`;
+      return [];
+    }
+    nameIndex(mod);
+    let found;
+    if (t.function !== undefined) {
+      const k = mod.byName.get(t.function);
+      found = k === undefined ? [] : [k];
+      if (t.fingerprint !== undefined) found = found.filter((k2) => mod.fingerprints.slice(k2 * 8, k2 * 8 + 8) === t.fingerprint);
+    } else {
+      found = mod.byFingerprint.get(t.fingerprint) ?? [];
+    }
+    return found.map((k) => flagOf(mod, k));
+  };
+
+  const attach = (compiled, q) => {
+    if (compiled.probes.size >= PROBE_RULE_LIMITS.maxTargetsPerRule || compiled.probes.has(q)) return;
+    compiled.probes.add(q);
+    const table = compiled.phase === 'return' ? state.exit : state.entry;
+    const list = table.get(q);
+    if (list) list.push(compiled);
+    else table.set(q, [compiled]);
+  };
+
+  const resolve = (compiled, mods) => {
+    for (const mod of mods) for (const q of targetsIn(compiled, mod)) attach(compiled, q);
+  };
+
+  const rebuild = () => {
+    state.entry.clear();
+    state.exit.clear();
+    state.rules = [];
+    for (const { rules } of state.owners.values()) state.rules.push(...rules);
+    state.enforcing = state.rules.filter((c) => c.action === 'block' && c.mode === 'block' && !c.forceMonitor).length;
+    for (const compiled of state.rules) {
+      compiled.probes.clear();
+      compiled.unsupported = null;
+      compiled.unnamed = null;
+      resolve(compiled, state.byPackage.get(compiled.target.package) ?? []);
+    }
+    commit();
+  };
+
+  const reportError = (compiled, error) => {
+    if (state.errorsReported.has(compiled.id)) return;
+    state.errorsReported.add(compiled.id);
+    safeError(new Error(`Patchstack probe rule ${compiled.id} could not be evaluated: ${error?.message ?? error}`));
+  };
+
+  const currentFrame = () => {
+    try {
+      return state.context?.getStore() ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Whether a throw here reaches the request's handler. The request must still be open, and the call must
+   * run in the handler's own chain: synchronously where the request began, where the handler's caller
+   * catches it; or, where the caller awaits the handler (`fetch(handler)`), also in a promise
+   * continuation. A timer, a socket or stream callback, an emitter fired later, or a promise nobody may
+   * await inherits the request's context but not its handler: a throw there could stop the process.
+   *
+   * Without a way to tell those apart, a throw is allowed only while `runInRequest` is still on the stack,
+   * or where an uncaught error ends one request, not the process (Workers, Vercel Edge).
+   */
+  const throwReaches = (frame) => {
+    if (frame === null || frame.open !== true) return false;
+    // Still inside `runInRequest` itself: the throw goes straight back to its caller.
+    if (frame.sync) return true;
+    if (state.tracking === null || frame.entry === null) return !state.fatalUncaught;
+    let resource;
+    try {
+      resource = state.tracking();
+    } catch {
+      return false;
+    }
+    if (resource === frame.entry) return true;
+    // A throw in a promise continuation rejects that promise; the rejection guard answers it if nothing awaits it.
+    return frame.awaited === true && (resource instanceof Promise || (state.continuation !== null && resource === state.continuation));
+  };
+
+  // A block thrown synchronously can still turn into a rejected promise nobody handles: inside an async
+  // function a route handler starts (Express 4 ignores the promise), or an async listener. For that, from
+  // each block until the rejections of that turn of the event loop have been seen, a listener answers a
+  // blocked request's rejection with the 403 and keeps it from ending the process. Any other rejection
+  // meanwhile is left to the application's own listeners, or treated as Node would without this one.
+  const blockedResponses = new WeakMap();
+  const rejections = { holds: 0, listening: false };
+  const onRejection = (reason) => {
+    if (reason instanceof Blocked || reason?.code === PROBE_BLOCKED_CODE) {
+      answerBlocked(blockedResponses.get(reason));
+      return;
+    }
+    if (process.listenerCount('unhandledRejection') > 1) return;
+    asNodeWould(reason);
+  };
+  const guardRejection = (error, frame) => {
+    if (!state.fatalUncaught) return;
+    try {
+      if (frame?.response) blockedResponses.set(error, frame.response);
+      rejections.holds++;
+      if (!rejections.listening) {
+        process.on('unhandledRejection', onRejection);
+        rejections.listening = true;
+      }
+      const release = () => {
+        if (--rejections.holds > 0 || !rejections.listening) return;
+        process.removeListener('unhandledRejection', onRejection);
+        rejections.listening = false;
+      };
+      // Read off globalThis: edge runtimes that do not list setImmediate refuse it as a free identifier.
+      const immediate = globalThis.setImmediate;
+      if (typeof immediate === 'function') immediate(release);
+      else setTimeout(release, 0);
+    } catch {
+      // Without a listener the block still stands; only its rejection goes unanswered.
+    }
+  };
+
+  const evaluate = (compiled, q, args, self, ret) => {
+    let verdict;
+    try {
+      verdict = compiled.test(args, self, ret, { left: CHECK_LIMITS.budget });
+    } catch (error) {
+      reportError(compiled, error);
+      return;
+    }
+    if (verdict === false) return;
+    const inconclusive = verdict !== true;
+    const frame = currentFrame();
+    const request = frame?.request ?? null;
+    if (inconclusive) state.stats.inconclusive++;
+    else state.stats.violations++;
+    const enforcing = !inconclusive && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
+    // A throw outside a request reaches no handler that turns it into a response — in an event listener or
+    // a timer it ends the process — so a block only happens inside a request the protection is handling.
+    // A rule with `scope: "caller"` vouches that its target's callers catch what it throws.
+    const outsideRequest = enforcing && !state.blockOutsideRequests && compiled.scope !== 'caller' && !throwReaches(frame);
+    const blocked = enforcing && !outsideRequest;
+    if (outsideRequest) state.stats.notBlockedOutsideRequest++;
+    // A rule whose events only feed a throttled report skips building the event inside its window.
+    let report = true;
+    if (compiled.reportEveryMs > 0) {
+      const key = blocked ? `${q}!` : q;
+      const t = compiled.now();
+      const last = compiled.reported.get(key);
+      if (last !== undefined && t - last < compiled.reportEveryMs) {
+        report = false;
+      } else {
+        if (compiled.reported.size >= 4096) compiled.reported.delete(compiled.reported.keys().next().value);
+        compiled.reported.set(key, t);
+      }
+    }
+    if (report) try {
+      state.report({
+        type: 'probe',
+        ruleId: compiled.id,
+        probe: idOf(q),
+        phase: compiled.phase,
+        action: compiled.action,
+        mode: compiled.mode,
+        blocked,
+        ...(inconclusive ? { inconclusive: true } : {}),
+        ...(outsideRequest ? { outsideRequest: true } : {}),
+        ...(request ? { request } : {}),
+      }, compiled.owner);
+    } catch {
+      // Reporting never changes what the call does.
+    }
+    if (blocked) {
+      state.stats.blocked++;
+      const error = new Blocked(compiled.id, idOf(q));
+      guardRejection(error, frame);
+      // A server that catches errors itself (Next.js renders its own 500) is told, so it answers 403.
+      if (frame !== null && frame.open === true && typeof frame.onBlock === 'function') {
+        try {
+          frame.onBlock(error);
+        } catch {
+          // Answering is best effort; the throw still stops the call.
+        }
+      }
+      throw error;
+    }
+  };
+
+  function enter(q, args, self) {
+    const list = state.entry.get(q);
+    if (list === undefined || state.busy > 0) return;
+    state.stats.hits++;
+    state.busy++;
+    try {
+      for (let i = 0; i < list.length; i++) evaluate(list[i], q, args, self, undefined);
+    } finally {
+      state.busy--;
+    }
+  }
+
+  function leave(q, value, self) {
+    const list = state.exit.get(q);
+    if (list === undefined || state.busy > 0) return value;
+    state.stats.hits++;
+    state.busy++;
+    try {
+      for (let i = 0; i < list.length; i++) evaluate(list[i], q, undefined, self, value);
+    } finally {
+      state.busy--;
+    }
+    return value;
+  }
+
+  function summary(owner, rejected) {
+    const active = [];
+    const pending = [];
+    const unsupported = [];
+    for (const c of state.owners.get(owner)?.rules ?? []) {
+      if (c.probes.size > 0) active.push({ id: c.id, probes: [...c.probes].map(idOf) });
+      else if (c.unsupported) unsupported.push({ id: c.id, reason: c.unsupported });
+      else if (c.unnamed) unsupported.push({ id: c.id, reason: c.unnamed });
+      else pending.push(c.id);
+    }
+    return { active, pending, rejected, unsupported };
+  }
+
+  // ---- the registry's interface ----
+
+  define('full', PROBE_RUNTIME_VERSION);
+  // Registration keeps the stub's behaviour, then resolves the active rules against the new module, so a
+  // rule whose package has not loaded yet takes effect the moment it does.
+  define('r', function register(k, c, x, f, n, h) {
+    const known = state.modules.get(String(k));
+    if (known) {
+      if (known.prefix !== x || known.count !== c) conflict(String(k), known.prefix, x);
+      return;
+    }
+    stubRegister.call(ps, k, c, x, f, n, h);
+    syncModules();
+    const mod = state.modules.get(String(k));
+    if (!mod || state.rules.length === 0) return;
+    let changed = false;
+    for (const compiled of state.rules) {
+      if (compiled.target.package !== mod.name) continue;
+      const before = compiled.probes.size;
+      resolve(compiled, [mod]);
+      changed ||= compiled.probes.size !== before;
+    }
+    if (changed) commit();
+  });
+  /**
+   * Replace the probe rules of one owner (a protection; `default` for direct calls) and re-resolve. Rules
+   * of every owner apply together. `forceMonitor` holds this owner's rules to reporting.
+   */
+  define('activate', function activate(rules, options = {}) {
+    const owner = options.owner ?? 'default';
+    const { accepted, rejected } = validateProbeRules(rules);
+    state.errorsReported.clear();
+    syncModules();
+    if (disabledByEnvironment()) {
+      state.owners.delete(owner);
+      rebuild();
+      return {
+        active: [],
+        pending: [],
+        rejected: accepted.map((r) => ({ id: String(r.id), reason: 'probes are switched off (PATCHSTACK_PROBES)' })).concat(rejected),
+        unsupported: [],
+      };
+    }
+    const compiled = [];
+    for (const rule of accepted) {
+      const c = compile(rule, owner);
+      c.forceMonitor = options.forceMonitor === true;
+      c.reportEveryMs = Number.isFinite(options.reportEveryMs) && options.reportEveryMs > 0 ? options.reportEveryMs : 0;
+      c.now = typeof options.now === 'function' ? options.now : Date.now;
+      c.reported = new Map();
+      compiled.push(c);
+    }
+    if (compiled.length === 0) state.owners.delete(owner);
+    else state.owners.set(owner, { rules: compiled });
+    // Checks no rule uses any more are dropped, so the cache stays the size of the rule set.
+    const inUse = new Set();
+    for (const { rules: list } of state.owners.values()) for (const c of list) inUse.add(c.test);
+    for (const [signature, checked] of state.compiledChecks) if (!inUse.has(checked.test)) state.compiledChecks.delete(signature);
+    rebuild();
+    if (!state.context && !state.blockOutsideRequests && !state.warnedNoContext && compiled.some((c) => c.action === 'block' && c.mode === 'block')) {
+      state.warnedNoContext = true;
+      safeError(new Error('This runtime has no AsyncLocalStorage, so blocking probe rules only report.'));
+    }
+    return summary(owner, rejected);
+  });
+  define('deactivate', function deactivate(options = {}) {
+    return ps.activate([], options);
+  });
+  define('configure', function configure(options = {}) {
+    if (typeof options.report === 'function') {
+      const report = options.report;
+      // The owner routes events between linked protections; a caller's own callback does not see it.
+      state.report = (event) => report(event);
+    }
+    // For linked protections, which route each event to the protection whose rule raised it.
+    if (typeof options.reportWithOwner === 'function') state.report = options.reportWithOwner;
+    if (options.report === null) state.report = defaultReport;
+    if (typeof options.onError === 'function' || options.onError === null) state.onError = options.onError;
+    if (typeof options.forceMonitor === 'boolean') state.forceMonitor = options.forceMonitor;
+    if (typeof options.blockOutsideRequests === 'boolean') state.blockOutsideRequests = options.blockOutsideRequests;
+    if (options.manifest !== undefined) {
+      if (!addProbeMap(options.manifest)) safeError(new Error('The probe map given to Patchstack is not a version 2 probe map.'));
+      else if (state.rules.length > 0) rebuild();
+    }
+  });
+  /** Run `fn` as part of a request: a blocking rule may throw inside it. `request` is reported with each event. */
+  // A request stays open until `fn` returns, or settles when it returns a promise; with a `response` that
+  // emits `finish` or `close` (Node's), until that response ends.
+  // `awaited` says the caller awaits `fn`'s promise, so a rejection in its promise chain reaches it. It
+  // defaults to true without a `response`: then what `fn` returns is the only way the request ends, so the
+  // caller takes it. With a response (Node, Express) the caller may ignore the promise.
+  // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
+  define('runInRequest', function runInRequest(request, fn, ...args) {
+    if (!state.context || state.enforcing === 0 || state.forceMonitor) return fn(...args);
+    const { response, awaited, onBlock, ...described } = request ?? {};
+    let entry = null;
+    try {
+      entry = state.tracking?.() ?? null;
+    } catch {
+      entry = null;
+    }
+    const frame = { request: described, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
+    const close = () => {
+      frame.open = false;
+    };
+    const waitsForResponse = response && typeof response.once === 'function' && response.writableEnded !== true;
+    if (waitsForResponse) {
+      try {
+        response.once('finish', close);
+        response.once('close', close);
+      } catch {
+        // A response that takes no listeners: the request ends with `fn`.
+      }
+    }
+    let result;
+    try {
+      result = state.context.run(frame, fn, ...args);
+    } catch (error) {
+      if (!waitsForResponse) close();
+      throw error;
+    } finally {
+      frame.sync = false;
+    }
+    if (!waitsForResponse) {
+      if (result && typeof result.then === 'function') {
+        Promise.resolve(result).then(close, close);
+      } else {
+        close();
+      }
+    }
+    return result;
+  });
+  /** Node's own `async_hooks`, from a caller that imports it, for Node versions without `getBuiltinModule`. */
+  define('useAsyncHooks', function useAsyncHooks(hooks) {
+    if (!state.context && typeof hooks?.AsyncLocalStorage === 'function') state.context = createRequestContext(hooks.AsyncLocalStorage);
+    trackResources(state, hooks?.executionAsyncResource);
+  });
+  define('status', function status() {
+    syncModules();
+    let probes = 0;
+    for (const mod of state.modules.values()) probes += mod.count;
+    return {
+      runtime: PROBE_RUNTIME_VERSION,
+      disabled: disabledByEnvironment(),
+      requestContext: state.context !== null,
+      modules: state.modules.size,
+      probes,
+      conflicts: state.conflicts.size,
+      rules: state.rules.map((c) => ({ id: c.id, action: c.action, mode: c.mode, phase: c.phase, probes: c.probes.size })),
+      stats: { ...state.stats },
+    };
+  });
+  define('find', function find(text, limit = 50) {
+    syncModules();
+    const out = [];
+    for (const mod of state.modules.values()) {
+      if (out.length >= limit) break;
+      if (!namesOf(mod)) continue;
+      for (let k = 0; k < mod.count && out.length < limit; k++) {
+        const id = mod.prefix + mod.names[k];
+        const fingerprint = mod.fingerprints.slice(k * 8, k * 8 + 8);
+        if (id.includes(text) || fingerprint === text) out.push({ probe: flagOf(mod, k), id, fingerprint });
+      }
+    }
+    return out;
+  });
+
+  return ps;
+}
+
+const unavailable = () => ({ active: [], pending: [], rejected: [], unsupported: [] });
+
+/** Replace the active probe rules. Rules whose package has not loaded yet stay pending until it does. */
+export function activateProbeRules(rules, options) {
+  return installProbeRuntime()?.activate(rules, options) ?? unavailable();
+}
+
+/** Switch every probe off. */
+export function deactivateProbeRules(options) {
+  return installProbeRuntime()?.deactivate(options) ?? unavailable();
+}
+
+/** Counts, active rules and hit statistics. */
+export function probeStatus() {
+  return installProbeRuntime()?.status() ?? null;
+}
+
+/**
+ * Where violations are reported (`report(event)`), where evaluation errors go (`onError`), whether blocking
+ * is held back so every rule only reports (`forceMonitor`), whether a block may happen outside a request
+ * (`blockOutsideRequests`), and a build's probe map (`manifest`).
+ */
+export function configureProbes(options) {
+  installProbeRuntime()?.configure(options);
+}
+
+/** Run `fn` as part of a request, so a blocking probe rule may throw inside it. */
+export function runInProbeRequest(request, fn, ...args) {
+  const ps = installProbeRuntime();
+  return ps ? ps.runInRequest(request, fn, ...args) : fn(...args);
+}
+
+/** Probe IDs containing `text`, or carrying `text` as their fingerprint. For finding a rule's target. */
+export function findProbes(text, limit) {
+  return installProbeRuntime()?.find(text, limit) ?? [];
+}

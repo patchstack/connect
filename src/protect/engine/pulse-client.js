@@ -13,6 +13,9 @@ const REQUEST_PATH_HEADER = 'X-Patchstack-Request-Path';
 const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 const DEEP_KEY_HEADER = 'X-Patchstack-Deep-Key';
 const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
+// Experimental dormant probes: the probe rule format this guard reads, and which probe rules took effect.
+const PROBES_HEADER = 'X-Patchstack-Probes';
+const PROBE_RULES_HEADER = 'X-Patchstack-Probe-Rules';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
@@ -45,8 +48,9 @@ export class PulseRuleClient {
   #detectionState;
   #buildId;
   #etagVariant;
+  #probes;
 
-  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl } = {}) {
+  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl, probes } = {}) {
     // Bounded so app STARTUP can't hang on a slow API: hosted platforms fail a deploy whose health
     // check is slow, and we always have a cache/bundled fallback to boot from.
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
@@ -58,6 +62,8 @@ export class PulseRuleClient {
     // The rule variant `etag` was served for (see `ruleVariant`). Left undefined, the etag is sent as given;
     // otherwise it is sent only when this request asks for the same variant.
     this.#etagVariant = etagVariant;
+    // Dormant probes, for a guard created with `probes`: `{ capability, state }`, each a header value or null.
+    this.#probes = probes && typeof probes === 'object' ? probes : null;
     this.#pulseAuth = pulseAuth ?? null;
     this.#fetchImpl = fetchImpl;
     // Whether this guard reports detections, declared on a request it already makes.
@@ -167,6 +173,12 @@ export class PulseRuleClient {
       headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
       headers[DEEP_KEY_HEADER] = '1';
       headers[RAW_REQUEST_HEADER] = '1';
+      // Claimed only while instrumented code is loaded and probes are not switched off, so the service
+      // sends probe rules only to a guard that can apply them.
+      if (typeof this.#probes?.capability === 'string') {
+        headers[PROBES_HEADER] = this.#probes.capability;
+        if (typeof this.#probes.state === 'string') headers[PROBE_RULES_HEADER] = this.#probes.state;
+      }
     }
     // Which rules this request asks for. A bundle is only revalidated against the same variant: a 304
     // answers "unchanged since the bundle you hold", and a bundle served for other capabilities or another
@@ -223,6 +235,8 @@ export class PulseRuleClient {
       whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
       whitelist_keys: data.whitelist_keys ?? {},
       ...enforcementField(data),
+      // Experimental probe rules, carried only when the API sends them; validated with the bundle.
+      ...(data.experimental_probes !== undefined ? { experimental_probes: data.experimental_probes } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
       // rather than bundle content, because it varies with the build asking and is also present on 304.
       build: buildVerdictOf(response.headers),

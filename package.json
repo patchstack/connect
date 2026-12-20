@@ -101,7 +101,9 @@
     "capabilities": "node scripts/emit-capabilities.mjs",
     "capabilities:check": "node scripts/emit-capabilities.mjs --check && node scripts/check-capability-version.mjs",
     "rule-contract": "node scripts/emit-rule-contract.mjs",
-    "rule-contract:check": "node scripts/emit-rule-contract.mjs --check"
+    "rule-contract:check": "node scripts/emit-rule-contract.mjs --check",
+    "probe-contract": "node scripts/emit-probe-contract.mjs",
+    "probe-contract:check": "node scripts/emit-probe-contract.mjs --check"
   },
   "engines": {
     "node": ">=22.12.0"
