@@ -22,6 +22,7 @@ import { fastifyAdapter } from './adapters/fastify.js';
 import { expressAdapter } from './adapters/express.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
 import { reportingChecks } from './reporting.js';
+import { wireProbes } from './probes.js';
 import { hasResolvableCredential, read } from './util.js';
 import { findRulesFile } from '../../build-stamp.js';
 import type { Adapter, VerifyCheck, WireOptions, ProtectResult, VerifyReport } from './types.js';
@@ -56,7 +57,10 @@ function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
   for (const candidate of matching) {
     const result = candidate.wire(cwd, opts);
     const verification = candidate.verify(cwd);
-    if (result.ok && verification.wired) return { status: 'wired', adapter: candidate.name, changed: result.changed };
+    if (result.ok && verification.wired) {
+      const probes = opts.probes ? wireProbes(cwd, candidate.name).changed : [];
+      return { status: 'wired', adapter: candidate.name, changed: [...result.changed, ...probes] };
+    }
     const plan = verification.checks.filter(check => !check.ok && !check.optional).map(check => check.hint ?? check.label).join('\n');
     first ??= { status: 'scaffolded', adapter: candidate.name, changed: result.changed, plan };
     if (result.changed.length > 0) break;
@@ -137,6 +141,7 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
     const { changed, dir } = scaffoldGeneric(cwd, opts);
     const plan = wiringPlan(cwd, dir);
     log(plan);
+    if (opts.probes) wireProbes(cwd, 'generic');
     return { status: 'scaffolded', adapter: 'generic', changed, plan };
   } catch (err) {
     log(`could not scaffold the guard (${(err as Error)?.message ?? err})`);

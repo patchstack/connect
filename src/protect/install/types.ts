@@ -8,6 +8,8 @@
 export interface WireOptions {
   /** Seed the broad demo sample rule set instead of the high-precision starter. */
   demo?: boolean;
+  /** Also add dormant probes to the app's build (experimental, off unless asked for). */
+  probes?: boolean;
 }
 
 export interface WireResult {

@@ -269,6 +269,8 @@ Usage:
                                                      generic guard + prints a wiring plan.
                                                      --demo seeds a broad sample rule set (for
                                                      demonstrations, not production).
+                                                     --probes also adds dormant probes to the
+                                                     app's build (experimental, off by default).
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -1410,8 +1412,9 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;
+  const probes = args.flags.get('probes') === true;
   try {
-    runProtect(process.cwd(), { demo });
+    runProtect(process.cwd(), { demo, probes });
   } catch (err) {
     console.warn(`patchstack protect: skipped (${(err as Error).message}).`);
   }
