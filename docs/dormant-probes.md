@@ -1,0 +1,292 @@
+# Dormant probes (experimental)
+
+Dormant probes let a probe rule check the arguments of one function inside a dependency, and block or
+report the call, without an upgrade, a restart or a redeploy. The rule can target the function an advisory
+names, so a fix that lives inside a library can be applied in front of that library while the upgrade waits.
+
+The feature is **experimental and off by default**. Nothing changes in an application until it adds one of
+the integrations below, and nothing is checked until a probe rule arrives.
+
+## How it works
+
+At build time (a bundler plugin) or load time (a Node module hook), Connect inserts one statement at the
+start of every function in `node_modules` that can do something by itself:
+
+```js
+function parse(str, opts) {if(typeof $ps1x8k2q0a3=="function")$ps1x8k2q0a3(this,str,opts);
+  // the original body, unchanged
+}
+```
+
+`$ps1x8k2q0a3` is a global that holds `0`. While it is `0` the branch is never taken, and the JIT compiles
+it down to a load and a test that predicts perfectly: the probe is dormant. Every probe has its own global,
+so a probe that is on costs nothing in any other function. The `typeof` keeps a function that is
+stringified and evaluated somewhere the flag does not exist (another realm, a browser page) running as if it
+had no probe. Dropping it was measured and saves nothing once V8 optimises the function.
+
+A function passes its parameters. A function that reads `arguments` itself (or calls `eval`), or whose
+parameters are destructured, passes `arguments` instead (`$ps….a(this, arguments)`). Naming `arguments` in a
+sloppy-mode function with plain parameters would make V8 keep them in a heap context, which costs something
+even while dormant, so this is only done where the function already pays for it.
+
+Functions of at most 120 characters with plain parameters whose body is empty or a single `return` of an
+expression without calls, assignments, computed-key reads, `in`, `instanceof`, `++`/`--` or `arguments`
+are left without a probe: a getter, an identity function, `a + b`. They cannot reach anything by
+themselves, their callers keep their probes, and leaving them as they are keeps them small enough for V8 to
+inline. The build lists them (`skipped` in the probe map) so a rule can target the caller instead.
+`trivialFunctions: true` keeps a probe in them as well.
+
+### Naming probes
+
+A probe global is `$ps` + an 8-character file key + the probe's index in the file. The key is a hash of the
+transform version, the file's probe ID prefix (package, version, file) and its source, so the same file
+always gets the same globals: in any build order, in any process or worker, from webpack's cache, in each
+environment of a Vite build, and when a framework bundles a build that already carries probes. Two copies of
+the same file share their probes. Two different files that hash to the same key are detected when the second
+registers; the runtime reports it through `onError` and keeps those probes off.
+
+Each instrumented file registers itself with one call that the registry stub defines:
+
+```js
+__patchstack_probes.r("1x8k2q0a", 3, "qs@6.10.2:lib/parse.js:", 0);
+```
+
+The probe names and fingerprints go in the build's probe map, `patchstack-probes.json`, written beside the
+server output (version 2: `modules`, by file key, each with `prefix`, `returnProbes`, `names`,
+`fingerprints` and `skipped`). The runtime finds it by looking beside the bundle and in up to six folders
+above it, or takes it from `probes: { manifest }`. Edge builds, the webpack loader used without its plugin
+and the load-time hooks keep the names in the code instead, since there is no file to read beside them.
+Browser builds get no probe map.
+
+Probe IDs look like
+
+```
+qs@6.10.2:lib/parse.js:parseObject
+handlebars@4.7.6:dist/cjs/handlebars/runtime.js:template.strict
+```
+
+Anonymous functions are named by position (`anon@12:4`). Each probe also has an 8-character fingerprint of
+its source as normalised tokens, which stays the same when a bundler renames locals or reformats code, so a
+rule can target a function in any build that contains it.
+
+Nothing here generates code from strings: no `eval`, no `new Function`. The runtime is part of
+`@patchstack/connect/protect` and runs on Workers and other edge runtimes.
+
+### What the transform handles
+
+Function declarations and expressions, arrows (a concise arrow becomes a block body), class methods,
+constructors (a derived constructor passes no `this`, since it may not be read before `super()`), getters and
+setters, static members, generators, async functions and async generators, object methods, default, rest and
+destructured parameters (a check sees the values passed), `new.target`, `super`, and sloppy-mode `arguments`
+(read, never written). Inserted code never adds a line, so line numbers in stack traces stay the same;
+bundler plugins emit source maps for the columns, naming each file relative to the output as the bundler
+does for application files. A file that does not parse, that belongs to no package, or that already
+carries probes is left unchanged. Hashbangs and `'use strict'` stay first in every bundle.
+
+What does change: `Function.prototype.toString()` shows the probe (evaluated elsewhere, the probe does
+nothing), and stack trace columns shift on the first line of a function body unless source maps are
+applied.
+
+## Turning it on
+
+### Probe rules at runtime
+
+```js
+import { createProtection } from '@patchstack/connect/protect';
+
+const protection = await createProtection({ token, probes: true });
+```
+
+With `probes: true`, probe rules delivered in the rule bundle's `experimental_probes` field are applied with
+the rest of the rules. Without it, that field is not read at all: not validated and not reported.
+
+A blocking rule throws only while the protection handles a request (`express()`, `node()` or
+`fetch(handler)`), where the error reaches the handler: `fetch(handler)` answers it with the same 403 as
+any other block, and express passes it to the error middleware. A call outside a request (a socket
+listener, a stream callback, a timer set up at start) is reported with `outsideRequest: true` and
+continues, since a throw there would reach nothing that answers it and could stop the process. Timers and
+promises started inside a request belong to that request. In monitor mode rules only report.
+
+`probes: { onProbe(event) {} }` receives every probe event; `protection.probeStatus()` lists the active rules,
+the request-context support, and any key conflicts. Probe hits also travel the detection path request
+rules use, at most once a minute per rule and probe. The rules fetch says which probe rules took effect
+(`X-Patchstack-Probe-Rules: active=…;pending=…;unsupported=…;rejected=…`) and that the site can run
+them (`X-Patchstack-Probes: experimental-1`).
+
+Several protections in one process each keep their own probe rules; the runtime applies all of them, and
+stopping one removes only its rules.
+
+The same API is available directly, for tests and for applications that manage rules themselves:
+`activateProbeRules(rules, { owner })`, `deactivateProbeRules({ owner })`, `probeStatus()`,
+`configureProbes({ report, onError, forceMonitor, blockOutsideRequests, manifest })`,
+`runInProbeRequest(request, fn)` and `findProbes(idOrFingerprint)`, all exported from
+`@patchstack/connect/protect`.
+
+### Instrumentation
+
+| Environment | How |
+|---|---|
+| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. Uses `module.registerHooks`; Node 24 or later. Plans (where the probes go, never code) are cached in one file, `node_modules/.cache/patchstack-probes/plans-v2.json`; a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
+| Vite, SvelteKit, Nuxt, Astro, Remix | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser); dependencies Vite leaves external are not instrumented (`ssr.noExternal`). Works under plain Rollup. |
+| esbuild | `patchstackProbesEsbuild()` in `plugins`. Node and neutral platforms; `client: true` for `platform: 'browser'`, or `target: 'edge'` for a Worker built as a browser bundle. Put it before plugins that load files themselves: it instruments files in the `file` namespace only. |
+| webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. |
+| Next.js (webpack) | `export default withPatchstackProbes(nextConfig)`. Server and edge builds. Turbopack is not supported yet. |
+
+Options common to every integration: `include` (package names to instrument, or `'*'`), `exclude`,
+`returnProbes` (`true` or a list of packages), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
+`manifest` (file name, or `false`). Edge targets instrument only packages with published advisories by
+default (`ADVISORY_PACKAGES`), since each probe costs a global and bundle bytes where both are scarce;
+`include: '*'` instruments everything.
+
+Return-value probes also let a rule check what a function returns. They rewrite every `return`, so they are
+off by default and can be switched on per package.
+
+`PATCHSTACK_PROBES=off` switches everything off: the plugins and hooks leave code unchanged, and the runtime
+refuses rules.
+
+## Probe rules
+
+Probe rules are **not part of the rule contract** (`rule-contract.json` is unchanged). Their schema is in
+[`src/protect/probes/probe-contract.json`](../src/protect/probes/probe-contract.json), pending a contract version
+that adopts it, and they travel in the bundle field `experimental_probes`, which current consumers ignore.
+
+```json
+{
+  "id": "qs-proto-segment",
+  "kind": "probe",
+  "probe": { "package": "qs", "versions": ">= 6.10.0, < 6.10.3", "file": "lib/parse.js", "function": "parseObject" },
+  "check": { "on": "arg:0.*", "type": "regex", "value": "/^\\[?__proto__\\]?$/" },
+  "action": "block",
+  "mode": "block"
+}
+```
+
+- `probe`: `package` (required), `versions` (npm or advisory range), `file`, `function` (the qualified name),
+  `fingerprint`. At least one of `function` and `fingerprint`.
+- `check`: a leaf `{ on, type, value }`, `{ on, match }` with any request-engine match, or `all` / `any` /
+  `not` of checks. `on` is `arg:<n>` with an optional path (`arg:1.options.depth`, `*` for every element),
+  `args` (the parameters, or every argument where the function reads `arguments`), `this`, or `return`.
+  Types: `maxLength`, `maxDepth`, `maxKeys`, `deniedKeys` (keys anywhere in an object, a path array or a
+  dotted path string), `typeof`, `absent`, `present`, `falsy`, `truthy`, `equals`, `regex`. Regexes go
+  through the same safety screen as request rules. `regex` and the request-engine matches compare one
+  scalar, so an object never matches them and a check never calls an application object's `toString`;
+  `deep_key` takes a single `key`.
+- Checks read own data properties only, as the request engine does: no getter, no `toString`, nothing
+  inherited. The exceptions are the built-in `source` of a regular expression and `size` of a `Map` or
+  `Set`, read through the engine's own accessors. One evaluation has one budget (100,000 steps) across every
+  walk it makes, and strings longer than 65,536 characters are not matched. A check that runs out of budget
+  or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and never
+  blocks. `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
+  decides where it can.
+- `action`: `block` (default) or `log`. `mode`: `monitor` (default) or `block`. A rule blocks only when its
+  action is `block`, its mode is `block`, protection runs in block mode, and the call happens inside a
+  request.
+- A blocked call throws `ProbeBlockedError` with the message `Blocked by Patchstack` and status 403. The rule
+  ID and probe are on non-enumerable fields, so an application that serialises the error does not reveal
+  its dependencies.
+
+## Limits
+
+- Code that is not bundled or loaded through the hooks is not instrumented: dependencies a bundler leaves
+  external, or packages loaded before the hooks are installed.
+- A blocked call throws. In an async function that is a rejected promise; in a generator it surfaces on the
+  first `next()`, not at the call.
+- Blocking needs a request context. Without `AsyncLocalStorage` (it is global on Workers with Node
+  compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so.
+- Each probe is a global of its own, about 85 bytes of heap. A bundle with tens of thousands of functions in
+  `node_modules` holds megabytes of them; `include` limits that to the packages that matter.
+- Where the global object is frozen or does not accept new properties, the stub leaves everything dormant
+  rather than fail. A registry that is not the stub's own (an element with that `id` on a page, a value
+  set by other code) is never adopted.
+- Fingerprints survive renaming and reformatting, but not syntax rewrites (an arrow turned into a function,
+  `const` downlevelled to `var`).
+- Node 22 module hooks fail one mixed CommonJS/ES module loading pattern, so the hook path is skipped before
+  Node 24 unless `allowBeforeNode24` is set. Use a build plugin there.
+- Turbopack has no plugin API for this yet.
+
+### Stable programmatic API
+
+`planProbes`, `checkPlan`, `renderPlan`, `transformProbes`, `probeIds`, `probesAt` (the probes enclosing a
+source position, innermost first; each record has `start`, `end`, `line` and `endLine`), `fileKey`,
+`flagName` and `fingerprintSource` from `@patchstack/connect/probes` are kept stable for tools that map a
+fix to the function it changes.
+
+## Cost
+
+`node scripts/bench-probes.mjs` (after `npm run build`) measures per-call time with every probe dormant,
+with one probe on elsewhere and with one probe on in the hot path, and the bundle size added.
+
+<!-- bench:start -->
+<!-- bench:end -->
+
+## Coverage against published advisories
+
+Each case under `tests/fixtures/probes/advisories` is a published npm advisory. The fixture package is a
+simplified reimplementation of the affected function in the file the advisory names, not the published
+package; the rule is derived from what the upstream fix rejects. `tests/probes/advisories.test.ts` runs every
+case in each environment: Node CommonJS, Node ES modules, Node load-time hooks, an esbuild bundle, a Vite SSR
+build, a webpack build, and an edge-like realm (no Node globals, code generation from strings disallowed). In
+each, dormant probes change nothing, the active rule blocks the input the fix rejects and passes benign input,
+and switching the rule off restores the dormant behaviour.
+
+<!-- coverage:start -->
+40 advisories across 33 packages pass in every environment (Node CJS, Node ESM, Node hooks, esbuild, Vite, webpack, edge).
+
+| Advisory | Fixture | Class | Probe target | Check |
+|---|---|---|---|---|
+| GHSA-2j2x-2gpw-g8fm | flat@5.0.0 | Prototype pollution | `index.js` `unflatten` | `{on: "arg:0", type: "deniedKeys", value: ["__proto__"]}` |
+| GHSA-35jh-r3h4-6jhm | lodash@4.17.11 | Code injection | `lodash.js` `anon@16:2.runInContext.template` | `{on: "arg:1.variable", type: "regex", value: "/[()=,{}\\[\\]\\/\\s]/"}` |
+| GHSA-3h5v-q93c-6h6q | ws@8.17.0 | Denial of service (uncaught exception) | `lib/websocket-server.js` `WebSocketServer.handleUpgrade` | `{all: [{on: "arg:0.method", type: "equals", value: "GET"}, {on: "arg:0.headers.upgrade", type: "absent"}]}` |
+| GHSA-3jfq-g458-7qm9 | tar@6.1.0 | Path traversal (arbitrary file write) | `lib/unpack.js` `Unpack.[CHECKPATH]` | `{all: [{on: "this.preservePaths", type: "falsy"}, {on: "arg:0.path", type: "regex", value: "/^(?:[A-Za-z]:)?[\\\\/](?:[\\\\/]\|[A-Za-z]:[\\\\/])/"}]}` |
+| GHSA-4jqc-8m5r-9rpr | set-value@4.0.0 | Prototype pollution | `index.js` `validateKey` | `{on: "arg:0", type: "deniedKeys", value: ["__proto__", "constructor", "prototype"]}` |
+| GHSA-5955-9wpr-37jh | tar@6.1.0 | Path traversal (arbitrary file write) | `lib/unpack.js` `Unpack.[CHECKPATH]` | `{all: [{on: "this.preservePaths", type: "falsy"}, {on: "arg:0.path", type: "regex", value: "/^[A-Za-z]:\\.\\.(?:[\\\\/]\|$)/"}]}` |
+| GHSA-5v2h-r2cx-5xgj | marked@4.0.9 | Regular expression denial of service | `` `Lexer.inlineTokens` | `{all: [{on: "this.tokens.links", type: "maxKeys", value: 0}, {on: "arg:0", type: "regex", value: "/(?:\\\\[\\[\\]][^\\\\]?){8,}/"}]}` |
+| GHSA-765h-qjxv-5f44 | handlebars@4.7.6 | Template injection | `dist/cjs/handlebars/compiler/javascript-compiler.js` `JavaScriptCompiler.depthedLookup` | `{on: "arg:0", type: "regex", value: "/[\"\\\\\\r\\n\\u2028\\u2029]/"}` |
+| GHSA-7wpw-2hjm-89gp | merge@2.1.0 | Prototype pollution | `lib/src/index.js` `_recursiveMerge` | `{on: "arg:1", type: "deniedKeys", value: ["__proto__", "constructor", "prototype"]}` |
+| GHSA-8hc4-vh64-cxmj | axios@1.7.3 | Server-side request forgery | `` `buildFullPath` | `{on: "arg:1", type: "regex", value: "/^\\/\\//"}` |
+| GHSA-9c47-m6qq-7p4h | json5@2.2.1 | Prototype pollution | `lib/parse.js` `module.exports` | `{on: "arg:0", type: "regex", value: "/(?:^\|[^\\w$])__proto__['\"]?\\s*:/"}` |
+| GHSA-9m6j-fcg5-2442 | url-parse@1.4.7 | Improper input validation (URL host confusion) | `index.js` `extractProtocol` | `{on: "arg:0", type: "regex", value: "/^(?:[a-z][a-z0-9.+-]*:)?\\/*\\\\/i"}` |
+| GHSA-9p95-fxvg-qgq2 | simple-git@3.14.1 | Command injection | `` `GitExecutorChain.gitResponse` | `{all: [{on: "arg:2.*", type: "equals", value: "-c"}, {on: "arg:2.*", type: "regex", value: "/^\\s*protocol\\.[a-z.]*allow/i"}]}` |
+| GHSA-9wv6-86v2-598j | path-to-regexp@0.1.9 | Regular expression denial of service | `index.js` `pathtoRegexp` | `{on: "arg:0", type: "regex", value: "/:\\w+(?:\\([^)]*\\))?[^\\/\\w:.(]+:\\w+(?![\\w(])/"}` |
+| GHSA-c2qf-rxjj-qqgw | semver@7.5.1 | Regular expression denial of service | `classes/range.js` `Range.parseRange` | `{on: "arg:0", type: "regex", value: "/\\s{16,}/"}` |
+| GHSA-f2jv-r9rf-7988 | handlebars@4.7.6 | Prototype access | `dist/cjs/handlebars/runtime.js` `template.container.strict` | `{on: "arg:1", match: {type: "in_array", value: ["constructor", "__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]}}` |
+| GHSA-f8q6-p94x-37v3 | minimatch@3.0.4 | Regular expression denial of service | `minimatch.js` `Minimatch` | `{on: "arg:0", type: "maxLength", value: 65536}` |
+| GHSA-ff7x-qrg7-qggm | dot-prop@5.1.0 | Prototype pollution | `index.js` `getPathSegments` | `{on: "arg:0", type: "regex", value: "/(?:^\|[^\\\\]\\.\|^\\.)(?:__proto__\|prototype\|constructor)(?:\\.\|$)/"}` |
+| GHSA-fhg7-m89q-25r3 | ua-parser-js@1.0.32 | Regular expression denial of service | `src/ua-parser.js` `fingerprint 3e29dd74` | `{on: "arg:0", type: "regex", value: "/\\s{64,}\\S/"}` |
+| GHSA-g4rg-993r-mgx7 | shell-quote@1.7.2 | Command injection | `index.js` `exports.quote` | `{on: "arg:0.*", type: "regex", value: "/[\\[\\\\\\]^_`]:/"}` |
+| GHSA-h9rv-jmmf-4pgx | serialize-javascript@2.1.0 | Cross-site scripting | `index.js` `module.exports.replacer` | `{on: "arg:1.source", type: "regex", value: "/[<>\\u2028\\u2029]/"}` |
+| GHSA-hjrf-2m68-5959 | jsonwebtoken@8.5.1 | Algorithm confusion | `verify.js` `module.exports` | `{all: [{on: "arg:0", type: "regex", value: "/^[^.]*(ImFsZyI6IkhT\|bGciOiJIU\|YWxnIjoiSF)/"}, {any: [{on: "arg:1", type: "regex", value: "/-----BEGIN [A-Z ]*(PUBLIC KEY\|CERTIFICATE)-----/"}, {all: [{not: {on: "arg:1", type: "typeof", value: "function"}}, {on: "arg:2.algorithms.*", type: "regex", value: "/^(RS\|PS\|ES)/"}]}]}]}` |
+| GHSA-hr2v-3952-633q | deep-extend@0.5.0 | Prototype pollution | `lib/deep-extend.js` `module.exports` | `{on: "args", type: "deniedKeys", value: ["__proto__"]}` |
+| GHSA-hrpp-h998-j3pp | qs@6.10.2 | Prototype pollution | `lib/parse.js` `parseObject` | `{on: "arg:0.*", type: "regex", value: "/^\\[?__proto__\\]?$/"}` |
+| GHSA-hxcc-f52p-wc94 | serialize-javascript@2.1.0 | Code injection | `index.js` `module.exports.replacer` | `{on: "arg:1", type: "regex", value: "/@__[FRDMSUI]-[0-9a-f]+-\\d+__@/"}` |
+| GHSA-jf85-cpcp-j695 | lodash@4.17.11 | Prototype pollution | `lodash.js` `anon@16:2.runInContext.safeGet` | `{all: [{on: "arg:1", type: "equals", value: "constructor"}, {on: "arg:0.constructor", type: "typeof", value: ["object", "string", "number", "boolean", "bigint", "symbol", "null"]}]}` |
+| GHSA-mh29-5h37-fv8m | js-yaml@4.1.0 | Prototype pollution | `` `mergeMappings` | `{on: "arg:2", type: "deniedKeys", value: ["__proto__"]}` |
+| GHSA-p493-635q-r6gr | pug-code-gen@3.0.1 | Code injection | `index.js` `Compiler` | `{all: [{not: {on: "arg:1.pretty", type: "typeof", value: "string"}}, {not: {on: "arg:1.pretty", type: "regex", value: "/^\\s*$/"}}]}` |
+| GHSA-p6mc-m468-83gw | lodash@4.17.11 | Prototype pollution | `lodash.js` `anon@16:2.runInContext.baseSet` | `{on: "arg:1", type: "deniedKeys", value: ["__proto__", "constructor", "prototype"]}` |
+| GHSA-pch5-whg9-qr2r | netmask@2.0.0 | Improper input validation (IP address parsing) | `lib/netmask.js` `ip2long` | `{on: "arg:0", type: "regex", value: "/(?:^\|\\.)0[0-7]*[89]/"}` |
+| GHSA-phwq-j96m-2c2q | ejs@3.1.6 | Template injection | `lib/ejs.js` `Template.compile` | `{any: [{on: "this.opts.outputFunctionName", type: "regex", value: "/^[0-9]\|[^0-9a-zA-Z_$]/"}, {on: "this.opts.localsName", type: "regex", value: "/^[0-9]\|[^0-9a-zA-Z_$]/"}, {on: "this.opts.destructuredLocals.*", type: "regex", value: "/^[0-9]\|[^0-9a-zA-Z_$]/"}]}` |
+| GHSA-pxg6-pf52-xh8x | cookie@0.6.0 | Header attribute injection | `index.js` `serialize` | `{any: [{not: {on: "arg:0", type: "regex", value: "/^[!#$%&'*+\\-.^_`\|~0-9A-Za-z]+$/"}}, {all: [{on: "arg:2.domain", type: "truthy"}, {not: {on: "arg:2.domain", type: "regex", value: "/^[.a-z0-9-]+$/i"}}]}, {all: [{on: "arg:2.path", type: "truthy"}, {not: {on: "arg:2.path", type: "regex", value: "/^[\\u0020-\\u003A\\u003D-\\u007E]*$/"}}]}]}` |
+| GHSA-qgmg-gppg-76g5 | validator@13.6.0 | Regular expression denial of service | `` `rtrim` | `{all: [{on: "arg:1", type: "absent"}, {on: "arg:0", type: "regex", value: "/\\s{64,}\\S/"}]}` |
+| GHSA-qqgx-2p2h-9c37 | ini@1.3.5 | Prototype pollution | `ini.js` `decode` | `{any: [{on: "arg:0", type: "regex", value: "/^\\s*\\[(?:[^\\]\\n]*\\.)?__proto__[.\\]]/m"}, {on: "arg:0", type: "regex", value: "/^\\s*__proto__\\[\\]/m"}]}` |
+| GHSA-qwph-4952-7xr6 | jsonwebtoken@8.5.1 | Signature verification skipped | `verify.js` `module.exports` | `{all: [{on: "arg:0", type: "regex", value: "/^[^.]*\\.[^.]*\\.$/"}, {not: {on: "arg:2.algorithms.*", type: "equals", value: "none"}}]}` |
+| GHSA-rp65-9cf3-cjxr | nth-check@2.0.0 | Regular expression denial of service | `lib/parse.js` `parse` | `{on: "arg:0", type: "regex", value: "/\\S\\s{32,}\\S/"}` |
+| GHSA-vh95-rmgr-6w4m | minimist@1.2.0 | Prototype pollution | `index.js` `module.exports.setArg` | `{on: "arg:0", type: "regex", value: "/(?:^\|\\.)__proto__(?:\\.\|$)\|(?:^\|\\.)(?<!constructor\\.)constructor\\.prototype(?:\\.\|$)/"}` |
+| GHSA-w9mr-4mfr-499f | ms@1.0.0 | Regular expression denial of service | `index.js` `parse` | `{on: "arg:0", type: "maxLength", value: 100}` |
+| GHSA-ww39-953v-wcq6 | glob-parent@5.1.1 | Regular expression denial of service | `index.js` `module.exports` | `{all: [{on: "arg:0", type: "regex", value: "/[{[]/"}, {on: "arg:0", type: "regex", value: "/\\/{32,}/"}]}` |
+| GHSA-xvch-5gv4-984h | minimist@1.2.0 | Prototype pollution | `index.js` `module.exports.setKey` | `{on: "arg:1", type: "deniedKeys", value: ["__proto__", "constructor"]}` |
+
+Studied and not covered:
+
+| Advisory | Package | Why |
+|---|---|---|
+| GHSA-74fj-2j2h-c42q | follow-redirects | Not expressible: the fix compares the redirect target host with the original host, two values from different calls. |
+| GHSA-r683-j2x4-v87g | node-fetch | Not expressible: same cross-host redirect comparison, made inside the redirect handling rather than at a call boundary. |
+| GHSA-3v6h-hqm4-2rg6 | adm-zip | Partial: entry names can be checked, but the fix resolves them against the extraction directory, which the check cannot see when it is set elsewhere. |
+| GHSA-crh6-fp67-6883 | @xmldom/xmldom | Partial: the fix checks the tree structure after insertion (multiple root elements), which an argument check sees only for direct inserts. |
+| GHSA-v88g-cgmw-v5xw | ajv | Not expressible precisely: the fix requires numeric values for keywords such as maximum wherever they appear in schema position; checks can test a value at a fixed path or find keys anywhere, but not test the value of every occurrence of a key. |
+| GHSA-xwcq-pm8m-c4vf | crypto-js | Configuration, not input: the fix changes the default hash and iteration count; a check can only require callers to pass them. |
+| GHSA-q4v7-4rhw-9hqm | node-serialize | No upstream fix to derive a check from. |
+| GHSA-2p57-rm9w-gvfp | ip | No upstream fix release to derive a check from. |
+
+Also studied, expressible, and left out to keep the suite to 40 cases: GHSA-6rw7-vpxm-498p (qs), GHSA-6w63-h3fj-q4vw (fast-xml-parser), GHSA-72xf-g2v4-qvf3 (tough-cookie), GHSA-776f-qx25-q3cc (xml2js), GHSA-78xj-cgh5-2h22 (ip), GHSA-cqmj-92xf-r6r9 (socket.io-parser), GHSA-jr5f-v2jv-69x6 (axios), GHSA-pppg-cpfq-h7wr (jsonpath-plus), GHSA-qwcr-r2fm-qrc7 (body-parser), GHSA-wc69-rhjr-hc9g (moment).
+<!-- coverage:end -->
