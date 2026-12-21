@@ -10,3 +10,5 @@ export declare function probeRuleWarnings(rule: unknown): string[];
 export declare function probeRuleProblem(rule: unknown): string | null;
 /** Split delivered probe rules into the usable ones and the rejected, with reasons. Never throws. */
 export declare function validateProbeRules(rules: unknown): { accepted: object[]; rejected: Array<{ id: string; reason: string }> };
+/** What `probes lint` holds against a rule the runtime would take: errors (not to deliver as is) and warnings. */
+export declare function probeRuleLintProblems(rule: unknown, options?: { allowRisky?: boolean; rules?: unknown[] }): { errors: string[]; warnings: string[] };

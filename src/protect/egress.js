@@ -498,8 +498,27 @@ export async function installEgressGuard({
 
     // The call runs with its own outbound record: the hosts it goes to (every redirect hop added as it
     // is screened) and the addresses the pre-screen checked for them.
-    const guarded = (input, init) =>
-      registry.context ? registry.context.run({ [OUTBOUND]: { hosts: new Set(), addresses: new Set() } }, () => guardedFetch(input, init)) : guardedFetch(input, init);
+    // Before Node 24 a context would slow every await in the process from the first call on, so the calls in
+    // flight share one record instead, kept while any of them runs.
+    const guarded = (input, init) => {
+      if (registry.context) return registry.context.run({ [OUTBOUND]: { hosts: new Set(), addresses: new Set() } }, () => guardedFetch(input, init));
+      const shared = (registry.shared ??= { hosts: new Set(), addresses: new Set(), calls: 0 });
+      shared.calls++;
+      const done = () => {
+        if (--shared.calls === 0) {
+          shared.hosts.clear();
+          shared.addresses.clear();
+        }
+      };
+      let result;
+      try {
+        result = guardedFetch(input, init);
+      } catch (error) {
+        done();
+        throw error;
+      }
+      return Promise.resolve(result).finally(done);
+    };
     const guardedFetch = async (input, init) => {
       const callerRedirect = (init && init.redirect) || (input && input.redirect) || 'follow';
 
@@ -1070,7 +1089,9 @@ function outboundRecord(registry) {
   try {
     const store = registry.context?.getStore();
     const record = store && typeof store === 'object' ? store[OUTBOUND] : null;
-    return record && record.hosts instanceof Set && record.addresses instanceof Set ? record : null;
+    if (record && record.hosts instanceof Set && record.addresses instanceof Set) return record;
+    const shared = registry.shared;
+    return shared && shared.calls > 0 ? shared : null;
   } catch {
     return null;
   }
@@ -1078,9 +1099,14 @@ function outboundRecord(registry) {
 // A resolver that already screens what it returns.
 const SCREENING = Symbol.for('patchstack.connect.screening-lookup');
 
-/** An AsyncLocalStorage for the outbound context, or null where the runtime has none. */
+/**
+ * An AsyncLocalStorage for the outbound context: on Node 24 and later, where it costs a promise nothing.
+ * Null before that, and where the runtime has none: the calls in flight then share one record.
+ */
 async function outboundContext() {
   try {
+    const major = Number(String(globalThis.process?.versions?.node ?? '').split('.')[0]);
+    if (!(major >= 24)) return null;
     const { AsyncLocalStorage } = await import('node:async_hooks');
     return typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;
   } catch {

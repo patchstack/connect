@@ -9,18 +9,22 @@
 //
 // The module adds the Rollup plugin to Nitro's server build. A preset that runs outside Node (Cloudflare,
 // Vercel Edge, Netlify Edge, Deno) gets the edge target. Node presets trace their dependencies and copy
-// them beside the output unbundled, where a build plugin cannot reach them, so the module asks Nitro to
-// bundle them (`noExternals`) unless `bundleDependencies` is false; then load them through the Node
-// load-time hooks or run `patchstack-connect probes instrument .output/server`.
+// them beside the output unbundled, where a build plugin cannot reach them: once the build is written, the
+// module instruments that copy on disk (`.output/server/node_modules`), as `probes instrument` would. It
+// never changes what Nitro bundles unless `bundleDependencies: true`, which sets `noExternals` where the
+// config says nothing about externals (bundling breaks native packages such as sharp).
 //
 // It also adds a runtime plugin (`@patchstack/connect/probes/nitro-runtime`) that runs each request as a
 // probe request, so a probe rule blocks with 403 on every preset, edge and serverless included.
 // `requestSeam: false` leaves it out.
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { probesDisabled } from './build.js';
+import { instrumentOnDisk } from './disk.js';
 import { patchstackProbes, type ViteProbeOptions } from './vite.js';
 
 interface NitroLike {
-  options: { node?: boolean; preset?: string; noExternals?: unknown; externals?: unknown; plugins?: string[] };
+  options: { node?: boolean; preset?: string; noExternals?: unknown; externals?: unknown; plugins?: string[]; output?: { serverDir?: string } };
   hooks: { hook(name: string, fn: (...args: any[]) => unknown): unknown };
 }
 
@@ -51,7 +55,24 @@ export function patchstackProbesNitro(options: NitroProbeOptions = {}): { name: 
       // listed in `externals.external` (a native module such as sharp), are the config's to decide.
       const externals = nitro.options.externals as { external?: unknown[] } | undefined;
       const listed = Array.isArray(externals?.external) && externals.external.length > 0;
-      if (!edge && buildOptions.bundleDependencies !== false && nitro.options.noExternals === undefined && !listed) nitro.options.noExternals = true;
+      const bundle = !edge && buildOptions.bundleDependencies === true && nitro.options.noExternals === undefined && !listed;
+      if (bundle) nitro.options.noExternals = true;
+      // The traced dependencies Nitro copies beside the output, instrumented where they were written.
+      if (!edge && !bundle) {
+        nitro.hooks.hook('compiled', () => {
+          const serverDir = nitro.options.output?.serverDir;
+          if (typeof serverDir !== 'string') return;
+          const modules = join(serverDir, 'node_modules');
+          if (!existsSync(modules)) return;
+          try {
+            const include = Array.isArray(buildOptions.include) ? [...buildOptions.include] : ['*', 'profile:advisories', 'profile:nitro'];
+            const result = instrumentOnDisk(modules, { include, ...(buildOptions.exclude ? { exclude: [...buildOptions.exclude] } : {}) });
+            console.log(`[patchstack] dormant probes: instrumented ${result.instrumented} files of the server's traced dependencies`);
+          } catch (error) {
+            console.warn(`[patchstack] dormant probes: the server's traced dependencies were left without probes (${(error as Error)?.message ?? error}); run \`patchstack-connect probes instrument ${modules}\``);
+          }
+        });
+      }
       nitro.hooks.hook('rollup:before', (_nitro: unknown, config: { plugins?: unknown }) => {
         const plugin = patchstackProbes({ target: edge ? 'edge' : 'node', ...buildOptions, bundleDependencies: false });
         const plugins = config.plugins;

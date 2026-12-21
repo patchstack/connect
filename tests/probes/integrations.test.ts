@@ -223,7 +223,7 @@ describe('Vite plugin', () => {
   let cleanup = () => {};
   afterEach(() => cleanup());
 
-  it('bundles the SSR build dependencies so they get probes, unless told not to', async () => {
+  it('leaves what the SSR build bundles alone by default, and bundles dependencies only when asked', async () => {
     const { dir, remove } = scratchDir('vite-externals');
     cleanup = remove;
     cpSync(fixture, dir, { recursive: true });
@@ -239,25 +239,29 @@ describe('Vite plugin', () => {
     };
     // Only the listed packages (by default, those with advisories) are bundled: some packages do not
     // survive being bundled, and the rest get probes at load time or on disk.
-    const bundled = await build('default', patchstackProbes({ include: ['edgecases', 'kept'] }), { external: ['kept'] });
+    // By default nothing changes in what Vite bundles: an external dependency stays external.
+    const untouched = await build('untouched', patchstackProbes({ include: ['edgecases', 'kept'] }));
+    expect(untouched).toMatch(/from ["']edgecases["']/);
+    expect(patchstackProbes().config({}, { command: 'build' })).toBeNull();
+    const bundled = await build('default', patchstackProbes({ include: ['edgecases', 'kept'], bundleDependencies: true }), { external: ['kept'] });
     expect(bundled).toContain('edgecases@1.0.0:index.js:');
     // What the config keeps external stays external.
     expect(bundled).toMatch(/from ["']kept["']/);
-    expect(await build('unlisted', patchstackProbes({ include: ['other'] }))).toMatch(/from ["']edgecases["']/);
-    // The default bundles the packages with advisories, less those that load parts of themselves by name.
-    const defaults = patchstackProbes().config({}, { command: 'build' })!.ssr.noExternal as string[];
+    expect(await build('unlisted', patchstackProbes({ include: ['other'], bundleDependencies: true }))).toMatch(/from ["']edgecases["']/);
+    // Asked to bundle, it bundles the packages with advisories, less those that load parts of themselves by name.
+    const defaults = patchstackProbes({ bundleDependencies: true }).config({}, { command: 'build' })!.ssr.noExternal as string[];
     expect(defaults).toEqual(expect.arrayContaining(['qs', 'liquidjs', 'jsonata', 'handlebars']));
     expect(ADVISORY_PACKAGES.filter((n) => !defaults.includes(n)).sort()).toEqual(['@adonisjs/bodyparser', '@mikro-orm/core', '@payloadcms/drizzle', 'jspdf', 'mongoose', 'next-auth', 'protobufjs', 'sequelize']);
-    expect((patchstackProbes({ include: ['*', 'mongoose'] }).config({}, { command: 'build' })!.ssr.noExternal as string[])).toContain('mongoose');
+    expect((patchstackProbes({ include: ['*', 'mongoose'], bundleDependencies: true }).config({}, { command: 'build' })!.ssr.noExternal as string[])).toContain('mongoose');
     const external = await build('external', patchstackProbes({ bundleDependencies: false }));
     expect(external).not.toContain('edgecases@1.0.0');
-    expect(patchstackProbes().config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();
+    expect(patchstackProbes({ bundleDependencies: true }).config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();
     // A failed build that bundled dependencies says how to keep them external.
     const warned: string[] = [];
     const warn = console.warn;
     console.warn = (message: string) => warned.push(message);
     try {
-      const plugin = patchstackProbes();
+      const plugin = patchstackProbes({ bundleDependencies: true });
       plugin.config({}, { command: 'build' });
       plugin.buildEnd(new Error('MISSING_EXPORT'));
     } finally {
@@ -478,21 +482,21 @@ describe('webpack and Next.js', () => {
     expect(withPatchstackProbes({}, { turbopack: false })).not.toHaveProperty('turbopack');
   });
 
-  it('bundle Pages Router dependencies unless the config or the options say otherwise', () => {
-    expect(withPatchstackProbes({}, { turbopack: false }).bundlePagesRouterDependencies).toBe(true);
-    expect(withPatchstackProbes({ bundlePagesRouterDependencies: false }, { turbopack: false }).bundlePagesRouterDependencies).toBe(false);
-    expect(withPatchstackProbes({}, { turbopack: false, bundleDependencies: false })).not.toHaveProperty('bundlePagesRouterDependencies');
+  it('bundle Pages Router dependencies only when asked, and never over the config', () => {
+    expect(withPatchstackProbes({}, { turbopack: false })).not.toHaveProperty('bundlePagesRouterDependencies');
+    expect(withPatchstackProbes({}, { turbopack: false, bundleDependencies: true }).bundlePagesRouterDependencies).toBe(true);
+    expect(withPatchstackProbes({ bundlePagesRouterDependencies: false }, { turbopack: false, bundleDependencies: true }).bundlePagesRouterDependencies).toBe(false);
   });
 
   it('wrap what a config function or promise gives, keeping every setting', async () => {
     const fromFunction = withPatchstackProbes((phase: string, { defaultConfig }: { defaultConfig: object }) => ({ ...defaultConfig, phase, reactStrictMode: true }), { turbopack: false });
     const config = fromFunction('phase-production-build', { defaultConfig: { poweredByHeader: false } }) as any;
-    expect(config).toMatchObject({ phase: 'phase-production-build', reactStrictMode: true, poweredByHeader: false, bundlePagesRouterDependencies: true });
+    expect(config).toMatchObject({ phase: 'phase-production-build', reactStrictMode: true, poweredByHeader: false });
     expect(config.webpack).toBeTypeOf('function');
     const asyncFunction = withPatchstackProbes(async () => ({ reactStrictMode: true }), { turbopack: false });
-    expect(await asyncFunction()).toMatchObject({ reactStrictMode: true, bundlePagesRouterDependencies: true });
+    expect(await asyncFunction()).toMatchObject({ reactStrictMode: true });
     const promised = await withPatchstackProbes(Promise.resolve({ reactStrictMode: true }), { turbopack: false });
-    expect(promised).toMatchObject({ reactStrictMode: true, bundlePagesRouterDependencies: true });
+    expect(promised).toMatchObject({ reactStrictMode: true });
   });
 
   it('change nothing with PATCHSTACK_PROBES=off', () => {
@@ -769,10 +773,14 @@ describe('Nitro and Nuxt modules', () => {
     return { nitro: { options, hooks: { hook: (name: string, fn: (...args: any[]) => unknown) => (hooks[name] = fn) } }, hooks };
   };
 
-  it("add the plugin to Nitro's Rollup build, and bundle dependencies on Node presets", () => {
+  it("add the plugin to Nitro's Rollup build, and bundle dependencies on Node presets only when asked", () => {
     const { nitro, hooks } = fakeNitro({ node: true });
     patchstackProbesNitro().setup(nitro);
-    expect(nitro.options.noExternals).toBe(true);
+    expect(nitro.options.noExternals).toBeUndefined();
+    const asked = fakeNitro({ node: true });
+    patchstackProbesNitro({ bundleDependencies: true }).setup(asked.nitro);
+    expect(asked.nitro.options.noExternals).toBe(true);
+    expect(asked.hooks.compiled).toBeUndefined();
     const config = { plugins: [{ name: 'other' }] as any[] };
     hooks['rollup:before']!(nitro, config);
     expect(config.plugins.map((p) => p.name)).toEqual(['other', 'patchstack:probes']);
@@ -792,11 +800,33 @@ describe('Nitro and Nuxt modules', () => {
 
   it("leave Nitro's externals to a config that says something about them", () => {
     const off = fakeNitro({ node: true, noExternals: false });
-    patchstackProbesNitro().setup(off.nitro);
+    patchstackProbesNitro({ bundleDependencies: true }).setup(off.nitro);
     expect(off.nitro.options.noExternals).toBe(false);
     const listed = fakeNitro({ node: true, externals: { external: ['sharp'] } });
-    patchstackProbesNitro().setup(listed.nitro);
+    patchstackProbesNitro({ bundleDependencies: true }).setup(listed.nitro);
     expect(listed.nitro.options.noExternals).toBeUndefined();
+  });
+
+  it("instrument the traced dependencies Nitro copies beside the output, once the build is written", () => {
+    const { dir, remove } = scratchDir('nitro-output');
+    try {
+      const pkg = join(dir, 'server', 'node_modules', 'qs');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'qs', version: '6.10.2', main: 'index.js' }));
+      writeFileSync(join(pkg, 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      const { nitro, hooks } = fakeNitro({ node: true, output: { serverDir: join(dir, 'server') } });
+      patchstackProbesNitro().setup(nitro);
+      const log = console.log;
+      console.log = () => {};
+      try {
+        hooks.compiled!(nitro);
+      } finally {
+        console.log = log;
+      }
+      expect(readFileSync(join(pkg, 'index.js'), 'utf8')).toMatch(/\$ps_?[0-9a-z]{11}/);
+    } finally {
+      remove();
+    }
   });
 
   it('add the runtime plugin that runs each request as a probe request, once, unless told not to', () => {

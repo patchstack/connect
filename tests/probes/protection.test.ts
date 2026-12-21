@@ -464,7 +464,7 @@ describe('probe rules delivered with the rule bundle', () => {
     } as never;
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
-      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-6');
+      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-7');
       // This guard opted out of reporting, so the coverage leaves the package names out.
       expect(calls[0]!['X-Patchstack-Probe-Coverage']).toMatch(/^modules=1;packages=1;digest=[0-9a-f]{8};site=none$/);
       await protection.refresh!();
@@ -515,7 +515,7 @@ describe('probe rule delivery', () => {
     const calls: Array<Record<string, string>> = [];
     try {
       const protection = await createProtection(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir));
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-6', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-7', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(protection.probeStatus()).toBeNull();
       // A dependency loads after the guard was built: the next refresh links it, with the rules held so far.
       const lib = loadLib();
@@ -629,7 +629,7 @@ describe('probe rule delivery', () => {
     calls.length = 0;
     try {
       const protection = await createProtection({ ...(pulse(() => ({ firewall: [], experimental_probes: [{ id: 'bad' }] }), calls, heldDir) as object), onRuleRejected: (r: unknown) => rejected.push(r) } as never);
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-6', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-7', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(rejected).toEqual([]);
       expect((globalThis as any).__patchstack_probes).toBeUndefined();
       await protection.stop();
@@ -834,5 +834,46 @@ describe('probe detections', () => {
     expect(state.length).toBeLessThanOrEqual(2048 + 20);
     expect(state.endsWith(';truncated=1')).toBe(true);
     link.detach();
+  });
+});
+
+describe('the switch that turns every probe rule off, and what a guard says', () => {
+  beforeEach(() => {
+    resetProbeGlobals();
+    configureProbes({ report: () => {} });
+  });
+
+  it('holds over the bundle\'s rules, a local PATCHSTACK_MODE=block, and at startup', async () => {
+    vi.stubEnv('PATCHSTACK_MODE', 'block');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const lib = loadLib();
+      const rules = { firewall: [], experimental_probes: [probeRule], experimental_probes_off: true };
+      const protection: any = await createProtection({ rules, mode: 'block' });
+      expect((await inRequest(protection, () => lib.parse('too long'))).status).toBe(200);
+      expect(warn.mock.calls.flat().join(' ')).toMatch(/switched off by Patchstack/);
+      await protection.stop();
+      const configuration = { ...probeRule, id: 'C1', action: 'configuration' };
+      expect(startProbeRules([{ firewall: [], experimental_probes: [configuration], experimental_probes_off: true }])).toBe(false);
+    } finally {
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('says once in the log where a block rule could not finish its check and let the call through', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const lib = loadLib();
+      const rule = { ...probeRule, check: { on: 'arg:0', type: 'regex', value: '/^zzz/' } };
+      const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [rule] }, mode: 'block' });
+      const long = 'a'.repeat(200_000);
+      expect((await inRequest(protection, () => lib.parse(long).length)).status).toBe(200);
+      expect((await inRequest(protection, () => lib.parse(long).length)).status).toBe(200);
+      expect(warn.mock.calls.flat().filter((l) => /P1 could not finish checking/.test(String(l)))).toHaveLength(1);
+      await protection.stop();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

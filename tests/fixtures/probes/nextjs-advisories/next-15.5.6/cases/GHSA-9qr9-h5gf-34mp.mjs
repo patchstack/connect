@@ -16,6 +16,7 @@ export default {
     probe: { package: 'next', versions: '>= 15.0.0 < 15.5.7', file: 'dist/compiled/next-server/app-page.runtime.prod.js', function: 'getOutlinedModel' },
     check: { on: 'arg:1', type: 'regex', value: '/(?:^|:)(?:__proto__|constructor|prototype)(?::|$)/' },
     scope: 'caller',
+    outsideRequest: 'block',
   },
   run: (reference) => runtime.decodeReply([{ title: 'a', tags: ['x'] }], reference),
   shows: (observed) => observed.result === '(function)',

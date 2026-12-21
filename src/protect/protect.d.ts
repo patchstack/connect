@@ -639,6 +639,10 @@ export interface ProbeRule {
    * `caller`: also outside a request, for a target whose callers are known to catch what it throws.
    */
   scope?: 'request' | 'caller';
+  /** Where the check cannot finish: `report` (default) or `block`, for a block rule. */
+  inconclusive?: 'report' | 'block';
+  /** Where no request is running (startup, a timer, a job): `report` (default) or `block`. */
+  outsideRequest?: 'report' | 'block';
   /** The generic class the rule belongs to (`prototype-pollution`, `shell-metacharacters`, `path-traversal-write`). */
   class?: string;
 }
@@ -694,7 +698,7 @@ export interface ProbeStatus {
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
   rules: Array<{ id: string; class?: string; action: string; mode: string; phase: string; probes: number }>;
-  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number };
+  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number; /** Calls a paused rule (one whose checks used too much CPU) did not check. */ paused: number };
 }
 
 export interface ProbeActivateOptions {

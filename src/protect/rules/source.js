@@ -262,11 +262,29 @@ export const HOLD_PROBE_RULES = Symbol.for('@patchstack/connect.holdProbeRules')
  */
 function withDeliveredProbes(kept, res, options) {
   if (!(options.probes || options[HOLD_PROBE_RULES])) return kept;
-  // An update without the field carries no probe rules, as an accepted one would: none are kept running.
+  // The switch that turns every probe rule off holds even on an update refused for its other rules.
+  if (res?.experimental_probes_off === true) return { ...kept, experimental_probes: [], experimental_probes_off: true };
+  // A refused update that says nothing about probe rules changes none: those running keep running.
+  if (res?.experimental_probes === undefined) return kept;
   const probes = normalizeBundle({ firewall: [], experimental_probes: res?.experimental_probes ?? [] }, options).experimental_probes;
   const site = res?.experimental_site !== undefined && siteFieldProblem(res.experimental_site) === null ? { experimental_site: res.experimental_site } : {};
   const { experimental_site: _previous, ...rest } = kept;
   return { ...rest, experimental_probes: probes ?? [], ...site };
+}
+
+/**
+ * The bundled rules, as a fallback where no fetched rules are at hand: its probe rules that change calls
+ * (patch) or throw where no request handles it (`scope: "caller"`, `outsideRequest: "block"`) only report.
+ * The bundle was written at build time; a rule withdrawn since must not come back enforcing on a cold
+ * start that cannot reach the service.
+ */
+function withSnapshotProbesReporting(bundle) {
+  if (!Array.isArray(bundle?.experimental_probes)) return bundle;
+  const experimental_probes = bundle.experimental_probes.map((rule) =>
+    rule && typeof rule === 'object' && rule.mode === 'block' && (rule.action === 'patch' || rule.scope === 'caller' || rule.outsideRequest === 'block')
+      ? { ...rule, mode: 'monitor' }
+      : rule);
+  return { ...bundle, experimental_probes };
 }
 
 export async function resolveRules(options, store, ctx = {}) {
@@ -329,7 +347,7 @@ export async function resolveRules(options, store, ctx = {}) {
       if (prior?.bundle) {
         return fromSource(withDeliveredProbes(served(normalizeBundle(prior.bundle, options), cacheConfirmed), delivered, options), 'cache', 'update rejected', prior.fetchedAt ?? null);
       }
-      if (options.rules) return fromSource(withDeliveredProbes(local(normalizeBundle(options.rules, options)), delivered, options), 'bundled', 'update rejected', bundledAt);
+      if (options.rules) return fromSource(withDeliveredProbes(withSnapshotProbesReporting(local(normalizeBundle(options.rules, options))), delivered, options), 'bundled', 'update rejected', bundledAt);
       return fromSource(withDeliveredProbes(emptyBundle(), delivered, options), 'empty', 'update rejected');
     };
     if (res.success && res.notModified && refusedHere) {
@@ -358,7 +376,7 @@ export async function resolveRules(options, store, ctx = {}) {
       const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
       if (verdict.refused.length > 0) {
         reportRejections(verdict.refused, options, 'rule update rejected');
-        const delivered = { experimental_probes: res.experimental_probes };
+        const delivered = { experimental_probes: res.experimental_probes, experimental_probes_off: res.experimental_probes_off };
         store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: identity.id, ...delivered });
         return keepPrevious(delivered);
       }
@@ -377,7 +395,7 @@ export async function resolveRules(options, store, ctx = {}) {
     }
     if (options.rules) {
       notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); using bundled fallback`), 'onError');
-      return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', res.error ?? 'no usable response', bundledAt);
+      return fromSource(withSnapshotProbesReporting(local(normalizeBundle(options.rules, options))), 'bundled', res.error ?? 'no usable response', bundledAt);
     }
     notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); no cache — running with no rules`), 'onError');
     return fromSource(emptyBundle(), 'empty', res.error ?? 'no usable response');
@@ -413,7 +431,7 @@ export async function resolveRules(options, store, ctx = {}) {
     const now = Date.now();
     const keepPrevious = (delivered) => {
       if (prior?.bundle) return fromSource(withDeliveredProbes(remote(normalizeBundle(prior.bundle, options)), delivered, options), 'cache', 'update rejected', prior.fetchedAt ?? null);
-      if (options.rules) return fromSource(withDeliveredProbes(local(normalizeBundle(options.rules, options)), delivered, options), 'bundled', 'update rejected', bundledAt);
+      if (options.rules) return fromSource(withDeliveredProbes(withSnapshotProbesReporting(local(normalizeBundle(options.rules, options))), delivered, options), 'bundled', 'update rejected', bundledAt);
       return fromSource(withDeliveredProbes(emptyBundle(), delivered, options), 'empty', 'update rejected');
     };
     if (res.success && res.notModified && refused) return keepPrevious(refused);
@@ -431,7 +449,7 @@ export async function resolveRules(options, store, ctx = {}) {
       const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
       if (verdict.refused.length > 0) {
         reportRejections(verdict.refused, options, 'rule update rejected');
-        const delivered = { experimental_probes: res.experimental_probes };
+        const delivered = { experimental_probes: res.experimental_probes, experimental_probes_off: res.experimental_probes_off };
         store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: null, ...delivered });
         return keepPrevious(delivered);
       }
@@ -447,7 +465,7 @@ export async function resolveRules(options, store, ctx = {}) {
     }
     if (options.rules) {
       notify(options.onError, new Error(`rule fetch failed (${res.error ?? 'no usable response'}); using bundled fallback`), 'onError');
-      return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', res.error ?? 'no usable response', bundledAt);
+      return fromSource(withSnapshotProbesReporting(local(normalizeBundle(options.rules, options))), 'bundled', res.error ?? 'no usable response', bundledAt);
     }
     notify(options.onError, new Error(`rule fetch failed (${res.error ?? 'no usable response'}); no cache — running with no rules`), 'onError');
     return fromSource(emptyBundle(), 'empty', res.error ?? 'no usable response');
@@ -506,7 +524,12 @@ export function normalizeBundle(b, options = {}) {
   // or holding them until instrumented code loads (`HOLD_PROBE_RULES`): otherwise the field is dropped unread,
   // so nothing about probes runs or is reported. They are validated per rule by the probe runtime's rules,
   // and a bundle without them normalises as before.
-  const probes = b?.experimental_probes === undefined || !(options.probes || options[HOLD_PROBE_RULES]) ? null : validateProbeRules(b.experimental_probes);
+  // `experimental_probes_off: true` switches every probe rule off, whatever else the bundle, the local
+  // mode or the environment says: the service's way to stop them everywhere at once.
+  const probesOff = b?.experimental_probes_off === true;
+  const probes = probesOff
+    ? { accepted: [], rejected: [] }
+    : b?.experimental_probes === undefined || !(options.probes || options[HOLD_PROBE_RULES]) ? null : validateProbeRules(b.experimental_probes);
   // Rejections are reported by a guard that runs probe rules; one only holding them says nothing yet.
   if (probes && probes.rejected.length > 0 && options.probes) {
     const report = options.onRuleRejected;
@@ -520,6 +543,7 @@ export function normalizeBundle(b, options = {}) {
     whitelist_keys: checked.whitelist_keys,
     ...(enforcement === 'block' || enforcement === 'dry-run' ? { enforcement } : {}),
     ...(probes ? { experimental_probes: probes.accepted } : {}),
+    ...(probesOff ? { experimental_probes_off: true } : {}),
     // The site's own hostnames and values for probe rules, kept only when they read as such.
     ...((options.probes || options[HOLD_PROBE_RULES]) && b?.experimental_site !== undefined && siteFieldProblem(b.experimental_site) === null
       ? { experimental_site: b.experimental_site } : {}),

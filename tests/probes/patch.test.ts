@@ -268,7 +268,7 @@ describe('patch rules', () => {
     deactivateProbeRules();
     activate(
       patchRule([{ op: 'set', at: 'arg:0', value: 'patched' }]),
-      { id: 'B1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, action: 'block', mode: 'block', scope: 'caller' },
+      { id: 'B1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, action: 'block', mode: 'block', scope: 'caller', outsideRequest: 'block' },
     );
     const holder = { s: 'long input' };
     expect(() => lib.f(holder.s)).toThrow();

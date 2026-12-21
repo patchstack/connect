@@ -22,7 +22,9 @@ describe('protect --probes', () => {
   it('append the Vite plugin to the plugins the config already has, once', () => {
     const source = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\n\nexport default defineConfig({\n  plugins: [react()],\n  server: { port: 3000 },\n});\n";
     const dir = app({ 'vite.config.ts': source });
-    expect(wireProbes(dir, 'tanstack-start')).toEqual({ changed: ['vite.config.ts'], hint: null });
+    // The plugin, and the on-disk step for the dependencies the server build leaves external.
+    expect(wireProbes(dir, 'tanstack-start')).toEqual({ changed: ['vite.config.ts', 'package.json'], hint: null });
+    expect(JSON.parse(text(dir, 'package.json')).scripts.postinstall).toContain('probes instrument');
     expect(text(dir, 'vite.config.ts')).toBe(
       "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nimport { patchstackProbes } from '@patchstack/connect/probes';\n\nexport default defineConfig({\n  plugins: [react(), patchstackProbes()],\n  server: { port: 3000 },\n});\n",
     );
@@ -68,7 +70,7 @@ describe('protect --probes', () => {
     const source = 'const base = { plugins: [] };\nexport default { ...base };\n';
     const dir = app({ 'vite.config.ts': source });
     const result = wireProbes(dir, 'tanstack-start');
-    expect(result.changed).toEqual([]);
+    expect(result.changed).not.toContain('vite.config.ts');
     expect(result.hint).toContain('patchstackProbes()');
     expect(text(dir, 'vite.config.ts')).toBe(source);
     // A stack with nothing to add to and no framework profile says what to run.

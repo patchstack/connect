@@ -217,8 +217,11 @@ Usage:
                                                      writes, so it never fails a build or install)
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
   patchstack-connect probes lint <rules.json>        Check probe rules: what the runtime would reject,
-                                                     and targets that break with the next release
-                                                     (a hashed chunk named in probe.file)
+                                                     targets that break with the next release (a
+                                                     hashed chunk named in probe.file), and rules not
+                                                     to deliver as they are (a patch on nearly every
+                                                     call, in_place, a fixed return; --allow-risky
+                                                     after a review)
   patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstackrc.json
                                                      with an existing site UUID
   patchstack-connect status [options]                Show current configuration and whether the
@@ -2708,7 +2711,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
   if (action === 'lint') {
     // A probe rule file: a list of rules, or a rule bundle carrying them in `experimental_probes`.
     const { readFileSync } = await import('node:fs');
-    const { probeRuleWarnings, validateProbeRules } = await import('./protect/probes/rules.js');
+    const { probeRuleLintProblems, probeRuleWarnings, validateProbeRules } = await import('./protect/probes/rules.js');
     let rules: unknown;
     try {
       const parsed = JSON.parse(readFileSync(args.positional[1] ?? '', 'utf8')) as unknown;
@@ -2720,16 +2723,24 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     const { accepted, rejected } = validateProbeRules(rules);
     for (const entry of rejected) console.error(`rejected ${entry.id}: ${entry.reason}`);
     let warnings = 0;
+    let errors = 0;
+    const allowRisky = args.flags.has('allow-risky');
     for (const rule of accepted) {
-      for (const warning of probeRuleWarnings(rule)) {
+      const id = String((rule as { id: unknown }).id);
+      const lint = probeRuleLintProblems(rule, { allowRisky, rules: accepted });
+      for (const error of lint.errors) {
+        errors++;
+        console.error(`error ${id}: ${error}`);
+      }
+      for (const warning of [...probeRuleWarnings(rule), ...lint.warnings]) {
         warnings++;
-        console.warn(`warning ${String((rule as { id: unknown }).id)}: ${warning}`);
+        console.warn(`warning ${id}: ${warning}`);
       }
     }
-    console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${warnings} warnings.`);
-    return rejected.length > 0 ? 1 : 0;
+    console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
+    return rejected.length > 0 || errors > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json>');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json> [--allow-risky]');
   return 1;
 }
 

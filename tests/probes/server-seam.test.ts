@@ -135,5 +135,7 @@ describe('a block nothing catches', () => {
     const result = JSON.parse(run.stdout.trim().split('\n').pop()!);
     expect(result).toMatchObject({ alive: true, contained: 2, timerBlocked: true, otherErrorEndsProcess: true });
     expect(result.errors.join(' ')).toMatch(/did not handle the error/);
+    // Where no request was answered, it is said on stderr whatever handles errors.
+    expect(run.stderr).toMatch(/probe rule R1 blocked a call outside any request/);
   });
 });

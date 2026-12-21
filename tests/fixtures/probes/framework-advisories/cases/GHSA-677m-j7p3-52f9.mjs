@@ -11,6 +11,7 @@ export default {
     probe: { package: 'socket.io-parser', versions: '< 4.2.6', function: 'BinaryReconstructor.takeBinaryData' },
     check: { on: 'this.reconPack.attachments', match: { type: 'more_than', value: 10 } },
     scope: 'caller',
+    outsideRequest: 'block',
   },
   start: () => {
     const server = http.createServer((_req, res) => res.end('ok'));

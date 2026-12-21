@@ -31,7 +31,7 @@ function logFromEnvironment() {
 /** One line for a probe event: what the rule did, to which call, and in which request. */
 export function describeProbeEvent(event) {
   let verb = event.blocked ? 'blocked' : event.action === 'block' ? 'would block' : 'flagged';
-  if (event.inconclusive) verb = 'could not finish checking';
+  if (event.inconclusive) verb = event.blocked ? 'blocked (inconclusive: block)' : 'could not finish checking, so let through,';
   else if (event.action === 'patch') verb = event.patched ? 'patched' : event.patchError ? 'could not patch' : 'would patch (monitor mode)';
   else if (event.unsafeConfiguration) verb = 'found an unsafe configuration passed to';
   else if (event.outsideRequest) verb = 'flagged';
@@ -147,6 +147,7 @@ function startupRules(bundles) {
   for (let i = list.length - 1; i >= 0; i--) {
     const bundle = list[i];
     if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.firewall)) continue;
+    if (bundle.experimental_probes_off === true) return [];
     const rules = Array.isArray(bundle.experimental_probes) ? bundle.experimental_probes : [];
     return rules.filter((rule) => rule && typeof rule === 'object' && rule.action === 'configuration');
   }
@@ -280,7 +281,9 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
       try {
         detect(event);
         if (logging) log(event);
-        else if (event.unsafeConfiguration && !configurationsSaid.has(`${event.ruleId}\u0000${event.probe}`) && configurationsSaid.size < 1000) {
+        else if ((event.unsafeConfiguration || (event.inconclusive && event.mode === 'block')) && !configurationsSaid.has(`${event.ruleId}\u0000${event.probe}`) && configurationsSaid.size < 1000) {
+          // A block rule that could not finish its check let the call through: said once per rule and call,
+          // as the application's owner may want the rule to say `inconclusive: "block"`.
           configurationsSaid.add(`${event.ruleId}\u0000${event.probe}`);
           console.warn(describeProbeEvent(event));
         }

@@ -54,8 +54,6 @@ const STATE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 export const REQUEST_COORDINATE = /^(?:(?:get|post)\.[^\s]{1,256}|cookie\.[^\s.]{1,128}|query|body)$/;
 /** The shortest request string that counts as having reached a longer value inside it. */
 export const MIN_FROM_REQUEST_LENGTH = 8;
-/** The longest request string looked for inside a longer value, and the longest value looked in. */
-const MAX_FROM_REQUEST_CONTAINED = 256;
 /** With `where`, the shortest request string looked for inside a longer value. */
 const MIN_FROM_REQUEST_WHERE_LENGTH = 3;
 const MAX_FROM_REQUEST_TEXT = 4096;
@@ -812,6 +810,17 @@ function engineLeaf(match) {
   };
 }
 
+/** Whether a check tree reads nothing but `item`: no argument, state, variable or request. */
+function readsItemOnly(check, depth = 0) {
+  if (!check || typeof check !== 'object' || depth > 16) return false;
+  if (Array.isArray(check.all)) return check.all.every((c) => readsItemOnly(c, depth + 1));
+  if (Array.isArray(check.any)) return check.any.every((c) => readsItemOnly(c, depth + 1));
+  if (check.not) return readsItemOnly(check.not, depth + 1);
+  if (typeof check.on !== 'string' || !/^item(?:\.|$)/.test(check.on)) return false;
+  if (hasOwn(check, 'ref') || hasOwn(check, 'where') || STATE_TYPES.has(check.type) || check.type === 'fromRequest') return false;
+  return true;
+}
+
 function isScalar(v) {
   const t = typeof v;
   return t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint';
@@ -825,8 +834,12 @@ function regexLeaf(pattern) {
   return (v) => {
     if (!isScalar(v)) return false;
     const text = typeof v === 'string' ? v : String(v);
-    if (text.length > CHECK_LIMITS.maxTextLength) return undefined;
-    return regex.test(text);
+    const limit = CHECK_LIMITS.maxTextLength;
+    if (text.length <= limit) return regex.test(text);
+    // Longer text: its start and its end are read, where a value's meaningful part usually sits. A match
+    // there decides; otherwise the middle was not read, so the check cannot say.
+    if (regex.test(text.slice(0, limit)) || regex.test(text.slice(-limit))) return true;
+    return undefined;
   };
 }
 
@@ -841,6 +854,26 @@ function nativeLeaf(check, phase, uses) {
       // With `where`, only a request input that passes it (as `item`) counts: shell syntax the request
       // sent, not shell syntax the application wrote around a request value.
       const where = hasOwn(check, 'where') ? compileNode(check.where, phase, uses) : null;
+      // A `where` that reads only the input (`item`) gives the same answer for an input on every call of a
+      // request: the inputs that pass it are found once per request, and only those are searched for.
+      const itemOnly = where !== null && readsItemOnly(check.where);
+      const passing = new WeakMap();
+      const passingOf = (inputs, ctx, budget) => {
+        let found = passing.get(inputs);
+        if (found !== undefined) return found;
+        const strings = [];
+        let unknown = false;
+        for (const input of inputs.exact) {
+          if (input.length < MIN_FROM_REQUEST_WHERE_LENGTH) continue;
+          if (!spend(budget)) return null;
+          const hit = where({ ...ctx, item: input }, budget);
+          if (hit === true) strings.push(input);
+          else if (hit !== false) unknown = true;
+        }
+        found = { strings, unknown };
+        passing.set(inputs, found);
+        return found;
+      };
       // Whether the value came from the current request: it equals one of the request's values or field
       // names, or holds one of its strings of 8 to 256 characters (a URL built around a query parameter).
       // Names and numbers match whole values only. Lazy: the inputs are read when a check first asks, once
@@ -860,6 +893,22 @@ function nativeLeaf(check, phase, uses) {
         let unknown = !inputs.complete;
         // Whether a request input that reached the value counts: true, false, or undefined when unknown.
         const counts = (input) => (where === null ? true : where({ ...ctx, item: input }, budget));
+        if (itemOnly) {
+          const found = passingOf(inputs, ctx, budget);
+          if (found === null) return undefined;
+          if (found.unknown) unknown = true;
+          if (typeof v === 'number' || text.length > MAX_FROM_REQUEST_TEXT) {
+            if (found.strings.includes(text)) return true;
+            return unknown ? undefined : false;
+          }
+          const cost = 1 + (text.length >> 8);
+          for (const input of found.strings) {
+            if (input.length > text.length) continue;
+            for (let i = 0; i < cost; i++) if (!spend(budget)) return undefined;
+            if (input === text || text.includes(input)) return true;
+          }
+          return unknown ? undefined : false;
+        }
         if (inputs.exact.has(text)) {
           const hit = counts(text);
           if (hit === true) return true;
@@ -882,8 +931,10 @@ function nativeLeaf(check, phase, uses) {
           // Each search costs by the length looked in, so a long value against many inputs stays bounded.
           const cost = 1 + (text.length >> 8);
           for (const input of inputs.contained) {
+            // A request string longer than the value cannot sit inside it: no search, no cost.
+            if (input.length >= text.length) continue;
             for (let i = 0; i < cost; i++) if (!spend(budget)) return undefined;
-            if (input.length > MAX_FROM_REQUEST_CONTAINED || input === text || !text.includes(input)) continue;
+            if (!text.includes(input)) continue;
             const hit = counts(input);
             if (hit === true) return true;
             if (hit !== false) unknown = true;
@@ -1302,12 +1353,16 @@ function runIn(segments, path) {
   return false;
 }
 
-/** Walks every container under `root` once, testing each own key against the paths. */
+/**
+ * Walks every container under `root` once, testing each own key against the paths. Breadth first: the
+ * keys nearest the root are tested before the budget can run out in one deep or wide branch.
+ */
 function walkKeys(root, paths, budget) {
   const seen = new WeakSet([root]);
   const nodes = [root];
-  while (nodes.length > 0) {
-    const node = nodes.pop();
+  for (let next = 0; next < nodes.length; next++) {
+    const node = nodes[next];
+    nodes[next] = undefined;
     const children = [];
     let found = false;
     if (Array.isArray(node)) {

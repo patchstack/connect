@@ -212,7 +212,8 @@ function allowedOriginsEnv(nextConfig: NextConfigLike): Record<string, string> {
 export interface NextProbeOptions extends WebpackProbeOptions {
   /**
    * Bundle Pages Router dependencies (`bundlePagesRouterDependencies`), so they pass through the build and
-   * get probes. Default true unless the config sets it. Packages Next.js keeps external
+   * get probes, unless the config sets it. Default false: bundling changes how those packages load, so
+   * it is the app's choice; `probes instrument` gives them probes where they are installed. Packages Next.js keeps external
    * (`serverExternalPackages` and its built-in list) are not bundled: load them through the Node hooks or
    * instrument them on disk (`patchstack-connect probes instrument`).
    */
@@ -341,7 +342,7 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
     const existing = rules[glob];
     rules[glob] = existing === undefined ? ours : [...(Array.isArray(existing) ? existing : [existing]), ...ours];
   }
-  const bundle = bundleDependencies !== false && nextConfig.bundlePagesRouterDependencies === undefined;
+  const bundle = bundleDependencies === true && nextConfig.bundlePagesRouterDependencies === undefined;
   const origins = allowedOriginsEnv(nextConfig);
   return {
     ...nextConfig,

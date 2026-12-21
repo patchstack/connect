@@ -429,6 +429,7 @@ export async function createProtection(options = {}) {
   const trustProxyForHost = readTrustPolicy(options.trustedProxy) !== null ? (peer) => peerTrustedAsProxy(options.trustedProxy, peer) : false;
   // The site's hostnames and values delivered with the rules last applied.
   let deliveredSite = null;
+  let probesOffSaid = false;
   const siteSources = () => mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite }).sources;
   let bundle = await resolveRules(options, store, {
     probes: probeFetchState(),
@@ -774,6 +775,10 @@ export async function createProtection(options = {}) {
       deliveredSite = delivered.experimental_site ?? null;
       const site = mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite });
       probes.apply(delivered.experimental_probes, mode, { site, trustProxy: trustProxyForHost });
+      if (delivered.experimental_probes_off === true && !probesOffSaid) {
+        probesOffSaid = true;
+        console.warn('[patchstack] probe rules are switched off by Patchstack for now (experimental_probes_off)');
+      }
       announceProbes();
     }
     syncLiveEgress();

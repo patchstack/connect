@@ -26,8 +26,28 @@ export const PROBE_BLOCKED_CODE = 'PATCHSTACK_PROBE_BLOCKED';
 
 // What `fromRequest` without coordinates compares with: every value of the query string and the body.
 const DEFAULT_INPUT_COORDINATES = Object.freeze(['query', 'body']);
-// Bounds on the request values one `fromRequest` reads: how many, how long each, how deep in a body.
-const MAX_INPUT_VALUES = 256;
+/**
+ * CPU one rule's checks may use: per request (ms), after which the rest of that request's calls are not
+ * checked by it (inconclusive), and per second (ms) for a rule that does not enforce, after which it pauses
+ * for `RULE_PAUSE_MS` and says so. A rule in block mode is never paused.
+ */
+const RULE_CPU_PER_REQUEST_MS = 20;
+const RULE_CPU_PER_SECOND_MS = 100;
+const RULE_PAUSE_MS = 60_000;
+
+/** Milliseconds, as finely as the runtime measures them (a frozen clock on some edge runtimes). */
+function clock() {
+  try {
+    return globalThis.performance?.now?.() ?? Date.now();
+  } catch {
+    return Date.now();
+  }
+}
+// Bounds on the request values one `fromRequest` reads: how many (above what the common parsers accept,
+// 1000 parameters), how many characters in all, how long each, how deep in a body. Past the first two the
+// check is inconclusive, and reported as such.
+const MAX_INPUT_VALUES = 8192;
+const MAX_INPUT_TOTAL = 1024 * 1024;
 const MAX_INPUT_LENGTH = 4096;
 const MAX_INPUT_DEPTH = 8;
 
@@ -42,11 +62,13 @@ function readRequestInputs(read, coordinates) {
   const contained = [];
   let any = false;
   let complete = true;
-  const full = () => exact.size >= MAX_INPUT_VALUES;
+  let total = 0;
+  const full = () => exact.size >= MAX_INPUT_VALUES || total >= MAX_INPUT_TOTAL;
   const walk = (value, depth) => {
     if (full() || value === null || value === undefined) return;
     if (typeof value === 'string') {
       if (value === '' || value.length > MAX_INPUT_LENGTH) return;
+      total += value.length;
       exact.add(value);
       if (value.length >= MIN_FROM_REQUEST_LENGTH) contained.push(value);
       return;
@@ -379,7 +401,7 @@ export function installProbeRuntime() {
     trustProxy: false,
     warnedNoContext: false,
     busy: 0,
-    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0, patched: 0, patchFailed: 0 },
+    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0, patched: 0, patchFailed: 0, paused: 0 },
     errorsReported: new Set(),
     warned: new Set(),
   };
@@ -623,6 +645,14 @@ export function installProbeRuntime() {
       action: rule.action ?? 'block',
       mode: rule.mode ?? 'monitor',
       scope: rule.scope ?? 'request',
+      // `inconclusive: "block"`: a check that could not finish blocks, where the rule blocks.
+      blockInconclusive: rule.inconclusive === 'block',
+      // `outsideRequest: "block"`: a block also throws where no request is running (startup, a timer, a job).
+      blockOutsideRequest: rule.outsideRequest === 'block',
+      // CPU its checks used: this second's (`cpuWindow`, `cpuSpent`), and a pause after too much.
+      cpuWindow: 0,
+      cpuSpent: 0,
+      pausedUntil: 0,
       phase: checked.phase,
       test: checked.test,
       usesRequest: checked.uses?.request === true,
@@ -689,6 +719,16 @@ export function installProbeRuntime() {
     for (const { rules } of state.owners.values()) state.rules.push(...rules);
     state.enforcing = state.rules.filter((c) => c.action === 'block' && c.mode === 'block' && !c.forceMonitor).length;
     state.requestState = state.rules.filter((c) => c.usesRequest).length;
+    // Before Node 24, AsyncLocalStorage tracks every promise once it has run, which slows each await about
+    // threefold: with no rule that needs to know the request, it is switched off again (`run` switches it
+    // back on when one does).
+    if (state.context !== null && state.enforcing === 0 && state.requestState === 0) {
+      try {
+        state.context.disable?.();
+      } catch {
+        // A context that cannot be switched off keeps running.
+      }
+    }
     for (const compiled of state.rules) {
       compiled.probes.clear();
       compiled.unsupported = null;
@@ -845,6 +885,14 @@ export function installProbeRuntime() {
     const id = typeof error?.ruleId === 'string' ? error.ruleId : '?';
     if (containedRules.has(`${how}\u0000${id}`) || containedRules.size > 1000) return;
     containedRules.add(`${how}\u0000${id}`);
+    // No request was answered: what stopped was startup, a timer or a job. Said where it is always seen.
+    if (!blockedResponses.has(error)) {
+      try {
+        console.error(`[patchstack] probe rule ${id} blocked a call outside any request (${how}); what made that call stopped there`);
+      } catch {
+        // Saying it is best effort.
+      }
+    }
     safeError(new Error(`Patchstack probe rule ${id} blocked a call whose caller did not handle the error (${how}); the error was contained and the process keeps running.`));
   };
   const onRejection = (reason) => {
@@ -953,17 +1001,50 @@ export function installProbeRuntime() {
     return patched ? { compiled, result } : null;
   };
 
+  /** Counts the time a rule's check took, for the request and for this second; pauses a costly monitor rule. */
+  const chargeCpu = (compiled, frame, spent, now, enforces) => {
+    if (!(spent > 0)) return;
+    if (frame !== null && frames.has(frame)) {
+      frame.cpu ??= new Map();
+      if (frame.cpu.size < MAX_STATE_KEYS || frame.cpu.has(compiled.id)) frame.cpu.set(compiled.id, (frame.cpu.get(compiled.id) ?? 0) + spent);
+    }
+    if (now - compiled.cpuWindow >= 1000) {
+      compiled.cpuWindow = now;
+      compiled.cpuSpent = 0;
+    }
+    compiled.cpuSpent += spent;
+    if (enforces || compiled.cpuSpent <= RULE_CPU_PER_SECOND_MS) return;
+    compiled.pausedUntil = now + RULE_PAUSE_MS;
+    compiled.cpuSpent = 0;
+    safeError(new Error(`Patchstack probe rule ${compiled.id} used more than ${RULE_CPU_PER_SECOND_MS} ms of CPU in a second; its checks are paused for ${RULE_PAUSE_MS / 1000} s`));
+  };
+
   const evaluate = (compiled, q, args, self, ret, site = null, free = true) => {
-    let verdict;
-    try {
-      verdict = compiled.test(args, self, ret, { left: CHECK_LIMITS.budget, context: checkContext });
-    } catch (error) {
-      reportError(compiled, error);
+    // A rule that enforces (block mode) is never paused: that would let costly input switch it off.
+    const enforces = compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
+    const started = clock();
+    if (!enforces && compiled.pausedUntil > started) {
+      state.stats.paused++;
       return;
+    }
+    const frame = currentFrame();
+    const spentHere = frame !== null && frames.has(frame) ? frame.cpu?.get(compiled.id) ?? 0 : 0;
+    let verdict;
+    if (spentHere > RULE_CPU_PER_REQUEST_MS) {
+      // This request has had its share of this rule's checks: the rest of its calls are not checked.
+      verdict = undefined;
+    } else {
+      try {
+        verdict = compiled.test(args, self, ret, { left: CHECK_LIMITS.budget, context: checkContext });
+      } catch (error) {
+        reportError(compiled, error);
+        return;
+      } finally {
+        chargeCpu(compiled, frame, clock() - started, started, enforces);
+      }
     }
     if (verdict === false) return;
     const inconclusive = verdict !== true;
-    const frame = currentFrame();
     const request = frame?.request ?? null;
     // A configuration rule's match is a finding about how the application is set up, not a call to stop.
     const configuration = !inconclusive && compiled.action === 'configuration';
@@ -971,12 +1052,16 @@ export function installProbeRuntime() {
     else if (configuration) state.stats.unsafeConfiguration++;
     else state.stats.violations++;
     if (compiled.patch !== null) return patchCall(compiled, q, args, self, ret, site, free, inconclusive, request);
-    const enforcing = !inconclusive && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
+    const enforcing = (!inconclusive || compiled.blockInconclusive) && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
     // A throw outside a request reaches no handler that turns it into a response — in an event listener or
     // a timer it ends the process — so a block only happens inside a request the protection is handling.
-    // A rule with `scope: "caller"` says that its target's callers catch what it throws; where that turns
-    // out wrong, the throw is contained rather than ending the process (see `guardBlock`).
-    const outsideRequest = enforcing && !state.blockOutsideRequests && compiled.scope !== 'caller' && !throwReaches(frame);
+    // A rule with `scope: "caller"` says that its target's callers catch what it throws, inside a request;
+    // where no request runs at all (startup, a timer, a job) it reports only, unless the rule says
+    // `outsideRequest: "block"`. Where a throw turns out not to be caught, it is contained rather than
+    // ending the process (see `guardBlock`).
+    const inRequest = frame !== null && frames.has(frame);
+    const callerMayThrow = compiled.scope === 'caller' && (inRequest || compiled.blockOutsideRequest);
+    const outsideRequest = enforcing && !state.blockOutsideRequests && !compiled.blockOutsideRequest && !callerMayThrow && !throwReaches(frame);
     const blocked = enforcing && !outsideRequest;
     if (outsideRequest) state.stats.notBlockedOutsideRequest++;
     // A rule whose events only feed a throttled report skips building the event inside its window.

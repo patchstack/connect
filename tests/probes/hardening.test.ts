@@ -1,0 +1,230 @@
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { runInThisContext } from 'node:vm';
+import { transformProbes } from '../../src/probes/transform.js';
+import { activateProbeRules, configureProbes, deactivateProbeRules, runInProbeRequest } from '../../src/protect/probes/runtime.js';
+import { resetProbeGlobals } from './helpers.js';
+
+let count = 0;
+function load(source: string): { name: string; exports: any } {
+  const name = `hardening-${++count}`;
+  const dir = `/app/node_modules/${name}`;
+  const code = transformProbes(source, { file: `${dir}/index.js`, package: { name, version: '1.0.0', dir }, prelude: 'inline', trivialFunctions: true })!.code;
+  const mod = { exports: {} as any };
+  runInThisContext(`(function (module, exports, require) {${code}\n})`)(mod, mod.exports, require);
+  return { name, exports: mod.exports };
+}
+
+describe('request context cost', () => {
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    configureProbes({ report: () => {} });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  // Before Node 24, AsyncLocalStorage slows every await once it has run; it is switched off again when no
+  // rule needs to know the request.
+  it('switches the request context off when the last rule that needs it goes', async () => {
+    const disable = vi.spyOn(AsyncLocalStorage.prototype, 'disable');
+    const { name } = load(`exports.f = function f(x) { return x; };`);
+    activateProbeRules([{ id: 'b', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'maxLength', value: 5 } }]);
+    await runInProbeRequest({ method: 'GET', path: '/' }, async () => {});
+    disable.mockClear();
+    deactivateProbeRules();
+    expect(disable).toHaveBeenCalled();
+    // A monitor rule that needs no request does not switch it back on.
+    disable.mockClear();
+    activateProbeRules([{ id: 'm', probe: { package: name, function: 'exports.f' }, mode: 'monitor', check: { on: 'arg:0', type: 'maxLength', value: 5 } }]);
+    expect(disable).toHaveBeenCalled();
+  });
+});
+
+describe('egress guard cost', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // Before Node 24 a context slows every await in the process from its first use: the guarded calls in
+  // flight share one record instead.
+  it('runs guarded fetch calls in no AsyncLocalStorage before Node 24', async () => {
+    const { installEgressGuard } = await import('../../src/protect/egress.js');
+    const run = vi.spyOn(AsyncLocalStorage.prototype, 'run');
+    const release = await installEgressGuard({ shouldBlock: () => false });
+    try {
+      await (await fetch('data:text/plain,hi')).text();
+      const major = Number(process.versions.node.split('.')[0]);
+      if (major < 24) expect(run).not.toHaveBeenCalled();
+      else expect(run).toHaveBeenCalled();
+    } finally {
+      release();
+    }
+  });
+});
+
+const blocks = (fn: () => unknown) => {
+  try {
+    fn();
+    return false;
+  } catch (err: any) {
+    if (err?.code === 'PATCHSTACK_PROBE_BLOCKED') return true;
+    throw err;
+  }
+};
+
+describe('rules that cost too much, and blocks outside a request', () => {
+  let events: any[];
+  let errors: string[];
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    events = [];
+    errors = [];
+    configureProbes({ report: (e: any) => events.push(e), onError: (e: Error) => errors.push(e.message) });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('pauses a monitor rule whose checks use too much CPU, and says so', async () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
+    activateProbeRules([{ id: 'walk', probe: { package: name, function: 'exports.f' }, mode: 'monitor', check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } }]);
+    const wide = Object.fromEntries(Array.from({ length: 90_000 }, (_, i) => [`k${i}`, i]));
+    const started = performance.now();
+    for (let i = 0; i < 200 && performance.now() - started < 3000; i++) lib.f(wide);
+    const { probeStatus } = await import('../../src/protect/probes/runtime.js');
+    expect(probeStatus()!.stats.paused).toBeGreaterThan(0);
+    expect(errors.join(' ')).toMatch(/walk used more than 100 ms of CPU in a second/);
+  });
+
+  it('never pauses a rule that blocks, and stops checking a request that used its share', async () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
+    activateProbeRules([{ id: 'walkb', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } }]);
+    const wide = Object.fromEntries(Array.from({ length: 90_000 }, (_, i) => [`k${i}`, i]));
+    const polluted = JSON.parse('{"a":{"__proto__":{"x":1}}}');
+    await runInProbeRequest({ method: 'POST', path: '/' }, async () => {
+      for (let i = 0; i < 40; i++) lib.f(wide);
+    });
+    const { probeStatus } = await import('../../src/protect/probes/runtime.js');
+    expect(probeStatus()!.stats.paused).toBe(0);
+    expect(probeStatus()!.stats.inconclusive).toBeGreaterThan(0);
+    // A fresh request is checked again.
+    expect(blocks(() => runInProbeRequest({ method: 'POST', path: '/' }, () => lib.f(polluted)))).toBe(true);
+  });
+
+  it('blocks where a check cannot finish only for a rule that says inconclusive: block', () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
+    const huge = 'a'.repeat(70_000);
+    activateProbeRules([{ id: 'r', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'regex', value: '/b/' } }]);
+    expect(blocks(() => runInProbeRequest({}, () => lib.f(huge)))).toBe(false);
+    expect(events.some((e) => e.inconclusive === true)).toBe(true);
+    deactivateProbeRules();
+    activateProbeRules([{ id: 'r2', probe: { package: name, function: 'exports.f' }, mode: 'block', inconclusive: 'block', check: { on: 'arg:0.deep.value', type: 'regex', value: '/b/' } }]);
+    const unreadable = { deep: new Proxy({}, {}) };
+    expect(blocks(() => runInProbeRequest({}, () => lib.f(unreadable)))).toBe(true);
+  });
+
+  it('reports a caller-scope block outside any request, unless the rule opts in, and never ends startup silently', () => {
+    const { name, exports: lib } = load(`exports.loadConfig = function loadConfig(c) { return c; };`);
+    activateProbeRules([{ id: 'cfg', probe: { package: name, function: 'exports.loadConfig' }, mode: 'block', scope: 'caller', check: { on: 'arg:0.debug', type: 'present' } }]);
+    expect(blocks(() => lib.loadConfig({ debug: true }))).toBe(false);
+    expect(events.find((e) => e.ruleId === 'cfg')).toMatchObject({ outsideRequest: true, blocked: false });
+    // Inside a request a caller-scope rule throws as before.
+    expect(blocks(() => runInProbeRequest({}, () => lib.loadConfig({ debug: true })))).toBe(true);
+    deactivateProbeRules();
+    activateProbeRules([{ id: 'cfg2', probe: { package: name, function: 'exports.loadConfig' }, mode: 'block', scope: 'caller', outsideRequest: 'block', check: { on: 'arg:0.debug', type: 'present' } }]);
+    expect(blocks(() => lib.loadConfig({ debug: true }))).toBe(true);
+  });
+});
+
+describe('probes lint', () => {
+  it('refuses patches on nearly every call, without versions, in place or with a fixed return, and two on one target', async () => {
+    const { probeRuleLintProblems } = await import('../../src/protect/probes/rules.js');
+    const base = { id: 'p', probe: { package: 'lib', function: 'f', versions: '<2' }, action: 'patch', mode: 'block' };
+    const ok = { ...base, check: { on: 'arg:0', type: 'regex', value: '/x/' }, patch: [{ op: 'clamp', at: 'arg:0', max: 3 }] };
+    expect(probeRuleLintProblems(ok).errors).toEqual([]);
+    expect(probeRuleLintProblems({ ...ok, check: { on: 'arg:0', type: 'present' } }).errors.join()).toMatch(/nearly every call/);
+    expect(probeRuleLintProblems({ ...ok, check: { not: { on: 'arg:0', type: 'absent' } } }).errors.join()).toMatch(/nearly every call/);
+    expect(probeRuleLintProblems({ ...ok, probe: { package: 'lib', function: 'f' } }).errors.join()).toMatch(/probe.versions/);
+    const inPlace = { ...ok, patch: [{ op: 'delete', at: 'arg:0', keys: ['email'], in_place: true }] };
+    expect(probeRuleLintProblems(inPlace).errors.join()).toMatch(/in_place/);
+    expect(probeRuleLintProblems(inPlace, { allowRisky: true })).toMatchObject({ errors: [], warnings: [expect.stringMatching(/in_place/)] });
+    expect(probeRuleLintProblems({ ...ok, patch: [{ op: 'return', value: true }] }).errors.join()).toMatch(/fixed boolean/);
+    const second = { ...ok, id: 'p2' };
+    expect(probeRuleLintProblems(second, { rules: [ok, second] }).errors.join()).toMatch(/same target/);
+  });
+
+  it('refuses a caller-scope block on nearly every call and hostIn with $request.host, and warns on walking checks', async () => {
+    const { probeRuleLintProblems } = await import('../../src/protect/probes/rules.js');
+    const rule = { id: 'b', probe: { package: 'lib', function: 'f' }, mode: 'block' };
+    expect(probeRuleLintProblems({ ...rule, scope: 'caller', check: { on: 'arg:0.debug', type: 'present' } }).errors.join()).toMatch(/caller-scope/);
+    expect(probeRuleLintProblems({ ...rule, check: { on: 'arg:0.host', type: 'hostIn', ref: '$request.host' } }).errors.join()).toMatch(/\$request.host/);
+    expect(probeRuleLintProblems({ ...rule, check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } }).warnings.join()).toMatch(/walks the value/);
+    expect(probeRuleLintProblems({ ...rule, check: { on: 'arg:0', type: 'maxLength', value: 5 } })).toEqual({ errors: [], warnings: [] });
+  });
+});
+
+describe('probe rules from the bundled snapshot and refused updates', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const store = (initial: unknown = null) => {
+    let held: any = initial;
+    return { read: async () => held, write: async (next: any) => { held = next; } };
+  };
+  const probe = (id: string, extra: Record<string, unknown>) => ({ id, kind: 'probe', probe: { package: 'lib', function: 'f', versions: '<2' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, mode: 'block', ...extra });
+
+  it('reports only with the snapshot\'s patch and caller-scope rules where the service cannot be reached', async () => {
+    const { resolveRules } = await import('../../src/protect/rules/source.js');
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('unreachable'); }));
+    const rules = { firewall: [], whitelists: [], experimental_probes: [
+      probe('plain', {}),
+      probe('caller', { scope: 'caller' }),
+      probe('patch', { action: 'patch', patch: [{ op: 'clamp', at: 'arg:0', max: 3 }] }),
+    ] };
+    const res: any = await resolveRules({ siteUuid: 's1', pulseRulesUrl: 'https://x.test/p', rules, probes: true, onError: () => {} }, store());
+    expect(res.source.origin).toBe('bundled');
+    expect(Object.fromEntries(res.experimental_probes.map((r: any) => [r.id, r.mode]))).toEqual({ plain: 'block', caller: 'monitor', patch: 'monitor' });
+  });
+
+  it('keeps the probe rules running where a refused update says nothing about them', async () => {
+    const { resolveRules } = await import('../../src/protect/rules/source.js');
+    const running = { firewall: [], whitelists: [], experimental_probes: [probe('kept', {})] };
+    const refused = { firewall: [{ id: 'bad', rule_v2: 'not a rule' }], whitelists: [] };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(refused), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    const res: any = await resolveRules({ siteUuid: 's1', pulseRulesUrl: 'https://x.test/p', probes: true, onError: () => {} }, store({ bundle: running, etag: '"v1"' }));
+    expect(res.source.reason ?? res.source).toBeTruthy();
+    expect(res.experimental_probes.map((r: any) => r.id)).toEqual(['kept']);
+  });
+});
+
+describe('checks the request can leave inconclusive', () => {
+  let events: any[];
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    events = [];
+    configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: false });
+  });
+
+  it('finds a match at the end of text longer than the regex reads', () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
+    activateProbeRules([{ id: 'r', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'regex', value: '/MARK$/' } }]);
+    expect(blocks(() => runInProbeRequest({}, () => lib.f(`${'a'.repeat(200_000)}MARK`)))).toBe(true);
+    expect(blocks(() => runInProbeRequest({}, () => lib.f(`MARK${'a'.repeat(200_000)}`)))).toBe(false);
+  });
+
+  it('tests the keys near the top before a large branch uses the budget', () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
+    activateProbeRules([{ id: 'k', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } }]);
+    const value = { a: JSON.parse('{"__proto__":{"x":1}}'), big: Array.from({ length: 200_000 }, (_, i) => i) };
+    expect(blocks(() => runInProbeRequest({}, () => lib.f(value)))).toBe(true);
+  });
+
+  it('finds the request input among hundreds of others, and a long one', () => {
+    const { name, exports: lib } = load(`exports.exec = function exec(cmd) { return cmd; };`);
+    const check = { all: [{ on: 'arg:0', type: 'regex', value: '/[;|&`$]/' }, { on: 'arg:0', type: 'fromRequest', value: ['query'], where: { on: 'item', type: 'regex', value: '/[;|&`$]/' } }] };
+    activateProbeRules([{ id: 'sh', probe: { package: name, function: 'exports.exec' }, mode: 'block', check }]);
+    const junk = Array.from({ length: 600 }, (_, i) => `filler-value-${i}`);
+    const payload = 'x; id';
+    const request = (values: unknown[]) => ({ method: 'GET', path: '/', inputs: (c: string) => (c === 'query' ? values : null) });
+    expect(blocks(() => runInProbeRequest(request([...junk, payload]), () => lib.exec(`convert ${payload}`)))).toBe(true);
+    const long = `${'p'.repeat(300)};id`;
+    expect(blocks(() => runInProbeRequest(request([long]), () => lib.exec(`convert ${long} out`)))).toBe(true);
+    expect(blocks(() => runInProbeRequest(request(junk), () => lib.exec('convert a; b')))).toBe(false);
+  });
+});

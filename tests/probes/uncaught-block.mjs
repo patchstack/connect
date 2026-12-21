@@ -20,7 +20,7 @@ const errors = [];
 configureProbes({ report: () => {}, onError: (error) => errors.push(error.message) });
 activateProbeRules([{
   id: 'R1', kind: 'probe', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'maxLength', value: 5 },
-  action: 'block', mode: 'block', scope: 'caller',
+  action: 'block', mode: 'block', scope: 'caller', outsideRequest: 'block',
 }]);
 
 if (process.argv[2] === 'other') {

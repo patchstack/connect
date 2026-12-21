@@ -57,11 +57,15 @@ const EARLIER_INCLUDES = ['*,profile:nextjs', '*,profile:react-router', '*,profi
  * `node_modules`; React Router's runtime stays external to the server build; SvelteKit's adapter-node
  * bundles `@sveltejs/kit/node` (which turns each Node request into a `Request`) into `build/handler.js`
  * with its own bundler, after Vite; Astro's Node adapter keeps dependencies external; the servers without
- * a bundler run everything from `node_modules`. Vite stacks not listed get what their build bundles from
- * the plugin.
+ * a bundler run everything from `node_modules`, and so do a TanStack Start server's dependencies. Nuxt's
+ * module instruments the dependencies Nitro copies beside its output itself.
  */
 const STACK_PROFILE: Readonly<Record<string, string | null>> = {
   nextjs: 'nextjs',
+  // TanStack Start's server build leaves its dependencies external (the Vite plugin no longer bundles
+  // them by default), so they get their probes where they are installed.
+  'tanstack-start': null,
+  'tanstack-supabase': null,
   'react-router': 'react-router',
   sveltekit: 'sveltekit',
   astro: 'astro',

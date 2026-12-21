@@ -54,6 +54,8 @@ export function probeRuleProblem(rule) {
   if ((rule.action === 'patch') !== (rule.patch !== undefined)) return rule.action === 'patch' ? 'a patch rule needs a patch list' : 'patch is only for action "patch"';
   if (rule.mode !== undefined && !PROBE_RULE_MODES.includes(rule.mode)) return 'mode must be monitor or block';
   if (rule.scope !== undefined && !PROBE_RULE_SCOPES.includes(rule.scope)) return 'scope must be request or caller';
+  if (rule.inconclusive !== undefined && !PROBE_CONTRACT.inconclusive_values.includes(rule.inconclusive)) return 'inconclusive must be report or block';
+  if (rule.outsideRequest !== undefined && !PROBE_CONTRACT.outside_request_values.includes(rule.outsideRequest)) return 'outsideRequest must be report or block';
   if (rule.class !== undefined && (typeof rule.class !== 'string' || !PROBE_RULE_CLASS.test(rule.class))) {
     return 'class must be a lower-case name (letters, digits and hyphens, up to 64)';
   }
@@ -133,6 +135,66 @@ export function probeRuleWarnings(rule) {
     warnings.push(`${target.package} ships its code in hashed build chunks; leave probe.file out and target the function by name or fingerprint`);
   }
   return warnings;
+}
+
+/** A check that holds for nearly any call: `present` or `truthy` alone, or `not` of `absent` or `falsy`. */
+function nearlyAlways(check) {
+  if (!check || typeof check !== 'object') return false;
+  if (Array.isArray(check.all)) return check.all.length > 0 && check.all.every(nearlyAlways);
+  if (Array.isArray(check.any)) return check.any.some(nearlyAlways);
+  if (check.not && typeof check.not === 'object') return check.not.type === 'absent' || check.not.type === 'falsy';
+  return check.type === 'present' || check.type === 'truthy';
+}
+
+/** Leaves of a check tree, `where` included. */
+function leavesOf(check, out = [], depth = 0) {
+  if (!check || typeof check !== 'object' || depth > 16) return out;
+  for (const key of ['all', 'any']) if (Array.isArray(check[key])) for (const c of check[key]) leavesOf(c, out, depth + 1);
+  if (check.not) leavesOf(check.not, out, depth + 1);
+  if (check.on !== undefined) {
+    out.push(check);
+    if (check.where) leavesOf(check.where, out, depth + 1);
+  }
+  return out;
+}
+
+const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'count']);
+
+/**
+ * What `probes lint` holds against rules the runtime would take: `errors` for rules that should not be
+ * delivered as they are, `warnings` for what to look at. `allowRisky` turns the errors for patches that
+ * change what the caller holds, or answer for the function, into warnings, for a rule reviewed for them.
+ * `rules` is the whole file, for checks across rules (two patch rules on one target).
+ */
+export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } = {}) {
+  const errors = [];
+  const warnings = [];
+  const risky = (message) => (allowRisky ? warnings : errors).push(message);
+  const target = rule?.probe ?? {};
+  const patch = rule?.action === 'patch';
+  if (patch && nearlyAlways(rule.check)) errors.push('a patch whose check holds for nearly every call (present, truthy, not absent) changes every call: narrow it with all');
+  if (patch && target.versions === undefined) errors.push('a patch rule needs probe.versions: a patch fits the versions it was written for');
+  for (const op of Array.isArray(rule?.patch) ? rule.patch : []) {
+    if (op?.in_place === true) risky(`${op.op} with in_place changes an object the caller holds: run with --allow-risky after a review`);
+    if (op?.op === 'return' && (op.value === null || ['boolean', 'number', 'string'].includes(typeof op.value))) {
+      risky('return of a fixed boolean, number or string answers for the function (an authorisation check, say): run with --allow-risky after a review');
+    }
+  }
+  const blocks = rule?.action === undefined || rule.action === 'block';
+  if (blocks && rule?.scope === 'caller' && nearlyAlways(rule.check)) errors.push('a caller-scope block whose check holds for nearly every call blocks wherever the target runs: narrow it with all');
+  const leaves = leavesOf(rule?.check);
+  if (leaves.some((l) => l.type === 'hostIn' && l.ref === '$request.host')) {
+    errors.push('hostIn with $request.host is decided by the request being checked, and inconclusive behind a proxy that is not trusted: compare with $site.hosts');
+  }
+  if (leaves.some((l) => WALKING_TYPES.has(l.type) || (typeof l.on === 'string' && l.on.split('.').includes('*')) || (l.type === 'fromRequest' && l.value === undefined))) {
+    warnings.push('the check walks the value (keys, depth, every element or every request input): on a function called often with large values it costs CPU on each call; a monitor rule pauses past 100 ms a second');
+  }
+  if (rule?.outsideRequest === 'block') warnings.push('outsideRequest: block throws at startup, in timers and in jobs too: only for a target whose callers there catch');
+  if (patch) {
+    const same = rules.filter((r) => r !== rule && r?.action === 'patch' && JSON.stringify(r.probe) === JSON.stringify(rule.probe));
+    if (same.length > 0) errors.push(`another patch rule (${String(same[0].id)}) has the same target: the first that applies wins, so the result depends on their order`);
+  }
+  return { errors, warnings };
 }
 
 /** Split delivered probe rules into the usable ones and the rejected, with reasons. Never throws. */

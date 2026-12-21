@@ -5,12 +5,11 @@
 //   export default { plugins: [patchstackProbes()] };
 //
 // Only `vite build` is instrumented, and only code built for the server (SSR and server environments such as
-// a Cloudflare Worker); under plain Rollup every build counts as a server build. A dependency Vite leaves
-// external is not part of the build and gets no probes, so the plugin asks Vite to bundle the packages that
-// matter into the SSR build (`ssr.noExternal`): those `include` lists, or by default the packages with
-// published advisories. Not everything: some packages do not survive being bundled. It leaves a config that
-// already says what to bundle as it is, and does nothing with `bundleDependencies: false`. Packages that
-// stay external get probes from the Node load-time hooks or `probes instrument`.
+// a Cloudflare Worker); under plain Rollup every build counts as a server build. The plugin never changes
+// what the build bundles by default: a dependency Vite leaves external is not part of the build, and gets
+// its probes where it is installed, from `probes instrument` (or the Node load-time hooks). With
+// `bundleDependencies: true` it asks Vite to bundle the packages `include` lists, or the packages with
+// published advisories, into the SSR build (`ssr.noExternal`), unless the config says what to bundle.
 //
 // A client build takes the originals of dependencies `probes instrument` changed on disk, so no probe
 // reaches a browser bundle.
@@ -37,9 +36,9 @@ export interface ViteProbeOptions extends ProbeBuildOptions {
   /**
    * Bundle the packages `include` lists (by default, those with published advisories, less the ORMs and
    * others that load parts of themselves by name at run time) into the SSR build so they get probes
-   * (`ssr.noExternal`). Default true, unless the config sets `ssr.noExternal` itself.
-   * Set false for a server that must load its dependencies from `node_modules` at run time, and use the
-   * load-time hooks or the on-disk path for them.
+   * (`ssr.noExternal`), unless the config sets `ssr.noExternal` itself. Default false: bundling changes how
+   * a package loads (a package that finds its parts by name at run time, such as moment's locales, can
+   * lose them), so it is the app's choice. External packages get probes from `probes instrument`.
    */
   bundleDependencies?: boolean;
 }
@@ -134,7 +133,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
     enforce: 'pre',
     apply: 'build',
     config(user, env) {
-      if (probesDisabled() || options.bundleDependencies === false || env?.command !== 'build') return null;
+      if (probesDisabled() || options.bundleDependencies !== true || env?.command !== 'build') return null;
       if (user?.ssr?.noExternal !== undefined) return null;
       // Package names only: a file pattern or profile bundles its package. `*` keeps the default list.
       const include = Array.isArray(options.include) ? options.include : ['*'];
