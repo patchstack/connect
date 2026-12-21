@@ -172,7 +172,7 @@ function defaultReport(event) {
   console.warn(`[patchstack] probe rule ${event.ruleId} ${verb} ${event.unsafeConfiguration ? '' : 'a call to '}${event.probe}`);
 }
 
-/** `node:async_hooks` where the runtime offers it without a static import (Node 20.16 and 22.3 on). */
+/** `node:async_hooks`, without a static import; null on a runtime without it (edge runtimes). */
 function builtinAsyncHooks() {
   try {
     return typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function'
@@ -1421,11 +1421,6 @@ export function installProbeRuntime() {
     } finally {
       frame.sync = sync;
     }
-  });
-  /** Node's own `async_hooks`, from a caller that imports it, for Node versions without `getBuiltinModule`. */
-  define('useAsyncHooks', function useAsyncHooks(hooks) {
-    if (!state.context && typeof hooks?.AsyncLocalStorage === 'function') state.context = createRequestContext(hooks.AsyncLocalStorage);
-    trackResources(state, hooks?.executionAsyncResource);
   });
   define('status', function status() {
     syncModules();

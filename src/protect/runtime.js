@@ -344,9 +344,6 @@ export async function createProtection(options = {}) {
   // Node's own HTTP module where there is one, so a held `writeHead` can be judged by Node itself. Loaded
   // here rather than imported: this module also runs on runtimes that have no `node:http`.
   const nodeHttp = await import('node:http').then((m) => m.default ?? m, () => null);
-  // Node's request-context primitives for probe rules, imported rather than looked up:
-  // `process.getBuiltinModule` arrived only in Node 20.16 and 22.3.
-  let nodeAsyncHooks = options.probes ? await import('node:async_hooks').then((m) => m.default ?? m, () => null) : null;
 
   // One tiered store (memory → filesystem/pluggable) shared by the initial load and every refresh.
   const store = makeStore(options);
@@ -624,7 +621,7 @@ export async function createProtection(options = {}) {
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
-  probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
+  probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection) }) : null;
   // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
   // rules (on its first bundle), and end here where this one applies none.
   if (!probes && !probesAwaited) endStartupProbes();
@@ -633,8 +630,7 @@ export async function createProtection(options = {}) {
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
   const installSeam = async () => {
     if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
-      const nodeHttps = await import('node:https').then((m) => m.default ?? m, () => null);
-      if (!refreshStopped) installNodeServerSeam({ http: nodeHttp, https: nodeHttps });
+      if (!refreshStopped) installNodeServerSeam();
     }
   };
   await installSeam();
@@ -650,12 +646,8 @@ export async function createProtection(options = {}) {
       endStartupProbes();
       return;
     }
-    const hooks = await import('node:async_hooks').then((m) => m.default ?? m, () => null);
-    // Stopped, or linked by another protection, while the import was in flight: link nothing.
-    if (refreshStopped || linkedProbeOwners() > 0) return;
-    nodeAsyncHooks = hooks;
     options = { ...options, probes: true };
-    probes = linkProbes(true, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks });
+    probes = linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
     await installSeam();
   };
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen

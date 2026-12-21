@@ -17,7 +17,6 @@ const LIB = transformProbes('exports.parse = function parse(s) { return s; };', 
 })!.code;
 
 const SCRIPT = `
-if (process.env.NO_BUILTIN_LOOKUP) process.getBuiltinModule = undefined;
 import { EventEmitter } from 'node:events';
 import { createProtection } from ${JSON.stringify('RUNTIME')};
 const lib = (await import('./lib.cjs')).default;
@@ -97,13 +96,6 @@ describe('a blocking probe rule never stops the process', () => {
       expect(result.events).toHaveLength(1);
     });
   }
-
-  it('blocks on Node versions without process.getBuiltinModule (before 20.16 and 22.3)', async () => {
-    const { code, result, stderr } = await run('syncRoute', process.execPath, { NO_BUILTIN_LOOKUP: '1' });
-    expect(code, stderr).toBe(0);
-    expect(result.status).toBe(403);
-    expect(result.events).toEqual([[true, false]]);
-  });
 
   it('runs a request without a request context or response listeners while no rule may block', async () => {
     const monitor = await run('listeners', process.execPath, { MONITOR_ONLY: '1' });

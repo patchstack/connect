@@ -219,11 +219,10 @@ function dispatchError(error) {
 
 /**
  * @param {true | { onProbe?: (event: object) => void, manifest?: object }} config
- * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number, asyncHooks?: object | null }} hooks
+ * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number }} hooks
  */
-export function linkProbes(config, { onError, record, now = Date.now, asyncHooks = null } = {}) {
+export function linkProbes(config, { onError, record, now = Date.now } = {}) {
   const ps = installProbeRuntime();
-  if (ps && asyncHooks) ps.useAsyncHooks(asyncHooks);
   const owner = `protection-${++owners}`;
   const onProbe = config && typeof config === 'object' && typeof config.onProbe === 'function' ? config.onProbe : null;
   const logging = (config && typeof config === 'object' && config.log === true) || logFromEnvironment();

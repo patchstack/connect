@@ -7,7 +7,8 @@ import { bundleForNode, repoRoot, runNode, scratchDir } from './helpers.js';
 
 // Probes written into node_modules on disk, for runtimes with neither a bundler nor load-time hooks.
 const LIB = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
-const NODE_20 = join(process.env.HOME ?? '', '.nvm', 'versions', 'node', 'v20.19.6', 'bin', 'node');
+// The oldest Node the package supports, where it is installed: no `module.registerHooks` there.
+const NODE_OLDEST = join(process.env.HOME ?? '', '.nvm', 'versions', 'node', 'v22.12.0', 'bin', 'node');
 
 function app(dir: string): { file: string; store: string } {
   // A pnpm layout: the package lives under .pnpm, its file hard-linked from a store other projects share.
@@ -247,12 +248,12 @@ describe('on-disk probes', () => {
     }
   });
 
-  it.skipIf(!existsSync(NODE_20))('block on Node 20, which has no load-time hooks', () => {
-    const { dir, remove } = scratchDir('disk-node20');
+  it.skipIf(!existsSync(NODE_OLDEST))('block on the oldest supported Node, without load-time hooks', () => {
+    const { dir, remove } = scratchDir('disk-oldest');
     try {
       app(dir);
       instrumentOnDisk(dir);
-      expect(JSON.parse(execFileSync(NODE_20, [join(dir, 'entry.mjs')], { cwd: dir, encoding: 'utf8' }).trim())).toEqual(blocked);
+      expect(JSON.parse(execFileSync(NODE_OLDEST, [join(dir, 'entry.mjs')], { cwd: dir, encoding: 'utf8' }).trim())).toEqual(blocked);
     } finally {
       remove();
     }

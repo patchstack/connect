@@ -62,7 +62,7 @@ let installed: false | 'hooks' | 'compile' = false;
 /**
  * Which load-time path this Node version takes: `hooks` (`module.registerHooks`, Node 24 and later),
  * `compile` (CommonJS through the module loader's compile step, ES modules through an off-thread
- * `module.register` loader: Node 18.19, 20.6, 22 and 23), or none.
+ * `module.register` loader: Node 22 and 23), or none.
  *
  * Node 22 has `registerHooks`, but while any load hook is registered there, a CommonJS module that
  * requires an ES module fails inside Node (`cjsCache.get(...)` is undefined), whatever the hook returns.
@@ -198,7 +198,7 @@ function installCompilePath(options: ProbeHookOptions, ps: Registry): void {
       if (typeof content === 'string' && typeof filename === 'string' && /[\\/]node_modules[\\/]/.test(filename) && /\.(c|m)?js$/.test(filename)) {
         const name = wantedName(filename, options);
         const out = name === null ? null : transform(filename, content, name);
-        // `require()` of an ES module passes its source here with the format `module` (Node 20.19, 22.12
+        // `require()` of an ES module passes its source here with the format `module` (Node 22.12
         // and later), and Node compiles what it is given as a module. A file with ES module syntax and no
         // such format is Node's to deal with, as it is.
         if (out && (!out.esm || rest[0] === 'module')) {

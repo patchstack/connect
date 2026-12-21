@@ -40,15 +40,10 @@ export interface RunOptions {
 
 const RUNTIME = join(repoRoot, 'src', 'protect', 'probes', 'runtime.js');
 const nodeMajor = Number(process.versions.node.split('.')[0]);
-const nodeMinor = Number(process.versions.node.split('.')[1]);
-const detectsModuleSyntax = nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 7) || (nodeMajor === 20 && nodeMinor >= 19);
 
 /** Why an environment cannot run on this Node, or null. */
 export function unavailable(env: Environment): string | null {
   if (env === 'node-hook' && nodeMajor < 24) return 'load-time probes need Node 24';
-  // Some fixtures import packages whose ES module build is a `.js` file in a package without
-  // `"type": "module"` (marked 4): Node loads those only where it detects module syntax, from 20.19 and 22.7.
-  if (env === 'node-esm' && !detectsModuleSyntax) return 'importing these fixtures needs module syntax detection (Node 20.19 or 22.7 and later)';
   return null;
 }
 

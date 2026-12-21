@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -124,12 +125,36 @@ describe('protect --probes', () => {
 
     const plain = app({}, { fastify: '5' }, { start: 'node server.js' });
     wireProbes(plain, 'fastify');
-    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe('patchstack-connect probes instrument --include "*,profile:advisories,profile:fastify" --best-effort');
+    const alone = 'patchstack-connect probes instrument --include "*,profile:advisories,profile:fastify" --best-effort || echo "patchstack-connect not installed: dependencies not instrumented"';
+    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe(alone);
+    // An install without the command (devDependencies left out) goes on.
+    expect(spawnSync('sh', ['-c', alone], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' }).status).toBe(0);
+    expect(wireProbes(plain, 'fastify').changed).toEqual([]);
+    expect(unwireProbes(plain).changed).toEqual(['package.json']);
+    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBeUndefined();
+    // The step as earlier versions wrote it becomes the one that tolerates a missing command.
+    const earlier = app({}, { fastify: '5' }, { postinstall: 'patchstack-connect probes instrument --include "*,profile:advisories,profile:fastify" --best-effort' });
+    expect(wireProbes(earlier, 'fastify').changed).toEqual(['package.json']);
+    expect(JSON.parse(text(earlier, 'package.json')).scripts.postinstall).toBe(alone);
     const hooked = app({}, { koa: '2' }, { postinstall: 'prisma generate' });
     wireProbes(hooked, 'generic');
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument --include "*,profile:advisories" --best-effort');
     unwireProbes(hooked);
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
+  });
+
+  it('say that Connect as a devDependency is left out of a production install', () => {
+    const dir = app({}, { express: '4' }, { start: 'node server.js' });
+    const pkg = JSON.parse(text(dir, 'package.json'));
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...pkg, devDependencies: { '@patchstack/connect': '^0.6.0' } }, null, 2) + '\n');
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...a: unknown[]) => void logs.push(a.join(' ')));
+    try {
+      wireProbes(dir, 'express');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(logs.join('\n')).toMatch(/@patchstack\/connect is a devDependency.*Move it to dependencies/);
   });
 
   it('add probes where the guard is left for the plan to finish, as with several server files', () => {
@@ -279,7 +304,8 @@ describe('protect --probes', () => {
     expect(hook).toContain('export async function register() {');
     expect(hook).toContain('process.env.NEXT_RUNTIME === "nodejs"');
     expect(hook).toContain('(await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();');
-    expect(hook).toContain('void (await import("./patchstack.next")).getPatchstackProtection();');
+    expect(hook).toContain('void (await import("./patchstack.next")).getPatchstackProtection().catch(() => {});');
+    expect(hook).toContain('} catch (error) {');
     expect(wireProbes(dir, 'nextjs').changed).toEqual([]);
     expect(unwireProbes(dir).changed).toEqual(['package.json', 'instrumentation.ts', 'next.config.mjs']);
     expect(existsSync(path.join(dir, 'instrumentation.ts'))).toBe(false);
@@ -325,6 +351,18 @@ describe('protect --probes', () => {
 
     const old = app({ ...guard, 'next.config.mjs': 'export default {};\n' }, { next: '14.2.0' });
     expect(wireProbes(old, 'nextjs').hint).toContain('instrumentationHook');
+  });
+
+  it('create the Node guard a new Next.js app does not have yet, beside its fallback rules', () => {
+    const dir = app({ 'patchstack.rules.json': '{"firewall":[]}\n', 'tsconfig.json': '{}\n', 'next.config.mjs': 'export default {};\n' }, { next: '15.5.0' }, { build: 'next build' });
+    const result = wireProbes(dir, 'nextjs');
+    expect(result.changed).toEqual(expect.arrayContaining(['patchstack.next.ts', 'instrumentation.ts']));
+    expect(text(dir, 'patchstack.next.ts')).toContain('export async function getPatchstackProtection');
+    expect(text(dir, 'instrumentation.ts')).toContain('import("./patchstack.next")');
+    // Without fallback rules there is nothing to build the guard on: said, and nothing written.
+    const bare = app({ 'next.config.mjs': 'export default {};\n' }, { next: '15.5.0' });
+    expect(wireProbes(bare, 'nextjs').hint).toContain('no patchstack.rules.json');
+    expect(existsSync(path.join(bare, 'instrumentation.ts'))).toBe(false);
   });
 
   it('take out a reindented hook, and say what it could not take out', () => {

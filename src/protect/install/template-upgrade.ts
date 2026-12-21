@@ -21,14 +21,17 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
   'express-guard.ts': [
     '6c30cc82b7cbd3fee62d423fcb20b27eba1d6cc1ed054efcf9d64eb360bc7b17',
     '5c0a1bb839294a1222eb848d0be514ce371200450de6b5ca7190b95a626780f5',
+    '24a130bd456c1b4c6cb053e27686e9632556a6efb34a9a4557e3777bfb11ef09',
   ],
   'express-guard.js': [
     'bce7c76a061297621791d4ebf838449e3880d05f333588fed7bf88431d1e712e',
     'b041024b4f3922060429e9dbb943fc4d93f55df8248392480941587cca8ac172',
+    '3e93a8e12a2502ae13b0d4eea58606efca9e73b96f9094fe1bf812867a632202',
   ],
   'express-guard.cjs': [
     '3a6430f00fc159c28a897e700cc492c306f39b556f0f4cb4b1e718993b6c40b4',
     '19ae07e3a5f916b2c5a0faf0f7d2d4f2f51108305235727160f3a8f08cb053a6',
+    'f86dfc9105858ea589a706b848735fc4fe0e09a85b60eb0688f9daca43e890d7',
   ],
   'fastify-plugin.ts': [
     '5d606cb8f8f2e6fe35b9d377c5568c5a2090a81af9f0acb219ebc15a713792e9',

@@ -432,8 +432,7 @@ describe('probe runtime', () => {
     expect(runInContext('typeof __patchstack_probes', context)).toBe('undefined');
   });
 
-  // Node 20's vm reports a context global's inherited properties as its own, which no browser does.
-  it.skipIf(Number(process.versions.node.split('.')[0]) < 22)('takes no notice of a page element that has the registry name', () => {
+  it('takes no notice of a page element that has the registry name', () => {
     // Named elements are properties of the window's prototype chain, never own properties of the global.
     const context = createContext({});
     runInContext('Object.setPrototypeOf(globalThis, { __patchstack_probes: { nodeName: "DIV" }, $psaaaaaaaa0: { nodeName: "DIV" } })', context);

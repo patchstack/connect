@@ -128,12 +128,11 @@ function wrapIncoming(proto, seam) {
 
 /**
  * Install the seam on Node's HTTP and HTTPS servers. Safe to call more than once and from several copies
- * of this module. `modules` gives Node's `http` and `https` where `process.getBuiltinModule` is missing
- * (Node before 20.16 and 22.3). False where there is no Node HTTP module (edge runtimes).
+ * of this module. False where there is no Node HTTP module (edge runtimes).
  */
-export function installNodeServerSeam(modules = {}) {
-  const http = modules.http ?? builtin('node:http');
-  const https = modules.https ?? builtin('node:https');
+export function installNodeServerSeam() {
+  const http = builtin('node:http');
+  const https = builtin('node:https');
   if (!http?.Server?.prototype) return false;
   const seam = seamState();
   wrapServer(http.Server.prototype, seam);
@@ -158,7 +157,8 @@ function queryInputs(url, coordinate) {
   } catch {
     return null;
   }
-  if (coordinate === 'query') return [...params.values()].slice(0, 256);
+  // As many as a `fromRequest` check reads; past that it reads the check as inconclusive.
+  if (coordinate === 'query') return [...params.values()].slice(0, 8192);
   const name = coordinate.slice(4);
-  return name === '*' ? [...params.values()].slice(0, 256) : params.getAll(name).slice(0, 256);
+  return name === '*' ? [...params.values()].slice(0, 8192) : params.getAll(name).slice(0, 8192);
 }

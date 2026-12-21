@@ -1,5 +1,5 @@
 // Dormant probes written into `node_modules` on disk, for runtimes that load dependencies with neither a
-// bundler nor load-time hooks: Node before 18.19, Bun, Deno with a `node_modules` folder, and output that
+// bundler nor load-time hooks: Bun, Deno with a `node_modules` folder, and output that
 // a tool copied from `node_modules` as it was (Lambda zips, Docker images, unbundled serverless functions).
 //
 //   npx @patchstack/connect probes instrument [dir]     after install and after any build, before the app starts

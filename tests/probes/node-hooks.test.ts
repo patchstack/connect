@@ -72,7 +72,7 @@ describe.skipIf(skip)('load-time hooks', () => {
 
 // Before Node 24 the load-time path compiles CommonJS through Node's own loader and ES modules through an
 // off-thread loader. Node 22's registerHooks would break a CommonJS module requiring an ES module.
-const OLDER = ['v22.22.1', 'v20.19.6'].map((v) => join(process.env.HOME ?? '', '.nvm', 'versions', 'node', v, 'bin', 'node')).filter(existsSync);
+const OLDER = ['v22.22.1', 'v22.12.0'].map((v) => join(process.env.HOME ?? '', '.nvm', 'versions', 'node', v, 'bin', 'node')).filter(existsSync);
 
 describe.skipIf(OLDER.length === 0)('load-time probes before Node 24', () => {
   for (const node of OLDER) {

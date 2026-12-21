@@ -201,7 +201,9 @@ describe('probe rules delivered with the rule bundle', () => {
     await protection.stop();
   });
 
-  it('block in a fetch handler where async_hooks is a stand-in that makes a new resource per call', async () => {
+  // A stand-in (unenv's) tells no callback apart from another: where an uncaught error ends the process,
+  // a block in a promise continuation it cannot place reports only, and the request is answered.
+  it('report rather than throw in a fetch handler where async_hooks is a stand-in that makes a new resource per call', async () => {
     const real = process.getBuiltinModule;
     process.getBuiltinModule = ((id: string) =>
       id === 'node:async_hooks' ? { ...real.call(process, id), executionAsyncResource: () => Object.create(null) } : real.call(process, id)) as typeof real;
@@ -213,8 +215,12 @@ describe('probe rules delivered with the rule bundle', () => {
         await new Promise((r) => setTimeout(r, 1));
         return new Response(lib.parse('too long'));
       });
-      expect((await handler(new Request('http://x/a'))).status).toBe(403);
-      await protection.stop();
+      try {
+        expect((await handler(new Request('http://x/a'))).status).toBe(200);
+        expect(probeStatus()!.stats).toMatchObject({ violations: 1, blocked: 0, notBlockedOutsideRequest: 1 });
+      } finally {
+        await protection.stop();
+      }
     } finally {
       process.getBuiltinModule = real;
     }

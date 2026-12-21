@@ -134,6 +134,8 @@ function seamsIn(source: string): string[] {
     const named = /^(?:export )?(?:async )?function (\w+)/.exec(line) ?? /^export const (\w+)/.exec(line);
     if (named) current = named[1];
     else if (/^export default/.test(line)) current = 'default';
+    // Any other statement at the top level ends the function before it: a call there belongs to no seam.
+    else if (/^[A-Za-z_$]/.test(line)) current = null;
     if (/getProtection\(/.test(line) && current && current !== 'getProtection') seams.add(current);
   }
 
@@ -194,6 +196,14 @@ async function seamWith(name: string, factory = REJECTS): Promise<Record<string,
 
   return loaded.default && commonjs ? loaded.default : loaded;
 }
+
+describe('the Express guard', () => {
+  it.each(['express-guard.ts', 'express-guard.js', 'express-guard.cjs'])('%s starts building its protection as it loads, before any request', async (name) => {
+    await seamWith(name);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(attempts()).toBe(1);
+  });
+});
 
 describe('a seam that cannot get a protection', () => {
   it('has a case for every seam in every template, or a stated reason', () => {

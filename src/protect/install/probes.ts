@@ -25,7 +25,7 @@ import { join, relative, sep } from 'node:path';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
-import { hasDependency, log, read } from './util.js';
+import { bakeSiteUuid, hasDependency, log, read, templatesDir } from './util.js';
 import { workspacePackageDirs } from './workspaces.js';
 
 const MODULE = '@patchstack/connect/probes';
@@ -355,7 +355,8 @@ function writePackageJson(cwd: string, pkg: PackageJson): void {
  * build or the install (`--best-effort`).
  */
 export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean } = {}): ProbeWiring {
-  const command = instrumentCommand(include);
+  const base = instrumentCommand(include);
+  let command = base;
   const manual = (why: string): ProbeWiring => {
     const hint = `dormant probes: ${why}; run \`${command}\` after each install, before the app starts`;
     log(hint);
@@ -364,7 +365,21 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
   const pkg = readPackageJson(cwd);
   if (!pkg) return manual('no package.json this can read');
   const scripts = (pkg.data.scripts ?? {}) as Record<string, unknown>;
+  const declared = (field: string) => {
+    const deps = pkg.data[field];
+    return deps !== null && typeof deps === 'object' && Object.prototype.hasOwnProperty.call(deps, CONNECT);
+  };
+  if (declared('devDependencies') && !declared('dependencies')) {
+    log(`${CONNECT} is a devDependency: the guard imports it when the app runs, and a production install (\`npm ci --omit=dev\`) leaves it out. Move it to dependencies (\`npm install ${CONNECT}\`).`);
+  }
+  // After install, where there is no build step, a missing command (an install without devDependencies)
+  // must not fail the install: the step says so and the install goes on. Only where the step is the
+  // whole postinstall script: `||` there would also pass over a failure of the app's own steps.
   const existingName = Object.keys(scripts).find((name) => typeof scripts[name] === 'string' && NAMES_INSTRUMENT.test(scripts[name] as string));
+  const alone = existingName === 'postinstall'
+    ? !(scripts.postinstall as string).includes(' && ')
+    : existingName === undefined && scripts.build === undefined && scripts.postinstall === undefined;
+  if (alone) command = `${base}${MISSING_COMMAND}`;
   if (existingName !== undefined) {
     // A step exactly as this installer, or an earlier version of it, wrote it becomes today's, where it
     // stands in the chain; one written or changed by hand is kept, with a note where it differs.
@@ -399,14 +414,19 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
   return { changed: ['package.json'], hint: null };
 }
 
+const CONNECT = '@patchstack/connect';
+/** What a postinstall step adds, so an install without the command (no devDependencies) goes on. */
+const MISSING_COMMAND = ' || echo "patchstack-connect not installed: dependencies not instrumented"';
+const MISSING_COMMAND_PATTERN = '(?: \\|\\| echo "patchstack-connect not installed: dependencies not instrumented")?';
+
 /**
  * A step as this or an earlier version wrote it from profiles alone, which a re-run brings up to
  * today's include. Not one naming packages, which may be the application's own.
  */
-const UPGRADABLE_STEP = /^patchstack-connect probes instrument(?: --include "(?:(?:\*,)?profile:advisories(?:,profile:[a-z-]+)*|\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?$/;
+const UPGRADABLE_STEP = new RegExp(`^patchstack-connect probes instrument(?: --include "(?:(?:\\*,)?profile:advisories(?:,profile:[a-z-]+)*|\\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?${MISSING_COMMAND_PATTERN}$`);
 
 /** A part of a script chain that this, or an earlier version, wrote. */
-const WRITTEN_STEP = /^patchstack-connect probes instrument(?: --include "(?:(?:\*,)?profile:advisories(?:,profile:[a-z-]+)*(?:,(?:@[a-zA-Z0-9._~-]+\/)?[a-zA-Z0-9._~-]+)*(?:,profile:realtime)?|\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?$/;
+const WRITTEN_STEP = new RegExp(`^patchstack-connect probes instrument(?: --include "(?:(?:\\*,)?profile:advisories(?:,profile:[a-z-]+)*(?:,(?:@[a-zA-Z0-9._~-]+\\/)?[a-zA-Z0-9._~-]+)*(?:,profile:realtime)?|\\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?${MISSING_COMMAND_PATTERN}$`);
 
 function unwireInstrumentScript(cwd: string): string[] {
   const pkg = readPackageJson(cwd);
@@ -440,18 +460,45 @@ const HOOK_END = '  // End of Patchstack dormant probes.';
  * The block `register()` runs: in Next.js's Node server (not the edge runtime, and not while building),
  * install the request seam, so probe blocks inside Next.js are answered 403, and create the guard in this
  * process, where Next.js's own instrumented files run, so probe rules apply to them. The guard is not
- * awaited: the server does not wait for its first rule fetch.
+ * awaited: the server does not wait for its first rule fetch. Nothing here can stop the server starting.
  */
 function hookBlock(guard: string): string {
   return [
     HOOK_START,
     '  if (process.env.NEXT_RUNTIME === "nodejs" && process.env.NEXT_PHASE !== "phase-production-build") {',
-    '    (await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();',
-    `    void (await import("${guard}")).getPatchstackProtection();`,
+    '    try {',
+    '      (await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();',
+    `      void (await import("${guard}")).getPatchstackProtection().catch(() => {});`,
+    '    } catch (error) {',
+    '      console.warn("[patchstack] dormant probes not started:", error);',
+    '    }',
     '  }',
     HOOK_END,
     '',
   ].join('\n');
+}
+
+/**
+ * The Node guard the hook starts, where the app has none: `protect` scaffolds only the edge middleware for
+ * a new app. Written beside the fallback rules the middleware uses, as TypeScript where the app has a
+ * tsconfig.json, else as JavaScript.
+ */
+function scaffoldNextGuard(cwd: string): string | null {
+  const dir = existsSync(join(cwd, 'src', 'patchstack.rules.json')) ? 'src/' : existsSync(join(cwd, 'patchstack.rules.json')) ? '' : null;
+  if (dir === null) return null;
+  const typescript = existsSync(join(cwd, 'tsconfig.json'));
+  const file = `${dir}patchstack.next.${typescript ? 'ts' : 'js'}`;
+  const source = read(join(templatesDir(), 'next-guard.ts'));
+  let text = source;
+  if (!typescript) {
+    const ts = sourceCompiler(cwd);
+    if (!ts) return null;
+    text = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+  }
+  writeProjectFileSync(cwd, join(cwd, file), text);
+  bakeSiteUuid(cwd, file);
+  log(`added ${file} (the guard in Next.js's Node server, which dormant probes need)`);
+  return file;
 }
 
 const GUARDS = ['patchstack.next.ts', 'patchstack.next.js', 'src/patchstack.next.ts', 'src/patchstack.next.js'];
@@ -463,8 +510,13 @@ export function wireNextInstrumentation(cwd: string): ProbeWiring {
     log(hint);
     return { changed: [], hint };
   };
-  const guard = GUARDS.find((name) => existsSync(join(cwd, name)));
-  if (!guard) return manual('no Patchstack guard for Next.js (patchstack.next.ts) found');
+  const scaffolded: string[] = [];
+  let guard = GUARDS.find((name) => existsSync(join(cwd, name)));
+  if (!guard) {
+    guard = scaffoldNextGuard(cwd) ?? undefined;
+    if (!guard) return manual('no Patchstack guard for Next.js (patchstack.next.ts) found, and no patchstack.rules.json to create one beside');
+    scaffolded.push(guard);
+  }
   const dir = guard.startsWith('src/') ? 'src/' : '';
   const existing = HOOKS.filter((name) => existsSync(join(cwd, name)));
   if (existing.length > 1) return manual(`more than one instrumentation file (${existing.join(', ')})`);
@@ -474,10 +526,10 @@ export function wireNextInstrumentation(cwd: string): ProbeWiring {
   if (!existsSync(join(cwd, file))) {
     writeProjectFileSync(cwd, file, `// Next.js instrumentation.\nexport async function register() {\n${block}}\n`);
     log(`added ${file}`);
-    return { changed: [file], hint: instrumentationHookHint(cwd) };
+    return { changed: [...scaffolded, file], hint: instrumentationHookHint(cwd) };
   }
   const source = read(join(cwd, file));
-  if (source.includes(HOOK_START) || source.includes(EARLIER_HOOK_START) || /\binstall(?:Next|Node)ServerSeam\b/.test(source)) return { changed: [], hint: null };
+  if (source.includes(HOOK_START) || source.includes(EARLIER_HOOK_START) || /\binstall(?:Next|Node)ServerSeam\b/.test(source)) return { changed: scaffolded, hint: null };
   const ts = sourceCompiler(cwd);
   if (!ts) return manual('no TypeScript parser to read instrumentation with');
   const tree = parsedSource(ts, file, source);
@@ -505,7 +557,7 @@ export function wireNextInstrumentation(cwd: string): ProbeWiring {
   }
   writeProjectFileSync(cwd, file, out);
   log(`added the Next.js server seam to ${file}`);
-  return { changed: [file], hint: instrumentationHookHint(cwd) };
+  return { changed: [...scaffolded, file], hint: instrumentationHookHint(cwd) };
 }
 
 /** Next.js before 15 runs instrumentation.ts only with `experimental.instrumentationHook`. */

@@ -60,6 +60,11 @@ async function buildProtection() {
   );
 }
 
+// Built as this file loads rather than on the first request, so the first request after a start (each
+// serverless cold start) is screened too, and probe rules apply to the code it reaches. Not awaited: the
+// app starts as before. A build that fails here is tried again by the next request.
+getProtection().catch(() => {});
+
 
 // A protection that could not be built must not become an app that cannot answer. Each seam below asks
 // for one, steps aside when it cannot have one, and leaves the app to carry on unscreened.
