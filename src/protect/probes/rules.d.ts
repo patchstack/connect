@@ -6,6 +6,7 @@ export declare function hashedFileStem(file: unknown): string | null;
 export declare function probeFileMatches(ruleFile: string, moduleFile: string): boolean;
 /** Advice about a usable probe rule: targets that break with the next release of the package. */
 export declare function probeRuleWarnings(rule: unknown): string[];
+export declare function checkCostVaries(check: unknown): boolean;
 /** Why a probe rule cannot be used, or null. */
 export declare function probeRuleProblem(rule: unknown): string | null;
 /** Split delivered probe rules into the usable ones and the rejected, with reasons. Never throws. */

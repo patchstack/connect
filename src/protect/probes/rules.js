@@ -160,6 +160,21 @@ function leavesOf(check, out = [], depth = 0) {
 
 const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'count']);
 
+/** Leaves whose cost does not grow with the value they read. */
+const FIXED_COST_TYPES = new Set([
+  'typeof', 'absent', 'present', 'falsy', 'truthy', 'maxLength', 'brand',
+  'equals', 'notEquals', 'lessThan', 'lessThanOrEqual', 'greaterThan', 'greaterThanOrEqual',
+]);
+
+/**
+ * Whether a check's cost can grow with what it reads: any leaf but a fixed-cost one on a plain path. Only
+ * such a check's CPU is measured, so a cheap check pays nothing for the measuring.
+ */
+export function checkCostVaries(check) {
+  return leavesOf(check).some((l) =>
+    !FIXED_COST_TYPES.has(l.type) || l.ref !== undefined || l.where !== undefined || l.match !== undefined || (typeof l.on === 'string' && l.on.split('.').includes('*')));
+}
+
 /**
  * What `probes lint` holds against rules the runtime would take: `errors` for rules that should not be
  * delivered as they are, `warnings` for what to look at. `allowRisky` turns the errors for patches that

@@ -1067,7 +1067,8 @@ The egress guard refuses outbound calls to internal, loopback, link-local and cl
   and custom dispatchers, are not wrapped. On edge runtimes (no `node:dns`), names are checked as names,
   and an address cannot be pinned. WebSocket connections are not screened. With `egressSockets`, a
   connection that is not one of the calls above is screened on its addresses only, as
-  `tcp://host:port` with method `CONNECT`.
+  `tcp://host:port` with method `CONNECT`. A connection the guard cannot hand its screening resolver
+  (options it cannot copy) goes ahead unscreened and is reported through `onSkip` (`screen-failed`).
 
 ## Host-managed Node applications
 
@@ -1233,6 +1234,35 @@ abort signal on timeout or socket closure. Its pending slot stays reserved until
 callback settles, so it should honor the signal and enforce its own dependency
 deadline. Admission ends at handoff. The WebSocket transport and application own
 message processing, control frames, and connection idle policy.
+
+## Dormant probes (experimental)
+
+Request rules see what arrives at the server. Dormant probes let a rule look at a call inside a dependency
+(`qs.parse`'s input, a template engine's filter lookup) and refuse it when it matches an advisory. A build
+plugin, the Node load-time hooks or `npx @patchstack/connect probes instrument` give the functions of
+your dependencies a dormant check that costs nothing measurable until a rule for that function arrives;
+`protect` wires the step that fits the project. Rules travel in the bundle field `experimental_probes`,
+separate from the rule contract, and start in monitor mode.
+
+```bash
+npx @patchstack/connect probes instrument        # instrument node_modules on disk
+npx @patchstack/connect probes restore           # put the original files back
+npx @patchstack/connect probes lint rules.json   # check probe rules before delivering them
+npx @patchstack/connect protect --check          # includes a section on the probes
+```
+
+`PATCHSTACK_PROBES=off` switches everything off; `--remove-probes` on `protect` undoes the wiring and
+restores the files. A block throws only inside a request, where the guard answers it with 403; outside one
+it is reported. Each rule has a CPU budget per request, and a rule that does not block pauses when it uses
+too much. The service can switch every probe rule off at once (`experimental_probes_off`).
+
+On Node 22, while a blocking probe rule is active, each `await` inside a request costs more (the request
+context); with no such rule the context is off. Node 24 shows no difference:
+
+<!-- als:start -->
+<!-- als:end -->
+
+How it works, the rule format, the limits and the full benchmarks: [docs/dormant-probes.md](docs/dormant-probes.md).
 
 ## Programmatic API
 

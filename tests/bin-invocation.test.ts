@@ -131,6 +131,14 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       expect(spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
       expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).not.toBe(lib);
       expect(spawnSync(process.execPath, [bin, 'protect'], { cwd: project, encoding: 'utf8' }).stdout).not.toContain('dormant probes, not yet');
+      // Another run holds the lock: said, with exit 1, and no stack trace.
+      const lockFile = path.join(project, 'node_modules', '.patchstack-probes', 'lock');
+      writeFileSync(lockFile, String(process.pid));
+      const held = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(held.status).toBe(1);
+      expect(held.stderr).toContain('node_modules not put back');
+      expect(held.stderr).not.toMatch(/\n\s+at /);
+      rmSync(lockFile);
       const removed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
       expect(removed.stdout).toContain('Put back 1 file');
       expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);

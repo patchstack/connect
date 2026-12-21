@@ -93,19 +93,59 @@ describe('rules that cost too much, and blocks outside a request', () => {
     expect(errors.join(' ')).toMatch(/walk used more than 100 ms of CPU in a second/);
   });
 
-  it('never pauses a rule that blocks, and stops checking a request that used its share', async () => {
+  it('never pauses or caps a rule that blocks: costly calls earlier in a request do not switch it off', async () => {
     const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
     activateProbeRules([{ id: 'walkb', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } }]);
     const wide = Object.fromEntries(Array.from({ length: 90_000 }, (_, i) => [`k${i}`, i]));
     const polluted = JSON.parse('{"a":{"__proto__":{"x":1}}}');
+    let blockedLate = false;
+    await runInProbeRequest({ method: 'POST', path: '/' }, async () => {
+      for (let i = 0; i < 40; i++) lib.f(wide);
+      try {
+        lib.f(polluted);
+      } catch {
+        blockedLate = true;
+      }
+    });
+    const { probeStatus } = await import('../../src/protect/probes/runtime.js');
+    expect(probeStatus()!.stats.paused).toBe(0);
+    expect(blockedLate).toBe(true);
+  });
+
+  it('measures no CPU for a check of fixed cost, or for a rule that blocks', () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; }; exports.g = function g(x) { return x; };`);
+    activateProbeRules([
+      { id: 'cheap', probe: { package: name, function: 'exports.f' }, mode: 'monitor', action: 'log', check: { on: 'arg:0', type: 'typeof', value: 'number' } },
+      { id: 'enforced', probe: { package: name, function: 'exports.g' }, mode: 'block', check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } },
+    ]);
+    const now = performance.now;
+    let reads = 0;
+    performance.now = () => (reads++, now.call(performance));
+    try {
+      for (let i = 0; i < 100; i++) {
+        lib.f('x');
+        lib.g({ a: 1 });
+      }
+    } finally {
+      performance.now = now;
+    }
+    expect(reads).toBe(0);
+  });
+
+  it('stops checking a request that used its share, for a rule that does not block', async () => {
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; }; exports.g = function g(x) { return x; };`);
+    // A rule in block mode that only logs is capped too; the blocking rule on another function gives the
+    // requests their context.
+    activateProbeRules([
+      { id: 'walkm', probe: { package: name, function: 'exports.f' }, mode: 'block', action: 'log', check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } },
+      { id: 'other', probe: { package: name, function: 'exports.g' }, mode: 'block', check: { on: 'arg:0', type: 'present' } },
+    ]);
+    const wide = Object.fromEntries(Array.from({ length: 90_000 }, (_, i) => [`k${i}`, i]));
     await runInProbeRequest({ method: 'POST', path: '/' }, async () => {
       for (let i = 0; i < 40; i++) lib.f(wide);
     });
     const { probeStatus } = await import('../../src/protect/probes/runtime.js');
-    expect(probeStatus()!.stats.paused).toBe(0);
     expect(probeStatus()!.stats.inconclusive).toBeGreaterThan(0);
-    // A fresh request is checked again.
-    expect(blocks(() => runInProbeRequest({ method: 'POST', path: '/' }, () => lib.f(polluted)))).toBe(true);
   });
 
   it('blocks where a check cannot finish only for a rule that says inconclusive: block', () => {
@@ -189,6 +229,16 @@ describe('probe rules from the bundled snapshot and refused updates', () => {
     const res: any = await resolveRules({ siteUuid: 's1', pulseRulesUrl: 'https://x.test/p', probes: true, onError: () => {} }, store({ bundle: running, etag: '"v1"' }));
     expect(res.source.reason ?? res.source).toBeTruthy();
     expect(res.experimental_probes.map((r: any) => r.id)).toEqual(['kept']);
+  });
+
+  it('switches probe rules back on where a refused update carries them without the switch', async () => {
+    const { resolveRules } = await import('../../src/protect/rules/source.js');
+    const running = { firewall: [], whitelists: [], experimental_probes: [], experimental_probes_off: true };
+    const refused = { firewall: [{ id: 'bad', rule_v2: 'not a rule' }], whitelists: [], experimental_probes: [probe('back', {})] };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(refused), { status: 200, headers: { 'Content-Type': 'application/json' } })));
+    const res: any = await resolveRules({ siteUuid: 's1', pulseRulesUrl: 'https://x.test/p', probes: true, onError: () => {} }, store({ bundle: running, etag: '"v1"' }));
+    expect(res.experimental_probes.map((r: any) => r.id)).toEqual(['back']);
+    expect(res.experimental_probes_off).toBeUndefined();
   });
 });
 
@@ -310,6 +360,34 @@ describe('fromRequest on a hot function', () => {
     for (let i = 0; i < 50; i++) expect(run('https://host.test/a-long-request-value')).toBe(true);
     for (let i = 0; i < 50; i++) expect(run('an application value')).toBe(false);
     expect(searches).toBe(2);
+  });
+
+  it('matches a short request value whole with a where that reads only the input, as with any other where', async () => {
+    const { compileCheck } = await import('../../src/protect/probes/checks.js');
+    const inputs = { exact: new Set(['..', '5']), contained: [], complete: true };
+    const context = { requestInputs: () => inputs };
+    const itemOnly: any = compileCheck({ on: 'arg:0', type: 'fromRequest', where: { on: 'item', type: 'regex', value: '/^[.5]+$/' } });
+    const mixed: any = compileCheck({ on: 'arg:0', type: 'fromRequest', where: { all: [{ on: 'item', type: 'regex', value: '/^[.5]+$/' }, { on: 'arg:0', type: 'present' }] } });
+    for (const v of ['..', 5]) {
+      expect(mixed.test([v], null, undefined, { left: 100_000, context })).toBe(true);
+      expect(itemOnly.test([v], null, undefined, { left: 100_000, context })).toBe(true);
+    }
+  });
+});
+
+describe('a regex on text longer than it reads whole', () => {
+  it('never takes a slice edge for the start or end of the text', async () => {
+    const { compileCheck } = await import('../../src/protect/probes/checks.js');
+    const { CHECK_LIMITS } = await import('../../src/protect/probes/checks.js');
+    const limit = CHECK_LIMITS.maxTextLength;
+    const run = (pattern: string, text: string) => (compileCheck({ on: 'arg:0', type: 'regex', value: pattern }) as any).test([text], null, undefined, { left: 100_000 });
+    // `javascript:` sits exactly where the tail slice starts, and `end` where the head slice ends.
+    const startsInside = 'a'.repeat(1000) + 'javascript:' + 'b'.repeat(limit - 'javascript:'.length);
+    expect(run('/^javascript:/i', startsInside)).not.toBe(true);
+    const endsInside = 'c'.repeat(limit - 3) + 'end' + 'd'.repeat(1000);
+    expect(run('/end$/', endsInside)).not.toBe(true);
+    // An unanchored pattern still reads both ends.
+    expect(run('/javascript:/i', startsInside)).toBe(true);
   });
 });
 

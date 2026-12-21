@@ -174,9 +174,11 @@ body parsing that run before any guard are part of the request too. A block must
 
 In monitor mode rules only report. While no rule can block (none is active, all are in monitor mode, or
 `forceMonitor` is set), requests run without a request context or any listener, so they cost nothing; the
-events those rules report then carry no request method or path. On Node versions without
-`process.getBuiltinModule` (before 20.16 and 22.3), `createProtection({ probes: true })` passes
-`node:async_hooks` to the runtime itself, so blocking works there too.
+events those rules report then carry no request method or path, and the runtime turns its request
+context off (`AsyncLocalStorage.disable()`), so an `await` costs what it costs without the guard. On Node 22,
+while a rule that can block is active, the context makes every `await` inside a request dearer (about three
+times, in a loop of nothing but awaits, see Cost); on Node 24 and later it costs nothing measurable. The
+egress guard keeps its own context only on Node 24 and later, for the same reason.
 
 The first time a probe rule is active on instrumented code that has loaded, the guard says so once per
 process in the app's log: `[patchstack] probe rules active (N instrumented modules)`, counting the
@@ -189,13 +191,14 @@ rules use, at most once a minute per rule and probe.
 An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
 `PATCHSTACK_PROBES=0`):
 
-- `X-Patchstack-Probes: experimental-6`, the probe rule format the guard reads: a capability, the same on
+- `X-Patchstack-Probes: experimental-7`, the probe rule format the guard reads: a capability, the same on
   every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
   know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
   `action: "patch"` only to `experimental-3` and later, and the comparing, counting, kind and state checks
   and the `experimental_site` field (below) only to `experimental-4` and later, `fromRequest` only to
   `experimental-5` and later, and the `class` field and `where` on `fromRequest` (so the shell and path class rules) only to
-  `experimental-6` and later. A cached bundle is revalidated (`If-None-Match`)
+  `experimental-6` and later, and the `inconclusive` and `outsideRequest` fields only to `experimental-7`
+  and later. A cached bundle is revalidated (`If-None-Match`)
   only by a fetch with the same claim, so a cache written without probes, or for an older format, never
   earns a 304 that keeps probe rules from the guard.
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
@@ -330,14 +333,14 @@ still works.
 
 | Environment | How |
 |---|---|
-| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. What they instrument comes from `PATCHSTACK_PROBES_INCLUDE` and `PATCHSTACK_PROBES_EXCLUDE` (comma-separated entries, as for `include` below), or the `probes` object of `.patchstackrc.json` in the working directory (`{ "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false } }`); the environment wins. `PATCHSTACK_PROBES_RETURN=1` compiles return-value probes in. For Next.js, see the Next.js preload above. Node 24 and later: `module.registerHooks`. Node 18.19 to 23: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v3.json`, and `plans-v3-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
-| Vite, SvelteKit, Astro, Remix, TanStack Start | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser). On `vite build` it lists the packages in `include` (by default those with published advisories, `ADVISORY_PACKAGES`) in `ssr.noExternal`, so they are bundled and get probes, unless the config sets `ssr.noExternal` itself or `bundleDependencies: false`; packages in `ssr.external` stay external. Not every dependency: some packages do not survive being bundled. The rest get probes from the load-time hooks or `probes instrument`. If a build that bundled dependencies fails, the plugin says how to turn that off. Works under plain Rollup. |
-| Nuxt, Nitro | `modules: [patchstackProbesNuxt()]` in the Nuxt config, or `modules: [patchstackProbesNitro()]` in the Nitro config. Adds the plugin to Nitro's own Rollup build, and the runtime plugin that runs each request as a probe request (above); presets that run outside Node get the edge target; Node presets bundle their dependencies (`noExternals`) unless `bundleDependencies: false`. |
+| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. What they instrument comes from `PATCHSTACK_PROBES_INCLUDE` and `PATCHSTACK_PROBES_EXCLUDE` (comma-separated entries, as for `include` below), or the `probes` object of `.patchstackrc.json` in the working directory (`{ "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false } }`); the environment wins. `PATCHSTACK_PROBES_RETURN=1` compiles return-value probes in. For Next.js, see the Next.js preload above. Node 24 and later: `module.registerHooks`. Node 22: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v<N>.json`, N the transform version, and `plans-v<N>-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
+| Vite, SvelteKit, Astro, Remix, TanStack Start | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser). It never changes what the build bundles by default: a dependency Vite leaves external gets its probes where it is installed, from `probes instrument` (which `protect` adds to the build or postinstall script) or the load-time hooks. With `bundleDependencies: true`, `vite build` lists the packages in `include` (by default those with published advisories, `ADVISORY_PACKAGES`) in `ssr.noExternal`, so they are bundled and get probes, unless the config sets `ssr.noExternal` itself; packages in `ssr.external` stay external. Not every dependency survives being bundled. If a build that bundled dependencies fails, the plugin says how to turn that off. Works under plain Rollup. |
+| Nuxt, Nitro | `modules: [patchstackProbesNuxt()]` in the Nuxt config, or `modules: [patchstackProbesNitro()]` in the Nitro config. Adds the plugin to Nitro's own Rollup build, and the runtime plugin that runs each request as a probe request (above); presets that run outside Node get the edge target. Node presets copy their dependencies beside the output unbundled; once the build is written, the module instruments that copy on disk (`.output/server/node_modules`), as `probes instrument` would. `bundleDependencies: true` bundles them instead (`noExternals`), where the config says nothing about externals. |
 | esbuild | `patchstackProbesEsbuild()` in `plugins`. Node and neutral platforms; `client: true` for `platform: 'browser'`, or `target: 'edge'` for a Worker built as a browser bundle. Put it before plugins that load files themselves: it instruments files in the `file` namespace only. |
 | Bun | `Bun.build({ plugins: [patchstackProbesEsbuild()] })`: the same plugin. The banner goes through Bun's `banner` option and the probe map beside `outdir`. |
 | Deno, Supabase Edge Functions | Pre-bundle with esbuild and the plugin (`target: 'edge'`, `conditions: ['deno']`, `platform: 'neutral'`); files in Deno's npm cache (`<DENO_DIR>/npm/<registry>/<name>/<version>/`) count as dependencies, as do files in a `node_modules` folder (`nodeModulesDir`). Hand `Deno.serve` the handler wrapped in `protection.fetch(handler)`, so each request runs as a probe request and a block answers 403, and deploy the bundle as the function's entry point. |
 | webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
-| Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). Sets `bundlePagesRouterDependencies: true` unless the config sets it or `bundleDependencies: false`, and lists the probe map in `outputFileTracingIncludes` so standalone output carries it. Packages in `serverExternalPackages` stay external. |
+| Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). With `bundleDependencies: true`, sets `bundlePagesRouterDependencies: true` unless the config sets it; otherwise external dependencies get probes from `probes instrument`. Lists the probe map in `outputFileTracingIncludes` so standalone output carries it. Packages in `serverExternalPackages` stay external. |
 | No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
 | Any of the above, from the installer | `npx @patchstack/connect protect` (and `setup`) adds dormant probes by default, choosing what needs no NODE_OPTIONS and never the load-time hooks (on the benchmarks they cost 0.5-1 s at start-up and 45-120 MB): the plugin or module for a Vite or Nuxt config it can read; for Next.js the config wrapper, `probes instrument` before `next build` in the build script, and the `instrumentation.ts` hook (created, or merged into an existing `register()` function); for React Router and SvelteKit also `probes instrument` before the build (React Router's runtime stays external to the server build; adapter-node's bundler copies the instrumented `@sveltejs/kit/node` into `build/handler.js`); for Astro, Express, Fastify, NestJS and other servers without a bundler (Hono, Koa), `probes instrument` in the build script, or in `postinstall` where there is none. The step goes before the build only where a Connect build plugin is in the config (it puts the originals back in browser bundles); anywhere else it goes after the build, so no other bundler reads an instrumented file, and a server bundled without the plugin gets probes in the packages it keeps external. What `probes instrument` covers: on a Node server whose dependencies stay in `node_modules` (Express, Fastify, NestJS, Koa, Hono with `@hono/node-server` and other servers without a bundler; SvelteKit with `@sveltejs/adapter-node`, Astro with `@astrojs/node`, React Router with its Node server), `*` (every production dependency, framework internals left out), `profile:advisories` and the framework's profile, so a dependency carries probes before an advisory for it is published; for Next.js, `profile:advisories`, `profile:nextjs`, `profile:next-externals` (the production dependencies Next.js keeps out of its server build, such as mongoose, mongodb, pg and firebase-admin, and what they load) and the packages the config lists in `serverExternalPackages`; anywhere the server may run on an edge runtime (a `wrangler` config or dependency, a Cloudflare, Vercel or Netlify adapter, Hono without its Node server), only `profile:advisories` and the framework's profile. `profile:realtime` is added where the app depends on `ws`, `socket.io`, `engine.io`, `@fastify/websocket` or `express-ws`. The step it writes carries `--best-effort`: where it cannot instrument (no `node_modules`, a read-only folder, Yarn Plug'n'Play, another run holding the lock) it warns and exits 0, so it never fails a build or an install, and an `--include` entry this version does not know (a profile a newer installer wrote) is left out with a warning while the rest is instrumented; in a workspace package it also instruments the workspace root's `node_modules`, where the package manager hoists dependencies. `--no-probes` leaves probes out; `--probes` is accepted and changes nothing. Running it again changes nothing; `protect --remove-probes` takes out what it added (the step wherever it now stands in the script, the Vite plugin, the Nuxt module, the Next.js wrapper and hook), in the app and in each workspace package, including what earlier versions wrote. Where a file has a shape it cannot edit, it prints the line to add. |
 
@@ -348,7 +351,7 @@ instrument JavaScript only.
 Options common to every integration: `include` (what to instrument, below, or `'*'`), `exclude`,
 `returnProbes` (`true` or a list of packages), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), and for the build plugins `cacheDir` (the plan cache they share with
-the load-time hooks, `plans-v3-build.json`; `false` turns it off). Edge targets instrument by default only
+the load-time hooks, `plans-v<N>-build.json`; `false` turns it off). Edge targets instrument by default only
 packages with published advisories (`ADVISORY_PACKAGES`) and the profiles of the frameworks that deploy
 to edge runtimes (`EDGE_FRAMEWORK_PROFILES`: Hono, Nitro and h3, Astro, SvelteKit, React Router, TanStack
 Start's server core, and `@clerk/shared`, whose route matching runs in Next.js middleware), since each probe costs a global and bundle bytes where both are scarce;
@@ -415,8 +418,17 @@ until it is rebuilt with the new build step; a guard applies probe rules only on
 loaded, so an app that is not rebuilt runs as before. `protect --no-probes` on an install leaves its
 probe wiring in place; `protect --remove-probes` takes it out.
 
-`PATCHSTACK_PROBES=off` switches everything off: the plugins and hooks leave code unchanged, and the runtime
-refuses rules.
+`PATCHSTACK_PROBES=off` switches everything off: the plugins and hooks leave code unchanged, `probes
+instrument` instruments nothing, and the runtime refuses rules. An unknown value is warned about once and
+read as the default.
+
+A bundle with `experimental_probes_off: true` switches every probe rule off, whatever the bundle, the local
+mode or the environment says: the service's way to stop them everywhere at once. The guard says so once
+in the log. It holds for a refused update and for the configuration rules a guard starts as it loads.
+
+A guard that falls back to its bundled rules (no cached bundle, the service unreachable) runs patch rules,
+`caller` rules and `outsideRequest: "block"` rules from them in monitor mode: a rule withdrawn since the
+build must not come back enforcing.
 
 ## Probe rules
 
@@ -459,8 +471,8 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   `req.query` and `req.path`, Fastify's `request.headers`) never blocks: target the Node request's
   fields, or the function the framework hands the value to. One
   evaluation has one budget (100,000 steps) across every walk it makes, and strings longer than 65,536 characters are not matched. A check that runs out of budget
-  or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and never
-  blocks. `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
+  or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and does not
+  block, unless the rule says `inconclusive: "block"` (below). `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
 - Comparing two values. `equals`, `notEquals`, `lessThan`, `lessThanOrEqual`, `greaterThan`,
   `greaterThanOrEqual`, `startsWith`, `within` (a path that is the other value or under it, with either
@@ -528,8 +540,8 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   the application's own values, so a blocking rule should name its coordinates. The build's input map says
   which inputs reach a package's calls: `fromRequestCoordinates(map, { package, api })` (from
   `@patchstack/connect/probes`) lists them, from the map's proven flows into modelled sinks and its
-  dependency call links. The inputs are read when a check first asks, once per request, at most 256
-  values and names of up to 4,096 characters: the query string from the request's URL, and the body a
+  dependency call links. The inputs are read when a check first asks, once per request, at most 8,192
+  values, 1 MiB in all, and names of up to 4,096 characters: the query string from the request's URL, and the body a
   Node framework parsed onto `req.body` by then (a JSON text body is parsed; other text is not read). A
   body that was not parsed (a fetch `Request`'s, or under the Node server seam) is not read: where a
   coordinate cannot be read and nothing else matched, the check is inconclusive. Outside any request (at
@@ -544,11 +556,27 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
 - `scope`: `request` (default) or `caller`. With `request`, a block throws only where the request's
   handler receives the error, as above, and is reported everywhere else. `caller` says the target's callers
   are known to catch what it throws (a parser that runs inside a library callback that catches, such as
-  socket.io's packet decoder), so a block throws outside a request too. It is the per-rule form of
-  `blockOutsideRequests`. The contract: a `caller` rule is for targets whose callers catch; where one
-  turns out not to, the throw is contained as above (never ends the process, counted and reported), and
-  the listener or callback it ran in stops for that event, which for a crash-type advisory is what the
-  fix's own error would have done. Prefer `request` where the Node server seam reaches the target.
+  socket.io's packet decoder), so inside a request a block throws wherever the call is, not only where
+  the request's handler receives the error. Where no request runs at all (startup, a timer, a job) it
+  reports only, unless the rule also says `outsideRequest: "block"`. The contract: a `caller` rule is for
+  targets whose callers catch; where one turns out not to, the throw is contained as above (never ends
+  the process, counted and reported), and the listener or callback it ran in stops for that event, which
+  for a crash-type advisory is what the fix's own error would have done. A contained block with no
+  request to answer is always written to the process's stderr. Prefer `request` where the Node server
+  seam reaches the target.
+- `inconclusive`: `report` (default) or `block`. With `block`, a check that cannot decide (out of
+  budget, a value it cannot read, an unresolved variable) blocks as a match would, for a rule that fails
+  closed by design. An inconclusive block is said once per rule in the application's log.
+- `outsideRequest`: `report` (default) or `block`, the per-rule form of `blockOutsideRequests`. With
+  `block`, a block throws where no request runs too (startup, a timer, a job): only for a target whose
+  callers there catch. `probes lint` warns about it.
+- CPU: a rule that does not block or patch (monitor mode, `log`, `configuration`) may use 20 ms of CPU
+  for its checks in one request, after which its checks of the rest of that request's calls are
+  inconclusive, and 100 ms in a second, after which it pauses for 60 seconds, says so through `onError`,
+  and counts the calls it skips (`probeStatus().stats.paused`). A rule that blocks or patches is never
+  capped or paused, so costly input cannot switch it off; each of its checks still stops at its step
+  budget. Only checks whose cost can grow with their input are measured (not `typeof`, `maxLength`, or a
+  comparison with a fixed value).
 - `probe.file` names one file of the package. Packages that ship their code in build chunks with a
   content hash in the name (React Router, Vite, h3 2, TanStack; `HASHED_CHUNK_PACKAGES`) change those
   names every release and between their ESM and CommonJS builds: leave `file` out and target by
@@ -556,7 +584,12 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   matches any chunk with the same stem in that folder, under any hash and either extension: bundlers
   give most chunks the same stem (`chunk`), so it narrows little, and the function or fingerprint decides. The runtime reports such targets through
   `onError`, once per rule, and `npx @patchstack/connect probes lint <rules.json>` checks a rule file
-  for them and for anything the runtime would reject.
+  for them and for anything the runtime would reject. Lint errors (exit 1) are rules that should not be
+  delivered as they are: a patch without `probe.versions`, a patch or a `caller` block whose check holds
+  for nearly every call, two patch rules on one target, `hostIn` against `$request.host`, and patches
+  that change an object the caller holds (`in_place`) or return a fixed value; `--allow-risky` turns the
+  last two into warnings for a rule reviewed for them. Warnings: a check that walks large values, and
+  `outsideRequest: "block"`.
 - `action`: `block` (default), `log` or `configuration`. `mode`: `monitor` (default) or `block`. A rule
   blocks only when its action is `block`, its mode is `block`, protection runs in block mode, and the call
   happens inside a request. A `configuration` rule targets a function that receives the application's own
@@ -698,7 +731,15 @@ fixed function.
   a server component or page only reports, outside the routes the guard wraps itself. The traced output
   those hosts deploy carries the instrumented files, as the standalone output does.
 - `probes instrument` from `postinstall` does not run where installs skip scripts (`npm ci
-  --ignore-scripts`); put it in the build script there.
+  --ignore-scripts`); put it in the build script there. Where Connect is only a devDependency, a
+  production install (`npm ci --omit=dev`) has no `patchstack-connect` to run: the postinstall the
+  installer writes says so and goes on, and `protect` warns about it. `probes instrument` records the
+  settings it ran with; files it instrumented earlier with other settings keep their probes until
+  `probes restore`, and it says so.
+- The transform leaves some code as it is: an asm.js module (`"use asm"`) and the functions in it, a
+  file that already uses one of the names a probe declares (`__psr`, `__psf`, `__psv`), and, for an
+  entry that names a package, that package's own `test`, `tests`, `__tests__`, `spec`, `example`,
+  `examples`, `bench`, `benchmark`, `coverage` and `docs` folders (a file pattern can still name them).
 
 - Code that is not bundled, loaded through the hooks or instrumented on disk gets no probes: packages a
   config keeps external (`ssr.external`, `serverExternalPackages`), or packages loaded before the hooks are

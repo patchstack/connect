@@ -50,6 +50,34 @@ describe('egress screening at connect', () => {
     expect(target.hits()).toBe(0);
   });
 
+  it('never counts a refused address as checked for another call in flight, where the calls share a record', async (ctx) => {
+    const target = await server();
+    if (!target) return ctx.skip();
+    // A call that stays in flight throughout, to a host the guard lets through.
+    let release: () => void = () => {};
+    const slow: Server = createServer((_req, res) => { release = () => res.end('ok'); });
+    await new Promise<void>((r) => slow.listen(0, '127.0.0.1', () => r()));
+    cleanup.push(() => new Promise((r) => { release(); slow.close(() => r(undefined)); }));
+    // rebind.test answers loopback, then a public address, then loopback again.
+    const sequence = ['127.0.0.1', '93.184.216.34', '127.0.0.1'];
+    let answer = 0;
+    const lookup = (h: string, _o: unknown, cb: (err: null, list: Array<{ address: string; family: number }>) => void) =>
+      cb(null, [{ address: h === 'rebind.test' ? sequence[Math.min(answer++, 2)]! : '127.0.0.1', family: 4 }]);
+    cleanup.push(await installEgressGuard({ shouldBlock: (_u: string, host: string | null) => internal(host), lookup, allowHosts: ['allowed.test'] }));
+    // The calls in flight share one record, as they do before Node 24.
+    const registry = (globalThis as Record<symbol, { context?: unknown }>)[Symbol.for('patchstack.connect.egress-guard')]!;
+    const context = registry.context;
+    registry.context = null;
+    cleanup.push(() => { registry.context = context; });
+    const inFlight = fetch(`http://allowed.test:${(slow.address() as AddressInfo).port}/`).catch(() => null);
+    await new Promise((r) => setTimeout(r, 50));
+    await expect(fetch(`http://rebind.test:${target.port}/`)).rejects.toThrow(/Patchstack blocked/);
+    await expect(fetch(`http://rebind.test:${target.port}/`)).rejects.toThrow();
+    expect(target.hits()).toBe(0);
+    release();
+    await inFlight;
+  });
+
   it('says where it could not hand a connection its screening resolver', async () => {
     const skips: Array<{ reason: string; detail: { host?: string } }> = [];
     cleanup.push(await installEgressGuard({ shouldBlock: () => false, onSkip: (s: never) => skips.push(s), sockets: true, lookup: (_h: string, _o: unknown, cb: (e: null, a: string, f: number) => void) => cb(null, '93.184.216.34', 4) }));

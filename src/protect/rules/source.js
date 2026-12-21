@@ -268,7 +268,8 @@ function withDeliveredProbes(kept, res, options) {
   if (res?.experimental_probes === undefined) return kept;
   const probes = normalizeBundle({ firewall: [], experimental_probes: res?.experimental_probes ?? [] }, options).experimental_probes;
   const site = res?.experimental_site !== undefined && siteFieldProblem(res.experimental_site) === null ? { experimental_site: res.experimental_site } : {};
-  const { experimental_site: _previous, ...rest } = kept;
+  // An update that carries probe rules without the switch has switched them back on.
+  const { experimental_site: _previous, experimental_probes_off: _off, ...rest } = kept;
   return { ...rest, experimental_probes: probes ?? [], ...site };
 }
 

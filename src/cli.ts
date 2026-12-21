@@ -1445,7 +1445,14 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
     // the files until the next install.
     const { restoreOnDisk } = await import('./probes/disk.js');
-    const restored = restoreOnDisk(process.cwd());
+    let restored;
+    try {
+      restored = restoreOnDisk(process.cwd());
+    } catch (error) {
+      // The wiring is gone; the files are not back yet.
+      console.error(`patchstack protect --remove-probes: node_modules not put back: ${error instanceof Error ? error.message : String(error)}. Run \`npx @patchstack/connect probes restore\` once that is resolved.`);
+      return 1;
+    }
     if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
     if (restored.failed.length > 0) {
       console.warn(`${restored.failed.length} file(s) in node_modules could not be put back; a reinstall replaces them (\`npx @patchstack/connect probes restore\` lists them).`);

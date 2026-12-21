@@ -833,6 +833,10 @@ function regexLeaf(pattern) {
   const compiled = safeRegExp(pattern);
   if (compiled === null) return () => false;
   const regex = new RegExp(compiled.source, compiled.flags.replace(/[gy]/g, ''));
+  // A slice starts or ends inside the text, where `^` or `$` would match falsely: a pattern that names
+  // either (anywhere, to stay on the safe side) is not tested on the slice that cuts it.
+  const head = !compiled.source.includes('$');
+  const tail = !compiled.source.includes('^');
   return (v) => {
     if (!isScalar(v)) return false;
     const text = typeof v === 'string' ? v : String(v);
@@ -840,7 +844,7 @@ function regexLeaf(pattern) {
     if (text.length <= limit) return regex.test(text);
     // Longer text: its start and its end are read, where a value's meaningful part usually sits. A match
     // there decides; otherwise the middle was not read, so the check cannot say.
-    if (regex.test(text.slice(0, limit)) || regex.test(text.slice(-limit))) return true;
+    if ((head && regex.test(text.slice(0, limit))) || (tail && regex.test(text.slice(-limit)))) return true;
     return undefined;
   };
 }
@@ -863,16 +867,24 @@ function nativeLeaf(check, phase, uses) {
       const passingOf = (inputs, ctx, budget) => {
         let found = passing.get(inputs);
         if (found !== undefined) return found;
+        // `whole`: every input that passes, matched as the whole value; `strings`: those long enough to be
+        // looked for inside a value too.
+        const whole = new Set();
         const strings = [];
         let unknown = false;
         for (const input of inputs.exact) {
-          if (input.length < MIN_FROM_REQUEST_WHERE_LENGTH) continue;
           if (!spend(budget)) return null;
           const hit = where({ ...ctx, item: input }, budget);
-          if (hit === true) strings.push(input);
-          else if (hit !== false) unknown = true;
+          if (hit === true) {
+            whole.add(input);
+            if (input.length >= MIN_FROM_REQUEST_WHERE_LENGTH) strings.push(input);
+          } else if (hit !== false) {
+            // An answer cut short by the budget is not kept: another call, with budget left, can decide it.
+            if (!(budget.left > 0)) return null;
+            unknown = true;
+          }
         }
-        found = { strings, unknown };
+        found = { whole, strings, unknown };
         passing.set(inputs, found);
         return found;
       };
@@ -892,15 +904,13 @@ function nativeLeaf(check, phase, uses) {
           const found = passingOf(inputs, ctx, budget);
           if (found === null) return undefined;
           if (found.unknown) unknown = true;
-          if (typeof v === 'number' || text.length > MAX_FROM_REQUEST_TEXT) {
-            if (found.strings.includes(text)) return true;
-            return unknown ? undefined : false;
-          }
+          if (found.whole.has(text)) return true;
+          if (typeof v === 'number' || text.length > MAX_FROM_REQUEST_TEXT) return unknown ? undefined : false;
           const cost = 1 + (text.length >> 8);
           for (const input of found.strings) {
             if (input.length > text.length) continue;
             for (let i = 0; i < cost; i++) if (!spend(budget)) return undefined;
-            if (input === text || text.includes(input)) return true;
+            if (text.includes(input)) return true;
           }
           return unknown ? undefined : false;
         }

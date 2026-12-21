@@ -17,7 +17,7 @@
 import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
 import { CHECK_LIMITS, compileCheck, isProxyValue, MAX_STATE_KEYS, MIN_FROM_REQUEST_LENGTH, UNRESOLVED } from './checks.js';
 import { compilePatch, PatchFailure } from './patch.js';
-import { PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
+import { checkCostVaries, PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
 
@@ -28,9 +28,9 @@ export const PROBE_BLOCKED_CODE = 'PATCHSTACK_PROBE_BLOCKED';
 // What `fromRequest` without coordinates compares with: every value of the query string and the body.
 const DEFAULT_INPUT_COORDINATES = Object.freeze(['query', 'body']);
 /**
- * CPU one rule's checks may use: per request (ms), after which the rest of that request's calls are not
- * checked by it (inconclusive), and per second (ms) for a rule that does not enforce, after which it pauses
- * for `RULE_PAUSE_MS` and says so. A rule in block mode is never paused.
+ * CPU a rule that does not enforce may use: per request (ms), after which the rest of that request's calls
+ * are not checked by it (inconclusive), and per second (ms), after which it pauses for `RULE_PAUSE_MS` and
+ * says so. A rule in block mode is never capped or paused: costly input must not switch it off.
  */
 const RULE_CPU_PER_REQUEST_MS = 20;
 const RULE_CPU_PER_SECOND_MS = 100;
@@ -659,7 +659,9 @@ export function installProbeRuntime() {
       blockInconclusive: rule.inconclusive === 'block',
       // `outsideRequest: "block"`: a block also throws where no request is running (startup, a timer, a job).
       blockOutsideRequest: rule.outsideRequest === 'block',
-      // CPU its checks used: this second's (`cpuWindow`, `cpuSpent`), and a pause after too much.
+      // CPU its checks used: this second's (`cpuWindow`, `cpuSpent`), and a pause after too much. Measured
+      // only where a check's cost can grow with its input.
+      costVaries: checkCostVaries(rule.check),
       cpuWindow: 0,
       cpuSpent: 0,
       pausedUntil: 0,
@@ -1015,7 +1017,7 @@ export function installProbeRuntime() {
   };
 
   /** Counts the time a rule's check took, for the request and for this second; pauses a costly monitor rule. */
-  const chargeCpu = (compiled, frame, spent, now, enforces) => {
+  const chargeCpu = (compiled, frame, spent, now) => {
     if (!(spent > 0)) return;
     if (frame !== null && frames.has(frame)) {
       frame.cpu ??= new Map();
@@ -1026,25 +1028,30 @@ export function installProbeRuntime() {
       compiled.cpuSpent = 0;
     }
     compiled.cpuSpent += spent;
-    if (enforces || compiled.cpuSpent <= RULE_CPU_PER_SECOND_MS) return;
+    if (compiled.cpuSpent <= RULE_CPU_PER_SECOND_MS) return;
     compiled.pausedUntil = now + RULE_PAUSE_MS;
     compiled.cpuSpent = 0;
     safeError(new Error(`Patchstack probe rule ${compiled.id} used more than ${RULE_CPU_PER_SECOND_MS} ms of CPU in a second; its checks are paused for ${RULE_PAUSE_MS / 1000} s`));
   };
 
   const evaluate = (compiled, q, args, self, ret, site = null, free = true) => {
-    // A rule that enforces (block mode) is never paused: that would let costly input switch it off.
-    const enforces = compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
-    const started = clock();
-    if (!enforces && compiled.pausedUntil > started) {
+    // A rule that enforces (a block or a patch, in block mode) is never paused or capped: that would let
+    // costly input switch it off.
+    const enforces = compiled.mode === 'block' && (compiled.action === 'block' || compiled.action === 'patch') && !compiled.forceMonitor && !state.forceMonitor;
+    // Only what can be capped is measured: the clock costs more than a cheap check.
+    const timed = !enforces && compiled.costVaries;
+    const started = timed ? clock() : 0;
+    if (timed && compiled.pausedUntil > started) {
       state.stats.paused++;
       return;
     }
     const frame = currentFrame();
-    const spentHere = frame !== null && frames.has(frame) ? frame.cpu?.get(compiled.id) ?? 0 : 0;
+    const spentHere = timed && frame !== null && frames.has(frame) ? frame.cpu?.get(compiled.id) ?? 0 : 0;
     let verdict;
     if (spentHere > RULE_CPU_PER_REQUEST_MS) {
-      // This request has had its share of this rule's checks: the rest of its calls are not checked.
+      // This request has had its share of this rule's checks: the rest of its calls are not checked. Not
+      // for a rule that enforces, which costly calls earlier in a request must not switch off; each of its
+      // checks still has its own step budget.
       verdict = undefined;
     } else {
       try {
@@ -1053,7 +1060,7 @@ export function installProbeRuntime() {
         reportError(compiled, error);
         return;
       } finally {
-        chargeCpu(compiled, frame, clock() - started, started, enforces);
+        if (timed) chargeCpu(compiled, frame, clock() - started, started);
       }
     }
     if (verdict === false) return;

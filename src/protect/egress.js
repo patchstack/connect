@@ -374,8 +374,10 @@ export async function installEgressGuard({
           const record = outboundRecord(registry);
           for (const a of addresses) {
             const ip = a && typeof a === 'object' ? a.address : a;
-            if (ip && record) record.addresses.add(ip);
             if (ip && block(url, ip, method)) return resolve(true);
+            // Only an address that passed, and only for the name it was resolved for: the record may be
+            // shared by the calls in flight, and a refused address must never count as checked.
+            if (ip && record) record.addresses.add(checkedKey(host, ip));
           }
           resolve(false);
         });
@@ -1085,6 +1087,11 @@ function injectLookupOption(args, lookup) {
 const OUTBOUND = Symbol.for('patchstack.connect.outbound');
 
 /** The outbound record of the fetch call this code runs in, or null. */
+/** An address the pre-screen passed for a name, as the outbound record keeps it. */
+function checkedKey(host, address) {
+  return `${normalizeHost(host)}\u0000${normalizeHost(String(address))}`;
+}
+
 function outboundRecord(registry) {
   try {
     const store = registry.context?.getStore();
@@ -1193,7 +1200,7 @@ function patchSocketConnect(net, registry) {
     // Nothing to resolve through, or a resolver that already screens: the connection goes on as it came.
     if (resolving.length === 0 || (typeof own === 'function' && own[SCREENING] === true)) return Reflect.apply(original, this, args);
     // An address the pre-screen already checked for this call is not asked about, or reported, twice.
-    const block = (url, host, method) => !(ofCall && record.addresses.has(host)) && anyRefuses(resolving, url, host, method);
+    const block = (url, host, method) => !(ofCall && record.addresses.has(checkedKey(target.host, host))) && anyRefuses(resolving, url, host, method);
     const skip = (reason, detail) => {
       for (const each of resolving) each.skip(reason, detail);
     };
