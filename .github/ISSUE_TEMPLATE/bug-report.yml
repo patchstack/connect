@@ -26,7 +26,7 @@ body:
     id: node-version
     attributes:
       label: Node version
-      description: "`node --version`. Supported from 18."
+      description: "`node --version`. Supported from 22.12."
       placeholder: "v22.12.0"
     validations:
       required: true

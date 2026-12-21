@@ -35,7 +35,7 @@ export default defineConfig([
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
     define,
-    target: 'node20',
+    target: 'node22',
   },
   {
     entry: { cli: 'src/cli.ts' },
@@ -44,7 +44,7 @@ export default defineConfig([
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
     define,
-    target: 'node20',
+    target: 'node22',
     banner: { js: '#!/usr/bin/env node' },
     // `map` parses the target app's source with a TypeScript compiler resolved at RUNTIME (the app's
     // own `typescript`, or Connect's CLI dependency). Keep it external to the bundles: the runtime
@@ -59,7 +59,7 @@ export default defineConfig([
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
     define,
-    target: 'node20',
+    target: 'node22',
     external: ['@patchstack/connect/protect'],
   },
   {
@@ -71,6 +71,6 @@ export default defineConfig([
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
     define,
-    target: 'node20',
+    target: 'node22',
   },
 ]);
