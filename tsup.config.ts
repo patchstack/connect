@@ -122,6 +122,17 @@ export default defineConfig([
     target: 'node20',
   },
   {
+    // `@patchstack/connect/probes/nitro-runtime`: the Nitro runtime plugin `patchstackProbesNitro()` adds,
+    // bundled into the server output on every preset, edge included.
+    entry: { 'probes-nitro-runtime': 'src/probes/nitro-runtime.ts' },
+    format: ['esm'],
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'es2022',
+  },
+  {
     // The off-thread loader the load-time path registers before Node 24, for ES modules.
     entry: { 'probes-loader': 'src/probes/loader.ts' },
     format: ['esm'],

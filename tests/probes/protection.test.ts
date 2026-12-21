@@ -218,6 +218,51 @@ describe('probe rules delivered with the rule bundle', () => {
     await protection.stop();
   });
 
+  it('answer 403 where the framework catches the block and renders a page of its own', async () => {
+    const lib = loadLib();
+    const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block', probes: true });
+    // A framework's error handling (Hono, SvelteKit, Astro): the route's error becomes a 500 page.
+    const catching = () => {
+      try {
+        return new Response(lib.parse('too long'));
+      } catch {
+        return new Response('error page', { status: 500 });
+      }
+    };
+    const request = () => new Request('https://app.test/x', { method: 'POST' });
+    const viaFetch = await protection.fetch(async () => catching())(request());
+    expect(viaFetch.status).toBe(403);
+    // `probeRequest` is what the fetch-style middleware templates wrap `next()` / `resolve(event)` in.
+    const viaNext = await protection.probeRequest(request(), async () => catching());
+    expect(viaNext.status).toBe(403);
+    expect(viaNext.headers.get('cache-control')).toBe('no-store');
+    const passed = await protection.probeRequest(request(), async () => new Response(lib.parse('ok')));
+    expect(await passed.text()).toBe('ok');
+    await protection.stop();
+  });
+
+  it('install the Node server seam with probes on Node, unless told not to', async () => {
+    const http = await import('node:http');
+    const marked = () => Object.getOwnPropertySymbols(http.Server.prototype.emit).some((s) => s.description === '@patchstack/connect.probeServerSeam');
+    loadLib();
+    const protection = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block', probes: true });
+    expect(marked()).toBe(true);
+    await protection.stop();
+  });
+
+  it('run each Nitro request as a probe request through the runtime plugin', async () => {
+    const lib = loadLib();
+    const protection = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block', probes: true });
+    const { default: plugin } = await import('../../src/probes/nitro-runtime.js');
+    // h3 calls its app's `handler` for every request, on every preset, and answers a throw with its status.
+    const nitroApp = { h3App: { handler: async (event: { path: string }) => { await Promise.resolve(); return lib.parse(event.path.slice(1)); } } };
+    plugin(nitroApp);
+    plugin(nitroApp); // added once
+    await expect(nitroApp.h3App.handler({ path: '/ok' })).resolves.toBe('ok');
+    await expect(nitroApp.h3App.handler({ path: '/too-long' })).rejects.toMatchObject({ statusCode: 403 });
+    await protection.stop();
+  });
+
   it('only report while protection runs in monitor mode', async () => {
     const lib = loadLib();
     const protection = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'monitor' as never, probes: true });

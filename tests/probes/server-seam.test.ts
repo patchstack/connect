@@ -1,0 +1,139 @@
+import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import * as http from 'node:http';
+import { connect, type AddressInfo } from 'node:net';
+import { runInThisContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { transformProbes } from '../../src/probes/transform.js';
+import { installNodeServerSeam } from '../../src/probes/next-server.js';
+import { activateProbeRules, configureProbes, probeStatus } from '../../src/protect/probes/runtime.js';
+import { resetProbeGlobals } from './helpers.js';
+
+// The framework-neutral Node server seam. Each server below stands for a place a framework runs code for
+// a request where nothing catches what it throws: Fastify's router and content-type lookup (synchronously
+// in the `request` event), ws's `upgrade` listener, and a body parser's `data`/`end` listeners (body-parser,
+// busboy). With the seam a probe block there answers 403 and the server keeps running.
+function load(source: string): any {
+  const dir = '/app/node_modules/lib';
+  const out = transformProbes(source, { file: `${dir}/index.js`, package: { name: 'lib', version: '1.0.0', dir }, prelude: 'inline', trivialFunctions: true })!;
+  const module = { exports: {} as any };
+  runInThisContext(`(function (module, exports) {${out.code}\n})`)(module, module.exports);
+  return module.exports;
+}
+
+const rule = (scope?: 'caller') => ({
+  id: 'R1', kind: 'probe', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'maxLength', value: 5 },
+  action: 'block', mode: 'block', ...(scope ? { scope } : {}),
+});
+
+let lib: any;
+let server: http.Server;
+let port: number;
+
+function send(method: string, path: string, body?: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ port, path, method, agent: false }, (res) => {
+      let text = '';
+      res.on('data', (c) => (text += c));
+      res.on('end', () => resolve({ status: res.statusCode!, body: text }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function upgrade(path: string): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.1', () => {
+      socket.write(`GET ${path} HTTP/1.1\r\nhost: x\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n`);
+    });
+    let text = '';
+    socket.on('data', (c) => (text += c));
+    socket.on('close', () => resolve(text));
+    socket.on('error', () => resolve(text));
+  });
+}
+
+describe('Node server seam', () => {
+  beforeAll(() => {
+    expect(installNodeServerSeam()).toBe(true);
+  });
+
+  beforeEach(async () => {
+    resetProbeGlobals();
+    configureProbes({ report: () => {} });
+    lib = load('exports.parse = function parse(s) { return String(s); };');
+    server = http.createServer((req, res) => {
+      const input = new URL(req.url!, 'http://x').searchParams.get('q') ?? '';
+      if (req.url!.startsWith('/route')) {
+        // A router that runs before any handler and catches nothing.
+        lib.parse(input);
+        res.end('routed');
+        return;
+      }
+      // A body parser: the body is parsed in the stream's `end` listener, which nothing catches.
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => (body += chunk));
+      req.on('end', () => res.end(`parsed ${lib.parse(body)}`));
+    });
+    server.on('upgrade', (req, socket) => {
+      // An upgrade listener (ws) reads the request synchronously.
+      lib.parse(new URL(req.url!, 'http://x').searchParams.get('q') ?? '');
+      socket.end('HTTP/1.1 101 Switching Protocols\r\n\r\n');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    port = (server.address() as AddressInfo).port;
+    activateProbeRules([rule()]);
+  });
+
+  afterEach(async () => {
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  it('answers 403 for a block in routing, and the server keeps serving', async () => {
+    expect(await send('GET', '/route?q=ok')).toEqual({ status: 200, body: 'routed' });
+    expect((await send('GET', '/route?q=too-long')).status).toBe(403);
+    expect(await send('GET', '/route?q=ok')).toEqual({ status: 200, body: 'routed' });
+  });
+
+  it('runs the request body events inside the request, so a body parser blocks with 403', async () => {
+    expect(await send('POST', '/body', 'ok')).toEqual({ status: 200, body: 'parsed ok' });
+    const blocked = await send('POST', '/body', 'x'.repeat(64 * 1024));
+    expect(blocked.status).toBe(403);
+    expect(await send('POST', '/body', 'fine')).toEqual({ status: 200, body: 'parsed fine' });
+    expect(probeStatus()!.stats.blocked).toBe(1);
+  });
+
+  it('passes every other server event on with its own arguments, and other errors unchanged', async () => {
+    const seen: number[] = [];
+    server.on('custom', (...args: unknown[]) => seen.push(args.length));
+    server.emit('custom');
+    server.emit('custom', 1);
+    expect(seen).toEqual([0, 1]);
+    const plain = http.createServer(() => {
+      throw new Error('handler failure');
+    });
+    expect(() => plain.emit('request', { url: '/', method: 'GET' }, { on() {} })).toThrow('handler failure');
+  });
+
+  it('answers a blocked upgrade on its socket', async () => {
+    expect(await upgrade('/ws?q=ok')).toMatch(/^HTTP\/1\.1 101/);
+    expect(await upgrade('/ws?q=too-long')).toMatch(/^HTTP\/1\.1 403/);
+    expect(await upgrade('/ws?q=ok')).toMatch(/^HTTP\/1\.1 101/);
+  });
+});
+
+// A block nothing catches must never end the process, whatever the rule says about its caller. Run in a
+// child process: the test runner itself listens for uncaught exceptions.
+describe('a block nothing catches', () => {
+  const script = fileURLToPath(new URL('./uncaught-block.mjs', import.meta.url));
+
+  it('is contained and reported, with no seam and outside any request', () => {
+    const run = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 20_000 });
+    expect(run.status, run.stderr).toBe(0);
+    const result = JSON.parse(run.stdout.trim().split('\n').pop()!);
+    expect(result).toMatchObject({ alive: true, contained: 2, timerBlocked: true, otherErrorEndsProcess: true });
+    expect(result.errors.join(' ')).toMatch(/did not handle the error/);
+  });
+});

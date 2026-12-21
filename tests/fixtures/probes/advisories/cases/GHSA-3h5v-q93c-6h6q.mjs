@@ -1,6 +1,20 @@
 // ws: an upgrade request without an Upgrade header throws in handleUpgrade, which crashes the server.
 import { WebSocketServer } from 'ws';
 
+// The request as Node's HTTP server hands it to an `upgrade` listener: `headers` is a getter over
+// `rawHeaders`, so the rule is tested against what a real server passes, not a plain object. The edge
+// build of this case has no Node HTTP module and passes the plain object.
+function nodeRequest(input) {
+  const IncomingMessage = globalThis.process?.getBuiltinModule?.('node:http')?.IncomingMessage;
+  if (typeof IncomingMessage !== 'function') return input;
+  const { method, headers } = input;
+  const raw = Object.entries(headers).flat();
+  const request = new IncomingMessage(null);
+  request._addHeaderLines(raw, raw.length);
+  request.method = method;
+  return request;
+}
+
 // A socket that records what the server writes to it.
 function recordingSocket() {
   return {
@@ -49,7 +63,7 @@ export default {
     const server = new WebSocketServer({ noServer: true });
     const socket = recordingSocket();
     let opened = null;
-    server.handleUpgrade(input, socket, new Uint8Array(0), (ws) => {
+    server.handleUpgrade(nodeRequest(input), socket, new Uint8Array(0), (ws) => {
       opened = ws.readyState === 1;
     });
     return { written: socket.written.join(''), opened };

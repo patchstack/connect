@@ -5,7 +5,7 @@
 // default set, and the Next.js server's request seam, which runs each request and upgrade as a probe
 // request and answers a block with 403. `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` and `.patchstackrc.json`
 // replace the include list as for `@patchstack/connect/probes/register`.
-import { installNextServerSeam } from './next-server.js';
+import { installNodeServerSeam } from './next-server.js';
 import { installProbeHooks } from './node-hooks.js';
 import { probeSettings } from './settings.js';
 
@@ -15,4 +15,4 @@ const include = settings.include ?? ['*', 'profile:nextjs'];
 const result = installProbeHooks({ include, exclude: settings.exclude, returnProbes: settings.returnProbes });
 if (!result.installed) console.warn(`[patchstack] dormant probes are not installed: ${result.reason}`);
 // The seam also serves probe rules on code instrumented some other way (on disk), so it goes in either way.
-installNextServerSeam();
+installNodeServerSeam();

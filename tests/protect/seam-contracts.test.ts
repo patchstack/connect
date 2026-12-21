@@ -77,8 +77,9 @@ describe('the request a response seam passes on', () => {
     // Asserted per template because each is scaffolded independently: the one an app receives is the one
     // that has to carry it, and fixing three of four leaves a stack silently unscoped.
     const seams: Array<[string, RegExp]> = [
-      ['astro-middleware.ts', /screenResponse\(await next\(\), context\.request\)/],
-      ['sveltekit-hooks.ts', /screenResponse\(await resolve\(event\), event\.request\)/],
+      ['astro-middleware.ts', /screenResponse\(await protection\.probeRequest\(context\.request, \(\) => next\(\)\), context\.request\)/],
+      ['sveltekit-hooks.ts', /screenResponse\(await protection\.probeRequest\(event\.request, \(\) => resolve\(event\)\), event\.request\)/],
+      ['react-router-guard.server.ts', /screenResponse\(await protection\.probeRequest\(request, next\), request\)/],
       ['generic-guard.ts', /screenResponse\(await handler\(request, \.\.\.rest\) as Response, request\)/],
       ['generic-guard.js', /screenResponse\(await handler\(request, \.\.\.rest\), request\)/],
       ['generic-guard.cjs', /screenResponse\(await handler\(request, \.\.\.rest\), request\)/],

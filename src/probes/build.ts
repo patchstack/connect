@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/runtime.js';
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
-import { fileFilter } from './include.js';
+import { EDGE_FRAMEWORK_PROFILES, fileFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';
 import { isInstrumented, renderPlan, TRANSFORM_VERSION, type ProbePlan, type RawSourceMap } from './transform.js';
 
@@ -26,7 +26,8 @@ export interface ProbeBuildOptions {
    * What to instrument: package names, file patterns inside a package (`next/dist/server/**`), profiles
    * (`profile:nextjs`) and `'*'` for every package; see `include.ts`. The string `'*'` takes framework
    * internals too. Default: every dependency but framework internals, except on edge targets, where it is
-   * the packages with known advisories (`ADVISORY_PACKAGES`).
+   * the packages with known advisories (`ADVISORY_PACKAGES`) and the edge frameworks' profiles
+   * (`EDGE_FRAMEWORK_PROFILES`).
    */
   include?: string[] | '*';
   /** Package names or file patterns never to instrument, in addition to Connect itself and its compiler. */
@@ -131,7 +132,7 @@ export class ProbeBuildSession {
   constructor(options: ProbeBuildOptions = {}, target: ProbeTarget = 'node') {
     this.options = options;
     this.target = target;
-    this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? ADVISORY_PACKAGES : ['*']);
+    this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? [...ADVISORY_PACKAGES, ...EDGE_FRAMEWORK_PROFILES] : ['*']);
   }
 
   /** Where names travel for this target. */
@@ -173,8 +174,9 @@ export class ProbeBuildSession {
   transform(
     code: string,
     file: string,
-    prelude: 'register' | 'inline' = 'register',
+    prelude: 'register' | 'inline' | 'shared' = 'register',
     sourceMap = this.options.sourceMap !== false,
+    stubModule?: string,
   ): { code: string; map?: RawSourceMap; record: [string, ProbeMapModule] } | null {
     const plan = this.plan(code, file);
     if (!plan) return null;
@@ -183,7 +185,7 @@ export class ProbeBuildSession {
     // A map's sources are relative to the file it describes, so the bundler resolves this one to the file
     // itself and writes it relative to its output: no build machine path ends up in the map.
     const sourceName = basename(file);
-    const out = renderPlan(code, plan, { prelude, names: this.names, sourceMap, sourceName });
+    const out = renderPlan(code, plan, { prelude, names: this.names, sourceMap, sourceName, stubModule });
     return { ...out, record };
   }
 

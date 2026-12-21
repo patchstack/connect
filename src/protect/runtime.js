@@ -50,6 +50,7 @@ import { monotonicNow } from './engine/rule-request.js';
 import { linkedProbeOwners, linkProbes, probeCapability } from './probes/link.js';
 import { instrumentedCodePresent, PROBE_BLOCKED_CODE } from './probes/runtime.js';
 import { refuseResponse } from './probes/refuse.js';
+import { installNodeServerSeam } from './probes/server-seam.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -236,7 +237,7 @@ export async function createProtection(options = {}) {
   //
   // `fetch(handler)` awaits the handler (`awaited`). On the Node and Express path the caller may not:
   // there a block that comes back out of `next` is answered with the 403 here rather than thrown on.
-  const probeRequest = (method, url, fn, response, awaited = false) => {
+  const probeRequest = (method, url, fn, response, awaited = false, onBlock = null) => {
     if (!probes) return fn();
     let path = null;
     try {
@@ -245,7 +246,7 @@ export async function createProtection(options = {}) {
       path = null;
     }
     const described = { method: typeof method === 'string' ? method : null, path };
-    if (!response) return probes.run({ ...described, awaited: true }, fn);
+    if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}) }, fn);
     const answered = (err) => {
       if (err?.code !== PROBE_BLOCKED_CODE) throw err;
       answerProbeBlock(response);
@@ -598,6 +599,13 @@ export async function createProtection(options = {}) {
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
   probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
+  // On Node, every request and upgrade the process's HTTP servers receive runs as a probe request, from
+  // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
+  // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
+  if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
+    const nodeHttps = await import('node:https').then((m) => m.default ?? m, () => null);
+    installNodeServerSeam({ http: nodeHttp, https: nodeHttps });
+  }
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -2018,6 +2026,26 @@ export async function createProtection(options = {}) {
     }).catch(err => { notify(onError, err, 'onError'); proceed(); });
   };
 
+  // `probeRequest(request, fn)` on the fetch path.
+  const fetchProbeRequest = async (request, fn) => {
+    if (!probes) return fn();
+    let probeBlocked = false;
+    const refused = async () => {
+      await deliverInRequest(true);
+      return probeBlockedResponse();
+    };
+    let result;
+    try {
+      result = await probeRequest(request?.method, request?.url, fn, undefined, true, () => {
+        probeBlocked = true;
+      });
+    } catch (err) {
+      if (err?.code !== PROBE_BLOCKED_CODE && !probeBlocked) throw err;
+      return refused();
+    }
+    return probeBlocked ? refused() : result;
+  };
+
   /**
    * Deliver this request's detections before it is answered, for a seam whose host offers no `waitUntil`.
    *
@@ -2129,6 +2157,17 @@ export async function createProtection(options = {}) {
       };
     },
 
+    // Run the rest of a request — a framework's `next()` or `resolve(event)`, after `fetchGuard()` — as a
+    // probe request, so a probe rule blocks inside it on any runtime, edge and serverless included. For a
+    // fetch `Request` it resolves to what `fn` returns, or to a 403 response after a block, even where the
+    // framework caught the error and rendered a page of its own. With a Node `response` (a Fastify hook's
+    // `reply.raw`) it returns what `fn` returns, and a block answers that response with 403 at once.
+    // Without probes, `fn` runs as it is.
+    probeRequest(request, fn, response) {
+      if (response) return probeRequest(request?.method, request?.originalUrl || request?.url, fn, response, true);
+      return fetchProbeRequest(request, fn);
+    },
+
     // Wrap a fetch handler: screens the request, then the response (redact/block).
     fetch(handler) {
       return async function (request, ...rest) {
@@ -2159,17 +2198,23 @@ export async function createProtection(options = {}) {
           return blocked;
         }
         let response;
+        // A framework that catches what its routes throw (Hono answers 500) still answers a block with 403:
+        // the block is noted when it happens, and whatever the handler returns afterwards is replaced.
+        let probeBlocked = false;
+        const refused = async () => {
+          await deliver(true);
+          return probeBlockedResponse();
+        };
         try {
-          response = await probeRequest(request.method, request.url, () => handler.call(this, request, ...rest));
+          response = await probeRequest(request.method, request.url, () => handler.call(this, request, ...rest), undefined, true, () => {
+            probeBlocked = true;
+          });
         } catch (err) {
           // A probe rule blocked a call the handler made: answered as any other block, with no detail.
-          if (err?.code !== PROBE_BLOCKED_CODE) throw err;
-          await deliver(true);
-          return new Response(JSON.stringify({ error: BLOCK_MESSAGE, message: BLOCK_MESSAGE }), {
-            status: 403,
-            headers: { 'content-type': 'application/json' },
-          });
+          if (err?.code !== PROBE_BLOCKED_CODE && !probeBlocked) throw err;
+          return refused();
         }
+        if (probeBlocked) return refused();
         const screened = await screenResp(response, reqContextFromFetch(request, client));
         await deliver(false);
 
@@ -3534,6 +3579,14 @@ function leakResponse() {
 // Client-facing block text — deliberately generic: no WAF narrative, no rule title. The reason
 // detail stays in the server-side log via onDetect.
 const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
+
+/** The answer to a request a probe rule blocked, with no detail. */
+function probeBlockedResponse() {
+  return new Response(JSON.stringify({ error: BLOCK_MESSAGE, message: BLOCK_MESSAGE }), {
+    status: 403,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
 
 /** A probe block that came back out of a Node or Express handler: the usual 403, unless already answered. */
 /**

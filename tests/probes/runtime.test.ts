@@ -14,7 +14,8 @@ import {
   PROBE_BLOCKED_CODE,
 } from '../../src/protect/probes/runtime.js';
 import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
-import { probeRuleProblem, validateProbeRules } from '../../src/protect/probes/rules.js';
+import { IncomingMessage } from 'node:http';
+import { probeFileMatches, probeRuleProblem, probeRuleWarnings, validateProbeRules } from '../../src/protect/probes/rules.js';
 import { checkProblem, compileCheck } from '../../src/protect/probes/checks.js';
 import { satisfies } from '../../src/protect/probes/semver.js';
 import { resetProbeGlobals } from './helpers.js';
@@ -110,6 +111,9 @@ describe('probe runtime', () => {
     } catch (error: any) {
       const sent = JSON.stringify({ message: error.message, ...error });
       expect(sent).not.toMatch(/lib|4\.17\.20|R1|parse/);
+      // Development error pages print the stack: it carries no frame, so no path or package name.
+      expect(error.stack).toBe('ProbeBlockedError: Blocked by Patchstack');
+      expect(String(error.stack)).not.toMatch(/\bat\b|\/|\\|node_modules/);
       expect(Object.keys(error)).not.toContain('probe');
     }
   });
@@ -507,13 +511,78 @@ describe('probe checks', () => {
     expect(violates({ on: 'arg:0', type: 'maxDepth', value: 2 }, [{ a: { b: { c: 1 } } }])).toBe(true);
   });
 
-  it('never runs a getter or reads through a prototype', () => {
+  it('never runs an application getter or reads data through a prototype, and calls a getter unknown', () => {
     let calls = 0;
     const input = { get value() { calls++; return 'x'.repeat(100); } };
-    expect(violates({ on: 'arg:0.value', type: 'maxLength', value: 5 }, [input])).toBe(false);
+    expect(violates({ on: 'arg:0.value', type: 'maxLength', value: 5 }, [input])).toBeUndefined();
+    class Inherits { get value() { calls++; return ''; } }
+    for (const type of ['absent', 'falsy', 'present', 'truthy']) {
+      expect(violates({ on: 'arg:0.value', type }, [new Inherits()]), type).toBeUndefined();
+      expect(violates({ on: 'arg:0.value', type }, [input]), type).toBeUndefined();
+    }
+    expect(violates({ on: 'arg:0.value.length', type: 'equals', value: 0 }, [new Inherits()])).toBeUndefined();
+    expect(violates({ on: 'arg:0.missing', type: 'absent' }, [new Inherits()])).toBe(true);
     expect(violates({ on: 'arg:0', type: 'maxDepth', value: 0 }, [input])).toBe(true);
     expect(violates({ on: 'arg:0.inherited', type: 'present' }, [Object.create({ inherited: 1 })])).toBe(false);
     expect(calls).toBe(0);
+  });
+
+  it("reads a Node request's headers as Node computes them, without running its getter", () => {
+    const message = (raw: string[], method = 'GET') => {
+      const m = new IncomingMessage(null as never);
+      (m as unknown as { _addHeaderLines(h: string[], n: number): void })._addHeaderLines(raw, raw.length);
+      m.method = method;
+      return m;
+    };
+    // The coverage rule for ws GHSA-3h5v-q93c-6h6q: a normal handshake passes, a missing Upgrade header is flagged.
+    const ws = { all: [{ on: 'arg:0.method', type: 'equals', value: 'GET' }, { on: 'arg:0.headers.upgrade', type: 'absent' }] };
+    expect(violates(ws, [message(['Host', 'a', 'Connection', 'Upgrade', 'Upgrade', 'websocket'])])).toBe(false);
+    expect(violates(ws, [message(['Host', 'a', 'Connection', 'Upgrade'])])).toBe(true);
+    // Every way Node combines a repeated name, against Node's own getter.
+    const names = ['Host', 'Content-Type', 'Content-Length', 'Authorization', 'Set-Cookie', 'Cookie', 'X-Forwarded-For', 'Transfer-Encoding', 'Upgrade', '__proto__', 'constructor'];
+    const raw = names.flatMap((n) => [n, 'a', n.toUpperCase(), 'b']);
+    const expected = message(raw).headers;
+    for (const name of Object.keys(expected)) {
+      const value = expected[name];
+      const check = Array.isArray(value)
+        ? { on: `arg:0.headers.${name}.1`, type: 'equals', value: value[1] }
+        : { on: `arg:0.headers.${name}`, type: 'equals', value };
+      expect(violates(check as never, [message(raw)]), name).toBe(true);
+    }
+    expect(violates({ on: 'arg:0.headers.__proto__', type: 'present' }, [message(raw)])).toBe(false);
+    expect(violates({ on: 'arg:0.headersDistinct.content-type.1', type: 'equals', value: 'b' }, [message(raw)])).toBe(true);
+    // A server created with `joinDuplicateHeaders` joins the names that otherwise keep their first value.
+    const joined = () => {
+      const m = new IncomingMessage(null as never);
+      m.joinDuplicateHeaders = true;
+      (m as unknown as { _addHeaderLines(h: string[], n: number): void })._addHeaderLines(['Content-Type', 'a', 'content-type', 'b'], 4);
+      return m;
+    };
+    // Read before Node's getter has run, then compared with what the getter makes.
+    const fresh = joined();
+    expect(joined().headers['content-type']).toBe('a, b');
+    expect(violates({ on: 'arg:0.headers.content-type', type: 'equals', value: 'a, b' }, [fresh])).toBe(true);
+    // Once the getter has run, the object the application sees is the one read, changes included.
+    const seen = message(['Host', 'a']);
+    seen.headers['x-added'] = '1';
+    expect(violates({ on: 'arg:0.headers.x-added', type: 'equals', value: '1' }, [seen])).toBe(true);
+  });
+
+  it('reads the fields of a fetch Request, Response, URL and Headers', () => {
+    const request = new Request('https://example.test/a/b?q=1', { method: 'POST', headers: { Upgrade: 'websocket', 'X-Two': 'b' }, body: 'x' });
+    expect(violates({ on: 'arg:0.method', type: 'equals', value: 'POST' }, [request])).toBe(true);
+    expect(violates({ on: 'arg:0.url', type: 'regex', value: '/\\/a\\/b\\?q=1$/' }, [request])).toBe(true);
+    expect(violates({ on: 'arg:0.headers.upgrade', type: 'equals', value: 'websocket' }, [request])).toBe(true);
+    expect(violates({ on: 'arg:0.headers.missing', type: 'absent' }, [request])).toBe(true);
+    expect(violates({ on: 'arg:0.headers.*', type: 'equals', value: 'b' }, [request])).toBe(true);
+    expect(violates({ on: 'arg:0.headers.*', type: 'equals', value: 'c' }, [request])).toBe(false);
+    const url = new URL('https://example.test/p?x=y');
+    expect(violates({ on: 'arg:0.pathname', type: 'equals', value: '/p' }, [url])).toBe(true);
+    expect(violates({ on: 'arg:0.searchParams.x', type: 'equals', value: 'y' }, [url])).toBe(true);
+    expect(violates({ on: 'arg:0.status', type: 'equals', value: 404 }, [new Response(null, { status: 404 })])).toBe(true);
+    // Something shaped like one is not read through the built-in's getter.
+    const lookalike = Object.create(Request.prototype);
+    expect(violates({ on: 'arg:0.url', type: 'present' }, [lookalike])).not.toBe(true);
   });
 
   it('stays within one budget for the whole evaluation, whatever the input', () => {
@@ -578,6 +647,34 @@ describe('probe checks', () => {
     expect(checkProblem({ all: [{ on: 'arg:0', type: 'present' }, { on: 'return', type: 'present' }] })).toMatch(/both/);
     expect(checkProblem({ on: 'arg:0', type: 'eval', value: 'x' })).toMatch(/not supported/);
     expect(checkProblem({ on: 'arg:0', type: 'present', code: 'x' })).toMatch(/unknown check field/);
+  });
+});
+
+describe('probe rules for packages that ship hashed chunks', () => {
+  it('match a hashed chunk under any hash and either module format, and warn about naming one', () => {
+    expect(probeFileMatches('dist/development/chunk-OE4NN4TA.mjs', 'dist/development/chunk-YMKMFAYZ.js')).toBe(true);
+    expect(probeFileMatches('dist/development/chunk-OE4NN4TA.mjs', 'dist/production/chunk-YMKMFAYZ.js')).toBe(false);
+    expect(probeFileMatches('dist/node/chunks/dep-D-7EWmUD.js', 'dist/node/chunks/dep-BK3b2jBa.js')).toBe(true);
+    expect(probeFileMatches('lib/parse.js', 'lib/parse.js')).toBe(true);
+    expect(probeFileMatches('lib/index-browser.js', 'lib/index-whatever.js')).toBe(false);
+    const target = (probe: object) => ({ id: 'W', probe: { package: 'react-router', function: 'matchPath', ...probe }, check: { on: 'arg:0', type: 'present' } });
+    expect(probeRuleWarnings(target({ file: 'dist/development/chunk-OE4NN4TA.mjs' }))[0]).toMatch(/content hash/);
+    expect(probeRuleWarnings(target({ file: 'dist/development/index.mjs' }))[0]).toMatch(/leave probe.file out/);
+    expect(probeRuleWarnings(target({}))).toEqual([]);
+    expect(probeRuleWarnings({ id: 'Q', probe: { package: 'qs', file: 'lib/parse.js', function: 'parseObject' } })).toEqual([]);
+  });
+
+  it('resolve a rule naming one build of a chunk in the next build, and say so once', () => {
+    resetProbeGlobals();
+    const errors: string[] = [];
+    configureProbes({ report: () => {}, onError: (e) => errors.push(e.message) });
+    const dir = '/app/node_modules/react-router';
+    const out = transformProbes('exports.matchPath = function matchPath(p) { return p; };', { file: `${dir}/dist/development/chunk-YMKMFAYZ.js`, package: { name: 'react-router', version: '7.14.1', dir }, prelude: 'inline', trivialFunctions: true })!;
+    runInThisContext(`(function (module, exports) {${out.code}\n})`)({ exports: {} }, {});
+    const rule = { id: 'RR', kind: 'probe', probe: { package: 'react-router', file: 'dist/development/chunk-OE4NN4TA.mjs', function: 'exports.matchPath' }, check: { on: 'arg:0', type: 'present' }, action: 'log' };
+    expect(activateProbeRules([rule]).active).toHaveLength(1);
+    activateProbeRules([rule]);
+    expect(errors.filter((m) => /content hash/.test(m))).toHaveLength(1);
   });
 });
 

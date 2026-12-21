@@ -7,8 +7,9 @@
 //     segment and `**` across segments (`next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js`);
 //   - a profile, `profile:<name>`, standing for a curated list of patterns (`profile:nextjs`);
 //   - `*`, the path's default set: every package for the build plugins and the hooks, the packages with
-//     advisories on edge targets, the application's production dependencies on disk. So
-//     `['*', 'profile:nextjs']` adds the Next.js server to what would be instrumented anyway.
+//     advisories and the edge frameworks' profiles on edge targets, the application's production
+//     dependencies on disk. So `['*', 'profile:nextjs']` adds the Next.js server to what would be
+//     instrumented anyway.
 //
 // Connect itself and its compiler are always left out, and framework internals (FRAMEWORK_PACKAGES) are
 // left out unless an entry names them, by name, pattern or profile, or `include` is the string `'*'`.
@@ -23,14 +24,41 @@ export const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
 export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-dom-webpack', 'react-server-dom-turbopack', 'scheduler', '@swc/helpers', 'styled-jsx'];
 
 /**
- * Curated include lists. `nextjs`: the parts of Next.js that `next start` and standalone servers run
- * from `node_modules` and where its security fixes land: the Node server (`dist/server`, the CommonJS
- * build) and the bundled request runtimes (`dist/compiled/next-server/*.prod.js`, which also carry the
- * React server). Not its build tooling, compilers or client code.
+ * Curated include lists, one per framework: the files where its security fixes land, and the parsers it
+ * hands requests to. Not build tooling, compilers or client code.
+ *   - `nextjs`: the Node server (`dist/server`, the CommonJS build) and the bundled request runtimes
+ *     (`dist/compiled/next-server/*.prod.js`, which also carry the React server).
+ *   - `express`: Express's own code (4 in `lib`, 5 split into `router`), and the query, body, path,
+ *     static-file, cookie and multipart parsers it uses.
+ *   - `fastify`: Fastify's request pipeline, its router and query parser, and the official plugins whose
+ *     fixes have advisories.
+ *   - `hono`: Hono, whose ESM and CommonJS builds both live under `dist`.
+ *   - `nitro`: h3, Nitro's server runtime (v2 `nitropack`, v3 `nitro`) and Nuxt's app and server runtime.
+ *   - `astro`: Astro's request pipeline, rendering and image endpoint, and the adapter helpers it runs.
+ *   - `sveltekit`: SvelteKit's server runtime, and `@sveltejs/kit/node`, which adapter-node bundles into
+ *     `build/handler.js` to turn each Node request into a `Request`.
+ *   - `react-router`: React Router 7 (whose `dist` chunks carry hashed names) and the Remix and React
+ *     Router server adapters.
+ *   - `realtime`: WebSocket and socket.io servers and multipart parsers.
  */
 export const PROBE_PROFILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   nextjs: Object.freeze(['next/dist/server/**', 'next/dist/compiled/next-server/*.prod.js']),
+  express: Object.freeze(['express/lib/**', 'express/index.js', 'router', 'qs', 'body-parser', 'path-to-regexp', 'send', 'serve-static', 'cookie', 'multer', 'append-field', 'busboy', 'dicer']),
+  fastify: Object.freeze(['fastify/fastify.js', 'fastify/lib/**', 'find-my-way', 'fast-querystring', 'secure-json-parse', '@fastify/static', '@fastify/multipart', '@fastify/busboy', '@fastify/express', '@fastify/reply-from', '@fastify/formbody', '@fastify/cookie']),
+  hono: Object.freeze(['hono/dist/**']),
+  nitro: Object.freeze(['h3', 'nitropack/dist/runtime/**', 'nitro/dist/runtime/**', 'nuxt/dist/app/**', 'nuxt/dist/core/runtime/**']),
+  astro: Object.freeze(['astro/dist/core/**', 'astro/dist/runtime/**', 'astro/dist/assets/**', 'astro/dist/actions/runtime/**', 'astro/dist/i18n/**', '@astrojs/internal-helpers', '@astrojs/node']),
+  sveltekit: Object.freeze(['@sveltejs/kit/src/runtime/**', '@sveltejs/kit/src/exports/node/**']),
+  'react-router': Object.freeze(['react-router/dist/**', '@react-router/node', '@react-router/express', '@remix-run/server-runtime', '@remix-run/node', '@remix-run/express']),
+  realtime: Object.freeze(['ws', 'engine.io', 'engine.io-parser', 'socket.io', 'socket.io-parser', 'busboy', 'dicer', 'multer', 'append-field', '@fastify/busboy']),
 });
+
+/**
+ * The edge targets' default set: the packages with advisories, and the profiles of the frameworks that
+ * deploy to edge runtimes, so a Workers build of Hono, Nitro, Astro, SvelteKit or React Router has probes
+ * in its framework without an `include`.
+ */
+export const EDGE_FRAMEWORK_PROFILES: readonly string[] = Object.freeze(['profile:hono', 'profile:nitro', 'profile:astro', 'profile:sveltekit', 'profile:react-router', '@tanstack/start-server-core']);
 
 const PROFILE = /^profile:([a-z0-9-]+)$/;
 

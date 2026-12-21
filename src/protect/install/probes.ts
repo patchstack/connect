@@ -43,6 +43,13 @@ const STACKS: Record<string, Kind> = {
 
 const INSTRUMENT = 'patchstack-connect probes instrument';
 const NEXT_INCLUDE = '*,profile:nextjs';
+/**
+ * Stacks whose server code the Vite plugin does not reach, so the build script also instruments on disk
+ * before the build: React Router's runtime stays external to the server build and loads from
+ * `node_modules`, and SvelteKit's adapter-node bundles `@sveltejs/kit/node` (which turns each Node request
+ * into a `Request`) into `build/handler.js` with its own bundler, after Vite.
+ */
+const DISK_INCLUDE: Readonly<Record<string, string>> = { 'react-router': '*,profile:react-router', sveltekit: '*,profile:sveltekit' };
 
 const RUNTIME_HINT =
   'dormant probes for a server without a build step: run `npx @patchstack/connect probes instrument` after each install ' +
@@ -74,7 +81,12 @@ export function wireProbes(cwd: string, stack: string): ProbeWiring {
     const hints = [config.hint, script.hint, hook.hint].filter((h): h is string => h !== null);
     return { changed: [...config.changed, ...script.changed, ...hook.changed], hint: hints.length > 0 ? hints.join('\n') : null };
   }
-  return wireConfig(cwd, kind);
+  const config = wireConfig(cwd, kind);
+  const disk = DISK_INCLUDE[stack];
+  if (disk === undefined) return config;
+  const script = wireInstrumentScript(cwd, disk);
+  const hints = [config.hint, script.hint].filter((h): h is string => h !== null);
+  return { changed: [...config.changed, ...script.changed], hint: hints.length > 0 ? hints.join('\n') : null };
 }
 
 function wireConfig(cwd: string, kind: Kind): ProbeWiring {
@@ -266,7 +278,7 @@ function unwireInstrumentScript(cwd: string): string[] {
   for (const name of ['build', 'postinstall']) {
     const value = scripts[name];
     if (typeof value !== 'string') continue;
-    for (const include of [NEXT_INCLUDE, null]) {
+    for (const include of [NEXT_INCLUDE, ...Object.values(DISK_INCLUDE), null]) {
       const command = instrumentCommand(include);
       let next: string | null = null;
       if (value === command) next = '';
@@ -299,7 +311,7 @@ function hookBlock(guard: string): string {
   return [
     HOOK_START,
     '  if (process.env.NEXT_RUNTIME === "nodejs" && process.env.NEXT_PHASE !== "phase-production-build") {',
-    '    (await import("@patchstack/connect/probes/next-server")).installNextServerSeam();',
+    '    (await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();',
     `    void (await import("${guard}")).getPatchstackProtection();`,
     '  }',
     HOOK_END,
@@ -312,7 +324,7 @@ const HOOKS = ['ts', 'js', 'mjs'].flatMap((ext) => [`instrumentation.${ext}`, `s
 
 export function wireNextInstrumentation(cwd: string): ProbeWiring {
   const manual = (why: string): ProbeWiring => {
-    const hint = `dormant probes: ${why}; in instrumentation.ts, call \`installNextServerSeam()\` from '@patchstack/connect/probes/next-server' in \`register()\` when \`process.env.NEXT_RUNTIME === "nodejs"\``;
+    const hint = `dormant probes: ${why}; in instrumentation.ts, call \`installNodeServerSeam()\` from '@patchstack/connect/probes/next-server' in \`register()\` when \`process.env.NEXT_RUNTIME === "nodejs"\``;
     log(hint);
     return { changed: [], hint };
   };
@@ -330,7 +342,7 @@ export function wireNextInstrumentation(cwd: string): ProbeWiring {
     return { changed: [file], hint: instrumentationHookHint(cwd) };
   }
   const source = read(join(cwd, file));
-  if (source.includes(HOOK_START) || /\binstallNextServerSeam\b/.test(source)) return { changed: [], hint: null };
+  if (source.includes(HOOK_START) || /\binstall(?:Next|Node)ServerSeam\b/.test(source)) return { changed: [], hint: null };
   const ts = sourceCompiler(cwd);
   if (!ts) return manual('no TypeScript parser to read instrumentation with');
   const tree = parsedSource(ts, file, source);
@@ -412,7 +424,7 @@ export function unwireProbes(cwd: string): ProbeWiring {
   const configs = ['vite.config', 'nuxt.config', 'next.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
   const remaining = [...configs, ...HOOKS, 'package.json'].filter((name) => {
     if (!existsSync(join(cwd, name))) return false;
-    return /\b(patchstackProbes|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam)\b|probes instrument/.test(read(join(cwd, name)));
+    return /\b(patchstackProbes|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam|installNodeServerSeam)\b|probes instrument/.test(read(join(cwd, name)));
   });
   const hint = remaining.length > 0 ? `dormant probes: remove what remains in ${remaining.join(', ')} by hand` : null;
   if (hint) log(hint);

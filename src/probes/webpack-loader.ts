@@ -3,8 +3,10 @@
 // A module's output depends only on its source and the loader options, so webpack may cache it. What the
 // probe map needs is left in the module's build info, which webpack caches with the module. Used without
 // the plugin, the loader inlines the registry stub and the probe names in each module.
+import { join } from 'node:path';
 import { ProbeBuildSession, probesDisabled } from './build.js';
 import { onDiskOriginal } from './disk.js';
+import { writeWhole } from './write-whole.js';
 import type { ProbeLoaderOptions } from './webpack.js';
 
 const BUILD_INFO_KEY = 'patchstackProbes';
@@ -32,11 +34,14 @@ export default function patchstackProbesLoader(this: LoaderContext, source: stri
     return original === null ? this.callback(null, source, map) : this.callback(null, original);
   }
   // Without the plugin (no options), and where no plugin adds a banner (Turbopack, webpack 4), each module
-  // carries the registry stub and its probe names itself.
-  const standalone = options.standalone === true || options.target === undefined;
+  // carries the registry stub and its probe names itself. With `shared` (Turbopack production builds on
+  // Node), each module imports one shared stub instead, and its probe names go to a record the build
+  // gathers into the probe map.
+  const shared = options.shared;
+  const standalone = !shared && (options.standalone === true || options.target === undefined);
   const target = options.target ?? 'node';
-  const { standalone: _standalone, ...rest } = options;
-  const settings = { ...rest, ...(standalone ? { names: 'inline' as const } : {}) };
+  const { standalone: _standalone, shared: _shared, ...rest } = options;
+  const settings = { ...rest, ...(standalone ? { names: 'inline' as const } : shared ? { names: 'manifest' as const } : {}) };
   const id = JSON.stringify(settings);
   let session = sessions.get(id);
   if (!session) {
@@ -53,8 +58,24 @@ export default function patchstackProbesLoader(this: LoaderContext, source: stri
     return this.callback(null, source, map);
   }
   // A map only where webpack asks for one: building it costs more than the transform on long lines.
-  const out = session.transform(source, file, standalone ? 'inline' : 'register', this.sourceMap === true && settings.sourceMap !== false);
+  const prelude = shared ? 'shared' : standalone ? 'inline' : 'register';
+  const out = session.transform(source, file, prelude, this.sourceMap === true && settings.sourceMap !== false, shared?.module);
   if (!out) return this.callback(null, source, map);
   if (this._module?.buildInfo) this._module.buildInfo[BUILD_INFO_KEY] = out.record;
+  if (shared) writeRecord(shared.records, out.record);
   this.callback(null, out.code, this.sourceMap ? out.map : undefined);
+}
+
+/**
+ * One module's probe map entry, under its key, for the build to gather. Loaders run in several processes
+ * at once, so each record is written whole (`writeWhole`). A key names a file's content and the options,
+ * so a record already there is the same. A record that cannot be written costs that module its names,
+ * which the build reports; it never fails the module.
+ */
+function writeRecord(dir: string, [key, entry]: [string, unknown]): void {
+  try {
+    writeWhole(join(dir, `${key}.json`), JSON.stringify(entry));
+  } catch {
+    // Reported when the build gathers the probe map.
+  }
 }

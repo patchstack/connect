@@ -13,11 +13,14 @@
 // A path segment `*` stands for every element of an array (or every own value of an object), and the leaf
 // is a violation when any of them is.
 //
-// A check reads own data properties only, as the request engine does: it never runs a getter or reads
-// through a prototype. Every walk draws on one budget per evaluation. A check the budget, or the size cap
-// on text, does not let it finish is neither a pass nor a violation but `undefined` ("inconclusive"): the
-// combinators carry that through (`not` of inconclusive is inconclusive), the runtime reports it, and it
-// never blocks.
+// A check reads own data properties, as the request engine does: it never runs an application's getter or
+// reads data through a prototype. Values of a few built-in types are read through the platform's own
+// accessors instead (see `read`): a Node request's `headers`, `headersDistinct` and `trailers`; the fields
+// of a fetch `Request`, `Response` and `URL`; a `Headers` or `URLSearchParams` entry by name. Any other
+// accessor is unreadable, and a check that reaches one is inconclusive rather than reading it as absent.
+// Every walk draws on one budget per evaluation. A check the budget, or the size cap on text, does not let
+// it finish is neither a pass nor a violation but `undefined` ("inconclusive"): the combinators carry that
+// through (`not` of inconclusive is inconclusive), the runtime reports it, and it never blocks.
 import { matchValue, safeRegExp } from '../engine/engine.js';
 import { MATCH_TYPES } from '../rules/contract.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
@@ -190,9 +193,11 @@ function spend(budget) {
 
 /** Walk `path` from `value`; `*` fans out. True when the leaf flags any value reached. */
 function anyAt(value, path, i, leaf, budget) {
+  // A value behind an accessor this file cannot read is unknown, never absent or empty.
+  if (value === UNREADABLE) return undefined;
   if (i === path.length) return leaf(value, budget);
   const segment = path[i];
-  if (segment !== '*') return anyAt(read(value, segment), path, i + 1, leaf, budget);
+  if (segment !== '*') return anyAt(read(value, segment, budget), path, i + 1, leaf, budget);
   if (value === null || typeof value !== 'object') return false;
   let unknown = false;
   const visit = (child) => {
@@ -200,6 +205,14 @@ function anyAt(value, path, i, leaf, budget) {
     if (v !== true && v !== false) unknown = true;
     return v === true;
   };
+  const entries = webListEntries(value);
+  if (entries !== null) {
+    for (const child of entries) {
+      if (!spend(budget)) return undefined;
+      if (visit(child)) return true;
+    }
+    return unknown ? undefined : false;
+  }
   if (isArrayLike(value)) {
     const length = lengthOfList(value);
     for (let k = 0; k < length; k++) {
@@ -232,41 +245,187 @@ function eachOwnKey(value, budget, fn) {
   return false;
 }
 
+/** What `read` returns for a property behind an accessor it may not run: checks treat it as unknown. */
+const UNREADABLE = Symbol('unreadable');
+const NONE = Symbol('none');
+
 /**
- * One own data property of a value. A getter, an inherited property or a read that throws all count as
- * `undefined`, so a check never runs application code. A string answers `length` and nothing else.
+ * One property of a value: an own data property, or one of the built-in reads below. An application's
+ * getter (own or inherited) is not run and reads as `UNREADABLE`; an inherited data property, or a read
+ * that throws, reads as `undefined`. A string answers `length` and nothing else.
  */
-function read(value, key) {
+function read(value, key, budget) {
   if (value === null || value === undefined) return undefined;
   if (typeof value === 'string') return key === 'length' ? value.length : undefined;
   if (typeof value !== 'object' && typeof value !== 'function') return undefined;
   try {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor !== undefined) return hasOwn(descriptor, 'value') ? descriptor.value : undefined;
-    const builtin = hasOwn(BUILTIN_READS, key) ? BUILTIN_READS[key] : null;
-    if (builtin === null) return undefined;
-    for (const get of builtin) {
+    if (descriptor !== undefined && hasOwn(descriptor, 'value')) return descriptor.value;
+    if (typeof key === 'string') {
+      const special = builtinRead(value, key, budget);
+      if (special !== NONE) return special;
+    }
+    if (descriptor !== undefined) return UNREADABLE;
+    return inheritedAccessor(value, key) ? UNREADABLE : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether `key` is an accessor somewhere on the value's prototype chain, `Object.prototype` aside. */
+function inheritedAccessor(value, key) {
+  let proto = Object.getPrototypeOf(value);
+  for (let depth = 0; proto !== null && proto !== Object.prototype && depth < 16; depth++) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+    if (descriptor !== undefined) return !hasOwn(descriptor, 'value');
+    proto = Object.getPrototypeOf(proto);
+  }
+  return false;
+}
+
+function ownOf(proto, key, kind) {
+  try {
+    const descriptor = proto ? Object.getOwnPropertyDescriptor(proto, key) : undefined;
+    const fn = kind === 'get' ? descriptor?.get : descriptor?.value;
+    return typeof fn === 'function' ? fn : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Accessors of built-in types that a rule may read although they are not own data: the platform's own
+ * getters, taken when this module loads, before application code can replace them. Each checks that it is
+ * called on a real value of its type and throws otherwise, and none runs code of the value's.
+ */
+const BUILTIN_READS = Object.create(null);
+function addGetters(ctor, keys) {
+  const proto = typeof ctor === 'function' ? ctor.prototype : null;
+  for (const key of keys) {
+    const get = ownOf(proto, key, 'get');
+    if (get !== null) (BUILTIN_READS[key] ??= []).push({ proto, get });
+  }
+}
+const inChain = Object.prototype.isPrototypeOf;
+addGetters(RegExp, ['source']);
+addGetters(Map, ['size']);
+addGetters(Set, ['size']);
+addGetters(globalThis.Request, ['method', 'url', 'headers', 'destination', 'referrer', 'referrerPolicy', 'mode', 'credentials', 'cache', 'redirect', 'integrity', 'keepalive', 'bodyUsed', 'duplex']);
+addGetters(globalThis.Response, ['type', 'url', 'redirected', 'status', 'ok', 'statusText', 'headers', 'bodyUsed']);
+addGetters(globalThis.URL, ['href', 'origin', 'protocol', 'username', 'password', 'host', 'hostname', 'port', 'pathname', 'search', 'searchParams', 'hash']);
+addGetters(globalThis.URLSearchParams, ['size']);
+
+const HEADERS_PROTO = globalThis.Headers?.prototype ?? null;
+const PARAMS_PROTO = globalThis.URLSearchParams?.prototype ?? null;
+const HEADERS_GET = ownOf(globalThis.Headers?.prototype, 'get', 'value');
+const HEADERS_FOR_EACH = ownOf(globalThis.Headers?.prototype, 'forEach', 'value');
+const PARAMS_GET = ownOf(globalThis.URLSearchParams?.prototype, 'get', 'value');
+const PARAMS_FOR_EACH = ownOf(globalThis.URLSearchParams?.prototype, 'forEach', 'value');
+
+/** An ordinary object or array, which no built-in read applies to: spares the brand checks. */
+function isPlain(value) {
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype || proto === Array.prototype;
+}
+
+/** A built-in read of `value[key]`, or `NONE` when none applies. */
+function builtinRead(value, key, budget) {
+  if (isPlain(value)) return NONE;
+  const getters = BUILTIN_READS[key];
+  // Only where the type's prototype is in the value's chain: a getter called on anything else throws, and
+  // a thrown error costs more than the check. The getter's own brand check still decides.
+  if (getters !== undefined) {
+    for (const { proto, get } of getters) {
+      if (proto === null || !Reflect.apply(inChain, proto, [value])) continue;
       try {
         return Reflect.apply(get, value, []);
       } catch {
         // Not a value of that built-in type.
       }
     }
-    return undefined;
-  } catch {
-    return undefined;
   }
+  // An entry of a fetch `Headers` (by case-insensitive name) or of a `URLSearchParams` (its first value).
+  for (const [proto, get] of [[HEADERS_PROTO, HEADERS_GET], [PARAMS_PROTO, PARAMS_GET]]) {
+    if (get === null || proto === null || !Reflect.apply(inChain, proto, [value])) continue;
+    try {
+      const entry = Reflect.apply(get, value, [key]);
+      return entry === null ? undefined : entry;
+    } catch {
+      // Not that type, or not a valid header name.
+    }
+  }
+  if (key === 'headers' || key === 'headersDistinct' || key === 'trailers') return nodeHeaderRead(value, key, budget);
+  return NONE;
 }
 
-/**
- * Accessors of built-in types that a rule may read although they are not own data: the engine's own
- * getters, taken here before any code can replace them. Each checks it is called on a real value of its
- * type and throws otherwise, and none runs code of the value's.
- */
-const BUILTIN_READS = Object.assign(Object.create(null), {
-  source: [Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get].filter(Boolean),
-  size: [Object.getOwnPropertyDescriptor(Map.prototype, 'size')?.get, Object.getOwnPropertyDescriptor(Set.prototype, 'size')?.get].filter(Boolean),
-});
+/** The values of a `Headers` or `URLSearchParams`, for `*`; null for any other value. */
+function webListEntries(value) {
+  if (isPlain(value)) return null;
+  for (const [proto, forEach] of [[HEADERS_PROTO, HEADERS_FOR_EACH], [PARAMS_PROTO, PARAMS_FOR_EACH]]) {
+    if (forEach === null || proto === null || !Reflect.apply(inChain, proto, [value])) continue;
+    const values = [];
+    try {
+      Reflect.apply(forEach, value, [(entry) => {
+        if (values.length <= CHECK_LIMITS.budget) values.push(entry);
+      }]);
+      return values;
+    } catch {
+      // Not that type.
+    }
+  }
+  return null;
+}
+
+// Node's request headers. `IncomingMessage` computes `headers` in a getter from `rawHeaders` and keeps the
+// result under a private symbol. Where the getter has run, this reads that same object, so changes the
+// application made to it count; otherwise it builds the object from `rawHeaders` as the getter would,
+// without running it. `headersDistinct` lists every value of a name; `trailers` are read the same way.
+const FIRST_WINS = new Set(['content-type', 'content-length', 'user-agent', 'referer', 'host', 'authorization',
+  'proxy-authorization', 'if-modified-since', 'if-unmodified-since', 'from', 'location', 'max-forwards',
+  'retry-after', 'etag', 'last-modified', 'server', 'age', 'expires']);
+
+function ownSymbolValue(value, description) {
+  for (const symbol of Object.getOwnPropertySymbols(value)) {
+    if (symbol.description !== description) continue;
+    const descriptor = Object.getOwnPropertyDescriptor(value, symbol);
+    return descriptor !== undefined && hasOwn(descriptor, 'value') ? descriptor.value : undefined;
+  }
+  return undefined;
+}
+
+function nodeHeaderRead(value, key, budget) {
+  const trailers = key === 'trailers';
+  const raw = read(value, trailers ? 'rawTrailers' : 'rawHeaders', budget);
+  if (!Array.isArray(raw)) return NONE;
+  if (key !== 'headersDistinct') {
+    const kept = ownSymbolValue(value, trailers ? 'kTrailers' : 'kHeaders');
+    if (kept !== null && typeof kept === 'object') return kept;
+  }
+  const counted = ownSymbolValue(value, trailers ? 'kTrailersCount' : 'kHeadersCount');
+  const length = Math.min(raw.length, typeof counted === 'number' && counted >= 0 ? counted : raw.length);
+  // A server created with `joinDuplicateHeaders` joins repeats of the names that otherwise keep their first value.
+  const joinAll = read(value, 'joinDuplicateHeaders', budget) === true;
+  const out = Object.create(null);
+  for (let n = 0; n + 1 < length; n += 2) {
+    if (budget !== undefined && !spend(budget)) return UNREADABLE;
+    const name = raw[n];
+    const field = raw[n + 1];
+    if (typeof name !== 'string' || typeof field !== 'string') continue;
+    const lower = name.toLowerCase();
+    // Node drops a `__proto__` header: assigning it to an ordinary object sets nothing.
+    if (lower === '__proto__') continue;
+    const known = hasOwn(out, lower);
+    if (key === 'headersDistinct' || lower === 'set-cookie') {
+      if (known) out[lower].push(field);
+      else out[lower] = [field];
+    } else if (!known) {
+      out[lower] = field;
+    } else if (joinAll || !FIRST_WINS.has(lower)) {
+      out[lower] += (lower === 'cookie' ? '; ' : ', ') + field;
+    }
+  }
+  return out;
+}
 
 function isArrayLike(value) {
   return Array.isArray(value) || ArrayBuffer.isView(value) || Object.prototype.toString.call(value) === '[object Arguments]';

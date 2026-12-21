@@ -67,11 +67,21 @@ describe('protect --probes', () => {
   it('leave a config it cannot read alone, and say what to add', () => {
     const source = 'const base = { plugins: [] };\nexport default { ...base };\n';
     const dir = app({ 'vite.config.ts': source });
-    const result = wireProbes(dir, 'sveltekit');
+    const result = wireProbes(dir, 'tanstack-start');
     expect(result.changed).toEqual([]);
     expect(result.hint).toContain('patchstackProbes()');
     expect(text(dir, 'vite.config.ts')).toBe(source);
     expect(wireProbes(dir, 'astro').hint).toContain('probes instrument');
+  });
+
+  it('also instrument on disk before the build where the Vite plugin does not reach the server code', () => {
+    for (const stack of ['react-router', 'sveltekit']) {
+      const dir = app({ 'vite.config.mjs': 'export default {};\n' }, {}, { build: 'vite build' });
+      expect(wireProbes(dir, stack).changed, stack).toEqual(['vite.config.mjs', 'package.json']);
+      expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe(`patchstack-connect probes instrument --include "*,profile:${stack}" && vite build`);
+      unwireProbes(dir);
+      expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('vite build');
+    }
   });
 
   it('change no build config unless asked', () => {
@@ -122,7 +132,7 @@ describe('protect --probes', () => {
     const hook = text(dir, 'instrumentation.ts');
     expect(hook).toContain('export async function register() {');
     expect(hook).toContain('process.env.NEXT_RUNTIME === "nodejs"');
-    expect(hook).toContain('(await import("@patchstack/connect/probes/next-server")).installNextServerSeam();');
+    expect(hook).toContain('(await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();');
     expect(hook).toContain('void (await import("./patchstack.next")).getPatchstackProtection();');
     expect(wireProbes(dir, 'nextjs').changed).toEqual([]);
     expect(unwireProbes(dir).changed).toEqual(['package.json', 'instrumentation.ts', 'next.config.mjs']);
@@ -149,7 +159,7 @@ describe('protect --probes', () => {
 
     const arrow = 'export const register = async () => {};\n';
     const other = app({ ...guard, 'instrumentation.ts': arrow }, { next: '16.0.0' });
-    expect(wireProbes(other, 'nextjs').hint).toContain('installNextServerSeam()');
+    expect(wireProbes(other, 'nextjs').hint).toContain('installNodeServerSeam()');
     expect(text(other, 'instrumentation.ts')).toBe(arrow);
     const none = app({ ...guard, 'instrumentation.ts': 'export const config = 1;\n' }, { next: '16.0.0' });
     wireProbes(none, 'nextjs');

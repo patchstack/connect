@@ -72,6 +72,48 @@ export function probeRuleProblem(rule) {
   return checkProblem(rule.check);
 }
 
+// Packages that ship their code in build chunks whose file names carry a content hash, which changes
+// with every release and differs between the package's ESM and CommonJS builds.
+export const HASHED_CHUNK_PACKAGES = Object.freeze(['react-router', '@react-router/dev', 'vite', 'h3', 'nitro', '@tanstack/start-server-core', '@tanstack/router-core']);
+
+// `chunk-OE4NN4TA.mjs`, `dep-D-7EWmUD.js`: a lower-case name, then an 8-character content hash.
+const HASHED_FILE = /^(.*?\/?[a-z][a-z0-9_]*)-([A-Za-z0-9_-]{8})\.(?:m?js|cjs)$/;
+
+/** The parts of a file name that stay the same across builds, or null when it carries no content hash. */
+export function hashedFileStem(file) {
+  if (typeof file !== 'string') return null;
+  const m = HASHED_FILE.exec(file);
+  // A hash has a digit or an upper-case letter; a plain word (`index-browser.js`) does not.
+  return m && /[0-9A-Z]/.test(m[2]) ? m[1] : null;
+}
+
+/**
+ * Whether a rule's `probe.file` names a module's file. A file with a content hash matches the same chunk
+ * of any build: any hash, and the ESM or CommonJS extension.
+ */
+export function probeFileMatches(ruleFile, moduleFile) {
+  if (ruleFile === moduleFile) return true;
+  const stem = hashedFileStem(ruleFile);
+  return stem !== null && hashedFileStem(moduleFile) === stem;
+}
+
+/**
+ * Advice about a usable probe rule: targets that work today but break with the next release of the
+ * package. Rules for packages that ship hashed chunks should leave `file` out and target the function by
+ * name, fingerprint or both.
+ */
+export function probeRuleWarnings(rule) {
+  const warnings = [];
+  const target = rule?.probe;
+  if (!target || typeof target !== 'object' || typeof target.file !== 'string') return warnings;
+  if (hashedFileStem(target.file) !== null) {
+    warnings.push(`probe.file "${target.file.slice(0, 128)}" names a build chunk with a content hash; it matches any chunk with the same stem in its folder, under any hash, and a release can move the function to another chunk: leave file out and target by function or fingerprint`);
+  } else if (HASHED_CHUNK_PACKAGES.includes(target.package)) {
+    warnings.push(`${target.package} ships its code in hashed build chunks; leave probe.file out and target the function by name or fingerprint`);
+  }
+  return warnings;
+}
+
 /** Split delivered probe rules into the usable ones and the rejected, with reasons. Never throws. */
 export function validateProbeRules(rules) {
   const accepted = [];

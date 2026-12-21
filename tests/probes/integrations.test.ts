@@ -1,6 +1,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { ProbeBuildSession, prologueEnd } from '../../src/probes/build.js';
 import { patchstackProbesEsbuild, placeBanner } from '../../src/probes/esbuild.js';
 import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
@@ -8,7 +10,7 @@ import { TRANSFORM_VERSION } from '../../src/probes/transform.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
 import { patchstackProbes } from '../../src/probes/vite.js';
-import { PatchstackProbesWebpackPlugin, withPatchstackProbes } from '../../src/probes/webpack.js';
+import { PatchstackProbesWebpackPlugin, TURBOPACK_STUB, gatherProbeMap, turbopackShared, withPatchstackProbes } from '../../src/probes/webpack.js';
 import { patchstackProbesNitro, patchstackProbesNuxt } from '../../src/probes/nitro.js';
 import { execFileSync } from 'node:child_process';
 import { bundleForNode, fixturesRoot, repoRoot, runNode, scratchDir } from './helpers.js';
@@ -519,6 +521,181 @@ describe('webpack and Next.js', () => {
   });
 });
 
+describe('Turbopack production builds for Node', () => {
+  const previous = process.env.NODE_ENV;
+  const phase = process.env.NEXT_PHASE;
+  afterEach(() => {
+    process.env.NODE_ENV = previous;
+    if (phase === undefined) delete process.env.NEXT_PHASE;
+    else process.env.NEXT_PHASE = phase;
+  });
+
+  it('share one stub, alias it, gather the names after compiling, and trace the map', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.NEXT_PHASE = 'phase-production-build';
+    const seen: unknown[] = [];
+    const own = async (context: unknown) => void seen.push(context);
+    const wrapped = withPatchstackProbes(
+      { distDir: 'out', compiler: { runAfterProductionCompile: own }, turbopack: { resolveAlias: { a: './a.js' } }, outputFileTracingIncludes: { '/api': ['./x'] } } as never,
+      { turbopack: true },
+    ) as any;
+    const [node, edge] = wrapped.turbopack.rules['*.js'];
+    expect(node.loaders[0].options.shared.module).toBe(TURBOPACK_STUB);
+    expect(edge.loaders[0].options).toMatchObject({ target: 'edge', standalone: true });
+    expect(edge.loaders[0].options.shared).toBeUndefined();
+    const alias = wrapped.turbopack.resolveAlias[TURBOPACK_STUB];
+    expect(wrapped.turbopack.resolveAlias.a).toBe('./a.js');
+    expect(alias).toMatch(/^\.\/node_modules\/\.cache\/patchstack-probes\/turbopack-stub-[0-9a-f]{12}\.mjs$/);
+    expect(readFileSync(join(process.cwd(), alias), 'utf8').startsWith(STUB_SOURCE)).toBe(true);
+    expect(wrapped.outputFileTracingIncludes).toEqual({ '/api': ['./x'], '/**': ['./out/server/chunks/patchstack-probes.json'] });
+    expect(JSON.parse(JSON.stringify(wrapped.turbopack.rules))).toEqual(wrapped.turbopack.rules);
+    // The config's own step still runs, before the probe map is written.
+    const { dir, remove } = scratchDir('turbopack-after');
+    try {
+      await wrapped.compiler.runAfterProductionCompile({ distDir: join(dir, 'out'), projectDir: dir });
+      expect(seen).toHaveLength(1);
+    } finally {
+      remove();
+    }
+    // Outside a production build (`next dev`) each module carries both, as before.
+    process.env.NODE_ENV = 'development';
+    const dev = withPatchstackProbes({}, { turbopack: true }) as any;
+    expect(dev.turbopack.rules['*.js'][0].loaders[0].options).toMatchObject({ target: 'node', standalone: true });
+    expect(dev).not.toHaveProperty('compiler');
+    // `next start` loads the config in production too, and writes nothing.
+    process.env.NODE_ENV = 'production';
+    delete process.env.NEXT_PHASE;
+    expect((withPatchstackProbes({}, { turbopack: true }) as any).turbopack.rules['*.js'][0].loaders[0].options.standalone).toBe(true);
+    const started = (withPatchstackProbes(() => ({}), { turbopack: true }) as any)('phase-production-server');
+    expect(started.turbopack.rules['*.js'][0].loaders[0].options.standalone).toBe(true);
+    const built = (withPatchstackProbes(() => ({}), { turbopack: true }) as any)('phase-production-build');
+    expect(built.turbopack.rules['*.js'][0].loaders[0].options.shared.module).toBe(TURBOPACK_STUB);
+    process.env.NEXT_PHASE = 'phase-production-build';
+    expect((withPatchstackProbes({}, { turbopack: true, turbopackProbeMap: false }) as any).turbopack.rules['*.js'][0].loaders[0].options.standalone).toBe(true);
+  });
+
+  it('fall back to a stub in each module where the shared one cannot be written', () => {
+    process.env.NODE_ENV = 'production';
+    process.env.NEXT_PHASE = 'phase-production-build';
+    const { dir, remove } = scratchDir('turbopack-readonly');
+    const cwd = process.cwd();
+    const warn = console.warn;
+    const warned: string[] = [];
+    try {
+      // `node_modules/.cache` is a file: nothing can be written under it.
+      mkdirSync(join(dir, 'node_modules'), { recursive: true });
+      writeFileSync(join(dir, 'node_modules', '.cache'), '');
+      process.chdir(dir);
+      console.warn = (m: string) => void warned.push(m);
+      const wrapped = withPatchstackProbes({}, { turbopack: true }) as any;
+      expect(wrapped.turbopack.rules['*.js'][0].loaders[0].options.standalone).toBe(true);
+      expect(wrapped).not.toHaveProperty('compiler');
+      expect(warned[0]).toContain('could not write the shared probe stub');
+    } finally {
+      console.warn = warn;
+      process.chdir(cwd);
+      remove();
+    }
+  });
+
+  it('write a shared file whole, from any number of writers, and leave no temporary file', async () => {
+    const { writeWhole } = await import('../../src/probes/write-whole.js');
+    const { dir, remove } = scratchDir('write-whole');
+    try {
+      const file = join(dir, 'a', 'k.json');
+      for (let i = 0; i < 20; i++) writeWhole(file, '{"same":true}');
+      expect(readFileSync(file, 'utf8')).toBe('{"same":true}');
+      expect(readdirSync(join(dir, 'a'))).toEqual(['k.json']);
+    } finally {
+      remove();
+    }
+  });
+
+  it('import the shared stub instead of carrying it, and leave the names to a record', async () => {
+    const { default: load } = await import('../../src/probes/webpack-loader.js');
+    const { dir, remove } = scratchDir('turbopack-records');
+    try {
+      const records = join(dir, 'records');
+      const run = (file: string, source: string) => {
+        let out = '';
+        load.call({ resourcePath: file, getOptions: () => ({ target: 'node', shared: { module: TURBOPACK_STUB, records } }), callback: (_e: unknown, code?: string) => { out = code!; } } as never, source);
+        return out;
+      };
+      const cjsFile = join(fixture, 'node_modules', 'edgecases', 'index.js');
+      const cjs = run(cjsFile, readFileSync(cjsFile, 'utf8'));
+      expect(cjs).toContain(`;require(${JSON.stringify(TURBOPACK_STUB)});`);
+      expect(cjs).not.toContain(STUB_SOURCE);
+      const key = /__patchstack_probes\.r\("([0-9a-z]{10})",\d+,"edgecases@1\.0\.0:index\.js:",0\)/.exec(cjs)![1]!;
+      expect(JSON.parse(readFileSync(join(records, `${key}.json`), 'utf8')).names.length).toBeGreaterThan(0);
+      const esm = run(join(dir, 'node_modules', 'm', 'index.mjs'), 'export function parse(a) { return a.split(","); }\n');
+      // Not an instrumented package path: unchanged. The ESM form is covered through the session.
+      expect(esm).not.toContain('require(');
+      const session = new ProbeBuildSession({ names: 'manifest' }, 'node');
+      const pkg = join(fixture, 'node_modules', 'edgecases', 'index.mjs');
+      const out = session.transform('export function parse(a) { return a.split(","); }\n', pkg, 'shared', false, TURBOPACK_STUB);
+      expect(out?.code).toContain(`;import ${JSON.stringify(TURBOPACK_STUB)};`);
+    } finally {
+      remove();
+    }
+  });
+
+  it('write the probe map from the records of the modules the build emitted, and list it in each route trace', () => {
+    const { dir, remove } = scratchDir('turbopack-gather');
+    try {
+      const server = join(dir, '.next', 'server');
+      const records = join(dir, 'records');
+      mkdirSync(join(server, 'chunks'), { recursive: true });
+      mkdirSync(join(server, 'app', 'api'), { recursive: true });
+      mkdirSync(records);
+      writeFileSync(join(server, 'chunks', 'a.js'), 'x;__patchstack_probes.r("aaaaaaaaaa",1,"p@1:a.js:",0);__patchstack_probes.r("bbbbbbbbbb",1,"p@1:b.js:",0);__patchstack_probes.r("cccccccccc",1,"q@1:c.js:",0,["f"],"00000000")');
+      writeFileSync(join(records, 'aaaaaaaaaa.json'), JSON.stringify({ prefix: 'p@1:a.js:', returnProbes: false, names: ['f'], fingerprints: '00000000', skipped: [] }));
+      writeFileSync(join(records, 'stalestale.json'), '{}');
+      writeFileSync(join(server, 'app', 'api', 'route.js.nft.json'), JSON.stringify({ version: 1, files: ['../../chunks/a.js'] }));
+      const warn = console.warn;
+      const warned: string[] = [];
+      console.warn = (m: string) => void warned.push(m);
+      let result;
+      try {
+        result = gatherProbeMap(server, records);
+      } finally {
+        console.warn = warn;
+      }
+      expect(result).toEqual({ modules: 1, missing: ['bbbbbbbbbb'] });
+      expect(warned[0]).toContain('1 instrumented modules have no probe names');
+      const map = JSON.parse(readFileSync(join(server, 'chunks', 'patchstack-probes.json'), 'utf8'));
+      expect(Object.keys(map.modules)).toEqual(['aaaaaaaaaa']);
+      expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toEqual(['../../chunks/a.js', '../../chunks/patchstack-probes.json']);
+      gatherProbeMap(server, records);
+      expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toHaveLength(2);
+    } finally {
+      remove();
+    }
+  });
+
+  it('point the runtime at the probe map from where the stub module runs', () => {
+    const { dir, remove } = scratchDir('turbopack-stub');
+    try {
+      // The cache folder sits under the working directory, as by default: both as the process sees them.
+      const cache = join(realpathSync(dir), 'node_modules', '.cache', 'patchstack-probes');
+      const cwd = process.cwd();
+      mkdirSync(join(dir, '.next', 'server', 'chunks'), { recursive: true });
+      writeFileSync(join(dir, '.next', 'server', 'chunks', 'patchstack-probes.json'), '{}');
+      process.chdir(dir);
+      let alias;
+      try {
+        alias = turbopackShared('.next', cache).alias;
+      } finally {
+        process.chdir(cwd);
+      }
+      const located = runNode(['--input-type=module', '-e', `await import(${JSON.stringify(join(realpathSync(dir), alias))}.replace(/^/, 'file://')); console.log(globalThis.__patchstack_probes.l[0])`]);
+      // The runtime reads it as a path and normalises it.
+      expect(realpathSync(resolve(fileURLToPath(located.trim())))).toBe(realpathSync(join(dir)) + '/.next/server/chunks/patchstack-probes.json'.replace(/\//g, sep));
+    } finally {
+      remove();
+    }
+  });
+});
+
 describe('TypeScript and JSX dependencies', () => {
   it('instrument .ts, .tsx and .jsx sources with the parser their extension needs, and skip declarations', async () => {
     const session = new ProbeBuildSession();
@@ -586,6 +763,16 @@ describe('Nitro and Nuxt modules', () => {
     const listed = fakeNitro({ node: true, externals: { external: ['sharp'] } });
     patchstackProbesNitro().setup(listed.nitro);
     expect(listed.nitro.options.noExternals).toBeUndefined();
+  });
+
+  it('add the runtime plugin that runs each request as a probe request, once, unless told not to', () => {
+    const { nitro } = fakeNitro({ node: false, plugins: ['./plugins/app.ts'] });
+    patchstackProbesNitro().setup(nitro);
+    patchstackProbesNitro().setup(nitro);
+    expect(nitro.options.plugins).toEqual(['./plugins/app.ts', '@patchstack/connect/probes/nitro-runtime']);
+    const off = fakeNitro({ node: true });
+    patchstackProbesNitro({ requestSeam: false }).setup(off.nitro);
+    expect(off.nitro.options.plugins).toBeUndefined();
   });
 
   it('set Nitro up from Nuxt once Nitro starts', () => {

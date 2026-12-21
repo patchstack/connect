@@ -114,7 +114,7 @@ describe.skipIf(why !== null)(why ? `a Next.js app deployed without a preload (s
 
   it('wires the build script, the config and instrumentation.ts', () => {
     expect(JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).scripts.build).toBe('patchstack-connect probes instrument --include "*,profile:nextjs" && next build');
-    expect(readFileSync(join(app, 'instrumentation.ts'), 'utf8')).toContain('installNextServerSeam()');
+    expect(readFileSync(join(app, 'instrumentation.ts'), 'utf8')).toContain('installNodeServerSeam()');
     expect(readFileSync(join(app, 'node_modules', 'next', 'dist', 'server', 'base-server.js'), 'utf8')).toContain('__patchstack_probes');
   });
 

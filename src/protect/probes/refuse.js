@@ -60,6 +60,12 @@ export function refuseUpgrade(socket) {
   answered.add(socket);
   try {
     if (typeof socket.on === 'function') socket.on('error', () => {});
+    // Something already went out (a 101, then frames): an HTTP answer would corrupt the stream, so the
+    // connection is closed instead.
+    if ((Number(socket.bytesWritten) || 0) + (Number(socket.writableLength) || 0) > 0) {
+      socket.destroy?.();
+      return;
+    }
     if (!socket.writableEnded) {
       socket.end(
         `HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncache-control: no-store\r\ncontent-type: application/json\r\ncontent-length: ${BODY_LENGTH}\r\n\r\n${BODY}`,

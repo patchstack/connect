@@ -66,6 +66,8 @@ const fastifySeam: Drive = async (api, ranHandler) => {
   await api.patchstackFastify({ addHook: (_event: string, hook: never) => hooks.push(hook) });
   let sent: string | null = null;
   for (const hook of hooks) {
+    // The probe-request hook is callback-style and only passes the request on.
+    if (hook.constructor.name !== 'AsyncFunction') continue;
     await hook(
       { method: 'GET', url: '/', headers: { host: 'app.example.com', [VERIFY_HEADER]: CHALLENGE } },
       {

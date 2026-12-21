@@ -1,0 +1,6 @@
+{
+  "name": "framework-advisories-app",
+  "private": true,
+  "type": "module",
+  "dependencies": { "qs": "*", "express": "*", "path-to-regexp": "*", "ws": "*", "h3": "*", "fastify": "*", "socket.io-parser": "*", "multer": "*", "append-field": "*", "react-router": "*" }
+}

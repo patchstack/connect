@@ -62,6 +62,11 @@
     "./probes/next": {
       "import": "./dist/probes-next.js"
     },
+    "./probes/nitro-runtime": {
+      "types": "./dist/probes-nitro-runtime.d.ts",
+      "import": "./dist/probes-nitro-runtime.js",
+      "default": "./dist/probes-nitro-runtime.js"
+    },
     "./probes/next-server": {
       "types": "./dist/probes-next-server.d.ts",
       "import": "./dist/probes-next-server.js",

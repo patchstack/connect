@@ -40,6 +40,15 @@ export interface Protection {
   /** (request, ...hostArgs) => Response (403 when blocked) | null (allow / dry-run). Request phase only.
    *  Any further arguments are the host's handler arguments, passed on to `peerAddress`. */
   fetchGuard(): (request: Request, ...hostArgs: unknown[]) => Promise<Response | null>;
+  /**
+   * EXPERIMENTAL. Run the rest of a request — a framework's `next()` or `resolve(event)`, after
+   * `fetchGuard()` — as a probe request, so a blocking probe rule may block inside it on any runtime. For a
+   * fetch `Request`, a block becomes a 403 response, even where the framework catches the error itself.
+   * With a Node `response` (a Fastify hook's `reply.raw`), a block answers that response with 403 at once
+   * and `fn`'s own result is returned. Without probes, `fn` runs as it is.
+   */
+  probeRequest<T>(request: Request, fn: () => T | Promise<T>): Promise<T | Response>;
+  probeRequest<T>(request: { method?: string; url?: string }, fn: () => T, response: object): T | undefined;
   /** Screens the request, then the response (secret-leak redaction / withhold). */
   fetch<This, Args extends unknown[]>(handler: (this: This, request: Request, ...rest: Args) => Response | Promise<Response>): (this: This, request: Request, ...rest: Args) => Promise<Response>;
   /**
@@ -247,13 +256,16 @@ export interface CreateProtectionOptions {
   mode?: "block" | "dry-run";
   /**
    * EXPERIMENTAL. Apply the probe rules delivered with each rule bundle to dependencies instrumented by
-   * `@patchstack/connect/probes`. Off by default: without it, delivered probe rules are dropped unread. In
-   * dry-run no probe rule blocks, and a blocking rule only blocks a call made while this protection handles
-   * a request (`express()`, `node()`, `fetch(handler)`); elsewhere it reports. `onProbe` receives every
-   * violation (default: one console warning per rule and function). `manifest` is a build's probe map, for
-   * a runtime that cannot read it from beside the build (an edge build with names left out of the bundle).
+   * `@patchstack/connect/probes`. Unset, probe rules apply when instrumented code has already loaded and
+   * no other protection in the process applies them; `false` keeps them off. In dry-run no probe rule
+   * blocks. A blocking rule blocks a call made while a request is being handled: inside this protection's
+   * seams (`express()`, `node()`, `fetch(handler)`, `probeRequest()`) and, on Node, inside any request or
+   * upgrade a Node HTTP server receives, which this protection runs as a probe request (`serverSeam`, on
+   * by default); elsewhere it reports. `onProbe` receives every violation (default: one console warning per
+   * rule and function). `manifest` is a build's probe map, for a runtime that cannot read it from beside
+   * the build (an edge build with names left out of the bundle).
    */
-  probes?: boolean | { onProbe?: (event: ProbeEvent) => void; manifest?: object };
+  probes?: boolean | { onProbe?: (event: ProbeEvent) => void; manifest?: object; serverSeam?: boolean };
   /** Explicit rule bundle (used as the token-less fallback). */
   rules?: unknown;
   /** Patchstack WAF token — pull live per-site rules from the API. */
@@ -621,7 +633,7 @@ export interface ProbeStatus {
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
   rules: Array<{ id: string; action: string; mode: string; phase: string; probes: number }>;
-  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number };
+  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number };
 }
 
 export interface ProbeActivateOptions {
@@ -637,6 +649,10 @@ export interface ProbeRegistry {
   deactivate(options?: ProbeActivateOptions): ProbeActivation;
   status(): ProbeStatus;
   runInRequest<T>(request: object | null, fn: (...args: any[]) => T, ...args: unknown[]): T;
+  /** The probe request running now, opaque, for `resumeRequest`; null outside one. */
+  requestFrame?(): object | null;
+  /** Run `fn` inside a request that began earlier; the caller catches what a block throws in it. */
+  resumeRequest?<T>(frame: object | null, fn: (...args: any[]) => T, ...args: unknown[]): T;
 }
 
 export declare const PROBE_BLOCKED_CODE: 'PATCHSTACK_PROBE_BLOCKED';

@@ -8,7 +8,7 @@
 //   .patchstackrc.json: { "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false } }
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { entriesFromEnvironment, fileFilter, includeEntryProblem } from './include.js';
+import { entriesFromEnvironment, includeEntryProblem } from './include.js';
 
 export interface ProbeSettings {
   include?: string[];
@@ -52,7 +52,3 @@ export function probeSettings(env: Record<string, string | undefined> = process.
   return { ...(include ? { include } : {}), ...(exclude ? { exclude } : {}), returnProbes, problems };
 }
 
-/** Whether these settings instrument the Next.js server, so its request seam is wanted. */
-export function instrumentsNextServer(settings: Pick<ProbeSettings, 'include' | 'exclude'>): boolean {
-  return fileFilter(settings.include, settings.exclude)('next', 'dist/server/next-server.js');
-}

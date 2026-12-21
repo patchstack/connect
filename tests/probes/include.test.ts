@@ -2,9 +2,10 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { entriesFromEnvironment, expandEntries, fileFilter, includeEntryProblem, includedPackageNames } from '../../src/probes/include.js';
+import { EDGE_FRAMEWORK_PROFILES, PROBE_PROFILES, entriesFromEnvironment, expandEntries, fileFilter, includeEntryProblem, includedPackageNames } from '../../src/probes/include.js';
+import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
 import { packageFileOf, ProbeBuildSession } from '../../src/probes/build.js';
-import { instrumentsNextServer, probeSettings } from '../../src/probes/settings.js';
+import { probeSettings } from '../../src/probes/settings.js';
 
 describe('include and exclude', () => {
   it('leaves framework internals out unless named, and Connect always', () => {
@@ -30,6 +31,25 @@ describe('include and exclude', () => {
     expect(f('@scope/pkg', 'lib/a.js')).toBe(true);
     expect(f('@scope/pkg', 'lib/sub/a.js')).toBe(false);
     expect(f('qs', 'lib/parse.js')).toBe(false);
+  });
+
+  it('ship a valid profile per framework, and take the edge frameworks into the edge default set', () => {
+    expect(Object.keys(PROBE_PROFILES).sort()).toEqual(['astro', 'express', 'fastify', 'hono', 'nextjs', 'nitro', 'react-router', 'realtime', 'sveltekit']);
+    for (const [name, entries] of Object.entries(PROBE_PROFILES)) {
+      for (const entry of entries) expect(includeEntryProblem(entry), `${name}: ${entry}`).toBeNull();
+    }
+    const fastify = fileFilter(['profile:fastify']);
+    expect(fastify('fastify', 'lib/contentTypeParser.js')).toBe(true);
+    expect(fastify('fastify', 'test/types/index.js')).toBe(false);
+    expect(fileFilter(['profile:react-router'])('react-router', 'dist/development/chunk-OE4NN4TA.mjs')).toBe(true);
+    const edge = fileFilter(undefined, [], [...ADVISORY_PACKAGES, ...EDGE_FRAMEWORK_PROFILES]);
+    expect(edge('hono', 'dist/utils/jwt/jwt.js')).toBe(true);
+    expect(edge('h3', 'dist/index.mjs')).toBe(true);
+    expect(edge('astro', 'dist/core/app/node.js')).toBe(true);
+    expect(edge('astro', 'dist/vite-plugin-astro/index.js')).toBe(false);
+    expect(edge('@sveltejs/kit', 'src/runtime/server/respond.js')).toBe(true);
+    expect(edge('qs', 'lib/parse.js')).toBe(true);
+    expect(edge('express', 'lib/router/layer.js')).toBe(false);
   });
 
   it('expands profiles, and takes `*` in a list as the default set', () => {
@@ -117,11 +137,7 @@ describe('preload settings', () => {
     }
   });
 
-  it('say when the Next.js server is instrumented', () => {
+  it('treat an empty environment list as unset', () => {
     expect(entriesFromEnvironment(' , ')).toBeUndefined();
-    expect(instrumentsNextServer({})).toBe(false);
-    expect(instrumentsNextServer({ include: ['profile:nextjs'] })).toBe(true);
-    expect(instrumentsNextServer({ include: ['next'] })).toBe(true);
-    expect(instrumentsNextServer({ include: ['next'], exclude: ['next'] })).toBe(false);
   });
 });

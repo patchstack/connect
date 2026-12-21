@@ -16,15 +16,24 @@
 //
 // The Next.js wrapper covers both of its bundlers: webpack (`next build --webpack`, and Next.js before 16)
 // through the plugin, and Turbopack (the default from Next.js 16) through the same loader as a
-// `turbopack.rules` entry, in the self-contained form, since Turbopack has no hook for a stub either. It
+// `turbopack.rules` entry. Turbopack has no hook for a stub or a probe map: in a production build for
+// Node each module imports one shared stub module (aliased in the config) and leaves its probe names to
+// a record, which the build gathers into the probe map once it has compiled; elsewhere (`next dev`, the
+// edge runtime) each module carries the stub and its names itself. It
 // also asks Next.js to bundle Pages Router dependencies; packages listed in `serverExternalPackages` stay
 // external and need the load-time hooks or `patchstack-connect probes instrument`.
 //
 // Builds for a browser target are left alone unless `client` is set: probe rules run on the server.
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEPENDENCY_SCRIPT, ProbeBuildSession, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
+import { REGISTRY, REGISTRY_VERSION, STUB_SOURCE } from '../protect/probes/stub.js';
+import { defaultCacheDir } from './plan-cache.js';
+import { writeWhole } from './write-whole.js';
+import { TRANSFORM_VERSION } from './transform.js';
+import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, ProbeBuildSession, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { instrumentedOnDisk } from './disk.js';
 
 /** Where the loader leaves a module's probe map entry. */
@@ -87,6 +96,11 @@ export interface ProbeLoaderOptions extends ProbeBuildOptions {
   standalone?: boolean;
   /** Add no probes: give back the originals of dependencies `probes instrument` changed on disk (browser builds). */
   originals?: boolean;
+  /**
+   * Each module imports `module`, one shared registry stub, and its probe names go to a record in
+   * `records`, which the build gathers into the probe map: for Turbopack production builds on Node.
+   */
+  shared?: { module: string; records: string };
 }
 
 function targetOf(target: unknown): ProbeTarget {
@@ -171,10 +185,14 @@ interface NextWebpackContext {
 type NextWebpack = (config: { plugins?: unknown[] } & Record<string, unknown>, context: NextWebpackContext) => unknown;
 
 type TurbopackRule = Record<string, unknown> | string;
+type AfterCompile = (context: { distDir: string; projectDir: string }) => unknown;
 interface NextConfigLike {
   webpack?: NextWebpack | null;
-  turbopack?: { rules?: Record<string, TurbopackRule | TurbopackRule[]> } & Record<string, unknown>;
+  turbopack?: { rules?: Record<string, TurbopackRule | TurbopackRule[]>; resolveAlias?: Record<string, unknown> } & Record<string, unknown>;
   bundlePagesRouterDependencies?: boolean;
+  distDir?: string;
+  outputFileTracingIncludes?: Record<string, string[]>;
+  compiler?: { runAfterProductionCompile?: AfterCompile } & Record<string, unknown>;
 }
 
 export interface NextProbeOptions extends WebpackProbeOptions {
@@ -187,6 +205,12 @@ export interface NextProbeOptions extends WebpackProbeOptions {
   bundleDependencies?: boolean;
   /** Add the Turbopack loader rules. Default: when the installed Next.js is 16 or later. */
   turbopack?: boolean;
+  /**
+   * In a Turbopack production build for Node, share one registry stub across modules and write the probe
+   * names to the probe map (`.next/server/chunks/patchstack-probes.json`) rather than into each module.
+   * Default true; `false` puts both in every module, as `next dev` and the edge runtime do.
+   */
+  turbopackProbeMap?: boolean;
 }
 
 /** The major version of the Next.js the application resolves, or 0 when it cannot be read. */
@@ -210,8 +234,10 @@ const TURBOPACK_GLOBS = ['*.js', '*.cjs', '*.mjs', '*.jsx', '*.ts', '*.cts', '*.
  * otherwise.
  *
  * Under Turbopack the loader runs in several worker processes and no plugin can add a chunk banner or
- * collect a probe map, so each module carries the registry stub and its own probe names. Probe globals
- * are named after each file's content, so every worker names a file's probes the same way.
+ * collect a probe map. A production build for Node shares one stub module and writes the probe map after
+ * compiling (`turbopackProbeMap`); `next dev` and the edge runtime carry the stub and names in each
+ * module. Probe globals are named after each file's content, so every worker names a file's probes the
+ * same way.
  */
 type NextConfigInput<T> = T | Promise<T> | ((...args: any[]) => T | Promise<T>);
 
@@ -229,7 +255,7 @@ export function withPatchstackProbes<T extends NextConfigLike>(nextConfig: NextC
     const configFor = nextConfig;
     return (...args: unknown[]) => {
       const out = configFor(...args);
-      return isPromise(out) ? out.then((config) => wrapNextConfig(config, options)) : wrapNextConfig(out, options);
+      return isPromise(out) ? out.then((config) => wrapNextConfig(config, options, args[0])) : wrapNextConfig(out, options, args[0]);
     };
   }
   if (isPromise(nextConfig)) return nextConfig.then((config) => wrapNextConfig(config, options));
@@ -240,9 +266,29 @@ function isPromise<T>(value: unknown): value is Promise<T> {
   return typeof (value as { then?: unknown } | null)?.then === 'function';
 }
 
-function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextProbeOptions): T {
+/**
+ * Whether this config is loaded for `next build`: the phase a function config is called with, or else
+ * the command line. `next start` loads the config too, in production, and must write nothing.
+ */
+function productionBuild(phase: unknown): boolean {
+  if (process.env.NODE_ENV !== 'production') return false;
+  if (typeof phase === 'string') return phase === 'phase-production-build';
+  return process.env.NEXT_PHASE === 'phase-production-build' || process.argv.slice(2).includes('build');
+}
+
+/** The shared stub, or null where it cannot be written (a read-only cache): then each module carries its own. */
+function turbopackSharedOrNull(distDir: string): { alias: string; records: string } | null {
+  try {
+    return turbopackShared(distDir);
+  } catch (error) {
+    console.warn(`[patchstack] dormant probes: could not write the shared probe stub (${(error as Error)?.message ?? error}); each module carries its own.`);
+    return null;
+  }
+}
+
+function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextProbeOptions, phase?: unknown): T {
   if (nextConfig === null || typeof nextConfig !== 'object') return nextConfig;
-  const { bundleDependencies, turbopack: _turbopack, ...pluginOptions } = options;
+  const { bundleDependencies, turbopack: _turbopack, turbopackProbeMap: _map, ...pluginOptions } = options;
   const previous = nextConfig.webpack;
   const webpack: NextWebpack = (config, context) => {
     const out = (typeof previous === 'function' ? previous(config, context) : config) as typeof config;
@@ -251,9 +297,18 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
     return out;
   };
   const { loader, client: _client, target, ...build } = pluginOptions;
+  const turbopack = options.turbopack ?? nextMajor() >= 16;
+  // A production build on Node shares one stub and gathers the probe names into the probe map, which
+  // the build writes once it has compiled. Elsewhere (`next dev`, the edge runtime, a Next.js without
+  // that step) each module carries both.
+  const shared = turbopack && options.turbopackProbeMap !== false && productionBuild(phase) ? turbopackSharedOrNull(nextConfig.distDir ?? '.next') : null;
   const turbopackLoader = (runtime: ProbeTarget) => ({
     loader: loader ?? WEBPACK_LOADER,
-    options: { ...build, target: target ?? runtime, standalone: true } satisfies ProbeLoaderOptions,
+    options: {
+      ...build,
+      target: target ?? runtime,
+      ...(shared && runtime === 'node' && (target ?? runtime) === 'node' ? { shared: { module: TURBOPACK_STUB, records: shared.records } } : { standalone: true }),
+    } satisfies ProbeLoaderOptions,
   });
   // Dependencies only (`foreign`), on the server only: Node.js and the edge runtime each get their target.
   const ours: TurbopackRule[] = [
@@ -268,7 +323,6 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
   const rules: Record<string, TurbopackRule | TurbopackRule[]> = { ...(nextConfig.turbopack?.rules ?? {}) };
   // Rule conditions (`foreign`, `node`, `edge-light`) arrived in Next.js 16; an older config schema
   // refuses them, so older versions build with `--webpack` to get probes.
-  const turbopack = options.turbopack ?? nextMajor() >= 16;
   for (const glob of turbopack ? TURBOPACK_GLOBS : []) {
     const existing = rules[glob];
     rules[glob] = existing === undefined ? ours : [...(Array.isArray(existing) ? existing : [existing]), ...ours];
@@ -277,7 +331,124 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
   return {
     ...nextConfig,
     webpack,
-    ...(turbopack ? { turbopack: { ...nextConfig.turbopack, rules } } : {}),
+    ...(turbopack
+      ? {
+          turbopack: {
+            ...nextConfig.turbopack,
+            rules,
+            ...(shared ? { resolveAlias: { ...nextConfig.turbopack?.resolveAlias, [TURBOPACK_STUB]: shared.alias } } : {}),
+          },
+        }
+      : {}),
+    ...(shared ? { compiler: { ...nextConfig.compiler, runAfterProductionCompile: gatherAfter(nextConfig.compiler?.runAfterProductionCompile, shared.records) } } : {}),
+    // The probe map is not imported by anything, so Next.js's output tracing would leave it out of
+    // standalone and serverless output: include it for every route.
+    outputFileTracingIncludes: withTracedProbeMap(nextConfig.outputFileTracingIncludes, nextConfig.distDir ?? '.next'),
     ...(bundle ? { bundlePagesRouterDependencies: true } : {}),
   };
+}
+
+/** Every route's traced files, plus the probe map the server build writes. */
+function withTracedProbeMap(includes: Record<string, string[]> | undefined, distDir: string): Record<string, string[]> {
+  const map = `./${relative('.', join(distDir, 'server', 'chunks', DEFAULT_MANIFEST)).split(sep).join('/')}`;
+  const all = includes?.['/**'] ?? [];
+  return { ...includes, '/**': all.includes(map) ? all : [...all, map] };
+}
+
+/** The name instrumented modules import the shared stub by; the Turbopack config aliases it to the file. */
+export const TURBOPACK_STUB = '@patchstack/connect/probes/turbopack-stub';
+
+/**
+ * Write the shared stub module for a Turbopack build whose output goes to `distDir`, and say where the
+ * loaders leave probe names. The module installs the registry stub, then tells the runtime where the
+ * probe map is: `<distDir>/server/chunks/`, found from the module's own `import.meta.url`, which
+ * Turbopack resolves against wherever the output runs from. It lives in the plan cache folder, named by
+ * its content, so builds into other folders do not share it.
+ */
+export function turbopackShared(distDir: string, cacheDir = defaultCacheDir()): { alias: string; records: string } {
+  const project = process.cwd();
+  const map = relative(cacheDir, join(resolve(project, distDir), 'server', 'chunks', DEFAULT_MANIFEST)).split(sep).join('/');
+  const guard = `typeof ${REGISTRY}=="object"&&${REGISTRY}&&${REGISTRY}.v===${REGISTRY_VERSION}`;
+  // Built from a string, not `new URL(path, import.meta.url)`, which Turbopack would take for an asset to bundle.
+  const source = `${STUB_SOURCE}\nvar u=import.meta.url;${guard}&&typeof u=="string"&&${REGISTRY}.u(u.slice(0,u.lastIndexOf("/")+1)+${JSON.stringify(map)});\n`;
+  const file = join(cacheDir, `turbopack-stub-${createHash('sha256').update(source).digest('hex').slice(0, 12)}.mjs`);
+  if (!existsSync(file) || readFileSync(file, 'utf8') !== source) writeWhole(file, source);
+  const alias = relative(project, file).split(sep).join('/');
+  // A cache on another drive than the project (Windows) has no relative path: each module carries its own stub.
+  if (isAbsolute(alias)) throw new Error('the cache folder is on another drive than the project');
+  return { alias: alias.startsWith('.') ? alias : `./${alias}`, records: join(cacheDir, `turbopack-records-v${TRANSFORM_VERSION}`) };
+}
+
+/** Chain the probe map step after a `runAfterProductionCompile` the config already has. */
+function gatherAfter(previous: AfterCompile | undefined, records: string): AfterCompile {
+  return async (context) => {
+    if (typeof previous === 'function') await previous(context);
+    const dist = isAbsolute(context.distDir) ? context.distDir : resolve(context.projectDir, context.distDir);
+    gatherProbeMap(join(dist, 'server'), records);
+  };
+}
+
+/**
+ * Write `<server>/chunks/patchstack-probes.json` from the records of the modules a Turbopack build
+ * emitted: the keys come from the registrations in its output, so records left by earlier builds are
+ * not carried. A module registered without names whose record is missing is reported: its probes would
+ * have no names, so no rule could target them.
+ */
+export function gatherProbeMap(server: string, records: string): { modules: number; missing: string[] } {
+  const keys = new Set<string>();
+  const unnamed = new Set<string>();
+  const traces: string[] = [];
+  const registration = new RegExp(`${REGISTRY}\\.r\\("([0-9a-z]{10})",\\d+,"(?:[^"\\\\]|\\\\.)*",[01]([,)])`, 'g');
+  const walk = (dir: string) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith('.nft.json')) traces.push(path);
+      else if (/\.(c|m)?js$/.test(entry.name)) {
+        for (const m of readFileSync(path, 'utf8').matchAll(registration)) {
+          keys.add(m[1]!);
+          if (m[2] === ')') unnamed.add(m[1]!);
+        }
+      }
+    }
+  };
+  walk(server);
+  const modules: Record<string, ProbeMapModule> = {};
+  const missing: string[] = [];
+  for (const key of [...keys].sort()) {
+    try {
+      modules[key] = JSON.parse(readFileSync(join(records, `${key}.json`), 'utf8')) as ProbeMapModule;
+    } catch {
+      if (unnamed.has(key)) missing.push(key);
+    }
+  }
+  if (Object.keys(modules).length > 0) {
+    const file = join(server, 'chunks', DEFAULT_MANIFEST);
+    mkdirSync(join(server, 'chunks'), { recursive: true });
+    writeFileSync(file, JSON.stringify({ version: 2, transform: TRANSFORM_VERSION, modules }));
+    // Turbopack traced each route's files while it compiled, before the map existed: list it in every
+    // route's trace, so standalone and serverless output carry it.
+    for (const trace of traces) {
+      try {
+        const data = JSON.parse(readFileSync(trace, 'utf8')) as { files?: unknown };
+        if (!Array.isArray(data.files)) continue;
+        const entry = relative(dirname(trace), file).split(sep).join('/');
+        if (data.files.includes(entry)) continue;
+        data.files.push(entry);
+        writeFileSync(trace, JSON.stringify(data));
+      } catch {
+        // A trace that does not read is Next.js's to report.
+      }
+    }
+  }
+  if (missing.length > 0) {
+    console.warn(`[patchstack] dormant probes: ${missing.length} instrumented modules have no probe names (their records are missing from ${records}); rules cannot target them by name. Rebuild without the build cache to restore them.`);
+  }
+  return { modules: Object.keys(modules).length, missing };
 }

@@ -204,8 +204,13 @@ Usage:
                                                      build plugin or load-time hooks. Safe to run again.
                                                      --include a,b  --exclude a,b  --return-probes
                                                      --dry-run. Entries: package names, file
-                                                     patterns (next/dist/server/**), profile:nextjs
+                                                     patterns (next/dist/server/**), profiles:
+                                                     profile:nextjs, express, fastify, hono, nitro,
+                                                     astro, sveltekit, react-router, realtime
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
+  patchstack-connect probes lint <rules.json>        Check probe rules: what the runtime would reject,
+                                                     and targets that break with the next release
+                                                     (a hashed chunk named in probe.file)
   patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstackrc.json
                                                      with an existing site UUID
   patchstack-connect status [options]                Show current configuration and whether the
@@ -2571,7 +2576,7 @@ async function main(): Promise<number> {
 
 /**
  * `probes instrument|restore [dir]`: dormant probes on disk. Local only: it reads and writes the
- * dependency folder and sends nothing.
+ * dependency folder and sends nothing. `probes lint <file>` checks a probe rule file.
  */
 async function runProbesCommand(args: ParsedArgs): Promise<number> {
   const [action, dir = '.'] = args.positional;
@@ -2624,7 +2629,31 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     if (result.failed.length > 0) console.error(`Could not restore ${result.failed.length} files, first: ${result.failed[0]}`);
     return result.failed.length > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] | restore [dir]');
+  if (action === 'lint') {
+    // A probe rule file: a list of rules, or a rule bundle carrying them in `experimental_probes`.
+    const { readFileSync } = await import('node:fs');
+    const { probeRuleWarnings, validateProbeRules } = await import('./protect/probes/rules.js');
+    let rules: unknown;
+    try {
+      const parsed = JSON.parse(readFileSync(args.positional[1] ?? '', 'utf8')) as unknown;
+      rules = Array.isArray(parsed) ? parsed : (parsed as { experimental_probes?: unknown } | null)?.experimental_probes;
+    } catch (error) {
+      console.error(`Could not read probe rules: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+    const { accepted, rejected } = validateProbeRules(rules);
+    for (const entry of rejected) console.error(`rejected ${entry.id}: ${entry.reason}`);
+    let warnings = 0;
+    for (const rule of accepted) {
+      for (const warning of probeRuleWarnings(rule)) {
+        warnings++;
+        console.warn(`warning ${String((rule as { id: unknown }).id)}: ${warning}`);
+      }
+    }
+    console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${warnings} warnings.`);
+    return rejected.length > 0 ? 1 : 0;
+  }
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] | restore [dir] | lint <rules.json>');
   return 1;
 }
 

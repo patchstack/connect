@@ -141,6 +141,15 @@ export async function screenResponse<T>(response: T, request?: Request): Promise
   }
 }
 
+// Dormant probes: run the rest of a request (the route) as a probe request, so a probe rule that blocks
+// inside it answers 403. Without a protection, or without probes, `fn` runs as it is.
+export async function probeRequest<T>(request: Request | undefined, fn: () => T | Promise<T>): Promise<T | Response> {
+  if (!request) return fn();
+  const protection = await getProtection().catch(psStepAside);
+  if (!protection || typeof protection.probeRequest !== "function") return fn();
+  return protection.probeRequest(request, fn);
+}
+
 // Optional route-level WAF: evaluate the request-phase rules on EVERY incoming request (not just
 // the Supabase tunnel / server functions) and return a 403 on a match. Off unless the app sets
 // PATCHSTACK_ROUTE_WAF=1 — enabling it runs the request rules on all traffic, which is a classic

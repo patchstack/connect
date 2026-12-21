@@ -13,6 +13,7 @@ import {
   reactRouterConfigFile,
 } from '../react-router-middleware.js';
 import { matchesGuardTemplate } from '../template-match.js';
+import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 
@@ -103,7 +104,8 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     if (!opts.demo) bakeSiteUuid(cwd, guardRel(rootRel));
     changed.push(guardRel(rootRel));
   } else if (!matchesGuardTemplate(cwd, guardRel(rootRel), TEMPLATE)) {
-    log('Custom guard.server.ts left untouched; review its request/response wiring manually.');
+    // An unchanged copy of an earlier template is upgraded in place; anything else is left as it is.
+    if (installTemplate(cwd, guardRel(rootRel), TEMPLATE)) changed.push(guardRel(rootRel));
   } else if (!opts.demo && bakeSiteUuid(cwd, guardRel(rootRel))) {
     // A managed guard written before the site existed (or before its config was found) still carries the
     // placeholder; without a site it fetches no rules and reports nothing, so a re-run fills it in.

@@ -15,7 +15,7 @@
 // works on the same registry and the same rules.
 import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
 import { CHECK_LIMITS, compileCheck } from './checks.js';
-import { PROBE_RULE_LIMITS, validateProbeRules } from './rules.js';
+import { PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
 
 export const PROBE_RUNTIME_VERSION = 2;
@@ -36,14 +36,16 @@ const PROBE_MAP_MAX_BYTES = 64 * 1024 * 1024;
  * the response status, so a blocked call becomes a 403 rather than a 500. Inside an async function it is a
  * rejection; inside a generator it is thrown from the first `next()`.
  *
- * Its message, and every enumerable field, are safe to show a client: frameworks that honour `expose`
- * send them. The rule and the probe — which name a dependency — are kept in non-enumerable fields, for
- * the application's own logs.
+ * Its message, its stack and every enumerable field are safe to show a client: frameworks that honour
+ * `expose` send them, and development error pages print the stack. So the stack holds the message only,
+ * with no frames: a frame would name the dependency and the absolute path it was installed at. The rule
+ * and the probe are kept in non-enumerable fields, for the application's own logs.
  */
 export class ProbeBlockedError extends Error {
   constructor(ruleId, probe) {
     super('Blocked by Patchstack');
     this.name = 'ProbeBlockedError';
+    Object.defineProperty(this, 'stack', { value: 'ProbeBlockedError: Blocked by Patchstack', writable: true, configurable: true, enumerable: false });
     this.code = PROBE_BLOCKED_CODE;
     this.status = 403;
     this.statusCode = 403;
@@ -274,8 +276,9 @@ export function installProbeRuntime() {
     enforcing: 0,
     warnedNoContext: false,
     busy: 0,
-    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0 },
+    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0 },
     errorsReported: new Set(),
+    warned: new Set(),
   };
   trackResources(state, builtinAsyncHooks()?.executionAsyncResource);
   const Blocked = ProbeBlockedError;
@@ -517,7 +520,7 @@ export function installProbeRuntime() {
   const targetsIn = (compiled, mod) => {
     const t = compiled.target;
     if (state.conflicts.has(mod.key)) return [];
-    if (t.file !== undefined && mod.file !== t.file) return [];
+    if (t.file !== undefined && !probeFileMatches(t.file, mod.file)) return [];
     if (t.versions !== undefined && !(mod.parsedVersion && satisfies(mod.parsedVersion, t.versions))) return [];
     if (compiled.phase === 'return' && !mod.returnProbes) {
       compiled.unsupported = 'the build that instrumented this package did not compile return probes in';
@@ -573,6 +576,8 @@ export function installProbeRuntime() {
     safeError(new Error(`Patchstack probe rule ${compiled.id} could not be evaluated: ${error?.message ?? error}`));
   };
 
+  // Frames this runtime made, so `resumeRequest` runs only those.
+  const frames = new WeakSet();
   const currentFrame = () => {
     try {
       return state.context?.getStore() ?? null;
@@ -607,41 +612,76 @@ export function installProbeRuntime() {
     return frame.awaited === true && (resource instanceof Promise || (state.continuation !== null && resource === state.continuation));
   };
 
-  // A block thrown synchronously can still turn into a rejected promise nobody handles: inside an async
-  // function a route handler starts (Express 4 ignores the promise), or an async listener. For that, from
-  // each block until the rejections of that turn of the event loop have been seen, a listener answers a
-  // blocked request's rejection with the 403 and keeps it from ending the process. Any other rejection
-  // meanwhile is left to the application's own listeners, or treated as Node would without this one.
+  // A block is meant to end one call, never the process. Two ways it could get further are watched from
+  // each block until that turn of the event loop is over:
+  //   - a rejected promise nobody handles: inside an async function a route handler starts (Express 4
+  //     ignores the promise), or an async listener;
+  //   - a synchronous throw nothing catches: a `scope: "caller"` rule on a target whose caller does not
+  //     catch after all (Fastify's router, an `upgrade` or socket listener), or any block where no seam
+  //     sits between the target and the event loop.
+  // A listener answers a blocked request's error with the 403, reports what it contained, and keeps it
+  // from ending the process. Any other error meanwhile is left to the application's own listeners, or
+  // treated as Node would treat it without these.
   const blockedResponses = new WeakMap();
-  const rejections = { holds: 0, listening: false };
+  const watching = { holds: 0, listening: false };
+  const containedRules = new Set();
+  const isBlocked = (error) => error instanceof Blocked || error?.code === PROBE_BLOCKED_CODE;
+  const contain = (error, how) => {
+    answerBlocked(blockedResponses.get(error));
+    state.stats.contained++;
+    const id = typeof error?.ruleId === 'string' ? error.ruleId : '?';
+    if (containedRules.has(`${how}\u0000${id}`) || containedRules.size > 1000) return;
+    containedRules.add(`${how}\u0000${id}`);
+    safeError(new Error(`Patchstack probe rule ${id} blocked a call whose caller did not handle the error (${how}); the error was contained and the process keeps running.`));
+  };
   const onRejection = (reason) => {
-    if (reason instanceof Blocked || reason?.code === PROBE_BLOCKED_CODE) {
+    if (isBlocked(reason)) {
+      // An unhandled block rejection is the expected outcome on routers that ignore a handler's promise.
       answerBlocked(blockedResponses.get(reason));
       return;
     }
     if (process.listenerCount('unhandledRejection') > 1) return;
     asNodeWould(reason);
   };
-  const guardRejection = (error, frame) => {
+  const stopWatching = () => {
+    if (!watching.listening) return;
+    process.removeListener('unhandledRejection', onRejection);
+    process.removeListener('uncaughtException', onUncaught);
+    watching.listening = false;
+  };
+  function onUncaught(error) {
+    if (isBlocked(error)) {
+      contain(error, 'uncaught exception');
+      return;
+    }
+    if (process.listenerCount('uncaughtException') > 1) return;
+    // Nothing else listens: end the process as Node would have, with this error.
+    stopWatching();
+    process.nextTick(() => {
+      throw error;
+    });
+  }
+  const guardBlock = (error, frame) => {
     if (!state.fatalUncaught) return;
     try {
       if (frame?.response) blockedResponses.set(error, frame.response);
-      rejections.holds++;
-      if (!rejections.listening) {
-        process.on('unhandledRejection', onRejection);
-        rejections.listening = true;
+      watching.holds++;
+      if (!watching.listening) {
+        // First, so the block's request is answered before the application's own listeners run.
+        process.prependListener('unhandledRejection', onRejection);
+        process.prependListener('uncaughtException', onUncaught);
+        watching.listening = true;
       }
       const release = () => {
-        if (--rejections.holds > 0 || !rejections.listening) return;
-        process.removeListener('unhandledRejection', onRejection);
-        rejections.listening = false;
+        if (--watching.holds > 0) return;
+        stopWatching();
       };
       // Read off globalThis: edge runtimes that do not list setImmediate refuse it as a free identifier.
       const immediate = globalThis.setImmediate;
       if (typeof immediate === 'function') immediate(release);
       else setTimeout(release, 0);
     } catch {
-      // Without a listener the block still stands; only its rejection goes unanswered.
+      // Without the listeners the block still stands; only an error nothing handles goes unanswered.
     }
   };
 
@@ -662,7 +702,8 @@ export function installProbeRuntime() {
     const enforcing = !inconclusive && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
     // A throw outside a request reaches no handler that turns it into a response — in an event listener or
     // a timer it ends the process — so a block only happens inside a request the protection is handling.
-    // A rule with `scope: "caller"` vouches that its target's callers catch what it throws.
+    // A rule with `scope: "caller"` says that its target's callers catch what it throws; where that turns
+    // out wrong, the throw is contained rather than ending the process (see `guardBlock`).
     const outsideRequest = enforcing && !state.blockOutsideRequests && compiled.scope !== 'caller' && !throwReaches(frame);
     const blocked = enforcing && !outsideRequest;
     if (outsideRequest) state.stats.notBlockedOutsideRequest++;
@@ -698,7 +739,7 @@ export function installProbeRuntime() {
     if (blocked) {
       state.stats.blocked++;
       const error = new Blocked(compiled.id, idOf(q));
-      guardRejection(error, frame);
+      guardBlock(error, frame);
       // A server that catches errors itself (Next.js renders its own 500) is told, so it answers 403.
       if (frame !== null && frame.open === true && typeof frame.onBlock === 'function') {
         try {
@@ -794,6 +835,13 @@ export function installProbeRuntime() {
     }
     const compiled = [];
     for (const rule of accepted) {
+      // Said once per rule and warning, not on every refresh.
+      for (const warning of probeRuleWarnings(rule)) {
+        const key = `${String(rule.id)}\u0000${warning}`;
+        if (state.warned.has(key) || state.warned.size > 1000) continue;
+        state.warned.add(key);
+        safeError(new Error(`Patchstack probe rule ${String(rule.id)}: ${warning}`));
+      }
       const c = compile(rule, owner);
       c.forceMonitor = options.forceMonitor === true;
       c.reportEveryMs = Number.isFinite(options.reportEveryMs) && options.reportEveryMs > 0 ? options.reportEveryMs : 0;
@@ -851,6 +899,7 @@ export function installProbeRuntime() {
       entry = null;
     }
     const frame = { request: described, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
+    frames.add(frame);
     const close = () => {
       frame.open = false;
     };
@@ -880,6 +929,26 @@ export function installProbeRuntime() {
       }
     }
     return result;
+  });
+  /** The probe request running now, for a seam that resumes it later (`resumeRequest`); null outside one. */
+  define('requestFrame', function requestFrame() {
+    const frame = currentFrame();
+    return frame !== null && frames.has(frame) ? frame : null;
+  });
+  /**
+   * Run `fn` as part of a request that began earlier, from a callback the request's own context does not
+   * reach (a request stream's `data` and `end` events). The caller catches what a block throws in `fn`,
+   * so a block may throw anywhere inside it.
+   */
+  define('resumeRequest', function resumeRequest(frame, fn, ...args) {
+    if (!state.context || state.enforcing === 0 || state.forceMonitor || !frames.has(frame) || frame.open !== true) return fn(...args);
+    const sync = frame.sync;
+    frame.sync = true;
+    try {
+      return state.context.run(frame, fn, ...args);
+    } finally {
+      frame.sync = sync;
+    }
   });
   /** Node's own `async_hooks`, from a caller that imports it, for Node versions without `getBuiltinModule`. */
   define('useAsyncHooks', function useAsyncHooks(hooks) {
@@ -931,7 +1000,6 @@ export function deactivateProbeRules(options) {
   return installProbeRuntime()?.deactivate(options) ?? unavailable();
 }
 
-/** Counts, active rules and hit statistics. */
 /**
  * Whether instrumented code has loaded in this global scope: a build plugin, the load-time hooks or files
  * instrumented on disk registered at least one module. Reads the registry without creating it.
@@ -946,6 +1014,7 @@ export function instrumentedCodePresent() {
   }
 }
 
+/** Counts, active rules and hit statistics. */
 export function probeStatus() {
   return installProbeRuntime()?.status() ?? null;
 }

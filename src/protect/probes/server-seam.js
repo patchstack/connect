@@ -1,0 +1,130 @@
+// The request seam for any Node HTTP server: Express, Koa, Fastify, NestJS, Hono's and h3's Node
+// adapters, React Router's server, Next.js, and WebSocket servers that share one.
+//
+// It wraps the `request` and `upgrade` events of Node's HTTP and HTTPS servers, so everything a server
+// does synchronously for a request — routing, header and query parsing, content-type lookup, an upgrade
+// listener — and every promise continuation it starts runs as a probe request. A block there is answered
+// with 403 at once, and what the server writes to that request afterwards is discarded; a block the
+// server does not catch (Fastify's router, ws's `upgrade` listener) is caught here and never ends the
+// process.
+//
+// Request bodies arrive later, in the request stream's `data` and `end` events, which run in the socket's
+// context rather than the request's. The seam runs those events inside the request too, so a body parser
+// (body-parser, busboy and multer) that a probe blocks also answers 403; a throw nothing in the listener
+// catches is caught here, and that listener stops for this request.
+//
+// It patches the servers' prototype `emit`, which a server created earlier also uses: it may be installed
+// at any time, from a preload, from `instrumentation.ts`, or from application code. No static Node
+// imports: this module is part of the protect runtime graph, which also runs on edge runtimes, and it is
+// given Node's modules or takes them from `process.getBuiltinModule`.
+import { installProbeRuntime, PROBE_BLOCKED_CODE } from './runtime.js';
+import { refuseResponse, refuseUpgrade } from './refuse.js';
+
+const MARK = Symbol.for('@patchstack/connect.probeServerSeam');
+const BODY_EVENTS = new Set(['data', 'end', 'readable']);
+
+const isBlock = (error) => error !== null && typeof error === 'object' && error.code === PROBE_BLOCKED_CODE;
+
+function pathOf(url) {
+  if (typeof url !== 'string') return null;
+  const at = url.search(/[?#]/);
+  return at === -1 ? url : url.slice(0, at);
+}
+
+function builtin(name) {
+  try {
+    return typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function'
+      ? process.getBuiltinModule(name) ?? null
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One seam per global scope, whichever copy of this module installs it. */
+function seamState() {
+  const g = globalThis;
+  if (!Object.prototype.hasOwnProperty.call(g, MARK)) {
+    Object.defineProperty(g, MARK, { value: { frames: new WeakMap(), seen: new WeakSet(), wrapped: new WeakSet() }, configurable: true });
+  }
+  return g[MARK];
+}
+
+function wrapServer(proto, seam) {
+  if (!proto || typeof proto.emit !== 'function' || seam.wrapped.has(proto)) return;
+  const own = proto.emit;
+  if (own[MARK]) return;
+  // Arguments are passed on as they came: an event with fewer gets no added `undefined`s.
+  const emit = function (type, ...args) {
+    const [req, target] = args;
+    if ((type !== 'request' && type !== 'upgrade') || !req || typeof req !== 'object' || !target || typeof target !== 'object') {
+      return own.call(this, type, ...args);
+    }
+    // A server whose prototype chain holds two wrapped `emit`s (a subclass of a wrapped server) runs one
+    // probe request per request.
+    if (seam.seen.has(req)) return own.call(this, type, ...args);
+    seam.seen.add(req);
+    const ps = installProbeRuntime();
+    if (!ps) return own.call(this, type, ...args);
+    const refuse = type === 'upgrade' ? refuseUpgrade : refuseResponse;
+    const request = {
+      method: typeof req.method === 'string' ? req.method : null,
+      path: pathOf(req.url),
+      response: target,
+      awaited: true,
+      onBlock: () => refuse(target),
+    };
+    try {
+      return ps.runInRequest(request, () => {
+        const frame = typeof ps.requestFrame === 'function' ? ps.requestFrame() : null;
+        if (frame !== null) seam.frames.set(req, frame);
+        return own.call(this, type, ...args);
+      });
+    } catch (error) {
+      if (!isBlock(error)) throw error;
+      refuse(target);
+      return true;
+    }
+  };
+  Object.defineProperty(emit, MARK, { value: true });
+  Object.defineProperty(proto, 'emit', { value: emit, writable: true, configurable: true });
+  seam.wrapped.add(proto);
+}
+
+function wrapIncoming(proto, seam) {
+  if (!proto || seam.wrapped.has(proto)) return;
+  const inherited = proto.emit;
+  if (typeof inherited !== 'function' || inherited[MARK]) return;
+  const emit = function (type, ...args) {
+    const frame = BODY_EVENTS.has(type) ? seam.frames.get(this) : undefined;
+    if (frame === undefined) return inherited.call(this, type, ...args);
+    const ps = installProbeRuntime();
+    if (!ps || typeof ps.resumeRequest !== 'function') return inherited.call(this, type, ...args);
+    try {
+      return ps.resumeRequest(frame, () => inherited.call(this, type, ...args));
+    } catch (error) {
+      // The block has answered the request; the listener it stopped stops here, not the process.
+      if (!isBlock(error)) throw error;
+      return true;
+    }
+  };
+  Object.defineProperty(emit, MARK, { value: true });
+  Object.defineProperty(proto, 'emit', { value: emit, writable: true, configurable: true });
+  seam.wrapped.add(proto);
+}
+
+/**
+ * Install the seam on Node's HTTP and HTTPS servers. Safe to call more than once and from several copies
+ * of this module. `modules` gives Node's `http` and `https` where `process.getBuiltinModule` is missing
+ * (Node before 20.16 and 22.3). False where there is no Node HTTP module (edge runtimes).
+ */
+export function installNodeServerSeam(modules = {}) {
+  const http = modules.http ?? builtin('node:http');
+  const https = modules.https ?? builtin('node:https');
+  if (!http?.Server?.prototype) return false;
+  const seam = seamState();
+  wrapServer(http.Server.prototype, seam);
+  if (https?.Server?.prototype) wrapServer(https.Server.prototype, seam);
+  if (http.IncomingMessage?.prototype) wrapIncoming(http.IncomingMessage.prototype, seam);
+  return true;
+}

@@ -66,6 +66,7 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
     'e2beb775a8bbbac1d5523018910d43b557c090f7f2c8e6bda782e9dedfd78b65',
     '0669f06d6caded234acc8b3c0abe08dd81bd238d43b3b918505acf007746334f',
   ],
+  'react-router-guard.server.ts': 'c2291e602c71a1cd577c677d5f6d198b03a9724a446c614d1c63958e4fc8aca4',
   'next-middleware.ts': [
     '65c163cdb2ddda4fe53c1a3cd20aa6ab63ad7595a66985d9141d595374ecfab3',
     'a1c0c91a8302fe471b9fa557d24ce43e7b37c0ee0eb958c95cefef4a8e2bb6cc',

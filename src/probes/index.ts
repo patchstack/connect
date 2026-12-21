@@ -6,7 +6,7 @@
 export { patchstackProbes, type ViteProbeOptions, type ProbePlugin } from './vite.js';
 export { patchstackProbesEsbuild, type EsbuildProbePlugin, type EsbuildProbeOptions } from './esbuild.js';
 export { PatchstackProbesWebpackPlugin, withPatchstackProbes, WEBPACK_LOADER, type WebpackProbeOptions } from './webpack.js';
-export { patchstackProbesNitro, patchstackProbesNuxt } from './nitro.js';
+export { NITRO_RUNTIME_PLUGIN, patchstackProbesNitro, patchstackProbesNuxt, type NitroProbeOptions } from './nitro.js';
 export { instrumentOnDisk, restoreOnDisk, DISK_JOURNAL_DIR, type DiskProbeOptions, type DiskProbeResult } from './disk.js';
 export { installProbeHooks, probeHookSupport, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
 export {
@@ -19,8 +19,9 @@ export {
   type ProbeTarget,
 } from './build.js';
 export { ADVISORY_PACKAGES } from './advisory-packages.js';
-export { FRAMEWORK_PACKAGES, PROBE_PROFILES, includeEntryProblem } from './include.js';
-export { installNextServerSeam } from './next-server.js';
+export { HASHED_CHUNK_PACKAGES, probeFileMatches, probeRuleWarnings } from '../protect/probes/rules.js';
+export { EDGE_FRAMEWORK_PROFILES, FRAMEWORK_PACKAGES, PROBE_PROFILES, includeEntryProblem } from './include.js';
+export { installNextServerSeam, installNodeServerSeam } from './next-server.js';
 export { probeSettings, type ProbeSettings } from './settings.js';
 // Stable programmatic interface for tooling that maps an advisory's fix to probe targets: plan a file's
 // probes (with each function's position), list their IDs, find the probes around a line, and fingerprint

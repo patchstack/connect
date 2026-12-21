@@ -59,7 +59,13 @@ async function throughFastifyHooks(api: Record<string, any>, reply: unknown = RE
   const hooks: Array<(request: unknown, reply: unknown) => unknown> = [];
   await api.patchstackFastify({ addHook: (_event: string, hook: never) => hooks.push(hook) });
   expect(hooks.length, 'registration adds the hook').toBeGreaterThan(0);
-  for (const hook of hooks) await hook(NODE_REQUEST, reply);
+  for (const hook of hooks) await runHook(hook, NODE_REQUEST, reply);
+}
+
+/** A Fastify hook: async, or callback-style (it takes `done`). */
+function runHook(hook: (...args: any[]) => unknown, request: unknown, reply: unknown): Promise<unknown> {
+  if (hook.constructor.name === 'AsyncFunction' || hook.length < 3) return Promise.resolve(hook(request, reply));
+  return new Promise((resolve) => hook(request, reply, resolve));
 }
 
 /** How to drive one seam, and what it hands back when it has no protection. */
@@ -103,6 +109,8 @@ const SEAMS: Record<string, Seam> = {
   'guard.ts#guardRequest': async (api, _served, ran) => (ran(), api.guardRequest(REQUEST())),
   // The response goes out as it came in.
   'guard.ts#screenResponse': async (api, served, ran) => (ran(), api.screenResponse(served)),
+  // Without a protection the route runs as it is.
+  'guard.ts#probeRequest': async (api, served, ran) => api.probeRequest(REQUEST(), async () => (ran(), served)),
 };
 
 /**

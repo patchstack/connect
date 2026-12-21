@@ -25,6 +25,9 @@ const NODE_ONLY_LOCAL = /refresh-manifest(\.js)?$/;
 // which has the same exports and throws only when one of them is used.
 const NODE_SERVERS = /^\.\/node-servers(\.js)?$/;
 const NODE_SERVERS_EDGE = fileURLToPath(new URL('../src/protect/node-servers.edge.js', import.meta.url));
+// The probe runtime's Node HTTP server seam, likewise: the edge build takes `server-seam.edge.js`.
+const SERVER_SEAM = /^\.\/probes\/server-seam(\.js)?$/;
+const SERVER_SEAM_EDGE = fileURLToPath(new URL('../src/protect/probes/server-seam.edge.js', import.meta.url));
 
 const stubNodeOnly = {
   name: 'ps-stub-node-only',
@@ -33,6 +36,7 @@ const stubNodeOnly = {
     build.onResolve({ filter: NODE_ONLY }, toStub);
     build.onResolve({ filter: NODE_ONLY_LOCAL }, toStub);
     build.onResolve({ filter: NODE_SERVERS }, () => ({ path: NODE_SERVERS_EDGE }));
+    build.onResolve({ filter: SERVER_SEAM }, () => ({ path: SERVER_SEAM_EDGE }));
     build.onLoad({ filter: /.*/, namespace: 'ps-edge' }, () => ({
       // Throwing on import is exactly what the runtime's try/catch fallbacks expect.
       contents: 'throw new Error("[patchstack] this module is Node-only and unavailable on an edge runtime");',

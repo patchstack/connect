@@ -91,7 +91,14 @@ export async function patchstackFastify(fastify, options = {}) {
   // arrives. A failure is swallowed rather than propagated, because registering a plugin must not be
   // able to fail — and the hook asks again, so a build that failed at startup is retried rather than
   // leaving every route unscreened for the life of the process.
-  await activeProtection();
+  let probing = await activeProtection();
+
+  // The rest of each request — content-type parsing, validation, hooks and the route — runs as a probe
+  // request on the raw response, so a probe rule that blocks anywhere in it answers 403.
+  fastify.addHook("onRequest", (request, reply, done) => {
+    if (!probing || typeof probing.probeRequest !== "function") return done();
+    probing.probeRequest(request.raw, () => done(), reply.raw);
+  });
 
   fastify.addHook("preHandler", async (request, reply) => {
     // `protect --check --runtime` asks whether a request actually reaches this seam. Answered before
@@ -108,6 +115,7 @@ export async function patchstackFastify(fastify, options = {}) {
       return reply;
     }
     const protection = await activeProtection();
+    if (protection) probing = protection;
     if (!protection) return; // the route answers this request, unscreened
     const guard = protection.fetchGuard();
     const method = (request.method ?? "GET").toUpperCase();

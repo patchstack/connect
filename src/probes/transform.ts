@@ -131,7 +131,13 @@ export type PreludeMode =
   /** The registry stub followed by the registration: for code evaluated without a bundler-added banner. */
   | 'inline'
   /** Nothing: the loader registers the probes itself (the Node load-time path). */
-  | 'none';
+  | 'none'
+  /**
+   * An import of the module named by `stubModule`, which installs the registry stub, then the
+   * registration: one copy of the stub for every module in the build, where no bundler-added banner can
+   * carry it (Turbopack).
+   */
+  | 'shared';
 
 export interface RenderOptions {
   prelude?: PreludeMode;
@@ -140,6 +146,8 @@ export interface RenderOptions {
    * written with the build (`manifest`, smaller output). Default `inline`.
    */
   names?: 'inline' | 'manifest';
+  /** The module a `shared` prelude imports. */
+  stubModule?: string;
   sourceMap?: boolean;
   /** `sources[0]` of the emitted map. Defaults to the file's base name. */
   sourceName?: string;
@@ -312,7 +320,7 @@ export function renderPlan(source: string, plan: ProbePlan, options: RenderOptio
     seq,
     text: opText(plan, kind, k),
   }));
-  const prelude = preludeText(plan, options.prelude ?? 'register', options.names ?? 'inline');
+  const prelude = preludeText(plan, options.prelude ?? 'register', options.names ?? 'inline', options.stubModule);
   if (prelude) edits.push({ pos: plan.preludeAt, side: 1, seq: -1, text: prelude });
   edits.sort((a, b) => a.pos - b.pos || a.side - b.side || a.seq - b.seq);
 
@@ -398,8 +406,9 @@ function entryText(plan: ProbePlan, k: number, site: ProbeSite): string {
  * The per-module registration: key, probe count, ID prefix, whether return probes are compiled in, and —
  * when the names travel inline — the names as a JSON array and the fingerprints as one string.
  */
-function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'manifest'): string {
+function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'manifest', stubModule?: string): string {
   if (mode === 'none') return '';
+  if (mode === 'shared' && stubModule === undefined) throw new Error('a shared prelude needs the stub module');
   const fields = [JSON.stringify(plan.key), String(plan.probes.length), JSON.stringify(plan.prefix), plan.returnProbes ? '1' : '0'];
   if (names === 'inline') {
     fields.push(JSON.stringify(plan.probes.map((p) => p.name)), JSON.stringify(plan.probes.map((p) => p.fingerprint).join('')));
@@ -407,6 +416,12 @@ function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'mani
   // The leading semicolon keeps a directive written without one (`'use strict'`) a separate statement.
   // The registry is checked before use: a global scope that could not take it (frozen) leaves probes dormant.
   const call = `;typeof ${REGISTRY}=="object"&&${REGISTRY}&&${REGISTRY}.v===2&&${REGISTRY}.r(${fields.join(',')});`;
+  if (mode === 'shared') {
+    // An ES module imports it (imports run first, wherever they stand); CommonJS requires it in place,
+    // before its own registration.
+    const name = JSON.stringify(stubModule);
+    return `${plan.esm ? `;import ${name};` : `;require(${name});`}${call}`;
+  }
   return mode === 'inline' ? `;${STUB_SOURCE}${call}` : call;
 }
 
