@@ -398,7 +398,8 @@ export function gatherProbeMap(server: string, records: string): { modules: numb
   const keys = new Set<string>();
   const unnamed = new Set<string>();
   const traces: string[] = [];
-  const registration = new RegExp(`${REGISTRY}\\.r\\("([0-9a-z]{10})",\\d+,"(?:[^"\\\\]|\\\\.)*",[01]([,)])`, 'g');
+  // Any registration flags: what they mean is the runtime's business, and a newer build sets more of them.
+  const registration = new RegExp(`${REGISTRY}\\.r\\("([0-9a-z]{10})",\\d+,"(?:[^"\\\\]|\\\\.)*",\\d+([,)])`, 'g');
   const walk = (dir: string) => {
     let entries;
     try {

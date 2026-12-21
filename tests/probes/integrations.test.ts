@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { ProbeBuildSession, prologueEnd } from '../../src/probes/build.js';
 import { patchstackProbesEsbuild, placeBanner } from '../../src/probes/esbuild.js';
 import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
-import { TRANSFORM_VERSION } from '../../src/probes/transform.js';
+import { TRANSFORM_VERSION, transformProbes } from '../../src/probes/transform.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
 import { patchstackProbes } from '../../src/probes/vite.js';
@@ -671,6 +671,35 @@ describe('Turbopack production builds for Node', () => {
       expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toEqual(['../../chunks/a.js', '../../chunks/patchstack-probes.json']);
       gatherProbeMap(server, records);
       expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toHaveLength(2);
+    } finally {
+      remove();
+    }
+  });
+
+  it('find the registrations the transform actually writes, whatever their flags', () => {
+    const { dir, remove } = scratchDir('turbopack-real');
+    try {
+      const server = join(dir, '.next', 'server');
+      const records = join(dir, 'records');
+      mkdirSync(join(server, 'chunks'), { recursive: true });
+      mkdirSync(records);
+      const keys: string[] = [];
+      let code = '';
+      for (const returnProbes of [false, true]) {
+        const out = transformProbes(`exports.f${returnProbes ? 1 : 0} = function f(s) { return s; };`, {
+          file: `/app/node_modules/p/${returnProbes ? 'b' : 'a'}.js`,
+          package: { name: 'p', version: '1.0.0', dir: '/app/node_modules/p' },
+          prelude: 'inline',
+          returnProbes,
+          trivialFunctions: true,
+        })!;
+        keys.push(out.plan.key);
+        code += out.code;
+        writeFileSync(join(records, `${out.plan.key}.json`), JSON.stringify({ prefix: out.plan.prefix, returnProbes, names: ['f'], fingerprints: '00000000', skipped: [] }));
+      }
+      writeFileSync(join(server, 'chunks', 'a.js'), code);
+      expect(gatherProbeMap(server, records)).toEqual({ modules: 2, missing: [] });
+      expect(Object.keys(JSON.parse(readFileSync(join(server, 'chunks', 'patchstack-probes.json'), 'utf8')).modules).sort()).toEqual([...keys].sort());
     } finally {
       remove();
     }
