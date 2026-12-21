@@ -240,6 +240,7 @@ export class PulseRuleClient {
       ...enforcementField(data),
       // Experimental probe rules, carried only when the API sends them; validated with the bundle.
       ...(data.experimental_probes !== undefined ? { experimental_probes: data.experimental_probes } : {}),
+      ...(data.experimental_site !== undefined ? { experimental_site: data.experimental_site } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
       // rather than bundle content, because it varies with the build asking and is also present on 304.
       build: buildVerdictOf(response.headers),

@@ -189,18 +189,21 @@ rules use, at most once a minute per rule and probe.
 An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
 `PATCHSTACK_PROBES=0`):
 
-- `X-Patchstack-Probes: experimental-3`, the probe rule format the guard reads: a capability, the same on
+- `X-Patchstack-Probes: experimental-4`, the probe rule format the guard reads: a capability, the same on
   every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
   know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
-  `action: "patch"` only to `experimental-3` and later. A cached bundle is revalidated (`If-None-Match`)
+  `action: "patch"` only to `experimental-3` and later, and the comparing, counting, kind and state checks
+  and the `experimental_site` field (below) only to `experimental-4` and later. A cached bundle is revalidated (`If-None-Match`)
   only by a fetch with the same claim, so a cache written without probes, or for an older format, never
   earns a 304 that keeps probe rules from the guard.
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
-  `modules=N;packages=K;digest=…;list=express@4.21.2,qs@6.13.0,…` (the list cut at 2 KB, the digest
+  `modules=N;packages=K;digest=…;site=…;list=express@4.21.2,qs@6.13.0,…` (the list cut at 2 KB, the digest
   over all of it), or `modules=0;reason=no-instrumented-code` (`reason=setup` from `setup`, which runs
   no app code). `legacy=N` counts modules instrumented by an earlier version, and `blockonly=N` modules
   the build left out of its patch set (see Patch rules): the probes of either take no patch rules until
-  a rebuild. A guard created with `reportDetections: false` sends the counts and the digest without the list.
+  a rebuild. `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
+  `values:bundle`, `values:local`), or `site=none`: with none, a check on `$site.hosts` is inconclusive.
+  A guard created with `reportDetections: false` sends the counts and the digest without the list.
 - `X-Patchstack-Probe-Rules`, once the guard runs probe rules (not on its first fetch), where each
   delivered probe rule stands, read at the fetch so modules loaded since count: `active=…;uninstrumented=…;unaffected=…;missing=…;pending=…;rebuild=…;unsupported=…;rejected=…`.
   `uninstrumented`: no instrumented code of the rule's package has loaded (it was not instrumented, so a
@@ -229,7 +232,7 @@ stopping one removes only its rules.
 
 The same API is available directly, for tests and for applications that manage rules themselves:
 `activateProbeRules(rules, { owner })`, `deactivateProbeRules({ owner })`, `probeStatus()`,
-`configureProbes({ report, onError, forceMonitor, blockOutsideRequests, manifest })`,
+`configureProbes({ report, onError, forceMonitor, blockOutsideRequests, manifest, site, trustProxy })`,
 `runInProbeRequest(request, fn)` and `findProbes(idOrFingerprint)`, all exported from
 `@patchstack/connect/protect`. `runInProbeRequest` takes it that the caller handles what `fn` returns, so
 a block may reject `fn`'s promise in its own promise chain; pass `awaited: false` in `request` where the
@@ -436,8 +439,8 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   `not` of checks. `on` is `arg:<n>` with an optional path (`arg:1.options.depth`, `*` for every element),
   `args` (the parameters, or every argument where the function reads `arguments`), `this`, or `return`.
   Types: `maxLength`, `maxDepth`, `maxKeys`, `deniedKeys` (keys anywhere in an object, a path array or a
-  dotted path string), `typeof`, `absent`, `present`, `falsy`, `truthy`, `equals`, `regex`. Regexes go
-  through the same safety screen as request rules. `regex` and the request-engine matches compare one
+  dotted path string), `typeof`, `absent`, `present`, `falsy`, `truthy`, `equals`, `regex`, and the
+  types below. Regexes go through the same safety screen as request rules. `regex` and the request-engine matches compare one
   scalar, so an object never matches them and a check never calls an application object's `toString`;
   `deep_key` takes a single `key`.
 - Checks read own data properties, as the request engine does: no application getter, no `toString`,
@@ -457,6 +460,62 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and never
   blocks. `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
+- Comparing two values. `equals`, `notEquals`, `lessThan`, `lessThanOrEqual`, `greaterThan`,
+  `greaterThanOrEqual`, `startsWith`, `within` (a path that is the other value or under it, with either
+  separator: `/srv/out-other` is not within `/srv/out`; a path with `.` or `..` segments is not resolved
+  yet, so it is inconclusive: target the call that receives the resolved path), `in` (one of a list), `hostIn` (a hostname, a
+  `Host` value or a URL's host in a list of hostnames and `*.` patterns) take their second value from
+  `value` or `ref`; `ownKeyOf` takes it from `ref` (an own key of that object or `Map`, never an inherited
+  one). A ref is read like `on`, one value, no `*` (`{on: "arg:0.num", type: "greaterThanOrEqual", ref:
+  "arg:1.length"}`), or names a variable. A numeric comparison with a ref takes a `factor` (the bound is
+  the ref times the factor), and a string of decimal digits (a header's value) compares as its number.
+  An operand that is absent, unreadable or, for `equals` and `notEquals`, not a scalar leaves the leaf
+  inconclusive. A list read through a ref is walked as data, at most 64 elements; `$site.hosts` goes
+  only with `hostIn` and `in`.
+- Variables. `$site.hosts` is the site's own hostnames; `$site.<name>` a value the site sets (an expected
+  JWT audience, a depth limit); `$request.host` the current request's host; `$request.<key>` and
+  `$instance.<key>` what a state leaf kept. The site's hostnames are never taken from the request being
+  checked. They are merged from the hostnames delivered with the rules (`experimental_site: { hosts,
+  values }` in the bundle), the platform's environment as the process starts (Vercel `VERCEL_URL`,
+  `VERCEL_BRANCH_URL`, `VERCEL_PROJECT_PRODUCTION_URL`; Netlify `URL`, `DEPLOY_PRIME_URL`, `DEPLOY_URL`;
+  Render; Railway; Fly `<app>.fly.dev`; Cloudflare Pages; a Next.js config's Server Action
+  `allowedOrigins`, which `withPatchstackProbes` passes to the server), and local configuration (the
+  `siteHosts` option, `PATCHSTACK_SITE_HOSTS`, `site.hosts` in `.patchstackrc.json`; values from
+  `siteValues` and `site.values`, over the delivered ones). `$request.host` is the request's `Host`; the
+  first `X-Forwarded-Host` replaces it only for a request whose peer the guard's `trustedProxy` policy
+  trusts (a fetch request needs `peerAddress` for that), or whose peer the Express app's `trust proxy`
+  trusts. It is read only when a check asks for it. A variable that is not resolved (no hostname known, as in a sandbox, a preview or a
+  test run; no request; nothing kept yet) makes the leaf **inconclusive**: reported, never blocking or
+  changing a call. `probeStatus().site` and the coverage header say which sources resolved.
+- Kinds of value. `brand` tests what a value is by the platform's own checks, not its prototype chain or
+  `instanceof`: `Array`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `RegExp`, `Promise`, `Error`,
+  `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `TypedArray` and each typed array, `Buffer`, `Function`,
+  `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`, `Request`, `Response`, `Headers`, `URL`,
+  `URLSearchParams`, `FormData`, `Blob`, `KeyObject`. A Proxy is none of them, and is never read through
+  a built-in accessor. `constructorName` reads the name of the nearest
+  `constructor` on the prototype chain, own data only; with `brand` it tells a value that claims a type
+  from one that is it. Typed arrays' `length`, `byteLength`, `byteOffset` and `buffer`, a `DataView`'s and
+  an `ArrayBuffer`'s, a `Blob`'s `size` and `type`, a `KeyObject`'s `type`, `asymmetricKeyType`,
+  `asymmetricKeyDetails` and `symmetricKeySize` (never key material), and a `FormData` or `Map` entry by
+  name are read as built-ins.
+- Counting. `count` holds when more than `value` elements of an array, a typed array, a `Map`, `Set`,
+  `Headers`, `URLSearchParams`, `FormData` or an object's own keys pass its `where` (every element without
+  one). `where` is a check on `item`: the element, or `item.key` and `item.value` for a keyed collection or
+  an object (`{on: "arg:0", type: "count", value: 2, where: {on: "item.key", type: "startsWith", value:
+  "$ACTION_REF_"}}`). Each element costs budget; a count that runs out is inconclusive. `*` reads the
+  values of the same collections.
+- State. `calls` counts the calls that reach it, `total` sums a number, `remember` keeps a value, under
+  `key`, per request (`scope: "request"`) or per `this` (`scope: "instance"`, dropped with the object).
+  `calls` and `total` hold past a `value` limit, or past a ref times its `factor` (`{on: "arg:0.length",
+  type: "total", key: "out", scope: "instance", ref: "$instance.in", factor: 100}`, a ratio of two sums);
+  `remember` never holds and keeps the value, a scalar only, for a later `$request.<key>` or
+  `$instance.<key>`. A sum only grows: negative numbers are not added. Keys are shared by every rule, so
+  two probes of one advisory can feed one another (`$instance.in` above); name them for the advisory. A
+  state leaf counts whenever evaluation reaches it and never holds by keeping a value, so it goes only at
+  the top of a check or directly in an `any` there (first, so it is always reached), never under `all`,
+  `not` or a `where`, and reads one value (no `*`). Outside a request, request state is
+  not kept and the leaf is inconclusive. At most 64 keys per request or object. Rules with request state
+  give every request a context, even with no rule blocking.
 - `scope`: `request` (default) or `caller`. With `request`, a block throws only where the request's
   handler receives the error, as above, and is reported everywhere else. `caller` says the target's callers
   are known to catch what it throws (a parser that runs inside a library callback that catches, such as

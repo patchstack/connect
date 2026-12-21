@@ -1,7 +1,9 @@
 {
   "$comment": "EXPERIMENTAL probe rule schema. Not part of rule-contract.json or any published rule contract version; pending a future contract version that adopts it. Probe rules travel in the rule bundle field named below, which consumers of the current contract ignore. src/protect/probes/probe-contract.js is generated from this file by scripts/emit-probe-contract.mjs.",
-  "version": "experimental-3",
+  "version": "experimental-4",
   "bundle_field": "experimental_probes",
+  "site_field": "experimental_site",
+  "site_description": "Optional. { hosts: [hostname or *.pattern], values: { name: scalar or list } }, the site's own hostnames and named values for $site.hosts and $site.<name>. The guard merges hosts with those of its platform's environment and its local configuration; an empty set leaves a check that needs it inconclusive.",
   "kind": "probe",
   "rule_fields": ["id", "kind", "probe", "check", "action", "mode", "scope", "title", "patch"],
   "target_fields": ["package", "versions", "file", "function", "fingerprint"],
@@ -19,8 +21,13 @@
   "scope_description": "request: a block throws only where the request handler receives the error, and is reported elsewhere. caller: a block also throws outside a request, for a target whose callers are known to catch what it throws; inside a request it is answered like any other block.",
   "check_targets": ["arg:<n>", "args", "this", "return"],
   "check_combinators": ["all", "any", "not"],
-  "check_types": ["maxLength", "maxDepth", "maxKeys", "deniedKeys", "typeof", "absent", "present", "falsy", "truthy", "equals", "regex"],
+  "check_types": ["maxLength", "maxDepth", "maxKeys", "deniedKeys", "typeof", "absent", "present", "falsy", "truthy", "equals", "regex", "notEquals", "lessThan", "lessThanOrEqual", "greaterThan", "greaterThanOrEqual", "startsWith", "within", "in", "hostIn", "ownKeyOf", "brand", "constructorName", "count", "calls", "total", "remember"],
   "typeof_values": ["string", "number", "bigint", "boolean", "symbol", "undefined", "object", "function", "null", "array"],
+  "brand_values": ["Array", "Map", "Set", "WeakMap", "WeakSet", "Date", "RegExp", "Promise", "Error", "ArrayBuffer", "SharedArrayBuffer", "DataView", "TypedArray", "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array", "Buffer", "Function", "AsyncFunction", "GeneratorFunction", "AsyncGeneratorFunction", "Request", "Response", "Headers", "URL", "URLSearchParams", "FormData", "Blob", "KeyObject"],
+  "check_variables": ["$site.hosts", "$site.<name>", "$request.host", "$request.<key>", "$instance.<key>"],
+  "check_fields": ["on", "type", "value", "match", "ref", "factor", "where", "key", "scope"],
+  "state_scopes": ["request", "instance"],
+  "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, never blocking or patching. count counts the elements (where: a check on item, item.key, item.value). calls, total and remember keep state per request or per this, under key, and count only when reached.",
   "check_match": "any request-engine match type in rule-contract.json except those listed in unusable_match_types; it compares one scalar value (an object never matches), except deep_key, which takes a single key",
   "unusable_match_types": ["cross_origin", "off_origin", "cors_reflected"],
   "rule_limits": {
@@ -36,7 +43,8 @@
     "maxListItems": 64,
     "maxStringValue": 1024,
     "budget": 100000,
-    "maxTextLength": 65536
+    "maxTextLength": 65536,
+    "maxStateKeys": 64
   },
   "patch_ops": ["delete", "set", "rename", "rewrite", "clamp", "coerce", "return", "callback_error"],
   "rewrite_steps": ["lower", "upper", "trim", "percent_decode", "percent_encode", "strip", "collapse", "cut_at", "truncate", "replace"],

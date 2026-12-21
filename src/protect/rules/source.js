@@ -14,6 +14,7 @@ import { PulseRuleClient } from '../engine/pulse-client.js';
 import { isUnsupportedVocabulary, validateBundle } from './validate.js';
 import { notify } from '../notify.js';
 import { validateProbeRules } from '../probes/rules.js';
+import { siteFieldProblem } from '../probes/site.js';
 
 // A LIVE update is accepted ATOMICALLY. Dropping individual invalid rules is fine for a bundle we
 // already trust (a cache entry, a bundled fallback), but for a fresh remote response it would let a
@@ -263,7 +264,9 @@ function withDeliveredProbes(kept, res, options) {
   if (!(options.probes || options[HOLD_PROBE_RULES])) return kept;
   // An update without the field carries no probe rules, as an accepted one would: none are kept running.
   const probes = normalizeBundle({ firewall: [], experimental_probes: res?.experimental_probes ?? [] }, options).experimental_probes;
-  return { ...kept, experimental_probes: probes ?? [] };
+  const site = res?.experimental_site !== undefined && siteFieldProblem(res.experimental_site) === null ? { experimental_site: res.experimental_site } : {};
+  const { experimental_site: _previous, ...rest } = kept;
+  return { ...rest, experimental_probes: probes ?? [], ...site };
 }
 
 export async function resolveRules(options, store, ctx = {}) {
@@ -517,6 +520,9 @@ export function normalizeBundle(b, options = {}) {
     whitelist_keys: checked.whitelist_keys,
     ...(enforcement === 'block' || enforcement === 'dry-run' ? { enforcement } : {}),
     ...(probes ? { experimental_probes: probes.accepted } : {}),
+    // The site's own hostnames and values for probe rules, kept only when they read as such.
+    ...((options.probes || options[HOLD_PROBE_RULES]) && b?.experimental_site !== undefined && siteFieldProblem(b.experimental_site) === null
+      ? { experimental_site: b.experimental_site } : {}),
   };
 }
 

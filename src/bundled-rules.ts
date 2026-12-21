@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import { findRulesFile, ruleBundleOf } from './build-stamp.js';
 import { writeProjectFileSync } from './safe-file.js';
+import { siteFieldProblem } from './protect/probes/site.js';
 
 /** Starter signatures shipped with every guard. They stay in the file whatever the site's rules are. */
 const STARTER_PREFIX = 'ps-fallback-';
@@ -50,7 +51,7 @@ export function bundleRulesAllowed(cwd: string): boolean {
  */
 export function writeBundledRules(
   cwd: string,
-  live: { firewall?: unknown; whitelists?: unknown; whitelist_keys?: unknown; enforcement?: unknown; experimental_probes?: unknown },
+  live: { firewall?: unknown; whitelists?: unknown; whitelist_keys?: unknown; enforcement?: unknown; experimental_probes?: unknown; experimental_site?: unknown },
   rulesReader: string | null = null,
   fetchedAt: number | null = null,
 ): BundledRulesResult {
@@ -88,6 +89,9 @@ export function writeBundledRules(
   // rules service sent none, none are kept: a withdrawn rule must not live on in the file.
   if (Array.isArray(live.experimental_probes) && live.experimental_probes.length > 0) next.experimental_probes = live.experimental_probes;
   else delete next.experimental_probes;
+  // The site's hostnames and values travel with its probe rules.
+  if (next.experimental_probes !== undefined && siteFieldProblem(live.experimental_site) === null) next.experimental_site = live.experimental_site;
+  else delete next.experimental_site;
   // The read-only credential a guard without the site credential fetches live rules with. Beside the map
   // identity in the same namespace; a later run without one keeps whatever is there.
   const namespace = (): Record<string, unknown> =>

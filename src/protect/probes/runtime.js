@@ -15,7 +15,7 @@
 // bundled copy and a Node copy, or the ESM and CommonJS builds) installs the runtime once; every copy then
 // works on the same registry and the same rules.
 import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
-import { CHECK_LIMITS, compileCheck } from './checks.js';
+import { CHECK_LIMITS, compileCheck, UNRESOLVED } from './checks.js';
 import { compilePatch, PatchFailure } from './patch.js';
 import { PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
@@ -299,6 +299,14 @@ export function installProbeRuntime() {
     rejectionMode: unhandledRejectionMode(),
     // Compiled rules that may block; with none, requests run without a request context at all.
     enforcing: 0,
+    // Compiled rules whose checks read or keep per-request state: they need a request context too.
+    requestState: 0,
+    // What checks keep per `this` (`scope: "instance"`), dropped with the object.
+    instances: new WeakMap(),
+    // The site's own hostnames and values (`$site.…`), and the sources they came from (see site.js).
+    site: { hosts: Object.freeze([]), values: Object.freeze(Object.create(null)), sources: Object.freeze([]) },
+    // Whether `$request.host` may take the forwarded host: only behind a proxy the application trusts.
+    trustProxy: false,
     warnedNoContext: false,
     busy: 0,
     stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0, patched: 0, patchFailed: 0 },
@@ -546,6 +554,7 @@ export function installProbeRuntime() {
       scope: rule.scope ?? 'request',
       phase: checked.phase,
       test: checked.test,
+      usesRequest: checked.uses?.request === true,
       patch: rule.action === 'patch' ? compilePatch(rule.patch) : null,
       probes: new Set(),
       unsupported: null,
@@ -608,6 +617,7 @@ export function installProbeRuntime() {
     state.rules = [];
     for (const { rules } of state.owners.values()) state.rules.push(...rules);
     state.enforcing = state.rules.filter((c) => c.action === 'block' && c.mode === 'block' && !c.forceMonitor).length;
+    state.requestState = state.rules.filter((c) => c.usesRequest).length;
     for (const compiled of state.rules) {
       compiled.probes.clear();
       compiled.unsupported = null;
@@ -632,6 +642,58 @@ export function installProbeRuntime() {
     } catch {
       return null;
     }
+  };
+
+  /**
+   * The request's host for `$request.host`: its `Host`, or the first forwarded host where the request came
+   * through a proxy the application trusts (per request, or the configured `trustProxy`, called with the
+   * request's peer address). Null when it is not known.
+   */
+  const hostOfRequest = (source) => {
+    let fields = source;
+    try {
+      if (typeof source === 'function') fields = source();
+      if (!fields || typeof fields !== 'object') return null;
+      const own = typeof fields.host === 'string' && fields.host !== '' ? fields.host : null;
+      const forwarded = typeof fields.forwardedHost === 'string' ? fields.forwardedHost.split(',')[0].trim() : '';
+      if (forwarded === '') return own;
+      let trusted = fields.trustProxy === true || state.trustProxy === true;
+      if (!trusted && typeof state.trustProxy === 'function' && typeof fields.peer === 'string') trusted = state.trustProxy(fields.peer) === true;
+      return trusted ? forwarded : own;
+    } catch {
+      return null;
+    }
+  };
+
+  // What a check reads beyond the call (see checks.js): the site's values, the current request's host and
+  // what state leaves kept. Anything not known is `UNRESOLVED`, which leaves the check inconclusive.
+  const checkContext = {
+    variable(kind, name, self) {
+      if (kind === 'site') {
+        if (name === 'hosts') return state.site.hosts.length > 0 ? state.site.hosts : UNRESOLVED;
+        return hasOwn(state.site.values, name) ? state.site.values[name] : UNRESOLVED;
+      }
+      if (kind === 'request' && name === 'host') {
+        const frame = currentFrame();
+        if (frame === null || !frames.has(frame)) return UNRESOLVED;
+        if (frame.host === undefined) frame.host = hostOfRequest(frame.hostSource);
+        return typeof frame.host === 'string' ? frame.host : UNRESOLVED;
+      }
+      const store = checkContext.store(kind, self, false);
+      return store !== null && store.has(name) ? store.get(name) : UNRESOLVED;
+    },
+    store(scope, self, create = true) {
+      if (scope === 'request') {
+        const frame = currentFrame();
+        if (frame === null || !frames.has(frame)) return null;
+        if (!frame.state && create) frame.state = new Map();
+        return frame.state ?? null;
+      }
+      if (self === null || (typeof self !== 'object' && typeof self !== 'function')) return null;
+      let kept = state.instances.get(self);
+      if (!kept && create) state.instances.set(self, (kept = new Map()));
+      return kept ?? null;
+    },
   };
 
   /**
@@ -804,7 +866,7 @@ export function installProbeRuntime() {
   const evaluate = (compiled, q, args, self, ret, site = null, free = true) => {
     let verdict;
     try {
-      verdict = compiled.test(args, self, ret, { left: CHECK_LIMITS.budget });
+      verdict = compiled.test(args, self, ret, { left: CHECK_LIMITS.budget, context: checkContext });
     } catch (error) {
       reportError(compiled, error);
       return;
@@ -1060,7 +1122,7 @@ export function installProbeRuntime() {
       if (mod.blockOnly) blockOnly++;
       else if (!mod.patchSites) legacy++;
     }
-    return { modules: state.modules.size, packages: [...packages].sort(), legacy, blockOnly };
+    return { modules: state.modules.size, packages: [...packages].sort(), legacy, blockOnly, site: [...state.site.sources] };
   });
   define('deactivate', function deactivate(options = {}) {
     return ps.activate([], options);
@@ -1077,6 +1139,18 @@ export function installProbeRuntime() {
     if (typeof options.onError === 'function' || options.onError === null) state.onError = options.onError;
     if (typeof options.forceMonitor === 'boolean') state.forceMonitor = options.forceMonitor;
     if (typeof options.blockOutsideRequests === 'boolean') state.blockOutsideRequests = options.blockOutsideRequests;
+    // `true` (every request comes through the application's own proxy), `false`, or `(peer) => boolean`:
+    // whether a request from that peer address came through it.
+    if (typeof options.trustProxy === 'boolean' || typeof options.trustProxy === 'function') state.trustProxy = options.trustProxy;
+    // The merged site (site.js `mergeSite`): a later call replaces it.
+    if (options.site && typeof options.site === 'object') {
+      const { hosts, values, sources } = options.site;
+      state.site = {
+        hosts: Object.freeze(Array.isArray(hosts) ? hosts.filter((h) => typeof h === 'string') : []),
+        values: Object.freeze(values && typeof values === 'object' ? { ...values } : Object.create(null)),
+        sources: Object.freeze(Array.isArray(sources) ? sources.filter((x) => typeof x === 'string') : []),
+      };
+    }
     if (options.manifest !== undefined) {
       if (!addProbeMap(options.manifest)) safeError(new Error('The probe map given to Patchstack is not a version 2 probe map.'));
       else if (state.rules.length > 0) rebuild();
@@ -1090,8 +1164,12 @@ export function installProbeRuntime() {
   // caller takes it. With a response (Node, Express) the caller may ignore the promise.
   // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
   define('runInRequest', function runInRequest(request, fn, ...args) {
-    if (!state.context || state.enforcing === 0 || state.forceMonitor) return fn(...args);
-    const { response, awaited, contained, onBlock, ...described } = request ?? {};
+    if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0)) return fn(...args);
+    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, ...described } = request ?? {};
+    // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
+    // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
+    // peer }` so a request whose rules never compare with its host costs nothing.
+    const hostSource = typeof host === 'function' ? host : { host, forwardedHost, trustProxy };
     // The same response already has an open request around this call (the server seam's, with a guard's
     // middleware inside it): `fn` runs in that one, so what it knows — that a rejection in the request's
     // promise chain is answered — still holds in what `fn` starts. A narrower request opened here would
@@ -1116,7 +1194,7 @@ export function installProbeRuntime() {
     } catch {
       entry = null;
     }
-    const frame = { request: described, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
+    const frame = { request: described, hostSource, host: undefined, state: null, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
     frames.add(frame);
     const close = () => {
       frame.open = false;
@@ -1159,7 +1237,7 @@ export function installProbeRuntime() {
    * so a block may throw anywhere inside it.
    */
   define('resumeRequest', function resumeRequest(frame, fn, ...args) {
-    if (!state.context || state.enforcing === 0 || state.forceMonitor || !frames.has(frame) || frame.open !== true) return fn(...args);
+    if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0) || !frames.has(frame) || frame.open !== true) return fn(...args);
     const sync = frame.sync;
     frame.sync = true;
     try {
@@ -1186,6 +1264,8 @@ export function installProbeRuntime() {
       conflicts: state.conflicts.size,
       rules: state.rules.map((c) => ({ id: c.id, action: c.action, mode: c.mode, phase: c.phase, probes: c.probes.size })),
       stats: { ...state.stats },
+      // The site's hostnames for `$site.hosts`, and the sources that gave them and its values.
+      site: { hosts: [...state.site.hosts], sources: [...state.site.sources] },
     };
   });
   define('find', function find(text, limit = 50) {

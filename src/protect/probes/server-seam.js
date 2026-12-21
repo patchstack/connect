@@ -67,9 +67,21 @@ function wrapServer(proto, seam) {
     const ps = installProbeRuntime();
     if (!ps) return own.call(this, type, ...args);
     const refuse = type === 'upgrade' ? refuseUpgrade : refuseResponse;
+    // For `$request.host`, read only when a check asks: the runtime takes the forwarded host only from a
+    // peer the application trusts as its proxy.
+    const hostOf = () => {
+      const headers = req.headers;
+      const forwarded = headers?.['x-forwarded-host'];
+      return {
+        host: typeof headers?.host === 'string' ? headers.host : undefined,
+        forwardedHost: typeof forwarded === 'string' ? forwarded : undefined,
+        peer: typeof req.socket?.remoteAddress === 'string' ? req.socket.remoteAddress : undefined,
+      };
+    };
     const request = {
       method: typeof req.method === 'string' ? req.method : null,
       path: pathOf(req.url),
+      host: hostOf,
       response: target,
       awaited: true,
       onBlock: () => refuse(target),

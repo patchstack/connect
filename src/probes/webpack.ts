@@ -193,6 +193,20 @@ interface NextConfigLike {
   distDir?: string;
   outputFileTracingIncludes?: Record<string, string[]>;
   compiler?: { runAfterProductionCompile?: AfterCompile } & Record<string, unknown>;
+  env?: Record<string, string | undefined>;
+  serverActions?: { allowedOrigins?: unknown } & Record<string, unknown>;
+  experimental?: { serverActions?: { allowedOrigins?: unknown } & Record<string, unknown> } & Record<string, unknown>;
+}
+
+/**
+ * The Server Action allowed origins the config lists, for the guard's site hostnames (`$site.hosts`):
+ * Next.js reads them at build, so the wrapper passes them on in `env`, which Next.js gives the server.
+ */
+function allowedOriginsEnv(nextConfig: NextConfigLike): Record<string, string> {
+  const list = nextConfig.serverActions?.allowedOrigins ?? nextConfig.experimental?.serverActions?.allowedOrigins;
+  if (!Array.isArray(list)) return {};
+  const origins = list.filter((o): o is string => typeof o === 'string' && o.length > 0 && o.length <= 253 && !o.includes(','));
+  return origins.length > 0 ? { PATCHSTACK_NEXT_ALLOWED_ORIGINS: origins.slice(0, 64).join(',') } : {};
 }
 
 export interface NextProbeOptions extends WebpackProbeOptions {
@@ -328,6 +342,7 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
     rules[glob] = existing === undefined ? ours : [...(Array.isArray(existing) ? existing : [existing]), ...ours];
   }
   const bundle = bundleDependencies !== false && nextConfig.bundlePagesRouterDependencies === undefined;
+  const origins = allowedOriginsEnv(nextConfig);
   return {
     ...nextConfig,
     webpack,
@@ -345,6 +360,7 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
     // standalone and serverless output: include it for every route.
     outputFileTracingIncludes: withTracedProbeMap(nextConfig.outputFileTracingIncludes, nextConfig.distDir ?? '.next'),
     ...(bundle ? { bundlePagesRouterDependencies: true } : {}),
+    ...(Object.keys(origins).length > 0 ? { env: { ...nextConfig.env, ...origins } } : {}),
   };
 }
 

@@ -449,6 +449,15 @@ export interface CreateProtectionOptions {
    * header-derived by a policy this guard has not verified, so an application behind a proxy sees the
    * proxy's address until it declares a policy here.
    */
+  /**
+   * The site's own hostnames, for probe rules that compare a request's host with them (`$site.hosts`):
+   * hostnames or `*.` patterns. Merged with `PATCHSTACK_SITE_HOSTS`, `site.hosts` in `.patchstackrc.json`,
+   * the platform's own (Vercel, Netlify, Render, Railway, Fly, Cloudflare Pages, Next.js Server Action
+   * allowed origins) and those delivered with the rules. Never taken from a request.
+   */
+  siteHosts?: string[] | string;
+  /** Named values probe rules compare with (`$site.<name>`), over `site.values` in `.patchstackrc.json`. */
+  siteValues?: Record<string, string | number | boolean | Array<string | number | boolean>>;
   trustedProxy?: {
     peers?: string[];
     hops?: number;

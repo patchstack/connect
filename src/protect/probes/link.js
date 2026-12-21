@@ -76,7 +76,7 @@ function digest(text) {
  * probes of either take no patch rules until a rebuild. Null while probes are switched off.
  * Per-fetch state, never a capability. Installs nothing where no instrumented code has loaded.
  */
-export function probeCoverage({ list: withList = true } = {}) {
+export function probeCoverage({ list: withList = true, site: siteSources = null } = {}) {
   if (probesSwitchedOff()) return null;
   if (!instrumentedCodePresent()) return 'modules=0;reason=no-instrumented-code';
   let found = null;
@@ -89,7 +89,12 @@ export function probeCoverage({ list: withList = true } = {}) {
   if (!found) return 'modules=0;reason=no-runtime';
   if (found.modules === 0) return 'modules=0;reason=no-instrumented-code';
   const all = found.packages.join(',');
-  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''}`;
+  // Which sources gave the site's hostnames and values (`site=bundle+vercel`), or `site=none`: with none, a
+  // check on `$site.hosts` stays inconclusive, and the dashboard can ask for the domain.
+  // A guard passes the sources it would merge now (`site`); otherwise those of the last rules applied.
+  const sources = Array.isArray(siteSources) ? siteSources : found.site;
+  const site = Array.isArray(sources) && sources.length > 0 ? sources.map((x) => String(x).replace(/[^A-Za-z0-9:_-]/g, '')).join('+') : 'none';
+  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''};site=${site}`;
   if (!withList) return head;
   const entries = found.packages.map((p) => encodeURIComponent(p).replace(/%40/g, '@'));
   const room = MAX_STATE_CHARS - head.length - ';list='.length - ';truncated=1'.length;
@@ -295,8 +300,15 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
   }
 
   return {
-    apply(rules, mode) {
+    apply(rules, mode, { site, trustProxy } = {}) {
       if (!ps) return last;
+      // The site's values and the proxy trust come before the rules that read them.
+      try {
+        const trust = typeof trustProxy === 'boolean' || typeof trustProxy === 'function';
+        if (site || trust) ps.configure({ ...(site ? { site } : {}), ...(trust ? { trustProxy } : {}) });
+      } catch {
+        // A runtime without them leaves checks that need them inconclusive.
+      }
       // A guard in dry-run detects and never blocks; that holds for probes too.
       // Without `onProbe` or logging, events only feed the detection report, one per rule and probe a
       // minute: the runtime then skips building the rest.

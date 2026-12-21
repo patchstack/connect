@@ -17,7 +17,8 @@
 // Runtime guards: .express(), .node(), .fetch(handler) / .fetchGuard() — same policy,
 // every runtime an AI builder deploys to.
 // Vendored node-waf engine (this package is self-contained — no @patchstack/node-waf dep).
-import { resolveClientIp } from './client-ip.js';
+import { peerTrustedAsProxy, readTrustPolicy, resolveClientIp } from './client-ip.js';
+import { hostList, mergeSite, platformHosts } from './probes/site.js';
 import { RuleEngine } from './engine/index.js';
 import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engine.js';
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
@@ -242,7 +243,7 @@ export async function createProtection(options = {}) {
   //
   // `fetch(handler)` awaits the handler (`awaited`). On the Node and Express path the caller may not:
   // there a block that comes back out of `next` is answered with the 403 here rather than thrown on.
-  const probeRequest = (method, url, fn, response, awaited = false, onBlock = null) => {
+  const probeRequest = (method, url, fn, response, awaited = false, onBlock = null, req = null) => {
     if (!probes) return fn();
     let path = null;
     try {
@@ -250,7 +251,7 @@ export async function createProtection(options = {}) {
     } catch {
       path = null;
     }
-    const described = { method: typeof method === 'string' ? method : null, path };
+    const described = { method: typeof method === 'string' ? method : null, path, ...(req ? { host: () => requestHostFields(req, peerOf) } : {}) };
     if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}) }, fn);
     const answered = (err) => {
       if (err?.code !== PROBE_BLOCKED_CODE) throw err;
@@ -271,7 +272,7 @@ export async function createProtection(options = {}) {
   // What a rule fetch says about probes: the capability unless they are off (`probes: false` or
   // PATCHSTACK_PROBES), the instrumented code loaded (or why there is none), and where the probe rules stand.
   const probeFetchState = () => (options.probes || options[HOLD_PROBE_RULES]
-    ? { capability: probeCapability(), coverage: probeCoverage({ list: options.reportDetections !== false }), state: probes?.activationState() ?? null }
+    ? { capability: probeCapability(), coverage: probeCoverage({ list: options.reportDetections !== false, site: siteSources() }), state: probes?.activationState() ?? null }
     : null);
   // How long a detect-only detection may sit on the request seam before a request delivers it rather than
   // the background flush (see DETECTION_STALE_MS). Configurable so a test need not wait out the real window.
@@ -410,6 +411,16 @@ export async function createProtection(options = {}) {
   // Read once and reused below, so the state reported on the fetch and the state compared against the
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
+  // The site's own hostnames and values for probe rules (`$site.…`): the platform's and the local
+  // configuration's, resolved once; the bundle's join them at each apply. Never the request's own host.
+  const probesWanted = Boolean(options.probes || options[HOLD_PROBE_RULES]) && !probesSwitchedOff();
+  const platformSite = !probesWanted ? [] : platformHosts(typeof process !== 'undefined' ? process.env : undefined);
+  const localSite = probesWanted ? await resolveLocalSite(options) : null;
+  // `$request.host` takes the forwarded host only from a peer the `trustedProxy` policy trusts.
+  const trustProxyForHost = readTrustPolicy(options.trustedProxy) !== null ? (peer) => peerTrustedAsProxy(options.trustedProxy, peer) : false;
+  // The site's hostnames and values delivered with the rules last applied.
+  let deliveredSite = null;
+  const siteSources = () => mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite }).sources;
   let bundle = await resolveRules(options, store, {
     probes: probeFetchState(),
     timeoutMs: bootBudget(),
@@ -744,7 +755,9 @@ export async function createProtection(options = {}) {
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
     if (probes) {
-      probes.apply(delivered.experimental_probes, mode);
+      deliveredSite = delivered.experimental_site ?? null;
+      const site = mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite });
+      probes.apply(delivered.experimental_probes, mode, { site, trustProxy: trustProxyForHost });
       announceProbes();
     }
   };
@@ -2072,7 +2085,7 @@ export async function createProtection(options = {}) {
     try {
       result = await probeRequest(request?.method, request?.url, fn, undefined, true, () => {
         probeBlocked = true;
-      });
+      }, request);
     } catch (err) {
       if (err?.code !== PROBE_BLOCKED_CODE && !probeBlocked) throw err;
       return refused();
@@ -2198,7 +2211,7 @@ export async function createProtection(options = {}) {
     // `reply.raw`) it returns what `fn` returns, and a block answers that response with 403 at once.
     // Without probes, `fn` runs as it is.
     probeRequest(request, fn, response) {
-      if (response) return probeRequest(request?.method, request?.originalUrl || request?.url, fn, response, true);
+      if (response) return probeRequest(request?.method, request?.originalUrl || request?.url, fn, response, true, null, request);
       return fetchProbeRequest(request, fn);
     },
 
@@ -2242,7 +2255,7 @@ export async function createProtection(options = {}) {
         try {
           response = await probeRequest(request.method, request.url, () => handler.call(this, request, ...rest), undefined, true, () => {
             probeBlocked = true;
-          });
+          }, request);
         } catch (err) {
           // A probe rule blocked a call the handler made: answered as any other block, with no detail.
           if (err?.code !== PROBE_BLOCKED_CODE && !probeBlocked) throw err;
@@ -2271,7 +2284,7 @@ export async function createProtection(options = {}) {
         } catch (err) {
           notify(onError, err, 'onError');
           if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-          return probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req));
+          return probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req), null, req);
         }
         decide(
           'request',
@@ -2285,7 +2298,7 @@ export async function createProtection(options = {}) {
           },
           () => {
             if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-            probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req));
+            probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req), null, req);
           },
           () => nodeRequestMeta(req, client),
         );
@@ -2319,7 +2332,7 @@ export async function createProtection(options = {}) {
         readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
             notify(onError, err, 'onError');
-            probeRequest(req.method, req.originalUrl || req.url, next, res);
+            probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
@@ -2341,7 +2354,7 @@ export async function createProtection(options = {}) {
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
-          return probeRequest(req.method, req.originalUrl || req.url, next, res);
+          return probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
         }
         decide(
           'request',
@@ -2365,7 +2378,7 @@ export async function createProtection(options = {}) {
             if (!inspectBody && result?.blocked) recordMetadataReport(req, result.rule, ruleMode(result.rule));
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
-            probeRequest(req.method, req.originalUrl || req.url, next, res);
+            probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
           },
           () => nodeRequestMeta(req, shaped?._clientIp),
         );
@@ -2685,6 +2698,76 @@ async function readCredentialField(options, field) {
   }
 
   return undefined;
+}
+
+/**
+ * The `site` object of `.patchstackrc.json` (`{ hosts, values }`), for probe rules that compare with the
+ * site's own hostnames and values; undefined when there is none or no file system.
+ */
+async function readSiteConfig(options) {
+  const cwd = workingDirectory(options);
+  if (!cwd) return undefined;
+  try {
+    const [fs, pathMod] = await Promise.all([import('node:fs'), import('node:path')]);
+    const site = JSON.parse(fs.readFileSync(pathMod.join(cwd, '.patchstackrc.json'), 'utf8'))?.site;
+    return site && typeof site === 'object' && !Array.isArray(site) ? site : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The site's hostnames and values from the guard's own configuration: its `siteHosts` and `siteValues`
+ * options, `PATCHSTACK_SITE_HOSTS`, and `site` in `.patchstackrc.json`, merged.
+ */
+async function resolveLocalSite(options) {
+  const env = typeof process !== 'undefined' ? process.env : undefined;
+  const file = await readSiteConfig(options);
+  const hosts = [
+    ...hostList(options.siteHosts),
+    ...hostList(typeof env?.PATCHSTACK_SITE_HOSTS === 'string' ? env.PATCHSTACK_SITE_HOSTS : undefined),
+    ...hostList(file?.hosts),
+  ];
+  const values = { ...(file?.values && typeof file.values === 'object' ? file.values : {}), ...(options?.siteValues && typeof options.siteValues === 'object' ? options.siteValues : {}) };
+  return { hosts, values };
+}
+
+/**
+ * The host fields of a Node request or a fetch `Request` for `$request.host` (see probes/checks.js), read
+ * when a check first asks: its `Host`, the first forwarded host, and the peer address the probe runtime
+ * checks against the `trustedProxy` policy. An Express app's own `trust proxy` setting, asked about that
+ * peer as Express asks, trusts the forwarded host too.
+ */
+function requestHostFields(req, peerOf) {
+  const headers = req.headers;
+  if (headers && typeof headers.get === 'function') {
+    let host = headers.get('host');
+    if (!host && typeof req.url === 'string') {
+      try {
+        host = new URL(req.url).host;
+      } catch {
+        host = null;
+      }
+    }
+    const peer = peerOf(req, []);
+    return { host: host ?? undefined, forwardedHost: headers.get('x-forwarded-host') ?? undefined, peer: typeof peer === 'string' ? peer : undefined };
+  }
+  if (!headers || typeof headers !== 'object') return null;
+  const peer = typeof req.socket?.remoteAddress === 'string' ? req.socket.remoteAddress : undefined;
+  let framework = false;
+  try {
+    const trusts = typeof req.app?.get === 'function' ? req.app.get('trust proxy fn') : null;
+    framework = peer !== undefined && typeof trusts === 'function' && trusts(peer, 0) === true;
+  } catch {
+    framework = false;
+  }
+  const forwarded = headers['x-forwarded-host'];
+  return {
+    host: typeof headers.host === 'string' ? headers.host : undefined,
+    forwardedHost: typeof forwarded === 'string' ? forwarded : Array.isArray(forwarded) ? forwarded[0] : undefined,
+    peer,
+    trustProxy: framework,
+  };
 }
 
 /** WP-format api_key for connector /api/logs/log. Never use the public site UUID. */
