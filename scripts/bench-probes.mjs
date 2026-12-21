@@ -339,6 +339,7 @@ const cases = [
   ['maxKeys over 200k keys', { on: 'arg:0', type: 'maxKeys', value: 100 }, wide],
   ['maxDepth on a 50k-deep chain', { on: 'arg:0', type: 'maxDepth', value: 64 }, deep],
   ['deniedKeys on a 5M-element array', { on: 'arg:0', type: 'deniedKeys', value: ['x'] }, new Array(5_000_000).fill(1)],
+  ['regex /a+b/ on a 64 KB string (read whole)', { on: 'arg:0', type: 'regex', value: '/a+b/' }, 'a'.repeat(65_536)],
   ['regex on a 10 MB string', { on: 'arg:0', type: 'regex', value: '/a+b/' }, 'a'.repeat(10_000_000)],
 ];
 const out = [];

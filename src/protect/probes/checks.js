@@ -56,6 +56,8 @@ export const REQUEST_COORDINATE = /^(?:(?:get|post)\.[^\s]{1,256}|cookie\.[^\s.]
 export const MIN_FROM_REQUEST_LENGTH = 8;
 /** With `where`, the shortest request string looked for inside a longer value. */
 const MIN_FROM_REQUEST_WHERE_LENGTH = 3;
+/** How much of each end of a text longer than a regex reads whole it reads. */
+const REGEX_SLICE = 4096;
 const MAX_FROM_REQUEST_TEXT = 4096;
 const VARIABLE = /^\$(site|request|instance)\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
 /** Most keys a state leaf keeps per request or per `this`. */
@@ -842,9 +844,10 @@ function regexLeaf(pattern) {
     const text = typeof v === 'string' ? v : String(v);
     const limit = CHECK_LIMITS.maxTextLength;
     if (text.length <= limit) return regex.test(text);
-    // Longer text: its start and its end are read, where a value's meaningful part usually sits. A match
-    // there decides; otherwise the middle was not read, so the check cannot say.
-    if ((head && regex.test(text.slice(0, limit))) || (tail && regex.test(text.slice(-limit)))) return true;
+    // Longer text: its first and last `REGEX_SLICE` characters are read, where a value's meaningful part
+    // usually sits, and short enough that a pattern that backtracks on them stays cheap. A match there
+    // decides; otherwise the rest was not read, so the check cannot say.
+    if ((head && regex.test(text.slice(0, REGEX_SLICE))) || (tail && regex.test(text.slice(-REGEX_SLICE)))) return true;
     return undefined;
   };
 }

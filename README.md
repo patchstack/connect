@@ -1260,6 +1260,15 @@ On Node 22, while a blocking probe rule is active, each `await` inside a request
 context); with no such rule the context is off. Node 24 shows no difference:
 
 <!-- als:start -->
+| Node | no probe rule | a blocking rule active | after it is withdrawn |
+|---|---:|---:|---:|
+| 22.12.0 | 14.6 ms | 46.2 ms | 14.6 ms |
+| 22.22.1 | 14.8 ms | 46.4 ms | 14.7 ms |
+| 24.21.0 | 14.8 ms | 16.2 ms | 15.2 ms |
+
+300 requests of 2,000 `await`s each, median of 7, darwin/arm64. With every probe dormant, real workloads run
+within about 3% of the uninstrumented build on Node 22 and 24; a probe that is on adds about 15 ns per call in
+its own function. A Node server bundle grows about 8% gzip (Express, yaml, ws, semver, qs) and 7% (React SSR).
 <!-- als:end -->
 
 How it works, the rule format, the limits and the full benchmarks: [docs/dormant-probes.md](docs/dormant-probes.md).

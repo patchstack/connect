@@ -379,15 +379,26 @@ describe('a regex on text longer than it reads whole', () => {
   it('never takes a slice edge for the start or end of the text', async () => {
     const { compileCheck } = await import('../../src/protect/probes/checks.js');
     const { CHECK_LIMITS } = await import('../../src/protect/probes/checks.js');
-    const limit = CHECK_LIMITS.maxTextLength;
+    // Each end is read 4,096 characters deep, of a text longer than the limit.
+    const limit = 4096;
+    const pad = CHECK_LIMITS.maxTextLength;
     const run = (pattern: string, text: string) => (compileCheck({ on: 'arg:0', type: 'regex', value: pattern }) as any).test([text], null, undefined, { left: 100_000 });
     // `javascript:` sits exactly where the tail slice starts, and `end` where the head slice ends.
-    const startsInside = 'a'.repeat(1000) + 'javascript:' + 'b'.repeat(limit - 'javascript:'.length);
+    const startsInside = 'a'.repeat(pad) + 'javascript:' + 'b'.repeat(limit - 'javascript:'.length);
     expect(run('/^javascript:/i', startsInside)).not.toBe(true);
-    const endsInside = 'c'.repeat(limit - 3) + 'end' + 'd'.repeat(1000);
+    const endsInside = 'c'.repeat(limit - 3) + 'end' + 'd'.repeat(pad);
     expect(run('/end$/', endsInside)).not.toBe(true);
     // An unanchored pattern still reads both ends.
     expect(run('/javascript:/i', startsInside)).toBe(true);
+  });
+
+  it('keeps a pattern that backtracks cheap on text longer than the limit', async () => {
+    const { compileCheck } = await import('../../src/protect/probes/checks.js');
+    const check: any = compileCheck({ on: 'arg:0', type: 'regex', value: '/a+b/' });
+    const started = performance.now();
+    expect(check.test(['a'.repeat(1_000_000)], null, undefined, { left: 100_000 })).toBeUndefined();
+    // Two 64 KB slices took over a second; two 4 KB ones take milliseconds.
+    expect(performance.now() - started).toBeLessThan(300);
   });
 });
 

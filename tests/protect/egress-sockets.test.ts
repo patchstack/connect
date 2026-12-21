@@ -55,7 +55,9 @@ describe('egress screening at connect', () => {
     if (!target) return ctx.skip();
     // A call that stays in flight throughout, to a host the guard lets through.
     let release: () => void = () => {};
-    const slow: Server = createServer((_req, res) => { release = () => res.end('ok'); });
+    let arrived: () => void = () => {};
+    const reached = new Promise<void>((r) => { arrived = r; });
+    const slow: Server = createServer((_req, res) => { release = () => res.end('ok'); arrived(); });
     await new Promise<void>((r) => slow.listen(0, '127.0.0.1', () => r()));
     cleanup.push(() => new Promise((r) => { release(); slow.close(() => r(undefined)); }));
     // rebind.test answers loopback, then a public address, then loopback again.
@@ -70,7 +72,7 @@ describe('egress screening at connect', () => {
     registry.context = null;
     cleanup.push(() => { registry.context = context; });
     const inFlight = fetch(`http://allowed.test:${(slow.address() as AddressInfo).port}/`).catch(() => null);
-    await new Promise((r) => setTimeout(r, 50));
+    await reached;
     await expect(fetch(`http://rebind.test:${target.port}/`)).rejects.toThrow(/Patchstack blocked/);
     await expect(fetch(`http://rebind.test:${target.port}/`)).rejects.toThrow();
     expect(target.hits()).toBe(0);
