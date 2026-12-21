@@ -37,9 +37,8 @@ moves the test; installs there run with `engine-strict`, so the claim refuses ra
 Working on the repository needs Node **22.12** or later too, which is what the test runner's Vite and
 Rolldown require. CI pins that exact version beside the floating lines, installing with `engine-strict` so
 a tool that raises its own floor fails the install rather than warning. The two floors match today, but
-they answer different questions: the maintainer one must never set `engines` on its own. Node 20 is not
-supported. `.node-version` (24) is the version releases are
-built with, which is a third question again.
+they answer different questions: the maintainer one must never set `engines` on its own.
+`.node-version` (24) is the version releases are built with, which is a third question again.
 
 ## The loop
 

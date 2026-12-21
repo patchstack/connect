@@ -179,7 +179,7 @@ jobs:
     name: Validate on Node ${{ matrix.node-version }}
     runs-on: ubuntu-latest
     env:
-      # The maintainer runtime range is a claim like any other, and npm treats an `engines` mismatch as
+      # The maintainer runtime floor is a claim like any other, and npm treats an `engines` mismatch as
       # a warning unless told otherwise — so a tool that raises its floor would keep this job green
       # until it happened to reach an API the runtime lacks. Strict, so the install is the check.
       NPM_CONFIG_ENGINE_STRICT: 'true'
