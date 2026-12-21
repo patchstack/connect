@@ -1783,7 +1783,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   }
 
   const config = await resolveCliConfig(args);
-  const synced = await syncSetupProtection(process.cwd(), config);
+  const synced = await syncSetupProtection(process.cwd(), config, { probes: args.flags.get('no-probes') !== true });
   for (const line of synced.notices) detail(line);
   for (const [index, warning] of synced.warnings.entries()) {
     report.missing.push({ key: `setup-sync-${index}`, text: warning });

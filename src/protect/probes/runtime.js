@@ -921,17 +921,39 @@ export function installProbeRuntime() {
     return patch.result.ret !== null ? patch.result.ret.value : value;
   }
 
-  function summary(owner, rejected) {
-    const active = [];
-    const pending = [];
-    const unsupported = [];
-    for (const c of state.owners.get(owner)?.rules ?? []) {
-      if (c.probes.size > 0) active.push({ id: c.id, probes: [...c.probes].map(idOf) });
-      else if (c.unsupported) unsupported.push({ id: c.id, reason: c.unsupported });
-      else if (c.unnamed) unsupported.push({ id: c.id, reason: c.unnamed });
-      else pending.push(c.id);
+  /**
+   * Why a rule has no probe yet, from the instrumented modules loaded in this process:
+   * `uninstrumented`, no instrumented code of its package has loaded (not instrumented, or not loaded
+   * yet); `unaffected`, the package is loaded at a version outside the rule's range; `missing`, the file
+   * the rule names is loaded and has no such function; `pending`, anything that a later load can still
+   * settle (a rule without a file, whose function may be in a file not loaded yet).
+   */
+  const whyInactive = (compiled) => {
+    const t = compiled.target;
+    let loaded = false;
+    let inRange = false;
+    let fileLoaded = false;
+    for (const mod of state.modules.values()) {
+      if (mod.name !== t.package) continue;
+      loaded = true;
+      if (t.versions !== undefined && !(mod.parsedVersion && satisfies(mod.parsedVersion, t.versions))) continue;
+      inRange = true;
+      if (t.file !== undefined && probeFileMatches(t.file, mod.file)) fileLoaded = true;
     }
-    return { active, pending, rejected, unsupported };
+    if (!loaded) return 'uninstrumented';
+    if (!inRange) return 'unaffected';
+    return fileLoaded ? 'missing' : 'pending';
+  };
+
+  function summary(owner, rejected) {
+    const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [] };
+    for (const c of state.owners.get(owner)?.rules ?? []) {
+      if (c.probes.size > 0) out.active.push({ id: c.id, probes: [...c.probes].map(idOf) });
+      else if (c.unsupported) out.unsupported.push({ id: c.id, reason: c.unsupported });
+      else if (c.unnamed) out.unsupported.push({ id: c.id, reason: c.unnamed });
+      else out[whyInactive(c)].push(c.id);
+    }
+    return out;
   }
 
   // ---- the registry's interface ----
@@ -973,6 +995,9 @@ export function installProbeRuntime() {
       return {
         active: [],
         pending: [],
+        uninstrumented: [],
+        unaffected: [],
+        missing: [],
         rejected: accepted.map((r) => ({ id: String(r.id), reason: 'probes are switched off (PATCHSTACK_PROBES)' })).concat(rejected),
         unsupported: [],
       };
@@ -994,7 +1019,7 @@ export function installProbeRuntime() {
       compiled.push(c);
     }
     if (compiled.length === 0) state.owners.delete(owner);
-    else state.owners.set(owner, { rules: compiled });
+    else state.owners.set(owner, { rules: compiled, rejected });
     // Checks no rule uses any more are dropped, so the cache stays the size of the rule set.
     const inUse = new Set();
     for (const { rules: list } of state.owners.values()) for (const c of list) inUse.add(c.test);
@@ -1005,6 +1030,22 @@ export function installProbeRuntime() {
       safeError(new Error('This runtime has no AsyncLocalStorage, so blocking probe rules only report.'));
     }
     return summary(owner, rejected);
+  });
+  // Where an owner's rules stand now: modules that loaded since they were applied count.
+  define('activation', function activation(owner = 'default') {
+    syncModules();
+    return summary(owner, state.owners.get(owner)?.rejected ?? []);
+  });
+  // The instrumented packages loaded in this process, as `name@version`, sorted.
+  define('coverage', function coverage() {
+    syncModules();
+    const packages = new Set();
+    let legacy = 0;
+    for (const mod of state.modules.values()) {
+      packages.add(mod.version ? `${mod.name}@${mod.version}` : mod.name);
+      if (!mod.patchSites) legacy++;
+    }
+    return { modules: state.modules.size, packages: [...packages].sort(), legacy };
   });
   define('deactivate', function deactivate(options = {}) {
     return ps.activate([], options);
@@ -1174,6 +1215,11 @@ export function instrumentedCodePresent() {
   } catch {
     return false;
   }
+}
+
+/** Whether `PATCHSTACK_PROBES` switches probes off in this process. */
+export function probesSwitchedOff() {
+  return disabledByEnvironment();
 }
 
 /** Counts, active rules and hit statistics. */

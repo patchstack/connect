@@ -3,7 +3,7 @@
 // whether a `block` rule may block. Several protections in one process each keep their own rules; the
 // runtime applies them together.
 import { notify } from '../notify.js';
-import { installProbeRuntime, probeStatus } from './runtime.js';
+import { installProbeRuntime, instrumentedCodePresent, probeStatus, probesSwitchedOff } from './runtime.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { currentRegistry } from './stub.js';
 
@@ -47,10 +47,59 @@ export function describeProbeEvent(event) {
   return `[patchstack] probe rule ${event.ruleId} ${verb} ${event.probe}${where}${why}`;
 }
 
-/** The capability to claim on a rule fetch, or null while no instrumented module is loaded or probes are off. */
+/**
+ * The capability to claim on a rule fetch, or null while probes are switched off. Claimed with no
+ * instrumented module loaded too: the guard can run probe rules once instrumented code loads, and the
+ * coverage header says how many modules there are, so the service can say a rebuild is needed. The value
+ * is the contract alone, so it names which rules this guard can be sent and nothing that changes per fetch.
+ */
 export function probeCapability() {
-  const status = probeStatus();
-  return status && !status.disabled && status.modules > 0 ? PROBE_CAPABILITY : null;
+  return probesSwitchedOff() ? null : PROBE_CAPABILITY;
+}
+
+/** FNV-1a over the text, as 8 hex digits: stable across runtimes, with no crypto API needed. */
+function digest(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+/**
+ * What instrumented code this process has loaded, for the rule fetch: `modules=N;packages=K;digest=…;
+ * list=a@1.0.0,b@2.1.0`, the list cut to a bound (`truncated=1`) while the digest covers all of it; with
+ * none, `modules=0;reason=…`. `list: false` leaves the names out (a guard that opted out of reporting);
+ * the counts and the digest still let the service tell one build from another. `legacy=N` counts modules
+ * an earlier version instrumented, whose probes take no patch rules. Null while probes are switched off.
+ * Per-fetch state, never a capability. Installs nothing where no instrumented code has loaded.
+ */
+export function probeCoverage({ list: withList = true } = {}) {
+  if (probesSwitchedOff()) return null;
+  if (!instrumentedCodePresent()) return 'modules=0;reason=no-instrumented-code';
+  let found = null;
+  try {
+    const ps = installProbeRuntime();
+    found = ps && typeof ps.coverage === 'function' ? ps.coverage() : null;
+  } catch {
+    found = null;
+  }
+  if (!found) return 'modules=0;reason=no-runtime';
+  if (found.modules === 0) return 'modules=0;reason=no-instrumented-code';
+  const all = found.packages.join(',');
+  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}`;
+  if (!withList) return head;
+  const entries = found.packages.map((p) => encodeURIComponent(p).replace(/%40/g, '@'));
+  const room = MAX_STATE_CHARS - head.length - ';list='.length - ';truncated=1'.length;
+  const kept = [];
+  let used = 0;
+  for (const entry of entries) {
+    if (used + entry.length + (kept.length > 0 ? 1 : 0) > room) break;
+    used += entry.length + (kept.length > 0 ? 1 : 0);
+    kept.push(entry);
+  }
+  return `${head};list=${kept.join(',')}${kept.length < entries.length ? ';truncated=1' : ''}`;
 }
 
 let owners = 0;
@@ -140,6 +189,8 @@ export function startProbeRules(bundles) {
 
 /** End the startup probe rules; the events they raised go to `take`, when given. */
 export function endStartupProbes(take) {
+  // Nothing started here: nothing to end, and no runtime to install for it.
+  if (!links.has(STARTUP_OWNER)) return;
   try {
     installProbeRuntime()?.activate([], { owner: STARTUP_OWNER });
   } catch {
@@ -190,7 +241,7 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
   // it is about the application's setup, which only its owner can change.
   const configurationsSaid = new Set();
   const throttled = new Map();
-  let last = { active: [], pending: [], rejected: [], unsupported: [] };
+  let last = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected: [], unsupported: [] };
   let tookOver = false;
 
   // Probe detections travel the detection path request rules use, at most one per rule and probe a minute.
@@ -276,18 +327,23 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
     status: () => probeStatus(),
     capability: probeCapability,
     /**
-     * Which delivered probe rules took effect — the package is instrumented and the version matched — for
-     * the rule fetch: `active=…;pending=…;unsupported=…;rejected=…`, ids URL-encoded, shortened to a bound.
+     * Where the delivered probe rules stand now, for the rule fetch: `active`, `uninstrumented` (no
+     * instrumented code of the package has loaded: rebuild with probes, or not loaded yet), `unaffected`
+     * (the installed version is outside the range), `missing` (the named file has no such function),
+     * `pending`, `unsupported` and `rejected`, ids URL-encoded, shortened to a bound. Read at the fetch,
+     * so modules loaded since the rules were applied count.
      */
     activationState() {
       if (!ps) return null;
-      const ids = (list) => list.map((e) => encodeURIComponent(typeof e === 'string' ? e : e.id)).join(',');
-      const parts = [
-        `active=${ids(last.active)}`,
-        `pending=${ids(last.pending)}`,
-        `unsupported=${ids(last.unsupported)}`,
-        `rejected=${ids(last.rejected)}`,
-      ];
+      let now = last;
+      try {
+        // Rejection is decided when the rules are applied; the rest moves as modules load.
+        if (typeof ps.activation === 'function') now = { ...ps.activation(owner), rejected: last.rejected };
+      } catch {
+        now = last;
+      }
+      const ids = (list) => (list ?? []).map((e) => encodeURIComponent(typeof e === 'string' ? e : e.id)).join(',');
+      const parts = ['active', 'uninstrumented', 'unaffected', 'missing', 'pending', 'unsupported', 'rejected'].map((k) => `${k}=${ids(now[k])}`);
       let text = parts.join(';');
       if (text.length > MAX_STATE_CHARS) text = `${text.slice(0, MAX_STATE_CHARS).replace(/[,;=][^,;=]*$/, '')};truncated=1`;
       return text;
@@ -295,7 +351,7 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
     detach() {
       if (ps) ps.activate([], { owner });
       if (links.delete(owner)) countLink(ps, -1);
-      last = { active: [], pending: [], rejected: [], unsupported: [] };
+      last = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected: [], unsupported: [] };
     },
   };
 }

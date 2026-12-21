@@ -84,7 +84,7 @@ describe('probe runtime', () => {
 
   it('activates a rule for a package that has not loaded yet the moment it registers', () => {
     const result = activateProbeRules([rule({ probe: { package: 'later', function: 'parse' } })]);
-    expect(result.pending).toEqual(['R1']);
+    expect(result.uninstrumented).toEqual(['R1']);
     const lib = load('function parse(s) { return s; } module.exports = { parse };', { name: 'later' });
     expect(() => lib.parse('too long')).toThrow(expect.objectContaining({ ruleId: 'R1' }));
   });
@@ -178,7 +178,7 @@ describe('probe runtime', () => {
   it('reports and rejects malformed rules instead of throwing', () => {
     const result = activateProbeRules([{ id: 'bad', probe: { package: 'lib' }, check: {} }, rule()]);
     expect(result.rejected).toEqual([{ id: 'bad', reason: 'probe needs a function, a fingerprint, or both' }]);
-    expect(result.pending).toEqual(['R1']);
+    expect(result.uninstrumented).toEqual(['R1']);
   });
 
   it('can be switched off with PATCHSTACK_PROBES=off', () => {

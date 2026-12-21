@@ -33,7 +33,7 @@ import { renderBlockPage } from './block-page.js';
 // composing the engine + guards and running the three screening phases.
 import { parameterProblem } from './rules/contract.js';
 import { makeStore } from './rules/store.js';
-import { resolveRules } from './rules/source.js';
+import { HOLD_PROBE_RULES, resolveRules } from './rules/source.js';
 import { startRefresh, startRecovery, makeRefreshHandler, serialise } from './rules/refresh.js';
 import { createDetectionReporter } from './detections.js';
 import { createLiveReporter, publicOriginOf } from './live-report.js';
@@ -47,8 +47,8 @@ import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
-import { endStartupProbes, linkedProbeOwners, linkProbes, probeCapability } from './probes/link.js';
-import { instrumentedCodePresent, PROBE_BLOCKED_CODE, probeStatus as currentProbeStatus } from './probes/runtime.js';
+import { endStartupProbes, linkedProbeOwners, linkProbes, probeCapability, probeCoverage } from './probes/link.js';
+import { instrumentedCodePresent, PROBE_BLOCKED_CODE, probeStatus as currentProbeStatus, probesSwitchedOff } from './probes/runtime.js';
 import { refuseResponse } from './probes/refuse.js';
 import { installNodeServerSeam } from './probes/server-seam.js';
 
@@ -202,7 +202,11 @@ export async function createProtection(options = {}) {
   // build plugin, the load-time hooks, `probes instrument`) is the opt-in. `probes: false` keeps them off,
   // and a protection created while another one in the process applies probe rules leaves them to it.
   const autoProbes = options.probes === undefined && instrumentedCodePresent() && linkedProbeOwners() === 0;
+  // Not decided once for good: where no instrumented code has loaded yet, delivered probe rules are held
+  // (validated, never run) and the guard links when instrumented code appears, on a later refresh.
+  let probesAwaited = options.probes === undefined && !probesSwitchedOff() && !instrumentedCodePresent();
   if (autoProbes) options = { ...options, probes: true };
+  else if (probesAwaited) options = { ...options, [HOLD_PROBE_RULES]: true };
   const onError = options.onError;
   // Every list option is read here, once. Their readers run more than once — the egress guard and the
   // request-phase check both want `allowHosts`, and the rules are rebuilt on every refresh — and a
@@ -264,10 +268,10 @@ export async function createProtection(options = {}) {
     }
     return result && typeof result.then === 'function' ? Promise.resolve(result).then(undefined, answered) : result;
   };
-  // What a rule fetch says about probes: the capability while probes are installed and enabled, and which
-  // probe rules took effect. Nothing without `probes`.
-  const probeFetchState = () => (options.probes
-    ? { capability: probeCapability(), state: probes?.activationState() ?? null }
+  // What a rule fetch says about probes: the capability unless they are off (`probes: false` or
+  // PATCHSTACK_PROBES), the instrumented code loaded (or why there is none), and where the probe rules stand.
+  const probeFetchState = () => (options.probes || options[HOLD_PROBE_RULES]
+    ? { capability: probeCapability(), coverage: probeCoverage({ list: options.reportDetections !== false }), state: probes?.activationState() ?? null }
     : null);
   // How long a detect-only detection may sit on the request seam before a request delivers it rather than
   // the background flush (see DETECTION_STALE_MS). Configurable so a test need not wait out the real window.
@@ -332,7 +336,7 @@ export async function createProtection(options = {}) {
   const nodeHttp = await import('node:http').then((m) => m.default ?? m, () => null);
   // Node's request-context primitives for probe rules, imported rather than looked up:
   // `process.getBuiltinModule` arrived only in Node 20.16 and 22.3.
-  const nodeAsyncHooks = options.probes ? await import('node:async_hooks').then((m) => m.default ?? m, () => null) : null;
+  let nodeAsyncHooks = options.probes ? await import('node:async_hooks').then((m) => m.default ?? m, () => null) : null;
 
   // One tiered store (memory → filesystem/pluggable) shared by the initial load and every refresh.
   const store = makeStore(options);
@@ -602,14 +606,37 @@ export async function createProtection(options = {}) {
   probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
   // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
   // rules (on its first bundle), and end here where this one applies none.
-  if (!probes) endStartupProbes();
+  if (!probes && !probesAwaited) endStartupProbes();
   // On Node, every request and upgrade the process's HTTP servers receive runs as a probe request, from
   // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
-  if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
-    const nodeHttps = await import('node:https').then((m) => m.default ?? m, () => null);
-    installNodeServerSeam({ http: nodeHttp, https: nodeHttps });
-  }
+  const installSeam = async () => {
+    if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
+      const nodeHttps = await import('node:https').then((m) => m.default ?? m, () => null);
+      if (!refreshStopped) installNodeServerSeam({ http: nodeHttp, https: nodeHttps });
+    }
+  };
+  await installSeam();
+  // Instrumented code that loaded after this guard was built (a route imported lazily, a worker that
+  // requires its dependencies on first use) links probes at the next refresh, with the rules held so far.
+  const linkAwaitedProbes = async () => {
+    if (!probesAwaited || probes || refreshStopped) return;
+    if (!instrumentedCodePresent()) return;
+    probesAwaited = false;
+    if (linkedProbeOwners() > 0) {
+      // Another protection in this process runs probe rules: this one stops claiming and holding them.
+      options = { ...options, [HOLD_PROBE_RULES]: false };
+      endStartupProbes();
+      return;
+    }
+    const hooks = await import('node:async_hooks').then((m) => m.default ?? m, () => null);
+    // Stopped, or linked by another protection, while the import was in flight: link nothing.
+    if (refreshStopped || linkedProbeOwners() > 0) return;
+    nodeAsyncHooks = hooks;
+    options = { ...options, probes: true };
+    probes = linkProbes(true, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks });
+    await installSeam();
+  };
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -2441,6 +2468,7 @@ export async function createProtection(options = {}) {
     // reported value: an opt-out that appeared since the previous request has to travel on THIS one. Held
     // in a binding because the acknowledgement below compares against exactly what this request carried.
     const declaredState = stateFor(currentOrigin).state;
+    await linkAwaitedProbes();
     const next = await resolveRules(options, store, {
     probes: probeFetchState(),
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
@@ -2525,6 +2553,7 @@ export async function createProtection(options = {}) {
   // that terminates regardless still wins — and ignoring the return behaves exactly as before.
   protection.stop = () => {
     refreshStopped = true;
+    probesAwaited = false;
     requestRefresher.stop();
     loop?.stop();
     recovery?.stop();

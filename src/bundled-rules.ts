@@ -50,7 +50,7 @@ export function bundleRulesAllowed(cwd: string): boolean {
  */
 export function writeBundledRules(
   cwd: string,
-  live: { firewall?: unknown; whitelists?: unknown; whitelist_keys?: unknown; enforcement?: unknown },
+  live: { firewall?: unknown; whitelists?: unknown; whitelist_keys?: unknown; enforcement?: unknown; experimental_probes?: unknown },
   rulesReader: string | null = null,
   fetchedAt: number | null = null,
 ): BundledRulesResult {
@@ -84,6 +84,10 @@ export function writeBundledRules(
     whitelist_keys: live.whitelist_keys !== null && typeof live.whitelist_keys === 'object' ? live.whitelist_keys : {},
   };
   if (typeof live.enforcement === 'string') next.enforcement = live.enforcement;
+  // The site's probe rules, which the guard applies as it loads where it has fetched nothing yet. Where the
+  // rules service sent none, none are kept: a withdrawn rule must not live on in the file.
+  if (Array.isArray(live.experimental_probes) && live.experimental_probes.length > 0) next.experimental_probes = live.experimental_probes;
+  else delete next.experimental_probes;
   // The read-only credential a guard without the site credential fetches live rules with. Beside the map
   // identity in the same namespace; a later run without one keeps whatever is there.
   const namespace = (): Record<string, unknown> =>

@@ -247,6 +247,25 @@ function confirmedBy(res, presented) {
   return canonicalBuildId(verdict.matchedBuildId) === presented ? presented : null;
 }
 
+/**
+ * Set on the options of a guard that reads probe rules without running them yet: one waiting for
+ * instrumented code to load, or setup writing them into the guard's rules file. Internal, so a symbol.
+ */
+export const HOLD_PROBE_RULES = Symbol.for('@patchstack/connect.holdProbeRules');
+
+/**
+ * The rules a guard keeps after refusing an update, with the update's probe rules in place of the kept
+ * bundle's: probe rules are validated one by one, apart from the request rules, so a request rule the
+ * guard cannot run does not hold back probe rules it can. The kept request rules stay as they were.
+ * Unchanged where the guard does not read probe rules or the update carried none.
+ */
+function withDeliveredProbes(kept, res, options) {
+  if (!(options.probes || options[HOLD_PROBE_RULES])) return kept;
+  // An update without the field carries no probe rules, as an accepted one would: none are kept running.
+  const probes = normalizeBundle({ firewall: [], experimental_probes: res?.experimental_probes ?? [] }, options).experimental_probes;
+  return { ...kept, experimental_probes: probes ?? [] };
+}
+
 export async function resolveRules(options, store, ctx = {}) {
   // The INITIAL load is on the app's startup path, so the runtime gives it a short budget (see
   // bootTimeoutMs) and falls back to cache/bundled rather than delaying boot; refreshes get the full
@@ -302,16 +321,17 @@ export async function resolveRules(options, store, ctx = {}) {
     const res = await client.getRules();
     const now = Date.now();
     // Reached the source and refused what it sent. Not ok: the running rules are not the delivered ones.
-    const keepPrevious = () => {
+    // The refused update's probe rules still apply (see `withDeliveredProbes`).
+    const keepPrevious = (delivered) => {
       if (prior?.bundle) {
-        return fromSource(served(normalizeBundle(prior.bundle, options), cacheConfirmed), 'cache', 'update rejected', prior.fetchedAt ?? null);
+        return fromSource(withDeliveredProbes(served(normalizeBundle(prior.bundle, options), cacheConfirmed), delivered, options), 'cache', 'update rejected', prior.fetchedAt ?? null);
       }
-      if (options.rules) return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', 'update rejected', bundledAt);
-      return fromSource(emptyBundle(), 'empty', 'update rejected');
+      if (options.rules) return fromSource(withDeliveredProbes(local(normalizeBundle(options.rules, options)), delivered, options), 'bundled', 'update rejected', bundledAt);
+      return fromSource(withDeliveredProbes(emptyBundle(), delivered, options), 'empty', 'update rejected');
     };
     if (res.success && res.notModified && refusedHere) {
       // Still the update refused before, already reported.
-      return keepPrevious();
+      return keepPrevious(refusedHere);
     }
     if (res.success && res.notModified && prior?.bundle) {
       // The bundle is unchanged, but corroboration is request-specific and therefore refreshed even on
@@ -335,8 +355,9 @@ export async function resolveRules(options, store, ctx = {}) {
       const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
       if (verdict.refused.length > 0) {
         reportRejections(verdict.refused, options, 'rule update rejected');
-        store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: identity.id });
-        return keepPrevious();
+        const delivered = { experimental_probes: res.experimental_probes };
+        store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: identity.id, ...delivered });
+        return keepPrevious(delivered);
       }
       if (verdict.unsupported.length > 0) reportUnsupported(verdict.unsupported, options);
       store.noteRefused?.(null);
@@ -387,12 +408,12 @@ export async function resolveRules(options, store, ctx = {}) {
     });
     const res = await client.getRules();
     const now = Date.now();
-    const keepPrevious = () => {
-      if (prior?.bundle) return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', 'update rejected', prior.fetchedAt ?? null);
-      if (options.rules) return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', 'update rejected', bundledAt);
-      return fromSource(emptyBundle(), 'empty', 'update rejected');
+    const keepPrevious = (delivered) => {
+      if (prior?.bundle) return fromSource(withDeliveredProbes(remote(normalizeBundle(prior.bundle, options)), delivered, options), 'cache', 'update rejected', prior.fetchedAt ?? null);
+      if (options.rules) return fromSource(withDeliveredProbes(local(normalizeBundle(options.rules, options)), delivered, options), 'bundled', 'update rejected', bundledAt);
+      return fromSource(withDeliveredProbes(emptyBundle(), delivered, options), 'empty', 'update rejected');
     };
-    if (res.success && res.notModified && refused) return keepPrevious();
+    if (res.success && res.notModified && refused) return keepPrevious(refused);
     if (res.success && res.notModified && prior?.bundle) {
       const etag = res.etag ?? prior.etag ?? null;
       const variant = res.variant ?? prior.variant ?? null;
@@ -407,8 +428,9 @@ export async function resolveRules(options, store, ctx = {}) {
       const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
       if (verdict.refused.length > 0) {
         reportRejections(verdict.refused, options, 'rule update rejected');
-        store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: null });
-        return keepPrevious();
+        const delivered = { experimental_probes: res.experimental_probes };
+        store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: null, ...delivered });
+        return keepPrevious(delivered);
       }
       if (verdict.unsupported.length > 0) reportUnsupported(verdict.unsupported, options);
       store.noteRefused?.(null);
@@ -477,11 +499,13 @@ export function normalizeBundle(b, options = {}) {
       );
     }
   }
-  // Experimental probe rules ride along in their own field. They are read only by a guard created with
-  // `probes`: without it the field is dropped unread, so nothing about probes runs or is reported. With
-  // it they are validated by the probe runtime's rules, and a bundle without them normalises as before.
-  const probes = b?.experimental_probes === undefined || !options.probes ? null : validateProbeRules(b.experimental_probes);
-  if (probes && probes.rejected.length > 0) {
+  // Experimental probe rules ride along in their own field. They are read only by a guard with probes on,
+  // or holding them until instrumented code loads (`HOLD_PROBE_RULES`): otherwise the field is dropped unread,
+  // so nothing about probes runs or is reported. They are validated per rule by the probe runtime's rules,
+  // and a bundle without them normalises as before.
+  const probes = b?.experimental_probes === undefined || !(options.probes || options[HOLD_PROBE_RULES]) ? null : validateProbeRules(b.experimental_probes);
+  // Rejections are reported by a guard that runs probe rules; one only holding them says nothing yet.
+  if (probes && probes.rejected.length > 0 && options.probes) {
     const report = options.onRuleRejected;
     for (const r of probes.rejected) {
       if (typeof report === 'function') notify(report, r, 'onRuleRejected');

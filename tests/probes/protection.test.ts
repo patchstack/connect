@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInThisContext } from 'node:vm';
 import { createProtection } from '../../src/protect/runtime.js';
 import { transformProbes } from '../../src/probes/transform.js';
-import { configureProbes, probeStatus, ProbeBlockedError } from '../../src/protect/probes/runtime.js';
-import { endStartupProbes, linkProbes, PROBE_DETECTION_INTERVAL_MS, startProbeRules } from '../../src/protect/probes/link.js';
+import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus, ProbeBlockedError } from '../../src/protect/probes/runtime.js';
+import { endStartupProbes, linkedProbeOwners, linkProbes, PROBE_DETECTION_INTERVAL_MS, probeCoverage, startProbeRules } from '../../src/protect/probes/link.js';
 import { normalizeBundle } from '../../src/protect/rules/source.js';
 import { resetProbeGlobals } from './helpers.js';
 
@@ -465,18 +465,222 @@ describe('probe rules delivered with the rule bundle', () => {
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
       expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-3');
+      // This guard opted out of reporting, so the coverage leaves the package names out.
+      expect(calls[0]!['X-Patchstack-Probe-Coverage']).toMatch(/^modules=1;packages=1;digest=[0-9a-f]{8}$/);
       await protection.refresh!();
-      expect(calls.at(-1)!['X-Patchstack-Probe-Rules']).toBe('active=P1;pending=P2;unsupported=;rejected=');
+      // Each rule that is not active says why: here, no instrumented code of its package has loaded.
+      expect(calls.at(-1)!['X-Patchstack-Probe-Rules']).toBe('active=P1;uninstrumented=P2;unaffected=;missing=;pending=;unsupported=;rejected=');
       await protection.stop();
 
       calls.length = 0;
       const without = await createProtection({ ...(options as object), probes: false } as never);
       expect(calls[0]).not.toHaveProperty('X-Patchstack-Probes');
       expect(calls[0]).not.toHaveProperty('X-Patchstack-Probe-Rules');
+      expect(calls[0]).not.toHaveProperty('X-Patchstack-Probe-Coverage');
       await without.stop();
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('probe rule delivery', () => {
+  beforeEach(resetProbeGlobals);
+
+  const pulse = (bundle: () => unknown, calls: Array<Record<string, string>>, cacheDir: string) => {
+    const fetchImpl = vi.fn(async (url: string, init: { headers: Record<string, string> }) => {
+      if (String(url).endsWith('/token')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 });
+      calls.push(init.headers);
+      // The ETag names the body served, as a rules service's does.
+      const body = JSON.stringify(bundle());
+      const etag = `"${body.length.toString(36)}-${[...body].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(36)}"`;
+      if (init.headers['If-None-Match'] === etag) return new Response(null, { status: 304, headers: { etag } });
+      return new Response(body, { status: 200, headers: { 'content-type': 'application/json', etag } });
+    });
+    return {
+      siteUuid: '11111111-2222-4333-8444-555555555555',
+      pulseAuth: 'the-secret-987',
+      pulseRulesUrl: 'https://x.test/monitor/pulse',
+      ruleFetchImpl: fetchImpl,
+      fetchImpl,
+      reportDetections: false,
+      cacheDir,
+      mode: 'block',
+      refreshMs: 3_600_000,
+    } as never;
+  };
+
+  it('claim the capability with no instrumented code loaded, say why, and link once it loads', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-late-'));
+    const calls: Array<Record<string, string>> = [];
+    try {
+      const protection = await createProtection(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir));
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-3', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(protection.probeStatus()).toBeNull();
+      // A dependency loads after the guard was built: the next refresh links it, with the rules held so far.
+      const lib = loadLib();
+      await protection.refresh!();
+      expect(protection.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1', probes: 1 })]);
+      expect((await inRequest(protection, () => lib.parse('too long'))).status).toBe(403);
+      await protection.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('do not revalidate a cache fetched without the same probe claim', async () => {
+    loadLib();
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-etag-'));
+    const calls: Array<Record<string, string>> = [];
+    let served: unknown = { firewall: [] };
+    try {
+      const off = await createProtection({ ...(pulse(() => served, calls, cacheDir) as object), probes: false } as never);
+      await off.stop();
+      expect(calls[0]).not.toHaveProperty('If-None-Match');
+      // Served for a guard with probes, the same ETag would earn a 304 and the cached bundle, without probe rules.
+      served = { firewall: [], experimental_probes: [probeRule] };
+      const on = await createProtection({ ...(pulse(() => served, calls, cacheDir) as object), probes: true } as never);
+      expect(calls[1]).not.toHaveProperty('If-None-Match');
+      expect(on.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1' })]);
+      // The same claim revalidates.
+      await on.refresh!();
+      expect(calls[2]!['If-None-Match']).toMatch(/^"/);
+      expect(on.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1' })]);
+      await on.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('apply valid probe rules from an update whose request rules are refused, and the other way round', async () => {
+    loadLib();
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-split-'));
+    const calls: Array<Record<string, string>> = [];
+    const good = { id: 'g1', rule_v2: [{ parameter: 'get.q', match: { type: 'contains', value: 'zz-never' } }] };
+    let served: unknown = { firewall: [good] };
+    try {
+      const protection = await createProtection({ ...(pulse(() => served, calls, cacheDir) as object), probes: true, onRuleRejected: () => {} } as never);
+      const requestRules = () => (protection as any).synchronization.rules.request;
+      expect(requestRules()).toBe(1);
+      // One request rule this guard cannot run: the request rules stay as they were, the probe rule applies.
+      served = { firewall: [good, { id: 'g2', rule_v2: [{ parameter: 'get.q', match: { type: 'no-such-match', value: 'x' } }] }], experimental_probes: [probeRule] };
+      await protection.refresh!();
+      expect(protection.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1' })]);
+      expect(requestRules()).toBe(1);
+      // And a probe rule it cannot run does not hold back the request rules.
+      served = { firewall: [good, { ...good, id: 'g3' }], experimental_probes: [{ id: 'bad' }, probeRule] };
+      await protection.refresh!();
+      expect(requestRules()).toBe(2);
+      expect(protection.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1' })]);
+      await protection.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('link nothing for a guard stopped while a late link is under way, and nothing for a second guard', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-race-'));
+    const calls: Array<Record<string, string>> = [];
+    try {
+      const early = await createProtection(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir));
+      loadLib();
+      const refreshing = early.refresh!();
+      await Promise.resolve();
+      await early.stop();
+      await refreshing;
+      expect(linkedProbeOwners()).toBe(0);
+      expect(early.probeStatus()).toBeNull();
+      // Another guard links first: this one stops claiming probes and holding their rules.
+      resetProbeGlobals();
+      const waiting = await createProtection(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir));
+      loadLib();
+      const first = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+      expect(first.probeStatus()).not.toBeNull();
+      calls.length = 0;
+      await waiting.refresh!();
+      await waiting.refresh!();
+      expect(waiting.probeStatus()).toBeNull();
+      expect(calls.at(-1)).not.toHaveProperty('X-Patchstack-Probes');
+      await waiting.stop();
+      await first.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('hold nothing, claim nothing and install nothing with probes switched off', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-off-'));
+    const calls: Array<Record<string, string>> = [];
+    const rejected: unknown[] = [];
+    process.env.PATCHSTACK_PROBES = '0';
+    try {
+      const protection = await createProtection({ ...(pulse(() => ({ firewall: [], experimental_probes: [{ id: 'bad' }] }), calls, cacheDir) as object), onRuleRejected: (r: unknown) => rejected.push(r) } as never);
+      expect(calls[0]).not.toHaveProperty('X-Patchstack-Probes');
+      expect(calls[0]).not.toHaveProperty('X-Patchstack-Probe-Coverage');
+      expect(rejected).toEqual([]);
+      await protection.stop();
+    } finally {
+      delete process.env.PATCHSTACK_PROBES;
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+    // Held, with probes on: the claim and the coverage go out, nothing is installed, no rejection is reported.
+    resetProbeGlobals();
+    const heldDir = mkdtempSync(join(tmpdir(), 'ps-probes-held-'));
+    calls.length = 0;
+    try {
+      const protection = await createProtection({ ...(pulse(() => ({ firewall: [], experimental_probes: [{ id: 'bad' }] }), calls, heldDir) as object), onRuleRejected: (r: unknown) => rejected.push(r) } as never);
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-3', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(rejected).toEqual([]);
+      expect((globalThis as any).__patchstack_probes).toBeUndefined();
+      await protection.stop();
+    } finally {
+      rmSync(heldDir, { recursive: true, force: true });
+    }
+  });
+
+  it('do not revalidate a cache written before the probe claim was recorded', async () => {
+    loadLib();
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-old-cache-'));
+    const calls: Array<Record<string, string>> = [];
+    try {
+      writeFileSync(join(cacheDir, 'patchstack-rules.json'), JSON.stringify({ bundle: { firewall: [] }, etag: '"old"', buildId: null, matchedBuildId: null, source: null }));
+      const protection = await createProtection({ ...(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir) as object), probes: true } as never);
+      expect(calls[0]).not.toHaveProperty('If-None-Match');
+      expect(protection.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1' })]);
+      await protection.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('send the coverage list within its bound, encoded, or not at all for a guard that opted out of reporting', () => {
+    for (let i = 0; i < 120; i++) {
+      const name = `@scope/pkg-${i}-${'x'.repeat(20)}`;
+      const out = transformProbes('exports.f = function f(s) { return s; };', {
+        file: `/app/node_modules/${name}/index.js`,
+        package: { name, version: '1.0.0', dir: `/app/node_modules/${name}` },
+        prelude: 'inline',
+        trivialFunctions: true,
+      })!;
+      runInThisContext(`(function (module, exports) {${out.code}\n})`)({ exports: {} }, {});
+    }
+    const header = probeCoverage()!;
+    expect(header.length).toBeLessThanOrEqual(2048);
+    expect(header).toMatch(/^modules=120;packages=120;digest=[0-9a-f]{8};list=@scope%2Fpkg-0-x+@1\.0\.0,/);
+    expect(header).toMatch(/,@scope%2Fpkg-\d+-x{20}@1\.0\.0;truncated=1$/);
+    expect(probeCoverage({ list: false })).toMatch(/^modules=120;packages=120;digest=[0-9a-f]{8}$/);
+  });
+
+  it('tell an unaffected version and a missing function from a package not instrumented', () => {
+    loadLib();
+    const result = activateProbeRules([
+      { ...probeRule, id: 'V', probe: { ...probeRule.probe, versions: '>= 2.0.0' } },
+      { ...probeRule, id: 'M', probe: { ...probeRule.probe, file: 'index.js', function: 'exports.nothing' } },
+      { ...probeRule, id: 'U', probe: { package: 'elsewhere', function: 'f' } },
+      { ...probeRule, id: 'P', probe: { package: 'lib', function: 'exports.nothing' } },
+    ] as never);
+    expect(result).toMatchObject({ unaffected: ['V'], missing: ['M'], uninstrumented: ['U'], pending: ['P'] });
+    deactivateProbeRules();
   });
 });
 

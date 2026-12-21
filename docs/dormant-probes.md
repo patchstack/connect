@@ -176,11 +176,43 @@ modules loaded by then. Nothing is logged otherwise.
 
 `probes: { onProbe(event) {} }` receives every probe event; `protection.probeStatus()` lists the active rules,
 the request-context support, and any key conflicts. Probe hits also travel the detection path request
-rules use, at most once a minute per rule and probe. The rules fetch says which probe rules took effect
-(`X-Patchstack-Probe-Rules: active=…;pending=…;unsupported=…;rejected=…`) and that the site can run
-them (`X-Patchstack-Probes: experimental-3`). A client rejects an action it does not know, so rule
-delivery sends `action: "configuration"` only to `experimental-2` and later, and `action: "patch"` only
-to `experimental-3` and later.
+rules use, at most once a minute per rule and probe.
+
+An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
+`PATCHSTACK_PROBES=0`):
+
+- `X-Patchstack-Probes: experimental-3`, the probe rule format the guard reads: a capability, the same on
+  every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
+  know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
+  `action: "patch"` only to `experimental-3` and later. A cached bundle is revalidated (`If-None-Match`)
+  only by a fetch with the same claim, so a cache written without probes, or for an older format, never
+  earns a 304 that keeps probe rules from the guard.
+- `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
+  `modules=N;packages=K;digest=…;list=express@4.21.2,qs@6.13.0,…` (the list cut at 2 KB, the digest
+  over all of it), or `modules=0;reason=no-instrumented-code` (`reason=setup` from `setup`, which runs
+  no app code). `legacy=N` counts modules instrumented by an earlier version, whose probes take no patch
+  rules. A guard created with `reportDetections: false` sends the counts and the digest without the list.
+- `X-Patchstack-Probe-Rules`, once the guard runs probe rules (not on its first fetch), where each
+  delivered probe rule stands, read at the fetch so modules loaded since count: `active=…;uninstrumented=…;unaffected=…;missing=…;pending=…;unsupported=…;rejected=…`.
+  `uninstrumented`: no instrumented code of the rule's package has loaded (it was not instrumented, so a
+  rebuild with probes is needed, or it has not loaded yet). `unaffected`: the package is loaded at a version
+  outside the rule's range. `missing`: the file the rule names is loaded and has no such function.
+  `pending`: a rule without a file whose function may be in a file not loaded yet.
+
+The coverage and the rule states change from fetch to fetch and do not choose which rules are served; the
+capability does.
+
+A guard built before any instrumented code loaded (a dependency required lazily, a worker that loads
+its dependencies on first use) holds the probe rules it is sent and links them at the next refresh after
+instrumented code appears (a guard that never refreshes never does). Held rules run nothing and report no
+rejections. Probe rules are validated one by one, apart from the request rules: an update
+whose request rules the guard refuses still applies the valid probe rules it carries, and an invalid probe
+rule never holds back request rules. `setup` writes the site's probe rules into the guard's rules file
+(`experimental_probes`), so a guard that has fetched nothing yet applies its configuration rules as it
+loads; `setup --no-probes` and `PATCHSTACK_PROBES=0` leave them out.
+
+`activateProbeRules` reports a rule whose package has not loaded as `uninstrumented`; before
+`experimental-3` it was `pending`, which now means only a rule without a file whose function may still load.
 
 Several protections in one process each keep their own probe rules; the runtime applies all of them, and
 stopping one removes only its rules.

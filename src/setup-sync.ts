@@ -3,8 +3,10 @@ import { buildRulesUrl, DEFAULT_ENDPOINT, fetchRulesReader } from './client.js';
 import { ensureIgnored } from './config.js';
 import { assertConnectableEndpoint, isCanonicalUuid } from './endpoint-policy.js';
 import { runMapDetailed, type MapResult, type MapOptions } from './map-command.js';
-import { resolveRules } from './protect/rules/source.js';
+import { HOLD_PROBE_RULES, resolveRules } from './protect/rules/source.js';
 import { makeStore } from './protect/rules/store.js';
+import { PROBE_CONTRACT } from './protect/probes/probe-contract.js';
+import { probesSwitchedOff } from './protect/probes/runtime.js';
 import type { Config } from './types.js';
 import { bundleRulesAllowed, writeBundledRules, type BundledRulesResult } from './bundled-rules.js';
 
@@ -24,8 +26,10 @@ export interface SetupSyncResult {
 }
 
 /** The explicit setup workflow: source edits first, mapping second, authenticated rule pull last. */
-export async function syncSetupProtection(cwd: string, config: Config, { waitMs = 10_000, mapOptions = {} }: {
+export async function syncSetupProtection(cwd: string, config: Config, { waitMs = 10_000, mapOptions = {}, probes: withProbes = true }: {
   waitMs?: number; mapOptions?: Pick<MapOptions, 'isCurrent' | 'previousBuildId'>;
+  /** Fetch the site's probe rules and write them into the guard's rules file: not with `setup --no-probes`. */
+  probes?: boolean;
 } = {}): Promise<SetupSyncResult> {
   const notices: string[] = [];
   const warnings: string[] = [];
@@ -52,6 +56,7 @@ export async function syncSetupProtection(cwd: string, config: Config, { waitMs 
       // Only an endpoint override gets here, so it is said with --verbose rather than as a step to take.
       notices.push('A custom rules service was used for setup. Set PATCHSTACK_PULSE_RULES_URL to the same Patchstack for JavaScript base in the server environment for runtime updates.');
     }
+    const claimProbes = withProbes && !probesSwitchedOff();
     const options = {
       siteUuid: config.siteUuid,
       // Match the ordinary guard's default cache identity; explicit endpoints remain isolated.
@@ -59,14 +64,19 @@ export async function syncSetupProtection(cwd: string, config: Config, { waitMs 
       cacheDir: join(cwd, '.patchstack'),
       buildId: map.buildId ?? undefined,
       onError: () => notices.push('Some rules could not be refreshed or are detect-only; verify delivery after starting the app.'),
+      // Probe rules are fetched and kept for the guard's rules file, so a guard has them from its first
+      // start; nothing here runs them. Not for a project set up without probes, or with them switched off.
+      [HOLD_PROBE_RULES]: claimProbes,
     };
+    // The probe rule format this version reads. Setup runs no instrumented code, and says so.
+    const probes = claimProbes ? { capability: PROBE_CONTRACT.version, coverage: 'modules=0;reason=setup', state: null } : null;
     const ignored = await ensureIgnored(cwd, '.patchstack/', 'Patchstack local runtime cache');
     if (!ignored.ignored) warnings.push('The local rule cache is not git-ignored. Keep .patchstack/ out of version control.');
     // Use the runtime's validator, source-scoped cache and build-verdict handling without creating a
     // running guard: setup must not install global hooks, start refresh timers, or execute the app.
     const store = makeStore({ ...options, pulseRulesUrl: rulesUrl === defaultRules ? undefined : base });
     let bundle = await resolveRules(options, store, {
-      pulseAuth: config.pulseAuth, timeoutMs: Math.min(config.timeoutMs, 10_000),
+      pulseAuth: config.pulseAuth, timeoutMs: Math.min(config.timeoutMs, 10_000), probes,
     });
     // A successful empty lookup can mean generation is still pending. Wait only for an explicit
     // pending response; old services remain usable without being described as synchronized.
@@ -76,7 +86,7 @@ export async function syncSetupProtection(cwd: string, config: Config, { waitMs 
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       bundle = await resolveRules(options, store, {
-        pulseAuth: config.pulseAuth, timeoutMs: Math.min(config.timeoutMs, remaining),
+        pulseAuth: config.pulseAuth, timeoutMs: Math.min(config.timeoutMs, remaining), probes,
       });
     }
     // A copy of the project built without the key cannot fetch rules. This copy can: it puts them, and the

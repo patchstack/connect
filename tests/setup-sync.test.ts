@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { syncSetupProtection } from '../src/setup-sync.js';
 import { setupProtection } from '../src/setup.js';
 import { readBuildStamp } from '../src/build-id.js';
+import { PROBE_CONTRACT } from '../src/protect/probes/probe-contract.js';
 import { findRulesFile } from '../src/build-stamp.js';
 import { clearPulseToken } from '../src/pulse-token.js';
 import { makeStore } from '../src/protect/rules/store.js';
@@ -110,6 +111,30 @@ describe('one-command setup synchronization', () => {
     expect((await syncSetupProtection(cwd, config, {waitMs:1500})).rules.mapRules).toBe('ready');
     expect(calls.filter(c => c.url.includes('/input-map/'))).toHaveLength(1);
     expect(calls.filter(c => c.url.includes('/rules/'))).toHaveLength(2);
+  });
+  it("claims the probe rule format and puts the site's probe rules into the guard's rules file, dropping withdrawn ones", async () => {
+    const probe = { id: 'synthetic-probe', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'maxLength', value: 5 }, action: 'configuration' };
+    delivered = { ...bundle([rule]), experimental_probes: [probe] };
+    await syncSetupProtection(cwd, config);
+    const pull = calls.find(c => c.url.includes('/rules/'))!;
+    expect(new Headers(pull.init.headers).get('X-Patchstack-Probes')).toBe(PROBE_CONTRACT.version);
+    expect(new Headers(pull.init.headers).get('X-Patchstack-Probe-Coverage')).toBe('modules=0;reason=setup');
+    const location = findRulesFile(cwd) as { path: string };
+    expect(JSON.parse(readFileSync(location.path, 'utf8')).experimental_probes).toEqual([probe]);
+    // The cache is revalidated only by a fetch making the same probe claim: the claim is part of the rule
+    // variant, the coverage and rule state are not.
+    expect(cache().variant).toContain(`x-patchstack-probes=${PROBE_CONTRACT.version}`);
+    expect(cache().variant).not.toContain('x-patchstack-probe-coverage');
+    // The site no longer sends it: the file no longer carries it.
+    delivered = bundle([rule]);
+    await syncSetupProtection(cwd, config);
+    expect(JSON.parse(readFileSync(location.path, 'utf8'))).not.toHaveProperty('experimental_probes');
+    // Set up without probes: no claim, and none written even where the site has some.
+    delivered = { ...bundle([rule]), experimental_probes: [probe] };
+    calls = [];
+    await syncSetupProtection(cwd, config, { probes: false });
+    expect(new Headers(calls.find(c => c.url.includes('/rules/'))!.init.headers).has('X-Patchstack-Probes')).toBe(false);
+    expect(JSON.parse(readFileSync(location.path, 'utf8'))).not.toHaveProperty('experimental_probes');
   });
   it('uploads after scaffolding, then fetches request and response rules using the same identity', async () => {
     delivered = bundle([rule, {...rule, id:'synthetic-output', phase:'response', rule_v2:[{parameter:'response.body', match:{type:'contains',value:'synthetic-output'}}]}]);

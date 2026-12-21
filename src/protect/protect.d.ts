@@ -647,7 +647,14 @@ export interface ProbeEvent {
 
 export interface ProbeActivation {
   active: Array<{ id: string; probes: string[] }>;
+  /** No probe yet, and a later load may still give it one (a rule without a file). */
   pending: string[];
+  /** No instrumented code of the rule's package has loaded: not instrumented, or not loaded yet. */
+  uninstrumented: string[];
+  /** The package is loaded at a version outside the rule's range. */
+  unaffected: string[];
+  /** The file the rule names is loaded and has no such function. */
+  missing: string[];
   rejected: Array<{ id: string; reason: string }>;
   unsupported: Array<{ id: string; reason: string }>;
 }
