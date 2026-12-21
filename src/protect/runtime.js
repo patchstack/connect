@@ -19,6 +19,7 @@
 // Vendored node-waf engine (this package is self-contained — no @patchstack/node-waf dep).
 import { peerTrustedAsProxy, readTrustPolicy, resolveClientIp } from './client-ip.js';
 import { hostList, mergeSite, platformHosts } from './probes/site.js';
+import { isProxyValue } from './probes/checks.js';
 import { RuleEngine } from './engine/index.js';
 import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engine.js';
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
@@ -26,6 +27,7 @@ import { captureValues, createPlanCache, permitsAnything } from './capture-plan.
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
 import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
+import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
@@ -258,7 +260,7 @@ export async function createProtection(options = {}) {
     } catch {
       path = null;
     }
-    const described = { method: typeof method === 'string' ? method : null, path, ...(req ? { host: () => requestHostFields(req, peerOf) } : {}) };
+    const described = { method: typeof method === 'string' ? method : null, path, ...(req ? { host: () => requestHostFields(req, peerOf), inputs: requestInputsOf(req) } : {}) };
     if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}) }, fn);
     const answered = (err) => {
       if (err?.code !== PROBE_BLOCKED_CODE) throw err;
@@ -2825,6 +2827,71 @@ function requestHostFields(req, peerOf) {
     peer,
     trustProxy: framework,
   };
+}
+
+/**
+ * The reader of a request's inputs for `fromRequest` probe checks: `(coordinate) => values | null`,
+ * resolved as request rules resolve them (`get.<name>`, `post.<path>`, `cookie.<name>`, `query`, `body`).
+ * Built on first use, from the request as the application has it then: the query string from its URL,
+ * and the body a Node framework parsed onto it (`req.body`, own data of a plain object or a string). A
+ * fetch `Request`'s body, or a Node body nothing parsed, is not read: coordinates in it are null, so a check
+ * on them is inconclusive.
+ */
+function requestInputsOf(req) {
+  let resolver = null;
+  let bodyKnown = false;
+  const build = () => {
+    const headers = req.headers;
+    let url = '/';
+    let cookie;
+    if (headers && typeof headers.get === 'function') {
+      url = typeof req.url === 'string' ? req.url : '/';
+      cookie = headers.get('cookie') ?? undefined;
+    } else {
+      url = typeof req.originalUrl === 'string' ? req.originalUrl : typeof req.url === 'string' ? req.url : '/';
+      cookie = typeof headers?.cookie === 'string' ? headers.cookie : undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(req, 'body');
+      let body = descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value') ? descriptor.value : undefined;
+      // A text body counts where it is JSON; other text is not read as fields.
+      if (typeof body === 'string' && body.length <= MAX_INPUT_BODY_TEXT) {
+        try {
+          body = JSON.parse(body);
+        } catch {
+          body = undefined;
+        }
+      }
+      const proto = body && typeof body === 'object' && !isProxyValue(body) ? Object.getPrototypeOf(body) : undefined;
+      if (proto === Object.prototype || proto === null || Array.isArray(body)) {
+        bodyKnown = true;
+        return { url, query: queryOf(url), body, headers: cookie ? { cookie } : {} };
+      }
+    }
+    return { url, query: queryOf(url), body: {}, headers: cookie ? { cookie } : {} };
+  };
+  return (coordinate) => {
+    resolver ??= new RequestResolver(build());
+    if ((coordinate === 'body' || coordinate.startsWith('post.')) && !bodyKnown) return null;
+    return resolver.resolve(coordinate);
+  };
+}
+
+/** The longest URL, or text body, whose fields `fromRequest` checks read. */
+const MAX_INPUT_BODY_TEXT = 65536;
+
+/** A URL's query string as request rules read it: each name to its value, or its values. */
+function queryOf(url) {
+  const query = {};
+  try {
+    const at = url.indexOf('?');
+    if (at === -1 || url.length > MAX_INPUT_BODY_TEXT) return query;
+    for (const [key, value] of new URLSearchParams(url.slice(at + 1))) {
+      if (!Object.prototype.hasOwnProperty.call(query, key)) Object.defineProperty(query, key, { value, enumerable: true, writable: true, configurable: true });
+      else query[key] = Array.isArray(query[key]) ? [...query[key], value] : [query[key], value];
+    }
+  } catch {
+    // An unreadable query adds nothing.
+  }
+  return query;
 }
 
 /** Whether `PATCHSTACK_EGRESS=0` (or `false`, `off`) keeps the egress guard off. */

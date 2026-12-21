@@ -19,6 +19,7 @@ export {
   type ProbeTarget,
 } from './build.js';
 export { ADVISORY_PACKAGES } from './advisory-packages.js';
+export { fromRequestCoordinates, type FromRequestQuery } from './from-request.js';
 export { HASHED_CHUNK_PACKAGES, probeFileMatches, probeRuleWarnings } from '../protect/probes/rules.js';
 export { EDGE_FRAMEWORK_PROFILES, FRAMEWORK_PACKAGES, PROBE_PROFILES, includeEntryProblem } from './include.js';
 export { installNextServerSeam, installNodeServerSeam } from './next-server.js';

@@ -82,6 +82,7 @@ function wrapServer(proto, seam) {
       method: typeof req.method === 'string' ? req.method : null,
       path: pathOf(req.url),
       host: hostOf,
+      inputs: (coordinate) => queryInputs(req.url, coordinate),
       response: target,
       awaited: true,
       onBlock: () => refuse(target),
@@ -139,4 +140,25 @@ export function installNodeServerSeam(modules = {}) {
   if (https?.Server?.prototype) wrapServer(https.Server.prototype, seam);
   if (http.IncomingMessage?.prototype) wrapIncoming(http.IncomingMessage.prototype, seam);
   return true;
+}
+
+/**
+ * The values of a request's query string at a `fromRequest` coordinate (`query`, `get.<name>`), for a
+ * request the seam sees before any framework parsed it; null for the body and anything else, which the
+ * seam cannot read without consuming it.
+ */
+function queryInputs(url, coordinate) {
+  if (typeof url !== 'string' || typeof coordinate !== 'string') return null;
+  const at = url.indexOf('?');
+  if (coordinate !== 'query' && !coordinate.startsWith('get.')) return null;
+  if (at === -1) return [];
+  let params;
+  try {
+    params = new URLSearchParams(url.slice(at + 1, at + 1 + 65536));
+  } catch {
+    return null;
+  }
+  if (coordinate === 'query') return [...params.values()].slice(0, 256);
+  const name = coordinate.slice(4);
+  return name === '*' ? [...params.values()].slice(0, 256) : params.getAll(name).slice(0, 256);
 }

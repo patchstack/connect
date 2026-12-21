@@ -15,7 +15,7 @@
 // bundled copy and a Node copy, or the ESM and CommonJS builds) installs the runtime once; every copy then
 // works on the same registry and the same rules.
 import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
-import { CHECK_LIMITS, compileCheck, UNRESOLVED } from './checks.js';
+import { CHECK_LIMITS, compileCheck, isProxyValue, MAX_STATE_KEYS, MIN_FROM_REQUEST_LENGTH, UNRESOLVED } from './checks.js';
 import { compilePatch, PatchFailure } from './patch.js';
 import { PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
@@ -23,6 +23,73 @@ import { parseVersion, satisfies } from './semver.js';
 export const PROBE_RUNTIME_VERSION = 2;
 
 export const PROBE_BLOCKED_CODE = 'PATCHSTACK_PROBE_BLOCKED';
+
+// What `fromRequest` without coordinates compares with: every value of the query string and the body.
+const DEFAULT_INPUT_COORDINATES = Object.freeze(['query', 'body']);
+// Bounds on the request values one `fromRequest` reads: how many, how long each, how deep in a body.
+const MAX_INPUT_VALUES = 256;
+const MAX_INPUT_LENGTH = 4096;
+const MAX_INPUT_DEPTH = 8;
+
+/**
+ * The string values, and the field names, found at `coordinates` through `read(coordinate)` (the request's own resolver, which
+ * answers with a list of values, or null where it cannot), walked as data: own enumerable properties of
+ * plain objects and arrays only. `UNRESOLVED` when no coordinate could be read.
+ */
+function readRequestInputs(read, coordinates) {
+  // exact: every value and field name; contained: the strings that may sit inside a longer value.
+  const exact = new Set();
+  const contained = [];
+  let any = false;
+  let complete = true;
+  const full = () => exact.size >= MAX_INPUT_VALUES;
+  const walk = (value, depth) => {
+    if (full() || value === null || value === undefined) return;
+    if (typeof value === 'string') {
+      if (value === '' || value.length > MAX_INPUT_LENGTH) return;
+      exact.add(value);
+      if (value.length >= MIN_FROM_REQUEST_LENGTH) contained.push(value);
+      return;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      exact.add(String(value));
+      return;
+    }
+    if (typeof value !== 'object' || depth >= MAX_INPUT_DEPTH || isProxyValue(value)) return;
+    const proto = Object.getPrototypeOf(value);
+    if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return;
+    for (const key of Object.keys(value)) {
+      // A field's name is an input too (an operator key such as `$ne` in a parsed body), matched whole.
+      if (!Array.isArray(value) && key.length <= MAX_INPUT_LENGTH) exact.add(key);
+      const descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value')) walk(descriptor.value, depth + 1);
+      if (full()) return;
+    }
+  };
+  for (const coordinate of coordinates) {
+    let values;
+    try {
+      values = read(coordinate);
+    } catch {
+      values = null;
+    }
+    if (!Array.isArray(values)) {
+      complete = false;
+      continue;
+    }
+    any = true;
+    for (const value of values) {
+      try {
+        walk(value, 0);
+      } catch {
+        // A value that cannot be walked adds nothing.
+      }
+    }
+  }
+  // More inputs than are kept: one left out might have matched.
+  if (full()) complete = false;
+  return any ? { exact, contained, complete } : UNRESOLVED;
+}
 
 /** File name of the probe map a build writes next to its output. */
 export const PROBE_MAP_FILE = 'patchstack-probes.json';
@@ -682,6 +749,21 @@ export function installProbeRuntime() {
       const store = checkContext.store(kind, self, false);
       return store !== null && store.has(name) ? store.get(name) : UNRESOLVED;
     },
+    // The current request's input values at `coordinates` (every query and body value without), as
+    // strings: read once per request and coordinates, when a check first asks, and bounded.
+    requestInputs(coordinates) {
+      const frame = currentFrame();
+      if (frame === null || !frames.has(frame) || typeof frame.inputs !== 'function') return UNRESOLVED;
+      const list = coordinates ?? DEFAULT_INPUT_COORDINATES;
+      const key = list.join('\u0000');
+      frame.inputCache ??= new Map();
+      let found = frame.inputCache.get(key);
+      if (found === undefined) {
+        found = readRequestInputs(frame.inputs, list);
+        if (frame.inputCache.size < MAX_STATE_KEYS) frame.inputCache.set(key, found);
+      }
+      return found;
+    },
     store(scope, self, create = true) {
       if (scope === 'request') {
         const frame = currentFrame();
@@ -1165,7 +1247,7 @@ export function installProbeRuntime() {
   // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
   define('runInRequest', function runInRequest(request, fn, ...args) {
     if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0)) return fn(...args);
-    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, ...described } = request ?? {};
+    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, ...described } = request ?? {};
     // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
     // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
     // peer }` so a request whose rules never compare with its host costs nothing.
@@ -1194,7 +1276,7 @@ export function installProbeRuntime() {
     } catch {
       entry = null;
     }
-    const frame = { request: described, hostSource, host: undefined, state: null, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
+    const frame = { request: described, hostSource, host: undefined, inputs: typeof inputs === 'function' ? inputs : null, inputCache: null, state: null, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
     frames.add(frame);
     const close = () => {
       frame.open = false;

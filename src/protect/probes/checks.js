@@ -49,6 +49,14 @@ const COMPARE_TYPES = new Set(['lessThan', 'lessThanOrEqual', 'greaterThan', 'gr
 const OPERAND_TYPES = new Set(['equals', 'notEquals', 'startsWith', 'within', 'in', 'hostIn', ...COMPARE_TYPES]);
 const STATE_TYPES = new Set(['calls', 'total', 'remember']);
 const STATE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+// A request input, addressed as request rules and the input map address it: a query or body field (a
+// dotted path, `*` for every element), a cookie, or the whole query string or body.
+export const REQUEST_COORDINATE = /^(?:(?:get|post)\.[^\s]{1,256}|cookie\.[^\s.]{1,128}|query|body)$/;
+/** The shortest request string that counts as having reached a longer value inside it. */
+export const MIN_FROM_REQUEST_LENGTH = 8;
+/** The longest request string looked for inside a longer value, and the longest value looked in. */
+const MAX_FROM_REQUEST_CONTAINED = 256;
+const MAX_FROM_REQUEST_TEXT = 4096;
 const VARIABLE = /^\$(site|request|instance)\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
 /** Most keys a state leaf keeps per request or per `this`. */
 export const MAX_STATE_KEYS = 64;
@@ -222,6 +230,11 @@ function leafProblem(type, value) {
     return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0) ? null : `${type} takes a non-negative limit or none`;
   }
   if (type === 'remember') return value === undefined ? null : 'remember takes no value';
+  if (type === 'fromRequest') {
+    if (value === undefined) return null;
+    return Array.isArray(value) && value.length > 0 && value.length <= CHECK_LIMITS.maxListItems && value.every((c) => typeof c === 'string' && REQUEST_COORDINATE.test(c))
+      ? null : 'fromRequest takes a list of request coordinates (get.<name>, post.<path>, cookie.<name>, query, body) or none';
+  }
   return null;
 }
 
@@ -533,7 +546,7 @@ const NODE_TYPES = (() => {
 })();
 const IS_PROXY = typeof NODE_TYPES?.isProxy === 'function' ? NODE_TYPES.isProxy : null;
 const IS_KEY_OBJECT = typeof NODE_TYPES?.isKeyObject === 'function' ? NODE_TYPES.isKeyObject : null;
-const isProxyValue = (v) => IS_PROXY !== null && IS_PROXY(v);
+export const isProxyValue = (v) => IS_PROXY !== null && IS_PROXY(v);
 
 /**
  * A key object as Node made it: Node says it is one, it is no Proxy, its prototype is one of the key
@@ -811,6 +824,37 @@ function nativeLeaf(check, phase, uses) {
   if (STATE_TYPES.has(type)) return stateLeaf(check, phase, uses);
   if (hasOwn(check, 'ref') || OPERAND_TYPES.has(type) || type === 'ownKeyOf') return operandLeaf(check, phase, uses);
   switch (type) {
+    case 'fromRequest': {
+      uses.request = true;
+      const coordinates = Array.isArray(value) ? value : null;
+      // Whether the value came from the current request: it equals one of the request's values or field
+      // names, or holds one of its strings of 8 to 256 characters (a URL built around a query parameter).
+      // Names and numbers match whole values only. Lazy: the inputs are read when a check first asks, once
+      // per request. A coordinate that could not be read leaves a check that found nothing inconclusive.
+      return (v, budget) => {
+        if (typeof v !== 'string' && typeof v !== 'number') return false;
+        const text = String(v);
+        if (text.length > CHECK_LIMITS.maxTextLength) return undefined;
+        const context = budget?.context;
+        let inputs;
+        try {
+          inputs = context && typeof context.requestInputs === 'function' ? context.requestInputs(coordinates) : UNRESOLVED;
+        } catch {
+          inputs = UNRESOLVED;
+        }
+        if (inputs === UNRESOLVED || inputs === null || typeof inputs !== 'object') return undefined;
+        if (inputs.exact.has(text)) return true;
+        if (typeof v === 'string' && text.length >= MIN_FROM_REQUEST_LENGTH && text.length <= MAX_FROM_REQUEST_TEXT) {
+          // Each search costs by the length looked in, so a long value against many inputs stays bounded.
+          const cost = 1 + (text.length >> 8);
+          for (const input of inputs.contained) {
+            for (let i = 0; i < cost; i++) if (!spend(budget)) return undefined;
+            if (input.length <= MAX_FROM_REQUEST_CONTAINED && text.includes(input)) return true;
+          }
+        }
+        return inputs.complete ? false : undefined;
+      };
+    }
     case 'brand': {
       const tests = (Array.isArray(value) ? value : [value]).map((name) => BRAND_TESTS[name]).filter(Boolean);
       return (v) => tests.some((t) => t(v));

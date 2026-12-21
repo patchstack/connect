@@ -189,11 +189,12 @@ rules use, at most once a minute per rule and probe.
 An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
 `PATCHSTACK_PROBES=0`):
 
-- `X-Patchstack-Probes: experimental-4`, the probe rule format the guard reads: a capability, the same on
+- `X-Patchstack-Probes: experimental-5`, the probe rule format the guard reads: a capability, the same on
   every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
   know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
   `action: "patch"` only to `experimental-3` and later, and the comparing, counting, kind and state checks
-  and the `experimental_site` field (below) only to `experimental-4` and later. A cached bundle is revalidated (`If-None-Match`)
+  and the `experimental_site` field (below) only to `experimental-4` and later, and `fromRequest` only to
+  `experimental-5` and later. A cached bundle is revalidated (`If-None-Match`)
   only by a fetch with the same claim, so a cache written without probes, or for an older format, never
   earns a 304 that keeps probe rules from the guard.
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
@@ -516,6 +517,23 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   `not` or a `where`, and reads one value (no `*`). Outside a request, request state is
   not kept and the leaf is inconclusive. At most 64 keys per request or object. Rules with request state
   give every request a context, even with no rule blocking.
+- Came from the request. `fromRequest` holds where the value equals one of the values or field names of
+  the request being served, or holds one of its strings of 8 to 256 characters (a URL built around a query
+  parameter); field names and numbers match whole values only: `{all: [{on: "arg:0.url", type: "regex",
+  value: "/^https?:\\/\\//i"}, {on: "arg:0.url", type: "fromRequest", value: ["get.target",
+  "post.target"]}]}` blocks an absolute URL the request supplied and lets the application's own through.
+  `value` lists request coordinates as request rules write them (`get.<name>`, `post.<path>`,
+  `cookie.<name>`, `query`, `body`); without it, every query and body value counts, which matches more of
+  the application's own values, so a blocking rule should name its coordinates. The build's input map says
+  which inputs reach a package's calls: `fromRequestCoordinates(map, { package, api })` (from
+  `@patchstack/connect/probes`) lists them, from the map's proven flows into modelled sinks and its
+  dependency call links. The inputs are read when a check first asks, once per request, at most 256
+  values and names of up to 4,096 characters: the query string from the request's URL, and the body a
+  Node framework parsed onto `req.body` by then (a JSON text body is parsed; other text is not read). A
+  body that was not parsed (a fetch `Request`'s, or under the Node server seam) is not read: where a
+  coordinate cannot be read and nothing else matched, the check is inconclusive, as it is outside a
+  request. Like state checks, a `fromRequest` rule runs every request in a request frame, in monitor mode
+  too.
 - `scope`: `request` (default) or `caller`. With `request`, a block throws only where the request's
   handler receives the error, as above, and is reported everywhere else. `caller` says the target's callers
   are known to catch what it throws (a parser that runs inside a library callback that catches, such as
