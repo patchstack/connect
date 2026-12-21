@@ -202,3 +202,110 @@ describe('fromRequest coordinates from the input map', () => {
     }
   });
 });
+
+describe('$request.method and $request.query.<name>', () => {
+  let events: any[];
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    events = [];
+    configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: false });
+  });
+
+  it('compare a value at the probe with the request\'s method or one query value, inconclusive outside a request', () => {
+    // A redirect target built from a query value is the one the request asked for, on a GET.
+    const { name, exports: lib } = load(`exports.redirect = function redirect(to, method) { return [to, method]; };`);
+    activateProbeRules([
+      { id: 'q', probe: { package: name, function: 'exports.redirect' }, mode: 'block', check: { all: [{ on: 'arg:0', type: 'equals', ref: '$request.query.next' }, { on: 'arg:0', type: 'startsWith', value: '//' }] } },
+      { id: 'm', probe: { package: name, function: 'exports.redirect' }, mode: 'block', check: { all: [{ on: 'arg:1', type: 'equals', ref: '$request.method' }, { on: 'arg:1', type: 'equals', value: 'DELETE' }] } },
+    ]);
+    const get = (query: Record<string, unknown[]>) => ({ method: 'get', path: '/go', inputs: inputs(query) });
+    expect(outcome(() => runInProbeRequest(get({ 'get.next': ['//elsewhere.test'] }), () => lib.redirect('//elsewhere.test')))).toBe('blocked');
+    // The application's own value, another query value, an absent one, or a name given twice: not this.
+    expect(outcome(() => runInProbeRequest(get({ 'get.next': ['/home'] }), () => lib.redirect('//cdn.site.test')))).toBe('ran');
+    events.length = 0;
+    expect(outcome(() => runInProbeRequest(get({ 'get.next': [] }), () => lib.redirect('//cdn.site.test')))).toBe('ran');
+    // Not sent is not unknown: nothing inconclusive is said.
+    expect(events.filter((e) => e.ruleId === 'q')).toEqual([]);
+    expect(outcome(() => runInProbeRequest(get({ 'get.next': [['//a.test', '//b.test']] }), () => lib.redirect('//a.test')))).toBe('ran');
+    expect(events.some((e) => e.ruleId === 'q' && e.inconclusive)).toBe(true);
+    // The method, upper-cased as sent.
+    expect(outcome(() => runInProbeRequest({ method: 'delete', path: '/x' }, () => lib.redirect('/x', 'DELETE')))).toBe('blocked');
+    expect(outcome(() => runInProbeRequest({ method: 'GET', path: '/x' }, () => lib.redirect('/x', 'DELETE')))).toBe('ran');
+    // Outside a request there is no method to compare with.
+    events.length = 0;
+    expect(outcome(() => lib.redirect('/x', 'DELETE'))).toBe('ran');
+    expect(events.some((e) => e.ruleId === 'm' && e.inconclusive)).toBe(true);
+  });
+
+  it('take them only as something to compare with, never as a list, a range or a limit', () => {
+    expect(checkProblem({ on: 'arg:0', type: 'in', ref: '$request.query.list' })).toMatch(/compare with/);
+    expect(checkProblem({ on: 'arg:0', type: 'hostIn', ref: '$request.query.host' })).toMatch(/compare with/);
+    expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'n', scope: 'request', ref: '$request.query.max' })).toMatch(/compare with/);
+    expect(checkProblem({ on: 'arg:0', type: 'lessThan', ref: '$request.query.n' })).toBeNull();
+    expect(checkProblem({ on: 'arg:0', type: 'remember', key: 'method', scope: 'request' })).toMatch(/request's own/);
+    expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$request.query.a.b' })).toMatch(/unknown variable/);
+  });
+});
+
+describe('callDepth', () => {
+  let events: any[];
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    events = [];
+    configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: true });
+  });
+
+  it('counts the calls of a probed function running in one chain, through helpers and awaits, not another chain\'s', async () => {
+    // A decoder that reads a nested message through a helper, as protobufjs does.
+    const { name, exports: lib } = load(`
+      function readNested(n, step) { return exports.decode(n - 1, step); }
+      exports.decode = function decode(n, step) { if (n === 0) return 0; return 1 + readNested(n, step); };
+      exports.decodeAsync = async function decodeAsync(n, wait) { if (n === 0) return 0; await wait(); return 1 + await exports.decodeAsync(n - 1, wait); };
+    `);
+    activateProbeRules([
+      { id: 'deep', probe: { package: name, function: 'exports.decode' }, mode: 'block', outsideRequest: 'block', check: { on: 'args', type: 'callDepth', value: 20 } },
+      { id: 'deepAsync', probe: { package: name, function: 'exports.decodeAsync' }, mode: 'block', outsideRequest: 'block', check: { on: 'args', type: 'callDepth', value: 20 } },
+    ]);
+    expect(lib.decode(19)).toBe(19);
+    expect(outcome(() => lib.decode(25))).toBe('blocked');
+    // Calls that ended do not count: the next shallow call runs.
+    expect(lib.decode(5)).toBe(5);
+    const tick = () => new Promise((r) => setImmediate(r));
+    await expect(lib.decodeAsync(19, tick)).resolves.toBe(19);
+    await expect(lib.decodeAsync(25, tick)).rejects.toMatchObject({ code: 'PATCHSTACK_PROBE_BLOCKED' });
+    // Two chains of 15 at once interleave on the event loop; neither sees the other's calls.
+    await expect(Promise.all([lib.decodeAsync(15, tick), lib.decodeAsync(15, tick)])).resolves.toEqual([15, 15]);
+  });
+
+  it('is read at the call itself only', () => {
+    expect(checkProblem({ on: 'args', type: 'callDepth', value: 64 })).toBeNull();
+    expect(checkProblem({ on: 'arg:0', type: 'callDepth', value: 64 })).toMatch(/on is args/);
+    expect(checkProblem({ on: 'args', type: 'callDepth', value: -1 })).toMatch(/non-negative/);
+    expect(checkProblem({ on: 'args', type: 'callDepth', value: 257 })).toMatch(/up to 256/);
+  });
+
+  it('puts Error\'s stack settings back, and is inconclusive where the stack cannot be read that far', () => {
+    const { name, exports: lib } = load(`exports.walk = function walk(n) { return n === 0 ? 0 : 1 + exports.walk(n - 1); };`);
+    activateProbeRules([{ id: 'w', probe: { package: name, function: 'exports.walk' }, mode: 'block', outsideRequest: 'block', check: { on: 'args', type: 'callDepth', value: 3 } }]);
+    const prepare = (_: Error, s: unknown) => s;
+    const savedPrepare = Error.prepareStackTrace;
+    const savedLimit = Error.stackTraceLimit;
+    Error.prepareStackTrace = prepare as any;
+    Error.stackTraceLimit = 7;
+    try {
+      expect(lib.walk(2)).toBe(2);
+      expect(Error.prepareStackTrace).toBe(prepare);
+      expect(Error.stackTraceLimit).toBe(7);
+    } finally {
+      Error.prepareStackTrace = savedPrepare;
+      Error.stackTraceLimit = savedLimit;
+    }
+    // A deep stack of other frames above a shallow call: more than 16 frames per level, so unknown.
+    const { exports: wrap } = load(`exports.nest = function nest(n, f) { return n === 0 ? f() : exports.nest(n - 1, f); };`);
+    events.length = 0;
+    expect(wrap.nest(200, () => lib.walk(0))).toBe(0);
+    expect(events.some((e) => e.ruleId === 'w' && e.inconclusive)).toBe(true);
+  });
+});

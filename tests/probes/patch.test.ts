@@ -251,6 +251,39 @@ describe('patch rules', () => {
     expect(probeRuleProblem(patchRule([{ op: 'set', at: 'this.x', value: 1 }]))).toContain('only in place');
   });
 
+  it('fill words or bytes from a secure random source, as many as the value replaced (crypto-js random)', () => {
+    // crypto-js 3 made random words with Math.random.
+    const lib = load(`
+      function WordArray(words, sigBytes) { this.words = words; this.sigBytes = sigBytes; }
+      exports.random = function random(nBytes) { var words = []; for (var i = 0; i < nBytes; i += 4) words.push((Math.random() * 0x100000000) | 0); return new WordArray(words, nBytes); };
+      exports.salt = function salt(n) { return Buffer.alloc(n, 7); };
+    `, { returnProbes: true });
+    activate(
+      patchRule([{ op: 'set', at: 'return.words', generator: 'random_words', in_place: true }], { id: 'w', probe: { package: 'lib', function: 'exports.random' }, check: { on: 'return.words', type: 'present' } }),
+      patchRule([{ op: 'set', at: 'return', generator: 'random_bytes' }], { id: 'b', probe: { package: 'lib', function: 'exports.salt' }, check: { on: 'return', type: 'present' } }),
+    );
+    const random = Math.random;
+    Math.random = () => 0;
+    try {
+      const a = lib.random(16);
+      const b = lib.random(16);
+      expect(a.sigBytes).toBe(16);
+      expect(a.words).toHaveLength(4);
+      expect(a.words.every((w: number) => Number.isInteger(w) && w >= -0x80000000 && w <= 0x7fffffff)).toBe(true);
+      expect(a.words).not.toEqual([0, 0, 0, 0]);
+      expect(a.words).not.toEqual(b.words);
+    } finally {
+      Math.random = random;
+    }
+    const salt = lib.salt(12);
+    expect(Buffer.isBuffer(salt)).toBe(true);
+    expect(salt).toHaveLength(12);
+    expect([...salt].every((x) => x === 7)).toBe(false);
+    expect(probeRuleProblem(patchRule([{ op: 'return', generator: 'random_bytes' }]))).toContain('needs a length');
+    expect(probeRuleProblem(patchRule([{ op: 'set', at: 'arg:0', generator: 'random_words', length: 5000 }]))).toContain('from 1 to 4096');
+    expect(probeRuleProblem(patchRule([{ op: 'set', at: 'arg:0', generator: 'random_bytes', length: 32 }]))).toBeNull();
+  });
+
   it('replace a return value where return probes are compiled in', () => {
     const lib = load('exports.f = function f(s) { return { ok: s, extra: 1 }; };', { returnProbes: true });
     activate(patchRule([{ op: 'delete', at: 'return', keys: ['extra'] }], { check: { on: 'return.extra', type: 'present' } }));

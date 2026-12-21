@@ -88,9 +88,9 @@ export const ADVISORY_PACKAGES: readonly string[] = Object.freeze([
 ]);
 
 // Packages whose fixes a rule can only express on what a helper returns (node-forge's parsed
-// certificates and signatures, nodemailer's parsed addresses): they get return probes whatever
-// `returnProbes` says.
-export const RETURN_PROBE_PACKAGES: readonly string[] = Object.freeze(['node-forge', 'nodemailer']);
+// certificates and signatures, nodemailer's parsed addresses, crypto-js's random words): they get return
+// probes whatever `returnProbes` says.
+export const RETURN_PROBE_PACKAGES: readonly string[] = Object.freeze(['crypto-js', 'node-forge', 'nodemailer']);
 
 /** Whether a package's functions get return probes: those above always, the rest as `returnProbes` says. */
 export function returnProbesFor(name: string | null, returnProbes: boolean | readonly string[] | undefined): boolean {

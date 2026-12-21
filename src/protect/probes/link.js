@@ -127,16 +127,17 @@ function countLink(ps, delta) {
 // Every linked protection, by owner: an event goes to the protection whose rule raised it, an error to all.
 const links = new Map();
 
-/** The owner of the probe rules a guard applies as its module loads, before its protection exists. */
+/** The owners of the probe rules a guard applies as its module loads, before its protection exists. */
 const STARTUP_OWNER = 'startup';
+const STARTUP_PATCH_OWNER = 'startup-patch';
 /** Startup events kept for the protection that takes the rules over, which reports them as its own. */
 const STARTUP_EVENTS = 64;
 let startupEvents = [];
 
 /**
- * The `configuration` rules of the newest bundle given: the last that is a rules bundle at all, as the
- * protection itself prefers the bundle it fetched to the one it shipped with, so a rule withdrawn since
- * is not applied from an older copy.
+ * The `configuration` and `patch` rules of the newest bundle given: the last that is a rules bundle at
+ * all, as the protection itself prefers the bundle it fetched to the one it shipped with, so a rule
+ * withdrawn since is not applied from an older copy.
  */
 function startupRules(bundles) {
   const list = Array.isArray(bundles) ? bundles : [bundles];
@@ -145,31 +146,41 @@ function startupRules(bundles) {
     if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.firewall)) continue;
     if (bundle.experimental_probes_off === true) return [];
     const rules = Array.isArray(bundle.experimental_probes) ? bundle.experimental_probes : [];
-    return rules.filter((rule) => rule && typeof rule === 'object' && rule.action === 'configuration');
+    return rules.filter((rule) => rule && typeof rule === 'object' && (rule.action === 'configuration' || rule.action === 'patch'));
   }
   return [];
 }
 
 /**
- * Apply the `configuration` probe rules a guard already holds — from the last bundle it fetched, else
- * its bundled rules — as its module loads. The protection is built on the first request, after the
- * application has set itself up; a rule about a setting the application makes at startup (a trusted
- * proxy range, a key it loads) would see nothing by then. Only configuration rules start here, and only
- * to report: nothing blocks or changes a call before the protection, with its mode and its options, is
- * built. The first protection that links takes them over, and reports what they found as its own; one
- * that applies no probe rules ends them. Where no protection is ever built, they stay on and keep saying
- * what they find in the application's log. Never throws; false where nothing applied.
+ * Apply the `configuration` and `patch` probe rules a guard already holds — from the last bundle it
+ * fetched, else its bundled rules — as its module loads. The protection is built on the first request,
+ * after the application has set itself up; a rule about a setting or an object the application makes at
+ * startup (a trusted proxy range, a verifier built from a key) would see nothing by then.
+ *   - Configuration rules only report.
+ *   - Patch rules change calls from here, in each rule's own mode, unless the guard runs in dry-run
+ *     (`options.mode` other than "block", or `PATCHSTACK_MODE=dry-run`), where they only report. A patch
+ *     never stops a call, so it is safe outside a request.
+ *   - Block rules wait for the protection, with its mode and options: a block here could stop the
+ *     application starting.
+ * The first protection that links takes them over, and reports what they found as its own; one that
+ * applies no probe rules ends them. Where no protection is ever built, they stay on. Never throws; false
+ * where nothing applied.
  */
-export function startProbeRules(bundles) {
+export function startProbeRules(bundles, options = {}) {
   try {
     if (links.size > 0 || linkedProbeOwners() > 0) return false;
     const rules = startupRules(bundles);
     if (rules.length === 0) return false;
+    // As the protection will decide it: the environment, then the site's enforcement setting in the newest
+    // bundle that has one, then the caller's mode, else block (the guards' default).
+    const env = environmentValue('PATCHSTACK_MODE');
+    const set = [...(Array.isArray(bundles) ? bundles : [])].reverse().find((b) => b?.enforcement === 'block' || b?.enforcement === 'dry-run')?.enforcement;
+    const mode = env === 'block' || env === 'dry-run' ? env : set ?? (options?.mode === 'dry-run' ? 'dry-run' : 'block');
     const ps = installProbeRuntime();
     if (!ps || probeStatus()?.disabled) return false;
     const said = new Set();
     startupEvents = [];
-    links.set(STARTUP_OWNER, {
+    const startupLink = {
       report(event) {
         if (startupEvents.length < STARTUP_EVENTS) startupEvents.push(event);
         // What a configuration rule finds is said in the application's log at once, as a linked
@@ -181,9 +192,12 @@ export function startProbeRules(bundles) {
         }
       },
       error: () => {},
-    });
+    };
+    links.set(STARTUP_OWNER, startupLink);
+    links.set(STARTUP_PATCH_OWNER, startupLink);
     ps.configure({ reportWithOwner: dispatchReport, onError: dispatchError });
-    ps.activate(rules, { owner: STARTUP_OWNER, forceMonitor: true, reportEveryMs: 0 });
+    ps.activate(rules.filter((rule) => rule.action === 'configuration'), { owner: STARTUP_OWNER, forceMonitor: true, reportEveryMs: 0 });
+    ps.activate(rules.filter((rule) => rule.action === 'patch'), { owner: STARTUP_PATCH_OWNER, forceMonitor: mode !== 'block', reportEveryMs: 0 });
     return true;
   } catch {
     return false;
@@ -195,13 +209,16 @@ export function endStartupProbes(take) {
   // Nothing started here: nothing to end, and no runtime to install for it.
   if (!links.has(STARTUP_OWNER)) return;
   try {
-    installProbeRuntime()?.activate([], { owner: STARTUP_OWNER });
+    const ps = installProbeRuntime();
+    ps?.activate([], { owner: STARTUP_OWNER });
+    ps?.activate([], { owner: STARTUP_PATCH_OWNER });
   } catch {
     // No runtime: nothing was started.
   }
   const events = startupEvents;
   startupEvents = [];
   links.delete(STARTUP_OWNER);
+  links.delete(STARTUP_PATCH_OWNER);
   if (typeof take === 'function') for (const event of events) take(event);
 }
 
@@ -369,6 +386,9 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
       // header cut short keeps it.
       const nonlinear = (now.rejected ?? []).filter((e) => typeof e === 'object' && /linear-time pattern/.test(String(e.reason)));
       if (nonlinear.length > 0) parts.splice(parts.length - 1, 0, `nonlinear=${ids(nonlinear)}`);
+      // Active patch and configuration rules that came after their package loaded: they apply to calls
+      // from now on, and objects built before keep their state until a restart. Only when there are any.
+      if ((now.restart ?? []).length > 0) parts.splice(1, 0, `restart=${ids(now.restart)}`);
       let text = parts.join(';');
       if (text.length > MAX_STATE_CHARS) text = `${text.slice(0, MAX_STATE_CHARS).replace(/[,;=][^,;=]*$/, '')};truncated=1`;
       return text;

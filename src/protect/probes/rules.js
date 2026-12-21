@@ -170,7 +170,7 @@ function leavesOf(check, out = [], depth = 0) {
   return out;
 }
 
-const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'count']);
+const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'maxNodes', 'maxBytes', 'callDepth', 'countMatches', 'count']);
 
 /** `typeof` leaves that hold where they are not negated: a single type there reads as "is", and means "is not". */
 function plainTypeofLeaves(check, out = [], depth = 0, negated = false) {
@@ -216,7 +216,7 @@ const FIXED_COST_TYPES = new Set([
  */
 export function checkCostVaries(check) {
   return leavesOf(check).some((l) =>
-    !FIXED_COST_TYPES.has(l.type) || l.ref !== undefined || l.where !== undefined || l.match !== undefined || (typeof l.on === 'string' && l.on.split('.').includes('*')));
+    !FIXED_COST_TYPES.has(l.type) || l.ref !== undefined || l.where !== undefined || l.match !== undefined || (typeof l.on === 'string' && l.on.split('.').some((seg) => seg === '*' || seg === '**')));
 }
 
 /**
@@ -250,7 +250,7 @@ export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } =
   if (leaves.some((l) => l.type === 'hostIn' && l.ref === '$request.host')) {
     errors.push('hostIn with $request.host is decided by the request being checked, and inconclusive behind a proxy that is not trusted: compare with $site.hosts');
   }
-  if (leaves.some((l) => WALKING_TYPES.has(l.type) || (typeof l.on === 'string' && l.on.split('.').includes('*')) || (l.type === 'fromRequest' && l.value === undefined))) {
+  if (leaves.some((l) => WALKING_TYPES.has(l.type) || (typeof l.on === 'string' && l.on.split('.').some((seg) => seg === '*' || seg === '**')) || (l.type === 'fromRequest' && l.value === undefined))) {
     warnings.push('the check walks the value (keys, depth, every element or every request input): on a function called often with large values it costs CPU on each call; a monitor rule pauses past 100 ms a second');
   }
   for (const leaf of plainTypeofLeaves(rule?.check)) {

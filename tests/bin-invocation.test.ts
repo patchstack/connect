@@ -117,6 +117,32 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('probes instrument with no flags gives nodemailer and node-forge their return probes', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-return-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { nodemailer: '6.9.0', 'node-forge': '1.3.0', qs: '6.10.2' } }));
+      const lib = 'exports.parse = function parse(s) { return { s: String(s) }; };\n';
+      for (const [name, version] of [['nodemailer', '6.9.0'], ['node-forge', '1.3.0'], ['qs', '6.10.2']]) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version }));
+        writeFileSync(path.join(project, 'node_modules', name, 'index.js'), lib);
+      }
+      const run = spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: project, encoding: 'utf8' });
+      expect(run.status, run.stderr).toBe(0);
+      const read = (name: string) => readFileSync(path.join(project, 'node_modules', name, 'index.js'), 'utf8');
+      expect(read('nodemailer')).toContain('__psf.r(');
+      expect(read('node-forge')).toContain('__psf.r(');
+      expect(read('qs')).not.toContain('__psf.r(');
+      // --no-return-probes turns them off, the default ones included.
+      expect(spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+      const off = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--no-return-probes'], { cwd: project, encoding: 'utf8' });
+      expect(off.status, off.stderr).toBe(0);
+      expect(read('nodemailer')).not.toContain('__psf.r(');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('protect says what is still to happen for probes, and --remove-probes puts node_modules back', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
     try {

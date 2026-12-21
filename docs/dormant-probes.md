@@ -191,15 +191,19 @@ rules use, at most once a minute per rule and probe.
 An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
 `PATCHSTACK_PROBES=0`):
 
-- `X-Patchstack-Probes: experimental-8`, the probe rule format the guard reads: a capability, the same on
+- `X-Patchstack-Probes: experimental-9`, the probe rule format the guard reads: a capability, the same on
   every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
   know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
   `action: "patch"` only to `experimental-3` and later, and the comparing, counting, kind and state checks
   and the `experimental_site` field (below) only to `experimental-4` and later, `fromRequest` only to
   `experimental-5` and later, and the `class` field and `where` on `fromRequest` (so the shell and path class rules) only to
   `experimental-6` and later, the `inconclusive` and `outsideRequest` fields only to `experimental-7`
-  and later, and the `inherited` check and the `$env.<NAME>` and `$now` variables only to
-  `experimental-8` and later. An `experimental-8` client also rejects a rule whose pattern is outside the
+  and later, the `inherited` check and the `$env.<NAME>` and `$now` variables only to
+  `experimental-8` and later, and `noProxy`, `bytes`, `inherited` with `{functions: true}`, the
+  `npm_config_*` proxy variables, ISO-8601 dates against `$now`, `**` in a path, `maxNodes`, `maxBytes`,
+  `callDepth`, `countMatches`, `read` on a leaf, `$request.method`, `$request.query.<name>` and the
+  `random_words` and `random_bytes` generators only to `experimental-9` and later.
+  An `experimental-8` client also rejects a rule whose pattern is outside the
   linear-time subset (below), so every pattern delivered to it should be in that subset. A cached bundle is revalidated (`If-None-Match`)
   only by a fetch with the same claim, so a cache written without probes, or for an older format, never
   earns a 304 that keeps probe rules from the guard.
@@ -219,7 +223,8 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   `pending`: a rule without a file whose function may be in a file not loaded yet. `rebuild`: the rule
   needs probes the build did not write (patch sites, or return probes), which a rebuild adds.
   `rejected`: the rule is not valid for this version (the reason goes to `onError`).
-  `nonlinear=…` comes before `rejected`, only when there are any, naming the rejected rules whose pattern is outside the
+  `restart=…` follows `active` where an active patch or configuration rule first arrived after its
+  package loaded (objects built before keep their state until a restart). `nonlinear=…` comes before `rejected`, only when there are any, naming the rejected rules whose pattern is outside the
   linear-time subset below: the rule needs rewriting, not a newer client.
 
 The coverage and the rule states change from fetch to fetch and do not choose which rules are served; the
@@ -380,7 +385,7 @@ instrumented by the build plugins, each parsed as its extension says. The load-t
 instrument JavaScript only.
 
 Options common to every integration: `include` (what to instrument, below, or `'*'`), `exclude`,
-`returnProbes` (`true` or a list of packages; node-forge and nodemailer, `RETURN_PROBE_PACKAGES`, get them
+`returnProbes` (`true` or a list of packages; crypto-js, node-forge and nodemailer, `RETURN_PROBE_PACKAGES`, get them
 unless it is `false`, as their fixes can only be checked on what a helper returns), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), and for the build plugins `cacheDir` (the plan cache they share with
 the load-time hooks, `plans-v<N>-build.json`; `false` turns it off). Edge targets instrument by default only
@@ -482,11 +487,12 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
 - `probe`: `package` (required), `versions` (npm or advisory range), `file`, `function` (the qualified name),
   `fingerprint`. At least one of `function` and `fingerprint`.
 - `check`: a leaf `{ on, type, value }`, `{ on, match }` with any request-engine match, or `all` / `any` /
-  `not` of checks. `on` is `arg:<n>` with an optional path (`arg:1.options.depth`, `*` for every element),
-  `args` (the parameters, or every argument where the function reads `arguments`), `this`, or `return`.
-  Types: `maxLength`, `maxDepth`, `maxKeys`, `deniedKeys` (keys anywhere in an object, a path array or a
-  dotted path string), `typeof`, `absent`, `present`, `falsy`, `truthy`, `equals`, `regex`, and the
-  types below. `regex` and the request-engine matches compare one
+  `not` of checks. `on` is `arg:<n>` with an optional path (`arg:1.options.depth`, `*` for every element,
+  `**` once for the value there and every value under it at any depth), `args` (the parameters, or every
+  argument where the function reads `arguments`), `this`, or `return`.
+  Types: `maxLength`, `maxDepth`, `maxKeys`, `maxNodes` and `maxBytes` (below), `deniedKeys` (keys
+  anywhere in an object, a path array or a dotted path string), `typeof`, `absent`, `present`, `falsy`,
+  `truthy`, `equals`, `regex`, `countMatches`, `callDepth`, and the types below. `regex` and the request-engine matches compare one
   scalar, so an object never matches them and a check never calls an application object's `toString`;
   `deep_key` takes a single `key`.
 - Checks read own data properties, as the request engine does: no application getter, no `toString`,
@@ -508,14 +514,53 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and does not
   block, unless the rule says `inconclusive: "block"` (below). `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
-- `inherited` (no value) holds where the last key of `on` is not an own property of the object before
+- `inherited` (no value, or `{"functions": true}`) holds where the last key of `on` is not an own property of the object before
   it, but is found as data (not a function, not `undefined`) on `Object.prototype` (the end of the
   object's prototype chain), `Array.prototype` or `Function.prototype`: what a polluted prototype gives a
   read like `config.proxy`. An absent key, an own one, defaults inherited from another object
   (`Object.create(defaults)`), and a class's methods and getters do not hold; a proxy on the way leaves
   it inconclusive. `{any: [{on: "arg:0.proxy", type:
   "inherited"}, {on: "arg:0.baseURL", type: "inherited"}]}` on the function that reads a client's options
-  blocks a request whose options a polluted prototype filled in.
+  blocks a request whose options a polluted prototype filled in. With `value: {"functions": true}` a
+  function there holds too (a polluted `adapter` or `transformRequest`), except one the prototype had
+  when the runtime loaded (`toString`, `push`), compared by identity, so a built-in replaced later holds.
+  Pollution that happened before Connect loaded is part of what it takes as built in.
+- `noProxy` (a NO_PROXY list as `value`, or a ref such as `$env.NO_PROXY`) holds where `on`, a host,
+  `host:port`, origin or URL, is one the list sends direct, read as the corrected clients read it: names
+  compared lowercase, without a trailing dot or brackets, IDN as punycode, IPv6 in canonical form and an
+  IPv4-mapped IPv6 address as its IPv4 address; `localhost`, `127.0.0.0/8`, `::1`, `0.0.0.0` and `::` as
+  one host; `.name` and `*.name` the name and every host under it; CIDR ranges (`10.0.0.0/8`,
+  `fd00::/8`); `:port` that port only; `*` every host. `hostIn` with `$env.NO_PROXY` keeps the reading the
+  vulnerable clients had, so `{all: [{on: "arg:2", type: "noProxy", ref: "$env.NO_PROXY"}, {not: {on:
+  "arg:2", type: "hostIn", ref: "$env.NO_PROXY"}}]}` on the client's proxy step holds for a request the
+  fix sends direct and the old reading sent through the proxy.
+- `**` reads the rest of the path at the value and at each value under it, through own keys, array
+  elements and `Map`/`Set` entries, each object once (a cycle is walked once), at most 64 levels down,
+  every step charged to the budget; deeper or past the budget is inconclusive. `arg:0.**.original` with
+  `equals "constructor"` finds a node of a template AST anywhere in it; `arg:0.**` with `count` and a
+  `where` on `item.key` reads the field names at every level of a filter's `and`/`or`.
+- `maxNodes` and `maxBytes` (a number) total a whole value: every value in it, each object once, counted
+  as one node, or as its bytes (a string's UTF-8 bytes, binary data's bytes, 8 for anything else, plus
+  each key's bytes), `Map` and `Set` entries included, and hold once the total passes the number. Every
+  value is charged to the budget, so a value of more than 100,000 nodes is inconclusive rather than
+  passed, and so is one holding a proxy or an accessor, which could hold any amount. The size of a JSON-RPC message
+  made of many small values, which no one length or depth limit catches.
+- `callDepth` (`on: "args"`, a number) holds where more calls of the probed function than the number are
+  running in the chain of calls the call is in, this one included: the function's own frames on the
+  stack, through any helpers between them and through the `async` functions awaiting it. Another
+  request's calls, running at the same time, are in another chain and do not count. Read from V8's
+  structured stack, up to 16 frames per level counted (4,096 at most): a stack that ends first, or a
+  runtime without it (or with `Error` frozen), is inconclusive. At most 256. A decoder's nesting limit
+  (protobufjs), at the decoder itself.
+- `countMatches` (`{"pattern": "/…/", "max": n}`) holds where a string holds more than `max` matches of
+  the pattern, counted without overlap, one step of budget each; the pattern is in the linear-time subset
+  (below), and a string longer than 1 MiB is inconclusive. `{"pattern": "/\\*\\*/", "max": 64}` limits
+  globstars in a glob (minimatch).
+- `read` on a comparing leaf (`equals`, `notEquals`, `in`, `lessThan`, ...) compares a field of binary data
+  instead of the value: `uint8`, `uint16le`, `uint16be`, `uint32le` or `uint32be`, `@` and a byte offset
+  (`"read": "uint32le@18"`, a zip local header's compressed size). The value is a Buffer, typed array,
+  `DataView` or `ArrayBuffer`; anything else, or data that ends before the field, has no field to
+  compare, so the leaf does not hold, `notEquals` included.
 - Patterns (`regex`, a `regex` match, and the `strip` and `replace` steps of a patch) must run in time
   proportional to the text they read, which is what lets a check read a whole value. A rule with any other
   pattern is rejected, with the reason, at delivery and by `probes lint`; it never runs in a reduced form.
@@ -546,16 +591,26 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   inconclusive. A list read through a ref is walked as data, at most 64 elements; `$site.hosts` goes
   only with `hostIn` and `in`.
 - Variables. `$site.hosts` is the site's own hostnames; `$site.<name>` a value the site sets (an expected
-  JWT audience, a depth limit); `$request.host` the current request's host; `$request.<key>` and
+  JWT audience, a depth limit); `$request.host` the current request's host; `$request.method` its method,
+  upper case, and `$request.query.<name>` the value of one query parameter (where the query does not have
+  it, the leaf does not hold; inconclusive where it has the name twice or a nested value): values the request sent, so
+  they go only with `equals`, `notEquals`, `startsWith` and the numeric comparisons, never as a list,
+  range or limit, and `method` and `query` are not state keys; `$request.<key>` and
   `$instance.<key>` what a state leaf kept; `$env.<NAME>` one of the proxy variables HTTP clients follow
-  (`NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, each also in lower case), read from the process's environment
+  (`NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, each also in lower case, and npm's `npm_config_no_proxy`,
+  `npm_config_proxy`, `npm_config_http_proxy` and `npm_config_https_proxy`), read from the process's environment
   when the rule is applied, never from a request, and absent where it is not set. `hostIn` reads
-  `$env.NO_PROXY` (or `no_proxy`) as proxy-from-env, which axios uses, reads it: entries split on commas
+  `$env.NO_PROXY` (or `no_proxy`, `npm_config_no_proxy`) as proxy-from-env, which axios uses, reads it: entries split on commas
   and spaces, case ignored; `*` every host; an entry with `:<port>` only for that port (a URL without one
   has its scheme's); an entry starting with `.` or `*` every host whose name ends with the rest
   (`*example.com` also matches `badexample.com`, as the clients do); any other that host exactly. Rules
   read whichever spelling the client reads first. `HTTP_PROXY` and `HTTPS_PROXY` are one URL; `$now` the time, in milliseconds, when the check runs (`{on: "arg:0.exp", type: "lessThan",
-  ref: "$now", factor: 0.001}` for a token whose `exp`, in seconds, has passed). The site's hostnames are never taken from the request being
+  ref: "$now", factor: 0.001}` for a token whose `exp`, in seconds, has passed). Compared with `$now`,
+  an ISO-8601 date or date-time string (`2026-12-21`, `2026-12-21T10:00:00.000Z`) is its time in
+  milliseconds, read as `Date` reads it, so `{on: "arg:0.expiresAt", type: "lessThan", ref: "$now"}`
+  holds for a delegation that has expired; leave `factor` out there. A string of 9 to 15 digits is the
+  number it writes, as a number is (seconds take `factor: 0.001`); a shorter run of digits (`2030`,
+  `20300101`) and a day its month does not have are not times, and the leaf does not hold. The site's hostnames are never taken from the request being
   checked. They are merged from the hostnames delivered with the rules (`experimental_site: { hosts,
   values }` in the bundle), the platform's environment as the process starts (Vercel `VERCEL_URL`,
   `VERCEL_BRANCH_URL`, `VERCEL_PROJECT_PRODUCTION_URL`; Netlify `URL`, `DEPLOY_PRIME_URL`, `DEPLOY_URL`;
@@ -585,12 +640,17 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   an object (`{on: "arg:0", type: "count", value: 2, where: {on: "item.key", type: "startsWith", value:
   "$ACTION_REF_"}}`). Each element costs budget; a count that runs out is inconclusive. `*` reads the
   values of the same collections.
-- State. `calls` counts the calls that reach it, `total` sums a number, `remember` keeps a value, under
+- State. `calls` counts the calls that reach it, `total` sums a number, `bytes` sums the bytes each
+  value carries (a Buffer, typed array, `ArrayBuffer` or `DataView` by its byte length, a string as
+  UTF-8; anything else carries none), `remember` keeps a value, under
   `key`, per request (`scope: "request"`) or per `this` (`scope: "instance"`, dropped with the object).
-  `calls` and `total` hold past a `value` limit, or past a ref times its `factor` (`{on: "arg:0.length",
+  `calls`, `total` and `bytes` hold past a `value` limit, or past a ref times its `factor` (`{on: "arg:0.length",
   type: "total", key: "out", scope: "instance", ref: "$instance.in", factor: 100}`, a ratio of two sums);
   `remember` never holds and keeps the value, a scalar only, for a later `$request.<key>` or
-  `$instance.<key>`. A sum only grows: negative numbers are not added. Keys are shared by every rule, so
+  `$instance.<key>`. `bytes` on a stream's write or transform with `scope: "instance"` counts what has
+  passed through that one stream: `{on: "arg:0", type: "bytes", key: "body", scope: "instance", ref:
+  "this.maxBodyLength"}` on follow-redirects' `RedirectableRequest.write` holds once a string body passes
+  the limit in bytes, where the client counted UTF-16 units. A sum only grows: negative numbers are not added. Keys are shared by every rule, so
   two probes of one advisory can feed one another (`$instance.in` above); name them for the advisory. A
   state leaf counts whenever evaluation reaches it and never holds by keeping a value, so it goes only at
   the top of a check or directly in an `any` there (first, so it is always reached), never under `all`,
@@ -676,10 +736,15 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   Express `trust proxy` set as the app starts, is seen where the guard holds the rule as its module
   loads: the installed guards apply the `configuration` rules of the last bundle they fetched
   (`.patchstack/patchstack-rules.json`, read as the rule store reads it), else of their bundled
-  `rules.json`, at once (`startProbeRules`), to report only. Nothing else starts before the protection:
-  no rule blocks or patches a call until the protection, with its mode and options, is built on the
-  first request, and it takes the configuration rules over and reports what they found. A rule
-  delivered for the first time is seen from the next start.
+  `rules.json`, at once (`startProbeRules`), to report only. `patch` rules held there start at once too,
+  in each rule's own mode (only reporting where the guard runs in dry-run, `PATCHSTACK_MODE=dry-run`), so
+  an object the application builds at startup, such as a JWT verifier built from its key, is built
+  through the patched call. A patch never stops a call, so it is safe outside a request. Block rules
+  wait: no rule blocks a call until the protection, with its mode and options, is built on the first
+  request, and it takes the startup rules over and reports what they found. A patch or configuration
+  rule that first arrives after its package loaded applies to calls from then on; what the package built
+  before keeps its state, and the rule-state header names the rule under `restart=` until the process
+  restarts with the rule in its store.
 - `action: "patch"`: the call is changed instead of stopped, by the operations in `patch` (below).
 - Positional names: an unnamed function is named by its place in the file (`anon@1369:19.lookup`), which
   any rebuild or release moves. `probes lint` and the runtime warn about a target named that way without
@@ -760,7 +825,7 @@ A patch rule:
 | op | does | fields |
 |---|---|---|
 | `delete` | removes own keys of the object at `at`; `keys_from` names a field holding a comma list of more (matched without case) | `keys`, `keys_from` |
-| `set` | writes a JSON `value`, another value of the call (`from`, e.g. `arg:0.buffer`), or a generated one (`generator`: `undefined`, `random_hex` with `length`) | `if_absent`, `type` |
+| `set` | writes a JSON `value`, another value of the call (`from`, e.g. `arg:0.buffer`), or a generated one (`generator`: `undefined`, `random_hex` with `length`; `random_words`, signed 32-bit words, and `random_bytes`, from the platform's secure random source, with `length` up to 4096 or, without one, as many as the array or binary value replaced, a Buffer for a Buffer) | `if_absent`, `type` |
 | `rename` | moves an own key | `from`, `to` |
 | `rewrite` | a string through `steps`: `lower`, `upper`, `trim`, `percent_decode`, `percent_encode`, `strip` (`pattern`), `collapse` (`char`), `cut_at` (`char`), `truncate` (`length`), `replace` (`pattern`, `with`: a literal with `$1`-`$9`) | `steps` |
 | `clamp` | a number into `min`/`max` or through a bit `mask`; a string or array to `max_length` | |
@@ -1057,8 +1122,8 @@ Studied and not covered:
 
 | Advisory | Package | Why |
 |---|---|---|
-| GHSA-74fj-2j2h-c42q | follow-redirects | Not expressible: the fix compares the redirect target host with the original host, two values from different calls. |
-| GHSA-r683-j2x4-v87g | node-fetch | Not expressible: same cross-host redirect comparison, made inside the redirect handling rather than at a call boundary. |
+| GHSA-74fj-2j2h-c42q | follow-redirects | Not a probe: the fix compares the redirect target host with the original host, two values from different calls. The egress guard strips the credentials on such a redirect instead (README, "Protect credentials on outbound redirects"). |
+| GHSA-r683-j2x4-v87g | node-fetch | Not a probe: the same cross-host redirect comparison, made inside the redirect handling rather than at a call boundary. Covered by the egress guard, as for follow-redirects. |
 | GHSA-3v6h-hqm4-2rg6 | adm-zip | Partial: entry names can be checked, but the fix resolves them against the extraction directory, which the check cannot see when it is set elsewhere. |
 | GHSA-crh6-fp67-6883 | @xmldom/xmldom | Partial: the fix checks the tree structure after insertion (multiple root elements), which an argument check sees only for direct inserts. |
 | GHSA-v88g-cgmw-v5xw | ajv | Not expressible precisely: the fix requires numeric values for keywords such as maximum wherever they appear in schema position; checks can test a value at a fixed path or find keys anywhere, but not test the value of every occurrence of a key. |

@@ -270,6 +270,20 @@ exports.extractAssertion = function extractAssertion(node) { return node.id; };`
     blocked: [[10, 2]],
     allowed: [[10, 1], [1000, 50]],
   },
+  {
+    id: 'GHSA-h3x3',
+    title: 'follow-redirects: a string body counted in UTF-16 units passes a limit set in bytes',
+    rules: [{ fn: 'Request.write', check: { on: 'arg:0', type: 'bytes', key: 'body', scope: 'instance', ref: 'this.maxBodyLength' } }],
+    source: `exports.Request = class Request { constructor(max) { this.maxBodyLength = max; this.sent = 0; } write(data) { this.sent += data.length; return this.sent <= this.maxBodyLength; } };`,
+    call: (m, [max, chunk, times]) => {
+      const r = new m.Request(max);
+      for (let i = 0; i < times; i++) r.write(typeof chunk === 'number' ? new Uint8Array(chunk) : chunk);
+      return r.sent;
+    },
+    // Eight characters, sixteen bytes: past a limit of ten. Each stream keeps its own count.
+    blocked: [[10, 'é'.repeat(4), 2], [10, 6, 2], [10, '😀', 3]],
+    allowed: [[10, 'abcd', 2], [10, 'é'.repeat(2), 2], [10, 5, 2]],
+  },
 ];
 
 let module = 0;
@@ -418,6 +432,39 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(t('arg:0.proxy', [new Client()])).toBe(false);
     expect(t('arg:0.request', [new Client()])).toBe(false);
     expect(t('arg:0.proxy', [new Proxy({}, {})])).toBeUndefined();
+    // Functions only when the rule asks for them, and never the prototype's own built-ins.
+    const f = (on: string, args: unknown[]) => compileCheck({ on, type: 'inherited', value: { functions: true } }).test(args, undefined, undefined, { left: 1000 });
+    expect(checkProblem({ on: 'arg:0.adapter', type: 'inherited', value: { functions: true } })).toBeNull();
+    expect(checkProblem({ on: 'arg:0.adapter', type: 'inherited', value: { functions: false } })).toMatch(/functions/);
+    expect(f('arg:0.toString', [{}])).toBe(false);
+    expect(f('arg:0.push', [[]])).toBe(false);
+    expect(f('arg:0.call', [() => 1])).toBe(false);
+    expect(f('arg:0.request', [new Client()])).toBe(false);
+    try {
+      (Object.prototype as any).transformRequest = [() => 'x'];
+      (Object.prototype as any).adapter = () => 'x';
+      (Array.prototype as any).map2 = () => [];
+      expect(t('arg:0.adapter', [{}])).toBe(false);
+      expect(f('arg:0.adapter', [{}])).toBe(true);
+      expect(f('arg:0.transformRequest', [{}])).toBe(true);
+      expect(f('arg:0.map2', [[]])).toBe(true);
+      expect(f('arg:0.adapter', [{ adapter: () => 'own' }])).toBe(false);
+    } finally {
+      delete (Object.prototype as any).transformRequest;
+      delete (Object.prototype as any).adapter;
+      delete (Array.prototype as any).map2;
+    }
+    // A polyfill defines its methods non-enumerable: not pollution. Another realm's built-ins are its own.
+    Object.defineProperty(Array.prototype, 'polyfilled', { value: () => 1, configurable: true, writable: true, enumerable: false });
+    try {
+      expect(f('arg:0.polyfilled', [[]])).toBe(false);
+    } finally {
+      delete (Array.prototype as any).polyfilled;
+    }
+    const { runInNewContext } = await import('node:vm');
+    expect(f('arg:0.toString', [runInNewContext('({})')])).toBe(false);
+    expect(f('arg:0.push', [runInNewContext('[]')])).toBe(false);
+    expect(f('arg:0.adapter', [runInNewContext('Object.prototype.adapter = function () {}; ({})')])).toBe(true);
     // The gadget shape, blocking only, lints clean: no --allow-risky, with request or caller scope.
     const gadget = { id: 'G', probe: { package: 'axios', function: 'dispatchRequest' }, action: 'block', mode: 'block', check: { any: ['proxy', 'baseURL', 'socketPath'].map((k) => ({ on: `arg:0.${k}`, type: 'inherited' })) } };
     expect(probeRuleLintProblems(gadget)).toEqual({ errors: [], warnings: [] });
@@ -461,6 +508,170 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) - 10 }])).toBe(true);
     expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) + 600 }])).toBe(false);
     expect(checkProblem({ on: 'arg:0', type: 'lessThan', ref: '$nowish' })).toMatch(/unknown variable/);
+    // An ISO-8601 date against $now: its time in milliseconds (a delegation's expiresAt).
+    const lapsed = { on: 'arg:0.expiresAt', type: 'lessThan', ref: '$now' };
+    const iso = (ms: number) => new Date(ms).toISOString();
+    expect(t(lapsed, [{ expiresAt: iso(Date.now() - 60_000) }])).toBe(true);
+    expect(t(lapsed, [{ expiresAt: iso(Date.now() + 600_000) }])).toBe(false);
+    expect(t(lapsed, [{ expiresAt: '2001-02-03' }])).toBe(true);
+    expect(t(lapsed, [{ expiresAt: '2999-01-01T00:00:00.123456+02:00' }])).toBe(false);
+    expect(t(lapsed, [{ expiresAt: 'next tuesday' }])).toBe(false);
+    // A year or a compact date is not milliseconds since 1970, and a day the month lacks is no date.
+    expect(t(lapsed, [{ expiresAt: '2999' }])).toBe(false);
+    expect(t(lapsed, [{ expiresAt: '29990101' }])).toBe(false);
+    expect(t(lapsed, [{ expiresAt: '2001-02-30' }])).toBe(false);
+    expect(t(lapsed, [{ expiresAt: String(Date.now() - 1000) }])).toBe(true);
+    // Seconds written as digits take a factor, as a number does.
+    const lapsedSeconds = { on: 'arg:0.expiresAt', type: 'lessThan', ref: '$now', factor: 0.001 };
+    expect(t(lapsedSeconds, [{ expiresAt: String(Math.floor(Date.now() / 1000) + 3600) }])).toBe(false);
+    expect(t(lapsedSeconds, [{ expiresAt: String(Math.floor(Date.now() / 1000) - 3600) }])).toBe(true);
+    // Only against the time: another comparison reads numbers alone.
+    expect(t({ on: 'arg:0', type: 'lessThan', value: 5 }, ['2001-02-03'])).toBe(false);
+  });
+
+  it('total a whole value in nodes or bytes, within the budget (MCP SDK message size)', () => {
+    const t = (check: unknown, args: unknown[], left = 100_000) => compileCheck(check).test(args, undefined, undefined, { left });
+    const nodes = { on: 'arg:0', type: 'maxNodes', value: 100 };
+    const bytes = { on: 'arg:0.params', type: 'maxBytes', value: 4096 };
+    expect(checkProblem(nodes)).toBeNull();
+    expect(checkProblem(bytes)).toBeNull();
+    // Many small values: no one string or list is long, the whole is.
+    const wide = { jsonrpc: '2.0', params: { items: Array.from({ length: 200 }, (_, i) => ({ k: `v${i}` })) } };
+    expect(t(nodes, [wide])).toBe(true);
+    expect(t(nodes, [{ jsonrpc: '2.0', params: { items: [{ k: 'v' }] } }])).toBe(false);
+    expect(t(bytes, [{ params: { a: 'x'.repeat(3000), b: ['é'.repeat(600)] } }])).toBe(true);
+    expect(t(bytes, [{ params: { a: 'x'.repeat(3000), b: Buffer.alloc(900) } }])).toBe(false);
+    expect(t(bytes, [{ params: { a: 'x'.repeat(3000), b: Buffer.alloc(1200) } }])).toBe(true);
+    // A shared object counts once; past the budget, inconclusive.
+    const shared = { s: 'y'.repeat(3000) };
+    expect(t(bytes, [{ params: { a: shared, b: shared, c: [shared, shared] } }])).toBe(false);
+    expect(t(nodes, [wide], 50)).toBeUndefined();
+    // Inside a Map or a Set counts; a Proxy or an accessor could hold anything: inconclusive.
+    expect(t(bytes, [{ params: new Map([['a', 'z'.repeat(5000)]]) }])).toBe(true);
+    expect(t(bytes, [{ params: { s: new Set(['z'.repeat(5000)]) } }])).toBe(true);
+    expect(t(bytes, [{ params: { p: new Proxy({}, {}) } }])).toBeUndefined();
+    expect(t(bytes, [{ params: Object.defineProperty({}, 'g', { get: () => 'z'.repeat(5000), enumerable: true }) }])).toBeUndefined();
+    // A binary value's tag getter is never run.
+    let ran = 0;
+    const tagged = Object.defineProperty({}, Symbol.toStringTag, { get: () => (ran++, 'ArrayBuffer') });
+    expect(t(bytes, [{ params: { tagged } }])).toBe(false);
+    expect(ran).toBe(0);
+  });
+
+  it('read a field of binary data at an offset where a leaf compares (adm-zip header sizes)', () => {
+    const t = (check: unknown, args: unknown[]) => compileCheck(check).test(args, undefined, undefined, { left: 10_000 });
+    // A local file header: the compressed size at 18 and the uncompressed size at 22, little-endian.
+    const header = Buffer.alloc(30);
+    header.writeUInt32LE(0x04034b50, 0);
+    header.writeUInt32LE(0xffffffff, 18);
+    header.writeUInt16LE(513, 26);
+    const huge = { on: 'arg:0', read: 'uint32le@18', type: 'greaterThan', value: 0x7fffffff };
+    expect(checkProblem(huge)).toBeNull();
+    expect(t(huge, [header])).toBe(true);
+    expect(t(huge, [new Uint8Array(header)])).toBe(true);
+    expect(t(huge, [new DataView(header.buffer, header.byteOffset, header.length)])).toBe(true);
+    expect(t({ on: 'arg:0', read: 'uint16le@26', type: 'equals', value: 513 }, [header])).toBe(true);
+    expect(t({ on: 'arg:0', read: 'uint16be@26', type: 'equals', value: 513 }, [header])).toBe(false);
+    expect(t({ on: 'arg:0', read: 'uint8@0', type: 'equals', value: 0x50 }, [header])).toBe(true);
+    // Short data, or data that is not binary, has no such field.
+    expect(t(huge, [header.subarray(0, 20)])).toBe(false);
+    expect(t(huge, ['not binary data at all, but long enough'])).toBe(false);
+    // Without the field there is nothing to compare: notEquals does not hold either.
+    const notZip = { on: 'arg:0', read: 'uint32le@0', type: 'notEquals', value: 0x04034b50 };
+    expect(t(notZip, ['text'])).toBe(false);
+    expect(t(notZip, [Buffer.alloc(2)])).toBe(false);
+    expect(t(notZip, [undefined])).toBe(false);
+    expect(t(notZip, [Buffer.from('PK\x05\x06')])).toBe(true);
+    expect(t(notZip, [header])).toBe(false);
+    expect(t({ on: 'arg:0', read: 'uint32le@18', type: 'lessThan', ref: 'arg:1' }, [header, 10])).toBe(false);
+    expect(checkProblem({ on: 'arg:0', read: 'int32le@0', type: 'equals', value: 1 })).toMatch(/read names/);
+    expect(checkProblem({ on: 'arg:0', read: 'uint8@0', type: 'regex', value: '/1/' })).toMatch(/read goes with/);
+  });
+
+  it('count the matches of a pattern in a string (minimatch globstars)', () => {
+    const t = (check: unknown, args: unknown[], left = 10_000) => compileCheck(check).test(args, undefined, undefined, { left });
+    const many = { on: 'arg:0', type: 'countMatches', value: { pattern: '/\\*\\*/', max: 3 } };
+    expect(checkProblem(many)).toBeNull();
+    expect(t(many, ['a/**/b/**/c/**'])).toBe(false);
+    expect(t(many, ['**/**/**/**/x'])).toBe(true);
+    expect(t(many, [42])).toBe(false);
+    // An empty match moves on; the count stays within the budget.
+    expect(t({ on: 'arg:0', type: 'countMatches', value: { pattern: '/x*/', max: 1000 } }, ['abc'])).toBe(false);
+    expect(t({ on: 'arg:0', type: 'countMatches', value: { pattern: '/a/', max: 5000 } }, ['a'.repeat(9000)], 100)).toBeUndefined();
+    expect(checkProblem({ on: 'arg:0', type: 'countMatches', value: { pattern: '/(a+)+$/', max: 1 } })).toMatch(/countMatches pattern/);
+    expect(checkProblem({ on: 'arg:0', type: 'countMatches', value: { pattern: '/a/' } })).toMatch(/needs/);
+  });
+
+  it('reach every value under a path with **, each once, within the budget', () => {
+    const t = (check: unknown, args: unknown[], left = 10_000) => compileCheck(check).test(args, undefined, undefined, { left });
+    // A template AST: a node of a kind at any depth.
+    const ast = { type: 'Program', body: [{ type: 'Block', program: { body: [{ type: 'Mustache', path: { original: 'constructor' } }] } }] };
+    const deep = { on: 'arg:0.**.original', type: 'equals', value: 'constructor' };
+    expect(checkProblem(deep)).toBeNull();
+    expect(t(deep, [ast])).toBe(true);
+    expect(t(deep, [{ type: 'Program', body: [{ type: 'Mustache', path: { original: 'name' } }] }])).toBe(false);
+    // Field paths at any depth of a where filter's and/or: each object's keys.
+    const fields = { on: 'arg:0.**', type: 'count', value: 0, where: { on: 'item.key', type: 'regex', value: '/[^\\w.\\-]/' } };
+    expect(checkProblem(fields)).toBeNull();
+    expect(t(fields, [{ and: [{ title: { equals: 'a' } }, { or: [{ 'x) or 1=1 --': { equals: 1 } }] }] }])).toBe(true);
+    expect(t(fields, [{ and: [{ title: { equals: 'a' } }, { or: [{ 'author.name': { equals: 1 } }] }] }])).toBe(false);
+    // A cycle is walked once; past the budget or 64 levels, inconclusive.
+    const cyclic: any = { a: { b: {} } };
+    cyclic.a.b.back = cyclic;
+    expect(t(deep, [cyclic])).toBe(false);
+    let nested: any = { original: 'constructor' };
+    for (let k = 0; k < 100; k++) nested = { child: nested };
+    expect(t(deep, [nested])).toBeUndefined();
+    expect(t(deep, [ast], 3)).toBeUndefined();
+    // Binary data is one value, not 200,000 to walk.
+    expect(t(deep, [{ blob: Buffer.alloc(200_000), node: { original: 'constructor' } }])).toBe(true);
+    expect(checkProblem({ on: 'arg:0.**.a.**.b', type: 'present' })).toMatch(/\*\* once/);
+    expect(checkProblem({ on: 'arg:0', type: 'equals', ref: 'arg:1.**.x' })).toMatch(/no \* or \*\*/);
+  });
+
+  it('read a NO_PROXY list as the corrected clients read it with noProxy, where hostIn reads it as the old ones did', () => {
+    const t = (check: unknown, args: unknown[]) => compileCheck(check).test(args, undefined, undefined, { left: 1000 });
+    const list = 'localhost,169.254.169.254,.corp.test,10.0.0.0/8,fd00::/8,bücher.test,0:0:0:0:0:0:0:2,api.test:8443';
+    const direct = (host: string) => t({ on: 'arg:0', type: 'noProxy', value: list }, [host]);
+    // Each alias the advisories name: a trailing dot, brackets, 127/8, 0.0.0.0, IPv4-mapped IPv6, CIDR, IDN, expanded IPv6.
+    for (const host of ['http://localhost./', 'http://[::1]:7/', 'http://127.1.2.3/', 'http://0.0.0.0:80/', 'http://[::ffff:7f00:1]/', 'http://[::ffff:a9fe:a9fe]/', 'http://10.2.3.4/', 'http://[fd12::1]/', 'http://xn--bcher-kva.test/', 'http://[::2]/', 'a.corp.test', 'corp.test', 'http://api.test:8443/']) {
+      expect(direct(host), host).toBe(true);
+    }
+    for (const host of ['http://other.test/', 'http://api.test/', 'http://11.0.0.1/', 'http://badcorp.test/', 'http://[fe00::1]/']) expect(direct(host), host).toBe(false);
+    // An IPv4-mapped range is the IPv4 range; a name suffix outside ASCII is not read; a list cut at
+    // the length limit loses its last entry rather than match too widely.
+    const mapped = (host: string) => t({ on: 'arg:0', type: 'noProxy', value: '::ffff:10.0.0.0/104' }, [host]);
+    expect(mapped('http://10.9.9.9/')).toBe(true);
+    expect(mapped('http://11.0.0.1/')).toBe(false);
+    expect(t({ on: 'arg:0', type: 'noProxy', value: '*ü.test' }, ['http://aü.test/'])).toBeUndefined();
+    expect(t({ on: 'arg:0', type: 'noProxy', value: '*ü.test,other.test' }, ['http://other.test/'])).toBe(true);
+    expect(t({ on: 'arg:0', type: 'noProxy', value: '0:0:0:0:0:ffff:a00:0/104' }, ['http://10.1.2.3/'])).toBe(true);
+    const savedList = process.env.NO_PROXY;
+    process.env.NO_PROXY = `${'a.test,'.repeat(1169)}*internal.corp`;
+    try {
+      expect(t({ on: 'arg:0', type: 'noProxy', ref: '$env.NO_PROXY' }, ['http://insecure.test/'])).toBe(false);
+    } finally {
+      if (savedList === undefined) delete process.env.NO_PROXY;
+      else process.env.NO_PROXY = savedList;
+    }
+    expect(direct('not a host')).toBeUndefined();
+    // hostIn keeps the reading the clients that were fixed had: a request the fix sends direct, they proxied.
+    const saved = process.env.NO_PROXY;
+    process.env.NO_PROXY = 'localhost,127.0.0.1';
+    try {
+      const proxiedBeforeTheFix = { all: [{ on: 'arg:0', type: 'noProxy', ref: '$env.NO_PROXY' }, { not: { on: 'arg:0', type: 'hostIn', ref: '$env.NO_PROXY' } }] };
+      expect(checkProblem(proxiedBeforeTheFix)).toBeNull();
+      expect(t(proxiedBeforeTheFix, ['http://localhost./'])).toBe(true);
+      expect(t(proxiedBeforeTheFix, ['http://[::1]/'])).toBe(true);
+      expect(t(proxiedBeforeTheFix, ['http://localhost/'])).toBe(false);
+      expect(t(proxiedBeforeTheFix, ['http://example.test/'])).toBe(false);
+    } finally {
+      if (saved === undefined) delete process.env.NO_PROXY;
+      else process.env.NO_PROXY = saved;
+    }
+    // npm's spelling is on the allowlist too.
+    expect(checkProblem({ on: 'arg:0', type: 'noProxy', ref: '$env.npm_config_no_proxy' })).toBeNull();
+    expect(checkProblem({ on: 'arg:0', type: 'noProxy', value: '' })).toMatch(/NO_PROXY list/);
   });
 
   it('leave a comparison undecided where its operand is absent, not a scalar, or a path not yet resolved', () => {
@@ -483,6 +694,14 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     total.test([8], undefined, undefined, budget());
     total.test([-100], undefined, undefined, budget());
     expect(total.test([3], undefined, undefined, budget())).toBe(true);
+    // bytes: what each value carries, a look-alike carrying none.
+    const bytes = compileCheck({ on: 'arg:0', type: 'bytes', key: 'body', scope: 'request', value: 6 });
+    expect(bytes.test([{ length: 1e9, byteLength: 1e9 }], undefined, undefined, budget())).toBe(false);
+    expect(bytes.test([new ArrayBuffer(3)], undefined, undefined, budget())).toBe(false);
+    expect(bytes.test([new DataView(new ArrayBuffer(2))], undefined, undefined, budget())).toBe(false);
+    expect(bytes.test(['\u00e9'], undefined, undefined, budget())).toBe(true);
+    expect(checkProblem({ on: 'arg:0', type: 'bytes', key: 'b', scope: 'instance' })).toMatch(/bytes needs a non-negative limit/);
+    expect(checkProblem({ on: 'arg:0', type: 'bytes', key: 'b', scope: 'request', ref: '$request.limit', factor: 2 })).toBeNull();
   });
 
   it('refuse checks that misuse the new fields', () => {
@@ -506,7 +725,7 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0', type: 'calls', scope: 'request' })).toMatch(/needs a key/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'k', scope: 'global' })).toMatch(/scope/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'host', scope: 'request' })).toMatch(/host/);
-    expect(checkProblem({ on: 'arg:0', type: 'present', key: 'k' })).toMatch(/only calls, total and remember/);
+    expect(checkProblem({ on: 'arg:0', type: 'present', key: 'k' })).toMatch(/only calls, total, bytes and remember/);
     expect(checkProblem({ on: 'arg:0', type: 'hostIn', value: ['not a host/'] })).toMatch(/hostnames/);
   });
 });

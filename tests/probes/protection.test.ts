@@ -470,7 +470,7 @@ describe('probe rules delivered with the rule bundle', () => {
     } as never;
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
-      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-8');
+      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-9');
       // This guard opted out of reporting, so the coverage leaves the package names out.
       expect(calls[0]!['X-Patchstack-Probe-Coverage']).toMatch(/^modules=1;packages=1;digest=[0-9a-f]{8};site=none$/);
       await protection.refresh!();
@@ -521,7 +521,7 @@ describe('probe rule delivery', () => {
     const calls: Array<Record<string, string>> = [];
     try {
       const protection = await createProtection(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir));
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-8', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-9', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(protection.probeStatus()).toBeNull();
       // A dependency loads after the guard was built: the next refresh links it, with the rules held so far.
       const lib = loadLib();
@@ -635,7 +635,7 @@ describe('probe rule delivery', () => {
     calls.length = 0;
     try {
       const protection = await createProtection({ ...(pulse(() => ({ firewall: [], experimental_probes: [{ id: 'bad' }] }), calls, heldDir) as object), onRuleRejected: (r: unknown) => rejected.push(r) } as never);
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-8', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-9', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(rejected).toEqual([]);
       expect((globalThis as any).__patchstack_probes).toBeUndefined();
       await protection.stop();
@@ -787,6 +787,60 @@ describe('probe detections', () => {
       delete process.env.PATCHSTACK_PROBES;
       endStartupProbes();
       warn.mockRestore();
+    }
+  });
+
+  it('apply the patch rules a guard holds as it loads, so objects built at startup are patched', async () => {
+    // A package that keeps what its builder saw, as a verifier built once at startup keeps its key.
+    const load = (name: string) => {
+      const out = transformProbes('exports.build = function build(key) { return { key }; };', {
+        file: `/app/node_modules/${name}/index.js`,
+        package: { name, version: '1.0.0', dir: `/app/node_modules/${name}` },
+        prelude: 'inline',
+        trivialFunctions: true,
+      })!;
+      const mod = { exports: {} as any };
+      new Function('module', 'exports', 'require', out.code)(mod, mod.exports, () => ({}));
+      return mod.exports as { build(key: string): { key: string } };
+    };
+    const patchRule = (id: string, name: string) => ({
+      id, kind: 'probe', probe: { package: name, function: 'exports.build' }, check: { on: 'arg:0', type: 'regex', value: '/^x/' },
+      action: 'patch', mode: 'block', patch: [{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'upper' }] }],
+    });
+    try {
+      // The guard loads first, then the application builds its verifier at startup, outside any request.
+      expect(startProbeRules({ firewall: [], experimental_probes: [patchRule('S1', 'startlib')] })).toBe(true);
+      const startlib = load('startlib');
+      expect(startlib.build('xkey').key).toBe('XKEY');
+      // The protection takes the rule over; it was there before the package loaded, so nothing needs a restart.
+      const link = linkProbes({}, {});
+      link.apply([patchRule('S1', 'startlib')], 'block');
+      expect(startlib.build('xkey').key).toBe('XKEY');
+      expect(link.activationState()).not.toMatch(/restart=/);
+      // A patch rule first delivered after its package loaded: said, as needing a restart.
+      const latelib = load('latelib');
+      link.apply([patchRule('S1', 'startlib'), patchRule('L1', 'latelib')], 'block');
+      expect(latelib.build('xkey').key).toBe('XKEY');
+      expect(link.activationState()).toMatch(/^active=S1,L1;restart=L1;/);
+      link.detach();
+      // In dry-run the startup patch only reports.
+      process.env.PATCHSTACK_MODE = 'dry-run';
+      expect(startProbeRules({ firewall: [], experimental_probes: [patchRule('S2', 'drylib')] })).toBe(true);
+      expect(load('drylib').build('xkey').key).toBe('xkey');
+      endStartupProbes();
+      delete process.env.PATCHSTACK_MODE;
+      // The site set to dry-run in the newest bundle: only reports too; the environment decides over it.
+      const older = { firewall: [], enforcement: 'block', experimental_probes: [patchRule('S3', 'sitelib')] };
+      const newer = { firewall: [], enforcement: 'dry-run', experimental_probes: [patchRule('S3', 'sitelib')] };
+      expect(startProbeRules([older, newer])).toBe(true);
+      expect(load('sitelib').build('xkey').key).toBe('xkey');
+      endStartupProbes();
+      process.env.PATCHSTACK_MODE = 'block';
+      expect(startProbeRules([{ ...newer, experimental_probes: [patchRule('S4', 'envlib')] }])).toBe(true);
+      expect(load('envlib').build('xkey').key).toBe('XKEY');
+    } finally {
+      delete process.env.PATCHSTACK_MODE;
+      endStartupProbes();
     }
   });
 

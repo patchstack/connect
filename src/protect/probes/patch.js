@@ -43,7 +43,9 @@ const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const COERCE_TYPES = ['string', 'number', 'boolean', 'bytes'];
 const SET_TYPES = ['string', 'number', 'boolean', 'null', 'undefined', 'object', 'array', 'bytes'];
-const GENERATORS = ['undefined', 'random_hex'];
+const GENERATORS = ['undefined', 'random_hex', 'random_words', 'random_bytes'];
+// The most words or bytes a generator makes.
+const MAX_RANDOM_LENGTH = 4096;
 const LAST_OPS = new Set(['return', 'callback_error']);
 
 const FIELDS = {
@@ -94,7 +96,12 @@ function sourceProblem(op) {
   if (hasOwn(op, 'generator') && !GENERATORS.includes(op.generator)) return `generator must be one of ${GENERATORS.join(', ')}`;
   if (op.generator === 'random_hex') {
     if (!Number.isInteger(op.length) || op.length < 1 || op.length > 64) return 'random_hex needs a length from 1 to 64';
-  } else if (hasOwn(op, 'length')) return 'length is only for random_hex';
+  } else if (op.generator === 'random_words' || op.generator === 'random_bytes') {
+    if (hasOwn(op, 'length') && (!Number.isInteger(op.length) || op.length < 1 || op.length > MAX_RANDOM_LENGTH)) {
+      return `${op.generator} takes a length from 1 to ${MAX_RANDOM_LENGTH}, or none to match the value it replaces`;
+    }
+    if (op.op === 'return' && !hasOwn(op, 'length')) return `${op.generator} as a return value needs a length`;
+  } else if (hasOwn(op, 'length')) return 'length is only for random_hex, random_words and random_bytes';
   return null;
 }
 
@@ -279,6 +286,29 @@ function isPlainObject(v) {
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Secure random 32-bit words (signed, as word arrays hold them) or bytes. Without a length, as many as the
+ * value replaced has; bytes replacing a Buffer are a Buffer.
+ */
+function randomValues(generator, length, current) {
+  const words = generator === 'random_words';
+  let n = length;
+  if (n === undefined) {
+    if (words ? !Array.isArray(current) : !ArrayBuffer.isView(current)) return { error: `${generator} without a length replaces ${words ? 'an array' : 'binary data'}` };
+    n = words ? current.length : current.byteLength;
+    if (n > MAX_RANDOM_LENGTH) return { error: `${generator} makes at most ${MAX_RANDOM_LENGTH}` };
+  }
+  if (words) {
+    const out = new Int32Array(n);
+    globalThis.crypto.getRandomValues(out);
+    return { value: Array.from(out) };
+  }
+  const bytes = new Uint8Array(n);
+  globalThis.crypto.getRandomValues(bytes);
+  const B = globalThis.Buffer;
+  return { value: B && current instanceof B ? B.from(bytes.buffer, 0, n) : bytes };
 }
 
 function randomHex(length) {
@@ -568,10 +598,15 @@ function runPatch(ops, call) {
     }
     return v;
   };
-  const valueOf = (op) => {
+  const valueOf = (op, current) => {
     if (op.json !== undefined) return JSON.parse(op.json);
     if (op.source !== undefined) return valueAt(op.source, op.from);
     if (op.generator === 'random_hex') return randomHex(op.length);
+    if (op.generator === 'random_words' || op.generator === 'random_bytes') {
+      const made = randomValues(op.generator, op.length, current);
+      if (made.error) fail(made.error);
+      return made.value;
+    }
     return undefined;
   };
   const changed = (op, name, before, after) => {
@@ -616,7 +651,7 @@ function runPatch(ops, call) {
       case 'set': {
         const slot = slotAt(op);
         if (op.if_absent === true && slot.present && slot.current !== undefined) break;
-        const value = valueOf(op);
+        const value = valueOf(op, slot.current);
         const want = op.type ?? (slot.current === undefined ? null : typeName(slot.current));
         if (want !== null && typeName(value) !== want) fail(`the new value is a ${typeName(value)}, not a ${want}`);
         slot.set(value);

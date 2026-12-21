@@ -194,6 +194,72 @@ function builtinAsyncHooks() {
 }
 
 /** Node's `AsyncLocalStorage` where the runtime offers one (Node, Workers with Node compatibility, Next.js edge). */
+const ErrorType = Error;
+let writable;
+/** Whether `Error`'s stack settings can be set and put back (not under frozen intrinsics), asked once. */
+function errorWritable() {
+  if (writable === undefined) {
+    const limit = Object.getOwnPropertyDescriptor(ErrorType, 'stackTraceLimit');
+    const prepare = Object.getOwnPropertyDescriptor(ErrorType, 'prepareStackTrace');
+    const settable = (d) => d === undefined ? Object.isExtensible(ErrorType) : d.writable === true || typeof d.set === 'function';
+    writable = settable(limit) && settable(prepare);
+  }
+  return writable;
+}
+const captureStack = typeof Error.captureStackTrace === 'function' ? Error.captureStackTrace : null;
+// Frames read per call level counted: the calls in between (a decoder's helpers) take their own.
+const FRAMES_PER_LEVEL = 16;
+const MAX_STACK_FRAMES = 4096;
+
+/**
+ * The number of running calls of the function that called the probe's hook, `below` being the runtime
+ * function the hook called, counted to `atLeast`. Each frame of the same function, by file and where
+ * the function starts, is one call. `undefined` where V8's structured stack is not available or the
+ * frames read ran out first.
+ */
+function stackDepth(below, atLeast, budget) {
+  if (captureStack === null || !errorWritable()) return undefined;
+  const limit = Math.min(MAX_STACK_FRAMES, (atLeast + 1) * FRAMES_PER_LEVEL);
+  const savedLimit = ErrorType.stackTraceLimit;
+  const savedPrepare = ErrorType.prepareStackTrace;
+  const holder = {};
+  let frames;
+  try {
+    ErrorType.stackTraceLimit = limit;
+    ErrorType.prepareStackTrace = (_, structured) => structured;
+    captureStack(holder, below);
+    frames = holder.stack;
+  } catch {
+    return undefined;
+  } finally {
+    ErrorType.stackTraceLimit = savedLimit;
+    ErrorType.prepareStackTrace = savedPrepare;
+  }
+  // The hook, then the probed function.
+  if (!Array.isArray(frames) || frames.length < 2) return undefined;
+  // Capturing cost a step per frame, as reading them does.
+  if (budget && (budget.left -= frames.length) < 0) return undefined;
+  const keyOf = (frame) => {
+    try {
+      const file = frame.getFileName?.() ?? frame.getScriptNameOrSourceURL?.();
+      const line = frame.getEnclosingLineNumber?.();
+      const column = frame.getEnclosingColumnNumber?.();
+      // The name too: code evaluated without a file name shares one.
+      return typeof line === 'number' && typeof column === 'number' ? `${file}:${line}:${column}:${frame.getFunctionName?.()}` : null;
+    } catch {
+      return null;
+    }
+  };
+  const own = keyOf(frames[1]);
+  if (own === null) return undefined;
+  let depth = 0;
+  for (let i = 1; i < frames.length; i++) {
+    if (budget && !(budget.left-- > 0)) return undefined;
+    if (keyOf(frames[i]) === own && ++depth >= atLeast) return atLeast;
+  }
+  return frames.length >= limit ? undefined : depth;
+}
+
 function createRequestContext(Als = globalThis.AsyncLocalStorage ?? builtinAsyncHooks()?.AsyncLocalStorage) {
   try {
     return typeof Als === 'function' ? new Als() : null;
@@ -374,6 +440,10 @@ export function installProbeRuntime() {
   const state = {
     // Modules by key, and by package name for rule resolution.
     modules: new Map(),
+    // One sequence for module loads and the first time each rule id is applied: a patch or configuration
+    // rule first applied after its package loaded may have missed objects built before it.
+    sequence: 0,
+    firstApplied: new Map(),
     byPackage: new Map(),
     conflicts: new Set(),
     seen: 0,
@@ -461,6 +531,7 @@ export function installProbeRuntime() {
       byFingerprint: null,
     };
     mod.parsedVersion = parseVersion(mod.version);
+    mod.sequence = ++state.sequence;
     if (names !== undefined) setNames(mod, names, fingerprints);
     state.modules.set(key, mod);
     const list = state.byPackage.get(mod.name);
@@ -805,8 +876,30 @@ export function installProbeRuntime() {
         if (frame.host === undefined) frame.host = hostOfRequest(frame.hostSource);
         return typeof frame.host === 'string' ? frame.host : UNRESOLVED;
       }
+      if (kind === 'request' && (name === 'method' || name.startsWith('query.'))) {
+        const frame = currentFrame();
+        if (frame === null || !frames.has(frame)) return UNRESOLVED;
+        if (name === 'method') return typeof frame.request?.method === 'string' ? frame.request.method.toUpperCase() : UNRESOLVED;
+        if (typeof frame.inputs !== 'function') return UNRESOLVED;
+        let values;
+        try {
+          values = frame.inputs(`get.${name.slice(6)}`);
+        } catch {
+          return UNRESOLVED;
+        }
+        // Absent is a value; a name given twice, or a nested value, is not one value.
+        if (!Array.isArray(values) || values.length > 1) return UNRESOLVED;
+        if (values.length === 0) return undefined;
+        return typeof values[0] === 'string' ? values[0] : UNRESOLVED;
+      }
       const store = checkContext.store(kind, self, false);
       return store !== null && store.has(name) ? store.get(name) : UNRESOLVED;
+    },
+    // How many calls of the probed function are running in this chain of calls, counting this one and
+    // the async functions awaiting it, read from the stack: up to `atLeast`, then `atLeast`. Inconclusive
+    // where the stack cannot be read that far. Only at a function's entry.
+    callDepth(atLeast, budget) {
+      return stackDepth(enter, atLeast, budget);
     },
     // The current request's input values at `coordinates` (every query and body value without), as
     // strings: read once per request and coordinates, when a check first asks, and bounded.
@@ -1216,7 +1309,7 @@ export function installProbeRuntime() {
   };
 
   function summary(owner, rejected) {
-    const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [] };
+    const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [], restart: [] };
     // The loaded modules by package, made once: each inactive rule looks up its own package's.
     let byPackage = null;
     const modulesByPackage = () => {
@@ -1230,7 +1323,16 @@ export function installProbeRuntime() {
       return byPackage;
     };
     for (const c of state.owners.get(owner)?.rules ?? []) {
-      if (c.probes.size > 0) out.active.push({ id: c.id, probes: [...c.probes].map(idOf) });
+      if (c.probes.size > 0) {
+        out.active.push({ id: c.id, probes: [...c.probes].map(idOf) });
+        // A patch or configuration rule first applied after its package loaded: what the package built
+        // before (a verifier, a pool, a parsed setting) keeps its state until the process restarts.
+        const first = state.firstApplied.get(c.id);
+        if ((c.action === 'patch' || c.action === 'configuration') && first !== undefined
+          && (modulesByPackage().get(c.target.package) ?? []).some((mod) => mod.sequence < first)) {
+          out.restart.push(c.id);
+        }
+      }
       else if (c.unsupported) out.unsupported.push(c.rebuild ? { id: c.id, reason: c.unsupported, rebuild: true } : { id: c.id, reason: c.unsupported });
       else if (c.unnamed) out.unsupported.push({ id: c.id, reason: c.unnamed });
       else out[whyInactive(c, modulesByPackage())].push(c.id);
@@ -1294,6 +1396,7 @@ export function installProbeRuntime() {
         safeError(new Error(`Patchstack probe rule ${String(rule.id)}: ${warning}`));
       }
       const c = compile(rule, owner);
+      if (!state.firstApplied.has(c.id) && state.firstApplied.size < 4096) state.firstApplied.set(c.id, ++state.sequence);
       c.forceMonitor = options.forceMonitor === true;
       c.reportEveryMs = Number.isFinite(options.reportEveryMs) && options.reportEveryMs > 0 ? options.reportEveryMs : 0;
       c.now = typeof options.now === 'function' ? options.now : Date.now;

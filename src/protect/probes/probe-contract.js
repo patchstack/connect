@@ -6,7 +6,7 @@ const freeze = (value) => {
 
 export const PROBE_CONTRACT = freeze({
   "$comment": "EXPERIMENTAL probe rule schema. Not part of rule-contract.json or any published rule contract version; pending a future contract version that adopts it. Probe rules travel in the rule bundle field named below, which consumers of the current contract ignore. src/protect/probes/probe-contract.js is generated from this file by scripts/emit-probe-contract.mjs.",
-  "version": "experimental-8",
+  "version": "experimental-9",
   "bundle_field": "experimental_probes",
   "site_field": "experimental_site",
   "site_description": "Optional. { hosts: [hostname or *.pattern], values: { name: scalar or list } }, the site's own hostnames and named values for $site.hosts and $site.<name>. The guard merges hosts with those of its platform's environment and its local configuration; an empty set leaves a check that needs it inconclusive.",
@@ -82,6 +82,9 @@ export const PROBE_CONTRACT = freeze({
     "maxLength",
     "maxDepth",
     "maxKeys",
+    "maxNodes",
+    "maxBytes",
+    "callDepth",
     "deniedKeys",
     "typeof",
     "absent",
@@ -90,6 +93,7 @@ export const PROBE_CONTRACT = freeze({
     "truthy",
     "equals",
     "regex",
+    "countMatches",
     "notEquals",
     "lessThan",
     "lessThanOrEqual",
@@ -105,9 +109,11 @@ export const PROBE_CONTRACT = freeze({
     "count",
     "calls",
     "total",
+    "bytes",
     "remember",
     "fromRequest",
-    "inherited"
+    "inherited",
+    "noProxy"
   ],
   "typeof_values": [
     "string",
@@ -164,6 +170,8 @@ export const PROBE_CONTRACT = freeze({
     "$site.hosts",
     "$site.<name>",
     "$request.host",
+    "$request.method",
+    "$request.query.<name>",
     "$request.<key>",
     "$instance.<key>",
     "$env.<NAME>",
@@ -175,7 +183,11 @@ export const PROBE_CONTRACT = freeze({
     "HTTP_PROXY",
     "http_proxy",
     "HTTPS_PROXY",
-    "https_proxy"
+    "https_proxy",
+    "npm_config_no_proxy",
+    "npm_config_proxy",
+    "npm_config_http_proxy",
+    "npm_config_https_proxy"
   ],
   "check_fields": [
     "on",
@@ -186,13 +198,14 @@ export const PROBE_CONTRACT = freeze({
     "factor",
     "where",
     "key",
-    "scope"
+    "scope",
+    "read"
   ],
   "state_scopes": [
     "request",
     "instance"
   ],
-  "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, never blocking or patching. count counts the elements (where: a check on item, item.key, item.value). calls, total and remember keep state per request or per this, under key, and count only when reached. fromRequest holds where the value equals one of the current request's values or field names, or holds one of its strings of 8 to 256 characters: the inputs at the coordinates in value (get.<name>, post.<path>, cookie.<name>, query, body; the coordinates the input map links to the package call), or every query and body value. inherited holds where the last key of on is not an own property of the object before it but is a data property (not a function) on its prototype chain, as a polluted Object.prototype gives one: an absent key does not hold. $env.<NAME> is one of the environment variables listed in env_variables, read when the rule is applied, never from the request; $now is the time in milliseconds since the epoch when the check runs. With where (a check on item, holding no fromRequest), only a request input that passes it counts, and request strings of 3 characters or more are looked for inside the value. Outside any request it does not hold; where a coordinate cannot be read and nothing matched, it is inconclusive.",
+  "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, never blocking or patching. count counts the elements (where: a check on item, item.key, item.value). calls, total, bytes and remember keep state per request or per this, under key, and count only when reached; bytes sums the bytes each value carries (a Buffer, typed array, ArrayBuffer or DataView, or a string as UTF-8; anything else carries none), so on a stream's write or transform with scope instance it counts what has passed through that stream, and holds once the sum passes value, or ref times factor. fromRequest holds where the value equals one of the current request's values or field names, or holds one of its strings of 8 to 256 characters: the inputs at the coordinates in value (get.<name>, post.<path>, cookie.<name>, query, body; the coordinates the input map links to the package call), or every query and body value. inherited holds where the last key of on is not an own property of the object before it but is data on Object.prototype (the end of its chain), Array.prototype or Function.prototype, as a polluted prototype gives one: an absent key, undefined, defaults inherited from another object and functions do not hold; with value {\"functions\": true}, a function holds too unless it is one of that prototype's own when the runtime loaded. noProxy holds where on (a host, host:port, origin or URL) is one the NO_PROXY list in value or ref sends direct, read as the corrected clients read it: names compared lowercase, without a trailing dot or brackets, IDN as punycode, IPv6 canonical and IPv4-mapped IPv6 as IPv4; localhost, 127.0.0.0/8, ::1, 0.0.0.0 and :: as one host; .name and *.name the name and the hosts under it; CIDR ranges; :port that port only; * every host. hostIn with $env.NO_PROXY reads it as proxy-from-env does. $env.<NAME> is one of the environment variables listed in env_variables, read when the rule is applied, never from the request; $now is the time in milliseconds since the epoch when the check runs; compared with it, an ISO-8601 date or date-time string is its time in milliseconds. With where (a check on item, holding no fromRequest), only a request input that passes it counts, and request strings of 3 characters or more are looked for inside the value. Outside any request it does not hold; where a coordinate cannot be read and nothing matched, it is inconclusive. A path may hold ** once: the rest of the path is read at that value and at every value under it, each object once, at most 64 levels down. maxNodes and maxBytes total a whole value (each object once, Map and Set entries included): its values, or their bytes (a string's UTF-8 bytes, binary data's bytes, 8 for anything else, plus each key's bytes), holding once the total passes value; a proxy or accessor in it leaves it inconclusive. callDepth (on args, value at most 256) holds where more calls of the probed function than value are running in the call's own chain of calls, through helpers and awaiting async functions; another request's calls do not count. countMatches ({pattern, max}) holds where a string has more than max non-overlapping matches of a linear-time pattern. read (uint8, uint16le, uint16be, uint32le or uint32be, @ and a byte offset) on equals, notEquals, in or a numeric comparison compares that field of binary data; a value that is not binary data or ends first has no field and does not hold, notEquals included. $request.method (upper case) and $request.query.<name> (one value; a leaf against one not sent does not hold; inconclusive if repeated or nested) compare only with equals, notEquals, startsWith and the numeric comparisons.",
   "check_match": "any request-engine match type in rule-contract.json except those listed in unusable_match_types; it compares one scalar value (an object never matches), except deep_key, which takes a single key",
   "unusable_match_types": [
     "cross_origin",
@@ -238,7 +251,7 @@ export const PROBE_CONTRACT = freeze({
     "truncate",
     "replace"
   ],
-  "patch_description": "Each operation names its target with at: arg:<n>, this or return, then a property path (no *, and never __proto__, constructor or prototype). By default an argument is copied on write: the copy, changed, becomes the parameter's new value; in_place: true changes the object the caller passed, and is required for this. return and callback_error come last and run at entry only; with a check on the return value, every operation targets the return value.",
+  "patch_description": "Each operation names its target with at: arg:<n>, this or return, then a property path (no *, and never __proto__, constructor or prototype). By default an argument is copied on write: the copy, changed, becomes the parameter's new value; in_place: true changes the object the caller passed, and is required for this. return and callback_error come last and run at entry only; with a check on the return value, every operation targets the return value. generator random_words (signed 32-bit words) and random_bytes come from the platform's secure random source: length up to 4096 or, for set, as many as the array or binary value replaced.",
   "patch_limits": {
     "maxOps": 4,
     "maxSteps": 8,

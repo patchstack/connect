@@ -40,6 +40,7 @@ import { probePatternProblem, probeRegExp } from './linear-regex.js';
 import { MATCH_TYPES } from '../rules/contract.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { hostInSet, hostList, normalizeHost } from './site.js';
+import { fixedNoProxyMatcher } from './no-proxy.js';
 
 export const CHECK_TYPES = PROBE_CONTRACT.check_types;
 
@@ -47,8 +48,15 @@ const TYPEOF_VALUES = new Set(PROBE_CONTRACT.typeof_values);
 const BRAND_VALUES = new Set(PROBE_CONTRACT.brand_values);
 const COMPARE_TYPES = new Set(['lessThan', 'lessThanOrEqual', 'greaterThan', 'greaterThanOrEqual']);
 // Leaves whose second operand is `value` or `ref`.
-const OPERAND_TYPES = new Set(['equals', 'notEquals', 'startsWith', 'within', 'in', 'hostIn', ...COMPARE_TYPES]);
-const STATE_TYPES = new Set(['calls', 'total', 'remember']);
+const OPERAND_TYPES = new Set(['equals', 'notEquals', 'startsWith', 'within', 'in', 'hostIn', 'noProxy', ...COMPARE_TYPES]);
+const STATE_TYPES = new Set(['calls', 'total', 'bytes', 'remember']);
+// A field of binary data read where the leaf compares: unsigned, its width and byte order, at an offset.
+const BINARY_FIELD = /^(uint8|uint16le|uint16be|uint32le|uint32be)@(\d{1,9})$/;
+// The deepest callDepth counts: each call reads up to 16 stack frames per level.
+const MAX_CALL_DEPTH = 256;
+const BINARY_READ_TYPES = new Set(['equals', 'notEquals', 'in', ...COMPARE_TYPES]);
+// What may compare with a value the request sent: equality, a prefix and an order, never a list or range.
+const REQUEST_VALUE_TYPES = new Set(['equals', 'notEquals', 'startsWith', ...COMPARE_TYPES]);
 const STATE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 // A request input, addressed as request rules and the input map address it: a query or body field (a
 // dotted path, `*` for every element), a cookie, or the whole query string or body.
@@ -83,7 +91,7 @@ function environmentValue(name) {
 export const MAX_STATE_KEYS = 64;
 /** What a variable that is not resolved reads as: a check that needs it is inconclusive. */
 export const UNRESOLVED = Symbol('unresolved');
-const NUMERIC_TYPES = new Set(['maxLength', 'maxDepth', 'maxKeys']);
+const NUMERIC_TYPES = new Set(['maxLength', 'maxDepth', 'maxKeys', 'maxNodes', 'maxBytes', 'callDepth']);
 const VALUELESS_TYPES = new Set(['absent', 'present', 'falsy', 'truthy', 'inherited']);
 // Whole-request match types have no meaning on a function argument.
 const UNUSABLE_MATCH_TYPES = new Set(PROBE_CONTRACT.unusable_match_types);
@@ -122,7 +130,7 @@ export function checkProblem(check, phase = { entry: false, exit: false }, depth
   }
   if (++count.leaves > CHECK_LIMITS.maxLeaves) return `check has more than ${CHECK_LIMITS.maxLeaves} leaves`;
   for (const key of Object.keys(check)) {
-    if (!['on', 'type', 'value', 'match', 'ref', 'factor', 'where', 'key', 'scope'].includes(key)) return `unknown check field "${key}"`;
+    if (!['on', 'type', 'value', 'match', 'ref', 'factor', 'where', 'key', 'scope', 'read'].includes(key)) return `unknown check field "${key}"`;
   }
   const target = parseTarget(check.on, item);
   if (typeof target === 'string') return target;
@@ -130,16 +138,22 @@ export function checkProblem(check, phase = { entry: false, exit: false }, depth
   if (marked) return marked;
   if (hasOwn(check, 'match')) {
     if (hasOwn(check, 'type') || hasOwn(check, 'value')) return 'a leaf has either type/value or match, not both';
-    for (const key of ['ref', 'factor', 'where', 'key', 'scope']) if (hasOwn(check, key)) return `a match leaf takes no ${key}`;
+    for (const key of ['ref', 'factor', 'where', 'key', 'scope', 'read']) if (hasOwn(check, key)) return `a match leaf takes no ${key}`;
     return matchProblem(check.match);
   }
   if (STATE_TYPES.has(check.type)) {
     if (!stateOk || item) return `${check.type} goes at the top of a check or directly in an any there, not under all, not or where`;
-    if (target.path.includes('*')) return `${check.type} reads one value: no *`;
+    if (target.path.includes('*') || target.path.includes('**')) return `${check.type} reads one value: no * or **`;
+  }
+  if (check.type === 'callDepth' && (check.on !== 'args' || item)) return 'callDepth counts the calls running: on is args, outside a where';
+  if (check.type === 'callDepth' && Number.isInteger(check.value) && check.value > MAX_CALL_DEPTH) return `callDepth counts up to ${MAX_CALL_DEPTH}`;
+  if (hasOwn(check, 'read')) {
+    if (typeof check.read !== 'string' || !BINARY_FIELD.test(check.read)) return 'read names a field of binary data: uint8, uint16le, uint16be, uint32le or uint32be, then @ and a byte offset';
+    if (!BINARY_READ_TYPES.has(check.type)) return `read goes with ${[...BINARY_READ_TYPES].join(', ')}`;
   }
   const extra = extraProblem(check, phase, depth, count, item);
   if (extra) return extra;
-  if (check.type === 'inherited' && (target.path.length === 0 || target.path[target.path.length - 1] === '*')) {
+  if (check.type === 'inherited' && (target.path.length === 0 || /^\*\*?$/.test(target.path[target.path.length - 1]))) {
     return 'inherited reads a key of an object: on must end in a property name';
   }
   if (hasOwn(check, 'ref')) return null;
@@ -167,13 +181,17 @@ function extraProblem(check, phase, depth, count, item) {
   const { type } = check;
   if (typeof type !== 'string' || !CHECK_TYPES.includes(type)) return `check type "${String(type).slice(0, 32)}" is not supported`;
   if (hasOwn(check, 'ref')) {
-    if (!OPERAND_TYPES.has(type) && type !== 'ownKeyOf' && type !== 'calls' && type !== 'total') return `${type} takes no ref`;
+    if (!OPERAND_TYPES.has(type) && type !== 'ownKeyOf' && type !== 'calls' && type !== 'total' && type !== 'bytes') return `${type} takes no ref`;
     if (hasOwn(check, 'value')) return 'a leaf takes either value or ref, not both';
     const ref = parseRef(check.ref, item);
     if (typeof ref === 'string') return ref;
     if (ref.variable === 'site' && ref.name === 'hosts' && type !== 'hostIn' && type !== 'in') return '$site.hosts is a list: compare with hostIn or in';
+    // What the request sent is compared with, never taken as a list of trusted values or a limit.
+    if (ref.variable === 'request' && (ref.name === 'method' || ref.name.startsWith('query.')) && !REQUEST_VALUE_TYPES.has(type)) {
+      return `$request.method and $request.query.<name> compare with ${[...REQUEST_VALUE_TYPES].join(', ')}`;
+    }
     if (ref.variable === undefined) {
-      if (ref.path.includes('*')) return 'a ref reads one value: no *';
+      if (ref.path.includes('*') || ref.path.includes('**')) return 'a ref reads one value: no * or **';
       const marked = markPhase(ref, phase);
       if (marked) return marked;
     }
@@ -181,7 +199,7 @@ function extraProblem(check, phase, depth, count, item) {
     return 'ownKeyOf needs a ref';
   }
   if (hasOwn(check, 'factor')) {
-    if (!(COMPARE_TYPES.has(type) || type === 'calls' || type === 'total') || !hasOwn(check, 'ref')) return 'factor goes with a numeric comparison to a ref';
+    if (!(COMPARE_TYPES.has(type) || type === 'calls' || type === 'total' || type === 'bytes') || !hasOwn(check, 'ref')) return 'factor goes with a numeric comparison to a ref';
     if (typeof check.factor !== 'number' || !(check.factor > 0) || check.factor > 1e6) return 'factor must be a positive number up to 1000000';
   }
   if (hasOwn(check, 'where')) {
@@ -193,9 +211,9 @@ function extraProblem(check, phase, depth, count, item) {
   if (STATE_TYPES.has(type)) {
     if (typeof check.key !== 'string' || !STATE_KEY.test(check.key)) return `${type} needs a key: a letter, then letters, digits or _`;
     if (check.scope !== 'request' && check.scope !== 'instance') return `${type} needs scope "request" or "instance"`;
-    if (check.scope === 'request' && check.key === 'host') return 'the request key "host" is the request\'s host';
+    if (check.scope === 'request' && (check.key === 'host' || check.key === 'method' || check.key === 'query')) return `the request key "${check.key}" is the request's own`;
   } else if (hasOwn(check, 'key') || hasOwn(check, 'scope')) {
-    return 'only calls, total and remember take key and scope';
+    return 'only calls, total, bytes and remember take key and scope';
   }
   return null;
 }
@@ -203,6 +221,9 @@ function extraProblem(check, phase, depth, count, item) {
 /** A ref: a variable `{ variable, name }`, or a target like `on`. */
 function parseRef(ref, item) {
   if (typeof ref !== 'string' || ref.length > 512) return 'ref must name arg:<n>, args, this, return or a variable';
+  // A query value of the current request, by its name as written in the query string.
+  const query = /^\$request\.query\.([A-Za-z0-9_\-[\]]{1,128})$/.exec(ref);
+  if (query) return { variable: 'request', name: `query.${query[1]}` };
   const variable = VARIABLE.exec(ref);
   if (variable) return { variable: variable[1], name: variable[2] };
   if (ref === '$now') return { variable: 'now', name: '' };
@@ -211,7 +232,7 @@ function parseRef(ref, item) {
     if (!ENV_VARIABLES.has(env[1])) return `$env reads only ${[...ENV_VARIABLES].join(', ')}`;
     return { variable: 'env', name: env[1] };
   }
-  if (ref.startsWith('$')) return `unknown variable "${ref.slice(0, 64)}" (known: $site.hosts, $site.<name>, $request.host, $request.<key>, $instance.<key>, $env.<NAME>, $now)`;
+  if (ref.startsWith('$')) return `unknown variable "${ref.slice(0, 64)}" (known: $site.hosts, $site.<name>, $request.host, $request.method, $request.query.<name>, $request.<key>, $instance.<key>, $env.<NAME>, $now)`;
   return parseTarget(ref, item);
 }
 
@@ -235,10 +256,21 @@ function leafProblem(type, value) {
   if (NUMERIC_TYPES.has(type)) {
     return Number.isInteger(value) && value >= 0 ? null : `${type} needs a non-negative integer value`;
   }
+  if (type === 'inherited') {
+    if (value === undefined) return null;
+    const ok = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 && value.functions === true;
+    return ok ? null : 'inherited takes no value, or { "functions": true } to count functions too';
+  }
   if (VALUELESS_TYPES.has(type)) return value === undefined ? null : `${type} takes no value`;
   if (type === 'regex') {
     const why = probePatternProblem(value);
     return why === null ? null : `regex value ${why}`;
+  }
+  if (type === 'countMatches') {
+    const ok = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every((k) => k === 'pattern' || k === 'max');
+    if (!ok || !Number.isInteger(value.max) || value.max < 0) return 'countMatches needs { "pattern": "/…/", "max": a non-negative integer }';
+    const why = probePatternProblem(value.pattern);
+    return why === null ? null : `countMatches pattern ${why}`;
   }
   if (type === 'deniedKeys') {
     if (!Array.isArray(value) || value.length === 0 || value.length > CHECK_LIMITS.maxListItems) return 'deniedKeys needs a non-empty list';
@@ -256,6 +288,9 @@ function leafProblem(type, value) {
   if (type === 'startsWith' || type === 'within') {
     return typeof value === 'string' && value !== '' && value.length <= CHECK_LIMITS.maxStringValue ? null : `${type} needs a non-empty string or a ref`;
   }
+  if (type === 'noProxy') {
+    return typeof value === 'string' && value.trim() !== '' && value.length <= CHECK_LIMITS.maxStringValue ? null : 'noProxy needs a NO_PROXY list (a string) or a ref';
+  }
   if (type === 'in' || type === 'hostIn') {
     if (!Array.isArray(value) || value.length === 0 || value.length > CHECK_LIMITS.maxListItems) return `${type} needs a non-empty list or a ref`;
     if (type === 'in') return value.every(isListScalar) ? null : 'in lists scalars';
@@ -271,6 +306,9 @@ function leafProblem(type, value) {
       ? null : 'constructorName needs one or more names';
   }
   if (type === 'count') return Number.isInteger(value) && value >= 0 ? null : 'count needs a non-negative integer value';
+  if (type === 'bytes') {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? null : 'bytes needs a non-negative limit or a ref';
+  }
   if (type === 'calls' || type === 'total') {
     return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0) ? null : `${type} takes a non-negative limit or none`;
   }
@@ -297,6 +335,7 @@ function parseTarget(on, item = false) {
   const path = m[2] === undefined ? [] : m[2].split('.');
   if (path.length > CHECK_LIMITS.maxPathSegments) return `path is longer than ${CHECK_LIMITS.maxPathSegments} segments`;
   if (path.some((s) => s === '' || s.length > CHECK_LIMITS.maxSegmentLength)) return 'path has an empty or oversized segment';
+  if (path.filter((s) => s === '**').length > 1) return 'a path takes ** once';
   return { source, index: m[1] === undefined ? 0 : Number(m[1]), path };
 }
 
@@ -355,9 +394,19 @@ function compileNode(check, phase, uses) {
     // Read up to the object that should own the key, then ask where the key comes from.
     const key = target.path[target.path.length - 1];
     const parent = target.path.slice(0, -1);
-    return (ctx, budget) => anyAt(rootOf(target, ctx), parent, 0, (v, b) => inheritedData(v, key, b), budget, ctx);
+    const functions = check.value?.functions === true;
+    return (ctx, budget) => anyAt(rootOf(target, ctx), parent, 0, (v, b) => inheritedData(v, key, b, functions), budget, ctx);
   }
-  const leaf = hasOwn(check, 'match') ? engineLeaf(check.match) : nativeLeaf(check, phase, uses);
+  let leaf = hasOwn(check, 'match') ? engineLeaf(check.match) : nativeLeaf(check, phase, uses);
+  if (hasOwn(check, 'read')) {
+    const field = binaryField(check.read);
+    const compare = leaf;
+    // Data without the field has nothing to compare: the leaf does not hold, notEquals included.
+    leaf = (v, budget, ctx) => {
+      const n = field(v);
+      return n === undefined ? false : compare(n, budget, ctx);
+    };
+  }
   const { path } = target;
   return (ctx, budget) => anyAt(rootOf(target, ctx), path, 0, leaf, budget, ctx);
 }
@@ -421,7 +470,7 @@ function hostAndPort(v) {
  */
 function compileRef(ref, phase, uses) {
   const parsed = parseRef(ref, true);
-  if (parsed.variable === 'now') return () => Date.now();
+  if (parsed.variable === 'now') return Object.assign(() => Date.now(), { isNow: true });
   if (parsed.variable === 'env') {
     // Read once, as the rule is compiled: the process's own configuration, never anything a request sets.
     const value = environmentValue(parsed.name);
@@ -432,11 +481,13 @@ function compileRef(ref, phase, uses) {
     if (kind === 'request') uses.request = true;
     else if (kind === 'instance') uses.instance = true;
     else uses.site = true;
+    const sent = kind === 'request' && name.startsWith('query.');
     return Object.assign((ctx, budget) => {
       const context = budget?.context;
       if (!context || typeof context.variable !== 'function') return UNRESOLVED;
       try {
-        return context.variable(kind, name, ctx.self);
+        const v = context.variable(kind, name, ctx.self);
+        return sent && v === undefined ? NOT_SENT : v;
       } catch {
         return UNRESOLVED;
       }
@@ -489,6 +540,7 @@ function anyAt(value, path, i, leaf, budget, ctx) {
   if (value === UNREADABLE) return undefined;
   if (i === path.length) return leaf(value, budget, ctx);
   const segment = path[i];
+  if (segment === '**') return anyDepth(value, path, i, leaf, budget, ctx);
   if (segment !== '*') return anyAt(read(value, segment, budget), path, i + 1, leaf, budget, ctx);
   if (value === null || typeof value !== 'object') return false;
   let unknown = false;
@@ -518,6 +570,61 @@ function anyAt(value, path, i, leaf, budget, ctx) {
   return unknown ? undefined : false;
 }
 
+/** How many levels `**` goes down: a value nested deeper leaves the check inconclusive. */
+const MAX_ANY_DEPTH = 64;
+
+/**
+ * `**`: the rest of the path read at the value itself and at every value under it, through own keys,
+ * array elements and collection entries, each value once, every step charged to the budget. True where
+ * any of them holds.
+ */
+function anyDepth(value, path, i, leaf, budget, ctx) {
+  const seen = new Set();
+  let unknown = false;
+  const walk = (node, depth) => {
+    const here = anyAt(node, path, i + 1, leaf, budget, ctx);
+    if (here === true) return true;
+    if (here !== false) unknown = true;
+    if (node === null || typeof node !== 'object' || seen.has(node)) return false;
+    if (!spend(budget)) return undefined;
+    if (isProxyValue(node)) {
+      unknown = true;
+      return false;
+    }
+    if (depth >= MAX_ANY_DEPTH) {
+      unknown = true;
+      return false;
+    }
+    seen.add(node);
+    // Binary data is a value, not a list of values to walk.
+    if (IS_VIEW(node) || mayBeBinary(node)) return false;
+    const visit = (child) => {
+      if (child === UNREADABLE) {
+        unknown = true;
+        return false;
+      }
+      const v = walk(child, depth + 1);
+      if (v === undefined) unknown = true;
+      return v === true;
+    };
+    const collection = collectionOf(node);
+    if (collection !== null) return eachEntry(collection, budget, (key, child) => visit(child));
+    if (isArrayLike(node)) {
+      const length = lengthOfList(node);
+      for (let k = 0; k < length; k++) {
+        if (!spend(budget)) return undefined;
+        if (visit(read(node, k))) return true;
+      }
+      return false;
+    }
+    return eachOwnKey(node, budget, (key) => visit(read(node, key)));
+  };
+  const done = walk(value, 0);
+  if (done === true) return true;
+  if (done === undefined) return undefined;
+  return unknown ? undefined : false;
+}
+
 /**
  * Calls `fn` with each own enumerable string key, one unit of budget each, stopping when `fn` returns
  * true. True if it did, false once every key was seen, undefined if the budget ran out first. Never
@@ -538,6 +645,8 @@ function eachOwnKey(value, budget, fn) {
 
 /** What `read` returns for a property behind an accessor it may not run: checks treat it as unknown. */
 const UNREADABLE = Symbol('unreadable');
+// A request value the request did not send.
+const NOT_SENT = Symbol('not sent');
 const NONE = Symbol('none');
 
 /**
@@ -565,15 +674,35 @@ function read(value, key, budget) {
 
 // Built-in prototypes a polluted key may sit on besides the end of a chain (`Object.prototype`).
 const BUILTIN_PROTOTYPES = new Set([Array.prototype, Function.prototype]);
+// Their own functions when this module loaded, by key: a function there is polluted only where it is
+// not one of these.
+const BUILTIN_FUNCTIONS = new Map();
+for (const proto of [Object.prototype, Array.prototype, Function.prototype]) {
+  const own = new Map();
+  for (const key of Reflect.ownKeys(proto)) {
+    const d = Object.getOwnPropertyDescriptor(proto, key);
+    if (d && typeof d.value === 'function') own.set(key, d.value);
+  }
+  BUILTIN_FUNCTIONS.set(proto, own);
+}
+const BUILTIN_NAMES = new Set([...BUILTIN_FUNCTIONS.values()].flatMap((own) => [...own.keys()]));
+
+/** Whether a function found on a built-in prototype `proto` under `key` was put there since load. */
+function addedFunction(proto, key, fn) {
+  const own = BUILTIN_FUNCTIONS.get(proto);
+  // Another realm's prototypes: its built-ins are other functions of the same names.
+  if (own === undefined) return !BUILTIN_NAMES.has(key);
+  return own.get(key) !== fn;
+}
 
 /**
- * Whether `value` lacks `key` as an own property but finds it as data (not a function, not `undefined`)
- * on `Object.prototype` (the end of its prototype chain, in any realm) or on `Array.prototype` or
+ * Whether `value` lacks `key` as an own property but finds it as data (not `undefined`, and not a
+ * function unless `functions`, then not one the prototype had when this module loaded) on `Object.prototype` (the end of its prototype chain, in any realm) or on `Array.prototype` or
  * `Function.prototype`: what a polluted prototype supplies to a read like `config.proxy`. Defaults an
  * object inherits from another object (`Object.create(defaults)`), a class's methods and its getters do
  * not count. Undefined where a proxy stands on the way or the budget runs out.
  */
-function inheritedData(value, key, budget) {
+function inheritedData(value, key, budget, functions = false) {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
   if (isProxyValue(value)) return undefined;
   try {
@@ -585,8 +714,12 @@ function inheritedData(value, key, budget) {
       const descriptor = Object.getOwnPropertyDescriptor(proto, key);
       const next = Object.getPrototypeOf(proto);
       if (descriptor !== undefined) {
-        const data = hasOwn(descriptor, 'value') && typeof descriptor.value !== 'function' && descriptor.value !== undefined;
-        return data && (next === null || BUILTIN_PROTOTYPES.has(proto));
+        if (!hasOwn(descriptor, 'value') || descriptor.value === undefined) return false;
+        if (!(next === null || BUILTIN_PROTOTYPES.has(proto))) return false;
+        if (typeof descriptor.value !== 'function') return true;
+        // Pollution by assignment or a merge makes enumerable properties; a polyfill defines its methods
+        // non-enumerable.
+        return functions && descriptor.enumerable === true && addedFunction(proto, key, descriptor.value);
       }
       proto = next;
     }
@@ -897,7 +1030,7 @@ function nodeHeaderRead(value, key, budget) {
 }
 
 function isArrayLike(value) {
-  return Array.isArray(value) || ArrayBuffer.isView(value) || Object.prototype.toString.call(value) === '[object Arguments]';
+  return Array.isArray(value) || ArrayBuffer.isView(value) || (!isProxyValue(value) && hasOwn(value, 'callee') && !hasTagGetter(value) && Object.prototype.toString.call(value) === '[object Arguments]');
 }
 
 /** A list's length as its own data (`arguments` and arrays), or the typed array's own byte view length. */
@@ -956,6 +1089,52 @@ function isScalar(v) {
  * `lastIndex` over. The pattern is in the linear-time subset (checked when the rule is read), so it reads
  * the whole value, up to `MAX_REGEX_TEXT` characters; past that the check cannot say.
  */
+/**
+ * A reader of one field of binary data (a Buffer, typed array, DataView or ArrayBuffer): the number at
+ * the offset, or undefined where the value is not binary or ends first.
+ */
+function binaryField(spec) {
+  const [, kind, at] = BINARY_FIELD.exec(spec);
+  const offset = Number(at);
+  const width = kind === 'uint8' ? 1 : kind.startsWith('uint16') ? 2 : 4;
+  const little = kind.endsWith('le');
+  return (v) => {
+    if (v === null || typeof v !== 'object' || isProxyValue(v)) return undefined;
+    let bytes;
+    try {
+      if (IS_VIEW(v)) bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+      else if (mayBeBinary(v)) bytes = new Uint8Array(v);
+      else return undefined;
+    } catch {
+      return undefined;
+    }
+    if (offset + width > bytes.length) return undefined;
+    let n = 0;
+    for (let i = 0; i < width; i++) n += bytes[offset + (little ? i : width - 1 - i)] * 2 ** (8 * i);
+    return n;
+  };
+}
+
+/** More than `max` matches of a pattern in a string, counted without overlap. */
+function countMatchesLeaf({ pattern, max }) {
+  const compiled = probeRegExp(pattern);
+  if (compiled === null) return () => undefined;
+  const regex = new RegExp(compiled.source, `${compiled.flags.replace(/[gy]/g, '')}g`);
+  return (v, budget) => {
+    if (typeof v !== 'string') return false;
+    if (v.length > MAX_REGEX_TEXT) return undefined;
+    regex.lastIndex = 0;
+    let n = 0;
+    for (let m = regex.exec(v); m !== null; m = regex.exec(v)) {
+      if (!spend(budget)) return undefined;
+      if (++n > max) return true;
+      // An empty match moves on by one, so the count ends.
+      if (m[0] === '') regex.lastIndex++;
+    }
+    return false;
+  };
+}
+
 function regexLeaf(pattern) {
   const compiled = probeRegExp(pattern);
   if (compiled === null) return () => undefined;
@@ -1130,6 +1309,18 @@ function nativeLeaf(check, phase, uses) {
       };
     case 'maxDepth':
       return (v, budget) => depthExceeds(v, value, budget);
+    case 'callDepth':
+      // More calls of this function running than `value`, this one included.
+      return (v, budget) => {
+        const context = budget?.context;
+        if (!context || typeof context.callDepth !== 'function') return undefined;
+        const depth = context.callDepth(value + 1, budget);
+        return typeof depth === 'number' ? depth > value : undefined;
+      };
+    case 'maxNodes':
+      return (v, budget) => totalExceeds(v, value, budget, () => 1);
+    case 'maxBytes':
+      return (v, budget) => totalExceeds(v, value, budget, valueBytes);
     case 'maxKeys':
       return (v, budget) => {
         if (v === null || typeof v !== 'object') return false;
@@ -1160,6 +1351,8 @@ function nativeLeaf(check, phase, uses) {
       return (v) => !!v;
     case 'regex':
       return regexLeaf(value);
+    case 'countMatches':
+      return countMatchesLeaf(value);
     default:
       return () => false;
   }
@@ -1172,14 +1365,20 @@ function operandLeaf(check, phase, uses) {
   const operand = hasOwn(check, 'ref') ? compileRef(check.ref, phase, uses) : () => value;
   const fromSite = operand.fromSite === true;
   // A NO_PROXY list, fixed when the rule compiled: matched as the HTTP clients that read it match it.
-  const noProxy = type === 'hostIn' && operand.fromEnv === true && /^no_proxy$/i.test(String(operand.envName))
+  const noProxy = type === 'hostIn' && operand.fromEnv === true && /^(?:npm_config_)?no_proxy$/i.test(String(operand.envName))
     ? noProxyMatcher(operand())
     : null;
+  // The corrected reading of a NO_PROXY list: fixed when the list is, else built for the last list seen.
+  const constant = !hasOwn(check, 'ref') || operand.fromEnv === true;
+  let fixed = type === 'noProxy' && constant ? fixedNoProxyMatcher(operand()) : null;
+  let fixedFor;
   const listed = type === 'in' && !hasOwn(check, 'ref') ? new Set(value) : null;
   const hosts = type === 'hostIn' && !hasOwn(check, 'ref') ? hostList(value) : null;
   return (v, budget, ctx) => {
     const o = listed !== null || hosts !== null ? null : operand(ctx, budget);
     // A ref that is absent, unreadable or not resolved: nothing to compare with.
+    // A query parameter the request did not send: nothing to compare with, and nothing unknown.
+    if (o === NOT_SENT) return false;
     if (o === UNREADABLE || o === UNRESOLVED || (o === undefined && listed === null && hosts === null)) return undefined;
     switch (type) {
       case 'equals':
@@ -1191,7 +1390,8 @@ function operandLeaf(check, phase, uses) {
       case 'lessThanOrEqual':
       case 'greaterThan':
       case 'greaterThanOrEqual': {
-        const x = numberOf(v);
+        // Against the time, an ISO-8601 date or date-time is its time in milliseconds.
+        const x = operand.isNow === true && typeof v === 'string' ? isoTime(v) ?? epochDigits(v) : numberOf(v);
         if (x === null) return false;
         const n = numberOf(o);
         if (n === null) return undefined;
@@ -1217,6 +1417,17 @@ function operandLeaf(check, phase, uses) {
       case 'in': {
         if (listed !== null) return listed.has(v);
         return anyInList(o, budget, (item) => item === v);
+      }
+      case 'noProxy': {
+        if (typeof v !== 'string') return false;
+        if (!constant) {
+          if (typeof o !== 'string') return undefined;
+          if (fixedFor !== o) {
+            fixed = fixedNoProxyMatcher(o);
+            fixedFor = o;
+          }
+        }
+        return fixed(v);
       }
       case 'hostIn': {
         // The site's hostnames are normalised already; a list read from the call is normalised here.
@@ -1285,6 +1496,28 @@ function anyInList(o, budget, fn) {
 }
 
 /** A number, or a string of decimal digits (a header's value) read as one; null for anything else. */
+// An ISO-8601 calendar date, or date and time, with an optional zone.
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d{1,9})?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/i;
+
+/** A string of 9 to 15 digits: a time since the epoch written as text. Shorter digit runs are years or dates. */
+function epochDigits(v) {
+  // A number as written, as a number operand is: seconds take a factor of 0.001 on the rule.
+  return /^\s*\d{9,15}(?:\.\d{1,15})?\s*$/.test(v) ? Number(v) : null;
+}
+
+/** An ISO-8601 string's time in milliseconds since the epoch, read as `Date` reads it; null otherwise. */
+function isoTime(v) {
+  if (typeof v !== 'string' || v.length > 40 || !ISO_DATE.test(v.trim())) return null;
+  // A day its month does not have is not a date, though `Date` rolls it over.
+  const [y, m, d] = v.trim().slice(0, 10).split('-').map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > new Date(Date.UTC(y, m, 0)).getUTCDate()) return null;
+  let text = v.trim().replace(',', '.').replace(/(\.\d{3})\d+/, '$1');
+  // A zone of hours alone, after a time: `Date` reads it with minutes.
+  if (/[T ]/i.test(text)) text = text.replace(/([+-]\d{2})$/, '$1:00');
+  const time = Date.parse(text);
+  return Number.isNaN(time) ? null : time;
+}
+
 function numberOf(o) {
   if (typeof o === 'number') return Number.isNaN(o) ? null : o;
   if (typeof o === 'string' && /^\s*\d{1,15}(?:\.\d{1,15})?\s*$/.test(o)) return Number(o);
@@ -1321,7 +1554,7 @@ function stateLeaf(check, phase, uses) {
     }
     const before = store.get(key);
     // A sum only grows: a negative number from the call does not take back what was counted.
-    const add = type === 'calls' ? 1 : typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+    const add = type === 'calls' ? 1 : type === 'bytes' ? byteSize(v) : typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
     const now = (typeof before === 'number' ? before : 0) + add;
     store.set(key, now);
     if (operand !== null) {
@@ -1330,6 +1563,85 @@ function stateLeaf(check, phase, uses) {
     }
     return value === undefined ? false : now > value;
   };
+}
+
+// The platform's own byte-length getters, taken when this module loads: they throw on anything but a real
+// value of their type, so a look-alike object counts nothing.
+const BYTE_LENGTHS = [
+  Object.getPrototypeOf(Uint8Array.prototype),
+  typeof ArrayBuffer === 'function' ? ArrayBuffer.prototype : null,
+  typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : null,
+  typeof DataView === 'function' ? DataView.prototype : null,
+].map((proto) => (proto ? Object.getOwnPropertyDescriptor(proto, 'byteLength')?.get ?? null : null)).filter(Boolean);
+
+const IS_VIEW = typeof ArrayBuffer === 'function' && typeof ArrayBuffer.isView === 'function' ? ArrayBuffer.isView : () => false;
+const BUFFER_BYTE_LENGTH = typeof globalThis.Buffer?.byteLength === 'function' ? globalThis.Buffer.byteLength : null;
+
+/**
+ * Whether reading a value's tag could run code: a `Symbol.toStringTag` anywhere on its chain, or a
+ * proxy on it. An arguments object has neither.
+ */
+function hasTagGetter(value) {
+  let at = value;
+  for (let i = 0; i < 16 && at !== null; i++) {
+    if (isProxyValue(at)) return true;
+    try {
+      if (Object.getOwnPropertyDescriptor(at, Symbol.toStringTag) !== undefined) return true;
+      at = Object.getPrototypeOf(at);
+    } catch {
+      return true;
+    }
+  }
+  return at !== null;
+}
+
+/**
+ * Whether a value may be binary data: an ArrayBuffer view, or an object whose prototype chain has a
+ * `byteLength` accessor (an ArrayBuffer of any realm). Read without running application code: no tag
+ * getter, no `instanceof`.
+ */
+function mayBeBinary(v) {
+  if (IS_VIEW(v)) return true;
+  let proto = v;
+  for (let i = 0; i < 4; i++) {
+    try {
+      proto = Object.getPrototypeOf(proto);
+      if (proto === null || isProxyValue(proto)) return false;
+      if (typeof Object.getOwnPropertyDescriptor(proto, 'byteLength')?.get === 'function') return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** The bytes a chunk carries: a Buffer, typed array, ArrayBuffer or DataView, or a string as UTF-8. */
+function byteSize(v) {
+  if (typeof v === 'string') {
+    if (BUFFER_BYTE_LENGTH !== null) return BUFFER_BYTE_LENGTH(v, 'utf8');
+    let n = 0;
+    for (let i = 0; i < v.length; i++) {
+      const c = v.charCodeAt(i);
+      if (c < 0x80) n += 1;
+      else if (c < 0x800) n += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < v.length && (v.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        n += 4;
+        i++;
+      } else n += 3;
+    }
+    return n;
+  }
+  if (v === null || typeof v !== 'object' || isProxyValue(v)) return 0;
+  // Only what says it is binary is asked; the platform's getter then decides.
+  if (!mayBeBinary(v)) return 0;
+  for (const get of BYTE_LENGTHS) {
+    try {
+      return Reflect.apply(get, v, []);
+    } catch {
+      // Not this kind of value.
+    }
+  }
+  return 0;
 }
 
 // Brands, decided by the platform's own checks taken when this module loads: a getter or method that
@@ -1465,6 +1777,54 @@ function depthExceeds(root, limit, budget) {
       continue;
     }
     if (eachOwnKey(node, budget, (key) => (push(read(node, key), depth + 1), false)) === undefined) return undefined;
+  }
+  return false;
+}
+
+/** What a value adds to a total in bytes: a string's UTF-8 bytes, a binary value's bytes, else 8. */
+function valueBytes(v, key) {
+  const own = typeof v === 'string' || (v !== null && typeof v === 'object') ? byteSize(v) : 8;
+  return own + (typeof key === 'string' ? byteSize(key) : 0);
+}
+
+/**
+ * Whether the values in a whole tree, each counted once with `measure` (and its key, where it has one),
+ * add up to more than `limit`. Every value read is charged to the budget, so a tree past it is
+ * inconclusive, never passed.
+ */
+function totalExceeds(root, limit, budget, measure) {
+  let total = 0;
+  const seen = new WeakSet();
+  const stack = [[root, undefined]];
+  while (stack.length > 0) {
+    const [node, key] = stack.pop();
+    if (!spend(budget)) return undefined;
+    // What cannot be read could hold any amount.
+    if (node === UNREADABLE) return undefined;
+    total += measure(node, key);
+    if (total > limit) return true;
+    if (node === null || typeof node !== 'object' || seen.has(node)) continue;
+    if (isProxyValue(node)) return undefined;
+    seen.add(node);
+    if (IS_VIEW(node) || mayBeBinary(node)) continue;
+    const collection = collectionOf(node);
+    if (collection !== null) {
+      const done = eachEntry(collection, budget, (k, child) => {
+        stack.push([child, typeof k === 'string' ? k : undefined]);
+        return false;
+      });
+      if (done === undefined) return undefined;
+      continue;
+    }
+    if (isArrayLike(node)) {
+      const length = lengthOfList(node);
+      for (let k = 0; k < length; k++) {
+        if (!spend(budget)) return undefined;
+        stack.push([read(node, k), undefined]);
+      }
+      continue;
+    }
+    if (eachOwnKey(node, budget, (k) => (stack.push([read(node, k), k]), false)) === undefined) return undefined;
   }
   return false;
 }

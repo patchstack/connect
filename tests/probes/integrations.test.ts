@@ -77,7 +77,7 @@ describe('build sessions', () => {
     expect(new ProbeBuildSession({ returnProbes: ['edgecases'] }).plan(readFileSync(file, 'utf8'), file)!.returnProbes).toBe(true);
   });
 
-  it('compile return probes in for node-forge and nodemailer unless returnProbes is false', () => {
+  it('compile return probes in for crypto-js, node-forge and nodemailer unless returnProbes is false', () => {
     const code = 'exports.parse = function parse(s) { return { s }; };';
     const root = mkdtempSync(join(tmpdir(), 'ps-return-'));
     const pkg = (name: string) => {
@@ -86,7 +86,7 @@ describe('build sessions', () => {
       return join(root, 'node_modules', name, 'lib', 'index.js');
     };
     const other = pkg('other');
-    for (const name of ['node-forge', 'nodemailer']) {
+    for (const name of ['crypto-js', 'node-forge', 'nodemailer']) {
       const file = pkg(name);
       expect(new ProbeBuildSession({ include: '*' }, 'node').plan(code, file)!.returnProbes, name).toBe(true);
       expect(new ProbeBuildSession({ include: '*', returnProbes: ['other'] }, 'node').plan(code, file)!.returnProbes, name).toBe(true);

@@ -205,6 +205,8 @@ Usage:
                                                      node_modules (default: here), for runtimes with no
                                                      build plugin or load-time hooks. Safe to run again.
                                                      --include a,b  --exclude a,b  --return-probes
+                                                     (--no-return-probes: none, not even the
+                                                     advisory defaults)
                                                      --patch-sites a,b|*|0 (default: every package
                                                      when every dependency is instrumented; with a
                                                      narrower --include, packages with advisories
@@ -2727,7 +2729,8 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
         result = instrumentOnDisk(target, {
           include: args.flags.has('all') ? '*' : include,
           exclude,
-          returnProbes: args.flags.has('return-probes'),
+          // Unset keeps the default: return probes for the packages whose fixes need them.
+          returnProbes: args.flags.has('return-probes') ? true : args.flags.has('no-return-probes') ? false : undefined,
           ...(patchSites !== undefined ? { patchSites } : {}),
           dryRun: args.flags.has('dry-run'),
         });

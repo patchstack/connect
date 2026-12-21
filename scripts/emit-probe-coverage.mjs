@@ -11,8 +11,8 @@ const docPath = join(root, 'docs', 'dormant-probes.md');
 
 // Advisories that were studied and left out, with the reason.
 export const NOT_COVERED = [
-  ['GHSA-74fj-2j2h-c42q', 'follow-redirects', 'Not expressible: the fix compares the redirect target host with the original host, two values from different calls.'],
-  ['GHSA-r683-j2x4-v87g', 'node-fetch', 'Not expressible: same cross-host redirect comparison, made inside the redirect handling rather than at a call boundary.'],
+  ['GHSA-74fj-2j2h-c42q', 'follow-redirects', 'Not a probe: the fix compares the redirect target host with the original host, two values from different calls. The egress guard strips the credentials on such a redirect instead (README, "Protect credentials on outbound redirects").'],
+  ['GHSA-r683-j2x4-v87g', 'node-fetch', 'Not a probe: the same cross-host redirect comparison, made inside the redirect handling rather than at a call boundary. Covered by the egress guard, as for follow-redirects.'],
   ['GHSA-3v6h-hqm4-2rg6', 'adm-zip', 'Partial: entry names can be checked, but the fix resolves them against the extraction directory, which the check cannot see when it is set elsewhere.'],
   ['GHSA-crh6-fp67-6883', '@xmldom/xmldom', 'Partial: the fix checks the tree structure after insertion (multiple root elements), which an argument check sees only for direct inserts.'],
   ['GHSA-v88g-cgmw-v5xw', 'ajv', 'Not expressible precisely: the fix requires numeric values for keywords such as maximum wherever they appear in schema position; checks can test a value at a fixed path or find keys anywhere, but not test the value of every occurrence of a key.'],

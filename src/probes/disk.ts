@@ -121,7 +121,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     include: options.include ?? null,
     exclude: options.exclude ?? [],
     patchSites: patchSites ?? null,
-    returnProbes: options.returnProbes ?? false,
+    returnProbes: options.returnProbes ?? null,
     trivialFunctions: options.trivialFunctions === true,
   });
   const named = new Set(Array.isArray(options.patchSites) ? options.patchSites.filter((e) => /^(?:@[^/]+\/)?[^/*:]+$/.test(e)) : []);
