@@ -27,6 +27,7 @@ import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from './util.js';
 import { workspacePackageDirs } from './workspaces.js';
+import type { VerifyCheck } from './types.js';
 
 const MODULE = '@patchstack/connect/probes';
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs', 'cjs', 'cts'];
@@ -447,6 +448,28 @@ function unwireInstrumentScript(cwd: string): string[] {
   if (!changed) return [];
   writePackageJson(cwd, pkg);
   return ['package.json'];
+}
+
+// --- what `protect --check` says about probes --------------------------------------------------------------
+
+/**
+ * The dormant probes lines of `protect --check`: whether the app's build adds them, whether its
+ * `node_modules` carries them now, and whether this shell switches them off. None decides the verdict.
+ */
+export function probeChecks(cwd: string, instrumented: boolean): VerifyCheck[] {
+  const pkg = readPackageJson(cwd);
+  const scripts = (pkg?.data.scripts ?? {}) as Record<string, unknown>;
+  const step = Object.values(scripts).some((value) => typeof value === 'string' && NAMES_INSTRUMENT.test(value));
+  const plugin = [...EXTENSIONS.flatMap((ext) => [`vite.config.${ext}`, `next.config.${ext}`, `nuxt.config.${ext}`])]
+    .some((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(MODULE));
+  const off = /^(0|off|false|no)$/i.test((process.env.PATCHSTACK_PROBES ?? '').trim());
+  return [
+    { group: 'probes', label: 'the build or install adds dormant probes', ok: step || plugin,
+      hint: 'run `npx @patchstack/connect protect` again, or add `npx @patchstack/connect probes instrument` after install and after any build' },
+    { group: 'probes', label: 'node_modules carries probes now', ok: instrumented || plugin, optional: true,
+      hint: 'they are added by the next install or build; run `npx @patchstack/connect probes instrument` to add them now' },
+    ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply' }] : []),
+  ];
 }
 
 // --- Next.js `instrumentation.ts` ------------------------------------------------------------------------

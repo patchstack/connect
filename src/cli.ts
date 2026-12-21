@@ -1410,6 +1410,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       console.log('reporting to Patchstack (does not affect the verdict above):');
       for (const c of reporting) line(c);
     }
+    // Dormant probes: what makes probe rules able to apply. Printed apart; none decides the verdict.
+    if (report.applicable) {
+      const { probeChecks } = await import('./protect/install/probes.js');
+      const { instrumentedOnDisk } = await import('./probes/disk.js');
+      console.log('dormant probes (does not affect the verdict above):');
+      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
+    }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
     }
@@ -1436,7 +1443,14 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     const { unwireProbes } = await import('./protect/install/probes.js');
     const result = unwireProbes(process.cwd());
     if (result.changed.length === 0 && !result.hint) console.log('No dormant probe wiring found.');
-    console.log('Files `probes instrument` changed in node_modules go back with `npx @patchstack/connect probes restore`, or a reinstall.');
+    // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
+    // the files until the next install.
+    const { restoreOnDisk } = await import('./probes/disk.js');
+    const restored = restoreOnDisk(process.cwd());
+    if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
+    if (restored.failed.length > 0) {
+      console.warn(`${restored.failed.length} file(s) in node_modules could not be put back; a reinstall replaces them (\`npx @patchstack/connect probes restore\` lists them).`);
+    }
     return 0;
   }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
@@ -1444,7 +1458,15 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   // On by default; `--probes` is still accepted and changes nothing.
   const probes = args.flags.get('no-probes') !== true;
   try {
-    runProtect(process.cwd(), { demo, probes });
+    const result = runProtect(process.cwd(), { demo, probes });
+    // What is still to happen for probe rules to apply, on this run and on every run after it.
+    if (probes && result.status !== 'not-applicable' && result.status !== 'unsupported') {
+      const { probeChecks } = await import('./protect/install/probes.js');
+      const { instrumentedOnDisk } = await import('./probes/disk.js');
+      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd())).filter((c) => !c.ok)) {
+        console.log(`dormant probes, not yet: ${c.label} — ${c.hint}`);
+      }
+    }
   } catch (err) {
     console.warn(`patchstack protect: skipped (${(err as Error).message}).`);
   }
@@ -2651,10 +2673,21 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       return kept;
     };
     const include = args.flags.has('all') ? undefined : usable('include', false);
-    const exclude = usable('exclude', true);
-    if (include === null || exclude === null) return 1;
+    const flagExclude = usable('exclude', true);
+    if (include === null || flagExclude === null) return 1;
+    // Switched off where it runs: nothing is instrumented, and the build or install goes on.
+    const { probesSwitchedOffByEnvironment } = await import('./protect/probes/switch.js');
+    if (probesSwitchedOffByEnvironment()) {
+      console.log('patchstack probes instrument: PATCHSTACK_PROBES is off; nothing instrumented.');
+      return 0;
+    }
     // Which files get patch sites: the flag, else the project's settings, else the default set.
     const { patchSitesSetting, probeSettings } = await import('./probes/settings.js');
+    // What never to instrument: the flag's, and the project's (PATCHSTACK_PROBES_EXCLUDE, else the
+    // `probes.exclude` of .patchstackrc.json), together.
+    const configured = probeSettings(process.env, dir);
+    for (const problem of configured.problems) if (problem.startsWith('exclude')) console.warn(`patchstack probes instrument: ${problem}.`);
+    const exclude = flagExclude === undefined && configured.exclude === undefined ? undefined : [...(flagExclude ?? []), ...(configured.exclude ?? [])];
     const patchProblems: string[] = [];
     const patchFlag = getStringFlag(args.flags, 'patch-sites');
     let patchSites;

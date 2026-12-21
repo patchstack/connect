@@ -12,6 +12,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { entriesFromEnvironment, includeEntryProblem } from './include.js';
+import { switchSetting } from '../protect/probes/switch.js';
 
 export interface ProbeSettings {
   include?: string[];
@@ -78,7 +79,7 @@ export function probeSettings(env: Record<string, string | undefined> = process.
   const problems: string[] = [];
   const include = entries(entriesFromEnvironment(env.PATCHSTACK_PROBES_INCLUDE) ?? file.include, 'include', problems);
   const exclude = entries(entriesFromEnvironment(env.PATCHSTACK_PROBES_EXCLUDE) ?? file.exclude, 'exclude', problems);
-  const returnProbes = env.PATCHSTACK_PROBES_RETURN !== undefined ? env.PATCHSTACK_PROBES_RETURN === '1' : file.returnProbes === true;
+  const returnProbes = switchSetting('PATCHSTACK_PROBES_RETURN', env.PATCHSTACK_PROBES_RETURN, file.returnProbes === true);
   const patchSites = patchSitesSetting(env.PATCHSTACK_PROBES_PATCH_SITES?.trim() || file.patchSites, problems);
   return { ...(include ? { include } : {}), ...(exclude ? { exclude } : {}), returnProbes, ...(patchSites !== undefined ? { patchSites } : {}), problems };
 }

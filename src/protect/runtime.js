@@ -777,6 +777,8 @@ export async function createProtection(options = {}) {
   };
 
   applyBundle(bundle);
+  // Where instrumented code loaded with probe rules switched off, nothing links them: said here instead.
+  if (probesSwitchedOff()) announceProbes();
 
   // Fail-open COVERAGE, for the bypasses the guard can OBSERVE. It deliberately passes traffic through
   // rather than risk breaking the app: an oversized request body, a response past the screening cap, a
@@ -2882,8 +2884,10 @@ function queryOf(url) {
     const at = url.indexOf('?');
     if (at === -1 || url.length > MAX_INPUT_BODY_TEXT) return query;
     for (const [key, value] of new URLSearchParams(url.slice(at + 1))) {
+      // A repeated key grows its own array in place: one copy per value would be quadratic in the repeats.
       if (!Object.prototype.hasOwnProperty.call(query, key)) Object.defineProperty(query, key, { value, enumerable: true, writable: true, configurable: true });
-      else query[key] = Array.isArray(query[key]) ? [...query[key], value] : [query[key], value];
+      else if (Array.isArray(query[key])) query[key].push(value);
+      else query[key] = [query[key], value];
     }
   } catch {
     // An unreadable query adds nothing.
@@ -3830,8 +3834,9 @@ const PROBES_ANNOUNCED = Symbol.for('@patchstack/connect.probesAnnounced');
 
 /**
  * One line in the app's log, once per process, the first time probe rules are active on instrumented code
- * that has loaded: that they are is otherwise visible nowhere in the app. Nothing before a probe rule is
- * active, nothing where no instrumented code has loaded, and nothing during a Next.js build.
+ * that has loaded, or where instrumented code has loaded with probe rules switched off: either is
+ * otherwise visible nowhere in the app. Nothing where no instrumented code has loaded, and nothing during a
+ * Next.js build.
  */
 function announceProbes() {
   const g = globalThis;
@@ -3844,6 +3849,15 @@ function announceProbes() {
     return;
   }
   const modules = status?.modules ?? 0;
+  if (modules > 0 && status?.disabled === true) {
+    try {
+      Object.defineProperty(g, PROBES_ANNOUNCED, { value: true, configurable: true });
+    } catch {
+      // Said again by the next guard: still rare.
+    }
+    console.info(`[patchstack] probe rules switched off (PATCHSTACK_PROBES); ${modules} instrumented module${modules === 1 ? '' : 's'} run unchecked`);
+    return;
+  }
   if (modules === 0 || !(status?.rules?.length > 0)) return;
   try {
     Object.defineProperty(g, PROBES_ANNOUNCED, { value: true, configurable: true });

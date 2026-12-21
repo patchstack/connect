@@ -75,8 +75,8 @@ describe('patch rules', () => {
     // The caller's object is unchanged.
     expect(opts).toEqual({ mode: 0o4755, keep: 'yes' });
     expect(events[0]).toMatchObject({ action: 'patch', patched: true, changes: [
-      { op: 'clamp', at: 'arg:0.mode', before: String(0o4755), after: String(0o755) },
-      { op: 'set', at: 'arg:1', before: '1', after: '2' },
+      { op: 'clamp', at: 'arg:0.mode', before: 'number', after: 'number' },
+      { op: 'set', at: 'arg:1', before: 'number', after: 'number' },
     ] });
     expect(probeStatus()!.stats).toMatchObject({ patched: 1, patchFailed: 0 });
   });
@@ -183,7 +183,7 @@ describe('patch rules', () => {
     const lib = load('exports.f = function f(s) { return s; };');
     activate(patchRule([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'trim' }] }], { mode: 'monitor' }));
     expect(lib.f('  key  ')).toBe('  key  ');
-    expect(events[0]).toMatchObject({ patched: false, changes: [{ op: 'rewrite', at: 'arg:0', before: '"  key  "', after: '"key"' }] });
+    expect(events[0]).toMatchObject({ patched: false, changes: [{ op: 'rewrite', at: 'arg:0', before: 'string(7)', after: 'string(3)' }] });
     expect(events[0].patchError).toBeUndefined();
   });
 
@@ -366,7 +366,11 @@ describe('patch rules', () => {
   });
 
   it('summarise values for reports and hide secrets', () => {
-    expect(summarise('x'.repeat(100))).toMatch(/^"x{64}"… \(100 characters\)$/);
+    // Type and size only: a value's text or digits may be a secret whatever it is called.
+    expect(summarise('x'.repeat(100))).toBe('string(100)');
+    expect(summarise('hunter2')).toBe('string(7)');
+    expect(summarise(4321)).toBe('number');
+    expect(summarise(true)).toBe('true');
     expect(summarise('hunter2', 'password')).toBe('[hidden string, 7 characters]');
     // Hidden where the value came from a field named like a secret, or reads like one.
     expect(summarise('hunter2hunter2', '', 'arg:0.password')).toBe('[hidden string, 14 characters]');

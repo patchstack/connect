@@ -883,3 +883,41 @@ describe('the switch that turns every probe rule off, and what a guard says', ()
     }
   });
 });
+
+describe('what a guard says in the application\'s log', () => {
+  beforeEach(() => {
+    resetProbeGlobals();
+    configureProbes({ report: () => {} });
+  });
+
+  it('names the rule of a block once per rule and call, without logging switched on', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const lib = loadLib();
+      const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+      expect((await inRequest(protection, () => lib.parse('too long'))).status).toBe(403);
+      expect((await inRequest(protection, () => lib.parse('too long'))).status).toBe(403);
+      expect(warn.mock.calls.flat().filter((l) => /probe rule P1 blocked/.test(String(l)))).toHaveLength(1);
+      await protection.stop();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('says at startup that probe rules are switched off where instrumented code has loaded', async () => {
+    const announced = Symbol.for('@patchstack/connect.probesAnnounced');
+    delete (globalThis as any)[announced];
+    vi.stubEnv('PATCHSTACK_PROBES', 'off');
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      loadLib();
+      const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+      await protection.stop();
+      expect(info.mock.calls.flat().join(' ')).toMatch(/probe rules switched off \(PATCHSTACK_PROBES\)/);
+    } finally {
+      info.mockRestore();
+      vi.unstubAllEnvs();
+      delete (globalThis as any)[announced];
+    }
+  });
+});

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { instrumentOnDisk, onDiskOriginal, restoreOnDisk, DISK_JOURNAL_DIR } from '../../src/probes/disk.js';
 import { bundleForNode, repoRoot, runNode, scratchDir } from './helpers.js';
@@ -57,6 +58,28 @@ describe('on-disk probes', () => {
       expect(readFileSync(file, 'utf8')).toBe(LIB);
       expect(existsSync(join(dir, 'node_modules', DISK_JOURNAL_DIR))).toBe(false);
       expect(JSON.parse(runNode([join(dir, 'entry.mjs')], { cwd: dir }).trim())).toMatchObject({ active: 0, outcome: 'passed' });
+    } finally {
+      remove();
+    }
+  });
+
+  it('keep the originals compressed, and still restore from one kept as is by an earlier version', () => {
+    const { dir, remove } = scratchDir('disk-gz');
+    try {
+      const { file } = app(dir);
+      instrumentOnDisk(dir);
+      const originals = join(dir, 'node_modules', DISK_JOURNAL_DIR, 'originals');
+      const kept = readdirSync(originals);
+      expect(kept.length).toBeGreaterThan(0);
+      expect(kept.every((name) => name.endsWith('.gz'))).toBe(true);
+      expect(onDiskOriginal(file)).toBe(LIB);
+      // As an earlier version kept it: the original under its hash, uncompressed.
+      for (const name of kept) {
+        writeFileSync(join(originals, name.slice(0, -3)), gunzipSync(readFileSync(join(originals, name))));
+        rmSync(join(originals, name));
+      }
+      expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
     } finally {
       remove();
     }

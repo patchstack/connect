@@ -6,6 +6,7 @@
 // map is assembled from whatever modules end up in the build, transformed now or taken from a cache.
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/runtime.js';
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
@@ -281,8 +282,7 @@ export function mapEntry(plan: ProbePlan): [string, ProbeMapModule] {
 
 /** Whether `PATCHSTACK_PROBES` switches build-time instrumentation off. */
 export function probesDisabled(): boolean {
-  const value = typeof process !== 'undefined' ? process.env.PATCHSTACK_PROBES : undefined;
-  return typeof value === 'string' && /^(0|off|false|no)$/i.test(value.trim());
+  return probesSwitchedOffByEnvironment();
 }
 
 /**

@@ -228,3 +228,71 @@ describe('checks the request can leave inconclusive', () => {
     expect(blocks(() => runInProbeRequest(request(junk), () => lib.exec('convert a; b')))).toBe(false);
   });
 });
+
+describe('reading a request\'s query for fromRequest', () => {
+  it('reads a query of one key repeated thousands of times without copying it per value', async () => {
+    resetProbeGlobals();
+    const { createProtection } = await import('../../src/protect/runtime.js');
+    const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
+    const rule = { id: 'q', kind: 'probe', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'fromRequest', value: ['query'] } };
+    const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [rule] }, mode: 'block', probes: true, cache: false });
+    try {
+      const handler = protection.fetch(async () => new Response(String(lib.f('not-from-request'))));
+      const time = async (query: string) => {
+        const started = performance.now();
+        expect((await handler(new Request(`http://x/?${query}`))).status).toBe(200);
+        return performance.now() - started;
+      };
+      // Same length, same number of values: one key repeated, and every key different.
+      const repeated = Array.from({ length: 15_000 }, () => 'a=1').join('&');
+      const distinct = Array.from({ length: 15_000 }, (_, i) => `${i.toString(36).padStart(3, 'k')}`).join('&');
+      await time(distinct);
+      const one = await time(repeated);
+      const many = await time(distinct);
+      // Each value copied the array before it: several times the time of distinct keys.
+      expect(one).toBeLessThan(many * 2 + 20);
+    } finally {
+      await protection.stop();
+    }
+  });
+});
+
+describe('the request host behind a proxy', () => {
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    configureProbes({ report: () => {}, blockOutsideRequests: false });
+  });
+
+  it('never trusts a proxy because of a trustProxy inherited from a changed prototype', () => {
+    const { name, exports: lib } = load(`exports.absolute = function absolute(host) { return host; };`);
+    activateProbeRules([{ id: 'h', probe: { package: name, function: 'exports.absolute' }, mode: 'block', check: { on: 'arg:0', type: 'notEquals', ref: '$request.host' } }]);
+    const proto = Object.prototype as any;
+    proto.trustProxy = true;
+    try {
+      // The forwarded host would be the request's host only behind a trusted proxy.
+      expect(blocks(() => runInProbeRequest({ host: 'site.test', forwardedHost: 'proxy-said.test' }, () => lib.absolute('proxy-said.test')))).toBe(true);
+      expect(blocks(() => runInProbeRequest({ host: () => ({ host: 'site.test', forwardedHost: 'proxy-said.test' }) }, () => lib.absolute('proxy-said.test')))).toBe(true);
+    } finally {
+      delete proto.trustProxy;
+    }
+  });
+});
+
+describe('on and off settings', () => {
+  it('read every on/off setting the same way, and say once what they do not understand', async () => {
+    const { switchSetting } = await import('../../src/protect/probes/switch.js');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const on of ['1', 'on', 'TRUE', ' yes ']) expect(switchSetting('X', on, false)).toBe(true);
+      for (const off of ['0', 'Off', 'false', 'no']) expect(switchSetting('X', off, true)).toBe(false);
+      expect(switchSetting('X', undefined, true)).toBe(true);
+      expect(switchSetting('X', '', false)).toBe(false);
+      expect(switchSetting('X', 'disabled', true)).toBe(true);
+      expect(switchSetting('X', 'disabled', true)).toBe(true);
+      expect(warn.mock.calls.flat().filter((l) => /X="disabled" is not one of/.test(String(l)))).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

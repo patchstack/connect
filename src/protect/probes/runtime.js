@@ -19,6 +19,7 @@ import { CHECK_LIMITS, compileCheck, isProxyValue, MAX_STATE_KEYS, MIN_FROM_REQU
 import { compilePatch, PatchFailure } from './patch.js';
 import { PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
+import { probesSwitchedOffByEnvironment } from './switch.js';
 
 export const PROBE_RUNTIME_VERSION = 2;
 
@@ -150,12 +151,7 @@ export class ProbeBlockedError extends Error {
 }
 
 function disabledByEnvironment() {
-  try {
-    const value = typeof process !== 'undefined' ? process.env?.PATCHSTACK_PROBES : undefined;
-    return typeof value === 'string' && /^(0|off|false|no)$/i.test(value.trim());
-  } catch {
-    return false;
-  }
+  return probesSwitchedOffByEnvironment();
 }
 
 function defaultReport(event) {
@@ -768,8 +764,11 @@ export function installProbeRuntime() {
       const own = typeof fields.host === 'string' && fields.host !== '' ? fields.host : null;
       const forwarded = typeof fields.forwardedHost === 'string' ? fields.forwardedHost.split(',')[0].trim() : '';
       if (forwarded === '') return own;
-      let trusted = fields.trustProxy === true || state.trustProxy === true;
-      if (!trusted && typeof state.trustProxy === 'function' && typeof fields.peer === 'string') trusted = state.trustProxy(fields.peer) === true;
+      // Own fields only: a value inherited from a prototype someone changed never trusts a proxy.
+      const ownField = (name) => (Object.prototype.hasOwnProperty.call(fields, name) ? fields[name] : undefined);
+      let trusted = ownField('trustProxy') === true || state.trustProxy === true;
+      const peer = ownField('peer');
+      if (!trusted && typeof state.trustProxy === 'function' && typeof peer === 'string') trusted = state.trustProxy(peer) === true;
       return trusted ? forwarded : own;
     } catch {
       return null;
@@ -1345,7 +1344,8 @@ export function installProbeRuntime() {
     // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
     // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
     // peer }` so a request whose rules never compare with its host costs nothing.
-    const hostSource = typeof host === 'function' ? host : { host, forwardedHost, trustProxy };
+    const ownTrust = request !== null && typeof request === 'object' && Object.prototype.hasOwnProperty.call(request, 'trustProxy') ? trustProxy : undefined;
+    const hostSource = typeof host === 'function' ? host : { host, forwardedHost, trustProxy: ownTrust };
     // The same response already has an open request around this call (the server seam's, with a guard's
     // middleware inside it): `fn` runs in that one, so what it knows — that a rejection in the request's
     // promise chain is answered — still holds in what `fn` starts. A narrower request opened here would

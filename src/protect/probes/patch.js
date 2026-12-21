@@ -296,22 +296,18 @@ const SENSITIVE = /pass|secret|token|auth|cookie|session|signature|credential|pr
 const SECRET_TEXT = /(?:pass|secret|token|auth|session|signature|credential|api[_-]?key)[\w-]{0,16}["']?\s*[=:]|\bbearer\s|\beyJ[\w-]{8,}\./i;
 
 /**
- * A short description of a value for a report: never more than a short prefix of a string, and nothing of
- * a value whose name, whose source, or whose text says it may be a secret.
+ * A short description of a value for a report: its type and size, never its text or digits, which may be
+ * a secret whatever it is called; a value whose name, source or text says it is one is marked as such.
+ * Booleans, null and undefined are shown as they are.
  */
 export function summarise(value, name = '', from = '') {
   const hidden = SENSITIVE.test(name) || SENSITIVE.test(from) || (typeof value === 'string' && SECRET_TEXT.test(value.slice(0, 4096)));
   const t = typeName(value);
   let text;
-  if (t === 'string') {
-    if (hidden) text = `[hidden string, ${value.length} characters]`;
-    else {
-      const head = JSON.stringify(value.slice(0, 64));
-      text = value.length > 64 ? `${head}… (${value.length} characters)` : head;
-    }
-  } else if (t === 'number' || t === 'boolean' || t === 'undefined' || t === 'null' || t === 'bigint') {
-    text = hidden && t !== 'undefined' && t !== 'null' ? `[hidden ${t}]` : String(value);
-  } else if (t === 'array') text = `array(${value.length})`;
+  if (t === 'string') text = hidden ? `[hidden string, ${value.length} characters]` : `string(${value.length})`;
+  else if (t === 'number' || t === 'bigint') text = hidden ? `[hidden ${t}]` : t;
+  else if (t === 'boolean' || t === 'undefined' || t === 'null') text = String(value);
+  else if (t === 'array') text = `array(${value.length})`;
   else if (t === 'bytes') text = `bytes(${value.byteLength})`;
   else if (t === 'function') text = 'function';
   else if (t === 'object') {

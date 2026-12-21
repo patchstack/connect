@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProtect } from '../../src/protect/install/index.js';
-import { unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
+import { probeChecks, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
 import { existsSync } from 'node:fs';
 
 // `protect --probes`: dormant probes added to the app's build config, only when asked for.
@@ -141,6 +141,18 @@ describe('protect --probes', () => {
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument --include "*,profile:advisories" --best-effort');
     unwireProbes(hooked);
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
+  });
+
+  it('say in protect --check whether the build adds probes and whether node_modules carries them', () => {
+    const bare = app({}, { express: '4' }, { start: 'node server.js' });
+    expect(probeChecks(bare, false).map((c) => [c.label, c.ok])).toEqual([
+      ['the build or install adds dormant probes', false],
+      ['node_modules carries probes now', false],
+    ]);
+    wireProbes(bare, 'express');
+    expect(probeChecks(bare, true).every((c) => c.ok && c.group === 'probes')).toBe(true);
+    const vite = app({ 'vite.config.ts': "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n" }, { vite: '6' });
+    expect(probeChecks(vite, false).every((c) => c.ok)).toBe(true);
   });
 
   it('say that Connect as a devDependency is left out of a production install', () => {

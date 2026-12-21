@@ -117,6 +117,57 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('protect says what is still to happen for probes, and --remove-probes puts node_modules back', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5.0.0', qs: '6.10.2' }, scripts: { build: 'tsc' } }));
+      writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n");
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      mkdirSync(path.join(project, 'node_modules', 'qs'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'package.json'), JSON.stringify({ name: 'qs', version: '6.10.2' }));
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), lib);
+      const wired = spawnSync(process.execPath, [bin, 'protect'], { cwd: project, encoding: 'utf8' });
+      expect(wired.stdout).toContain('dormant probes, not yet: node_modules carries probes now');
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).not.toBe(lib);
+      expect(spawnSync(process.execPath, [bin, 'protect'], { cwd: project, encoding: 'utf8' }).stdout).not.toContain('dormant probes, not yet');
+      const removed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(removed.stdout).toContain('Put back 1 file');
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('probes instrument does nothing with PATCHSTACK_PROBES off, and leaves out what the project excludes', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-settings-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { qs: '6.10.2', lib: '1.0.0' } }));
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      for (const name of ['qs', 'lib']) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: name === 'qs' ? '6.10.2' : '1.0.0' }));
+        writeFileSync(path.join(project, 'node_modules', name, 'index.js'), lib);
+      }
+      const run = (env: Record<string, string>) => spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs,lib'], { cwd: project, encoding: 'utf8', env: { ...process.env, ...env } });
+      const off = run({ PATCHSTACK_PROBES: 'Off' });
+      expect(off.status).toBe(0);
+      expect(off.stdout).toContain('PATCHSTACK_PROBES is off; nothing instrumented');
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);
+      writeFileSync(path.join(project, '.patchstackrc.json'), JSON.stringify({ probes: { exclude: ['lib'] } }));
+      expect(run({ PATCHSTACK_PROBES_EXCLUDE: 'qs' }).status).toBe(0);
+      // The environment's list wins over the file's, as for the load-time hooks.
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);
+      expect(readFileSync(path.join(project, 'node_modules', 'lib', 'index.js'), 'utf8')).not.toBe(lib);
+      expect(spawnSync(process.execPath, [bin, 'probes', 'restore'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+      expect(run({}).status).toBe(0);
+      expect(readFileSync(path.join(project, 'node_modules', 'lib', 'index.js'), 'utf8')).toBe(lib);
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).not.toBe(lib);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('probes instrument --best-effort never fails the script it runs in, and finds a workspace root\'s node_modules', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-best-'));
     try {
@@ -156,7 +207,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       const result = spawnSync(process.execPath, [bin, 'probes', 'lint', 'rules.json'], { cwd: project, encoding: 'utf8' });
       expect(result.status).toBe(0);
       expect(result.stderr.trim().split('\n')).toEqual([expect.stringMatching(/^warning positional: probe\.function "anon@1:323\.anon@1369:19\.lookup" names an unnamed function by its line and column/)]);
-      expect(result.stdout).toContain('3 probe rules usable, 0 rejected, 1 warnings.');
+      expect(result.stdout).toContain('3 probe rules usable, 0 rejected, 0 errors, 1 warnings.');
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

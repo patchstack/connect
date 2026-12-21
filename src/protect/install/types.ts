@@ -28,7 +28,7 @@ export interface VerifyCheck {
    * whether the platform hears about what it screened — worth knowing, and never a reason to fail the
    * command, since an app deliberately reporting nothing is correctly configured. Absent means wiring.
    */
-  group?: 'wiring' | 'reporting';
+  group?: 'wiring' | 'reporting' | 'probes';
   /** How to fix it, shown when `ok` is false. */
   hint?: string;
   /**

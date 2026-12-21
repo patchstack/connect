@@ -9,6 +9,7 @@ import * as nodeModule from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { installProbeRuntime } from '../protect/probes/runtime.js';
+import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { packageFileOf } from './build.js';
 import { fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
@@ -255,6 +256,5 @@ export async function load(
 }
 
 function disabledByEnvironment(): boolean {
-  const value = process.env.PATCHSTACK_PROBES;
-  return typeof value === 'string' && /^(0|off|false|no)$/i.test(value.trim());
+  return probesSwitchedOffByEnvironment();
 }

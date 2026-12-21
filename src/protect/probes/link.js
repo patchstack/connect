@@ -6,6 +6,7 @@ import { notify } from '../notify.js';
 import { installProbeRuntime, instrumentedCodePresent, probeStatus, probesSwitchedOff } from './runtime.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { currentRegistry } from './stub.js';
+import { environmentValue, switchSetting } from './switch.js';
 
 /** Sent on rule fetches while probes are installed and enabled: the probe rule format this guard reads. */
 export const PROBE_CAPABILITY = PROBE_CONTRACT.version;
@@ -20,12 +21,7 @@ const LOG_LINES_PER_MINUTE = 60;
 
 /** `PATCHSTACK_PROBES_LOG=1` (or `on`, `true`, `yes`): log every probe event in the application's own log. */
 function logFromEnvironment() {
-  try {
-    const value = typeof process !== 'undefined' ? process.env?.PATCHSTACK_PROBES_LOG : undefined;
-    return typeof value === 'string' && /^(1|on|true|yes)$/i.test(value.trim());
-  } catch {
-    return false;
-  }
+  return switchSetting('PATCHSTACK_PROBES_LOG', environmentValue('PATCHSTACK_PROBES_LOG'), false);
 }
 
 /** One line for a probe event: what the rule did, to which call, and in which request. */
@@ -280,9 +276,10 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
       try {
         detect(event);
         if (logging) log(event);
-        else if ((event.unsafeConfiguration || (event.inconclusive && event.mode === 'block')) && !configurationsSaid.has(`${event.ruleId}\u0000${event.probe}`) && configurationsSaid.size < 1000) {
-          // A block rule that could not finish its check let the call through: said once per rule and call,
-          // as the application's owner may want the rule to say `inconclusive: "block"`.
+        else if ((event.unsafeConfiguration || event.blocked || (event.inconclusive && event.mode === 'block')) && !configurationsSaid.has(`${event.ruleId}\u0000${event.probe}`) && configurationsSaid.size < 1000) {
+          // Said once per rule and call even without logging: a block (the 403 the client sees names no
+          // rule), and a block rule that could not finish its check and let the call through, as the
+          // application's owner may want the rule to say `inconclusive: "block"`.
           configurationsSaid.add(`${event.ruleId}\u0000${event.probe}`);
           console.warn(describeProbeEvent(event));
         }

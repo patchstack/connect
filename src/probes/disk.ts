@@ -37,6 +37,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
 import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
@@ -173,7 +174,7 @@ export function restoreOnDisk(dir: string): { restored: number; failed: string[]
           // A file a reinstall has since replaced, or one an interrupted run never reached, carries no
           // probes and is already what should be there.
           if (!existsSync(file) || !readFileSync(file).includes(MARKER)) continue;
-          const original = readFileSync(join(root, DISK_JOURNAL_DIR, ORIGINALS, hash));
+          const original = readOriginal(root, hash);
           if (sha256(original) !== hash) throw new Error('changed');
           replaceFile(file, original);
           out.restored++;
@@ -205,7 +206,7 @@ export function onDiskOriginal(file: string): string | null {
       if (!hash) continue;
       // A reinstall since may have put a new file there, which is what the build should take.
       if (!readFileSync(file).includes(MARKER)) return null;
-      const original = readFileSync(join(root, DISK_JOURNAL_DIR, ORIGINALS, hash));
+      const original = readOriginal(root, hash);
       return sha256(original) === hash ? original.toString('utf8') : null;
     }
   } catch {
@@ -430,13 +431,22 @@ function holderAlive(path: string): boolean {
   }
 }
 
+/** Keeps a file's original, compressed: it is kept in the deployment's image as long as the probes are. */
 function keepOriginal(root: string, bytes: Buffer): string {
   const hash = sha256(bytes);
   const dir = join(root, DISK_JOURNAL_DIR, ORIGINALS);
   mkdirSync(dir, { recursive: true });
-  const path = join(dir, hash);
-  if (!existsSync(path)) writeFileSync(path, bytes, { flag: 'wx' });
+  const path = join(dir, `${hash}.gz`);
+  if (!existsSync(path) && !existsSync(join(dir, hash))) writeFileSync(path, gzipSync(bytes, { level: 9 }), { flag: 'wx' });
   return hash;
+}
+
+/** A kept original: compressed, or as an earlier version kept it. Its hash is checked by the caller. */
+function readOriginal(root: string, hash: string): Buffer {
+  const dir = join(root, DISK_JOURNAL_DIR, ORIGINALS);
+  const compressed = join(dir, `${hash}.gz`);
+  if (existsSync(compressed)) return gunzipSync(readFileSync(compressed), { maxOutputLength: 256 * 1024 * 1024 });
+  return readFileSync(join(dir, hash));
 }
 
 /** The journal: each line one changed file. A later line for the same file replaces an earlier one. */

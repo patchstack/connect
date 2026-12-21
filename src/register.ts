@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { createProtection, type Protection } from '@patchstack/connect/protect';
 import { readHostedDeployment } from './deployment-metadata.js';
 import { isCanonicalUuid, isCredential, safeRemoteUrl } from './endpoint-policy.js';
+import { switchSetting } from './protect/probes/switch.js';
 
 const siteUuid = process.env.PATCHSTACK_SITE_UUID;
 const apiKey = process.env.PATCHSTACK_API_KEY;
@@ -20,7 +21,7 @@ if (configuredRulesUrl !== undefined && (!pulseRulesUrl || /[?#]/.test(pulseRule
 
 // Experimental and opt-in: instrument dependencies with dormant probes as they load, and apply the probe
 // rules delivered with the rule bundle. Installed here, before the application's own modules load.
-const probes = process.env.PATCHSTACK_PROBES === '1';
+const probes = switchSetting('PATCHSTACK_PROBES', process.env.PATCHSTACK_PROBES, false);
 if (probes) {
   const { installProbeHooks } = await import('./probes/node-hooks.js');
   const { probeSettings } = await import('./probes/settings.js');
