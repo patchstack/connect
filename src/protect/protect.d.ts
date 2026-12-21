@@ -536,8 +536,19 @@ export interface CreateProtectionOptions {
    * vendors a rule against a fixed fixture, or a build that generates both together.
    */
   trustLocalRuleScope?: boolean;
-  /** Opt in to wrapping global fetch to screen the app's outbound calls (SSRF). */
+  /**
+   * Screen the app's outbound calls (SSRF): wraps the global fetch and, on Node, node:http/https and the
+   * connections they open. `true` installs it now with the configured egress rules. Left unset, it is
+   * installed while the delivered rules carry egress rules, with those alone, and released when they
+   * stop. `false` (or `PATCHSTACK_EGRESS=0`) keeps it off.
+   */
   egress?: boolean;
+  /**
+   * Screen every TCP and TLS connection the process opens with the egress rules (database and cache
+   * clients included), not only those of the outbound calls the egress guard wraps. Such a connection is
+   * screened on the addresses it resolves to, as `tcp://host:port` with method `CONNECT`. Default false.
+   */
+  egressSockets?: boolean;
   /** Additional credentials to strip from cross-origin redirects followed by the egress Fetch guard.
    * Header names are case-insensitive. Active guards combine their configured names. */
   redirectSensitiveHeaders?: readonly string[];

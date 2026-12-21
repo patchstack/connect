@@ -1041,6 +1041,34 @@ later hops in that chain. This applies when the Fetch guard follows the redirect
 that selects the next request itself, including SDKs with their own redirect handler,
 must apply its own credential policy at that point.
 
+## Screen outbound calls
+
+The egress guard refuses outbound calls to internal, loopback, link-local and cloud metadata addresses
+(SSRF), checked after the name is resolved. It wraps the global `fetch` and, on Node, `node:http`,
+`node:https` and the TCP and TLS connections those calls open.
+
+- **On and off.** `egress: true` installs it at start with the guard's own rules. Left unset, it is
+  installed while the rules Patchstack delivers for the site carry egress rules, and released when they
+  stop: a site turns it on without a restart, and an application without such rules runs with `fetch`
+  and `node:http` untouched. `egress: false` or `PATCHSTACK_EGRESS=0` keeps it off.
+- **Allowlist.** `allowHosts`, and `PATCHSTACK_EGRESS_ALLOW` (comma-separated), name hosts the guard lets
+  through whatever they resolve to: an internal service the application is meant to call.
+- **Resolve once, and connect to what was checked.** A name can resolve to a public address when it is
+  checked and to an internal one when the socket connects (DNS rebinding). The guard screens the
+  resolution the connection itself uses and hands the socket the addresses it checked, for `node:http`
+  calls and, through `Socket.prototype.connect`, for Node's `fetch`. A redirect is followed by the guard,
+  each hop screened and pinned the same way, and credentials stripped when the origin changes.
+- **Every connection.** `egressSockets: true` screens every TCP and TLS connection the process opens,
+  database and cache clients included, not only those of the calls above.
+- **Limits.** A connection reused from a keep-alive pool was screened when it was opened. A client with
+  its own resolver is screened on what that resolver answered. A call through a forward proxy is
+  screened by its destination's name and address, and the proxy resolves the name itself, so it is not
+  pinned. A `fetch` a library saved before the guard was installed, and undici's own `request`, `fetch`
+  and custom dispatchers, are not wrapped. On edge runtimes (no `node:dns`), names are checked as names,
+  and an address cannot be pinned. WebSocket connections are not screened. With `egressSockets`, a
+  connection that is not one of the calls above is screened on its addresses only, as
+  `tcp://host:port` with method `CONNECT`.
+
 ## Host-managed Node applications
 
 For one Patchstack site per Node application process, provision a site and set
@@ -1057,7 +1085,8 @@ If the host configures startup through environment variables, add
 values, waits for the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable
-outbound screening. Connect defaults to block mode for this integration.
+outbound screening now (left unset, egress rules delivered for the site turn it on; `PATCHSTACK_EGRESS=0`
+keeps it off). Connect defaults to block mode for this integration.
 
 Import `protection` from the same entry point to inspect its `synchronization`
 and `coverage()` or to mount a request adapter. Preloading alone does not attach

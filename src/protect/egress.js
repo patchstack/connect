@@ -307,7 +307,7 @@ function credentialHeaderNames(names = []) {
 }
 
 export async function installEgressGuard({
-  shouldBlock, onBlock, onSkip, onWarning, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
+  shouldBlock, onBlock, onSkip, onWarning, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders, sockets = false,
 } = {}) {
   if (typeof shouldBlock !== 'function') return () => {};
   const sensitiveHeaders = credentialHeaderNames(redirectSensitiveHeaders);
@@ -371,8 +371,10 @@ export async function installEgressGuard({
       try {
         screen.lookup(host, { all: true }, (err, addresses) => {
           if (err || !Array.isArray(addresses)) { skip('resolver-failed', { host }); return resolve(false); }
+          const record = outboundRecord(registry);
           for (const a of addresses) {
             const ip = a && typeof a === 'object' ? a.address : a;
+            if (ip && record) record.addresses.add(ip);
             if (ip && block(url, ip, method)) return resolve(true);
           }
           resolve(false);
@@ -384,8 +386,14 @@ export async function installEgressGuard({
     });
 
   const registry = egressRegistry();
-  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders };
+  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders, sockets: sockets === true };
   registry.screens.add(own);
+
+  // The outbound calls this guard makes (fetch, node:http/https) run in a context the socket screen below
+  // recognises, so the connection a call opens is screened, and pinned, where the client resolves the name
+  // itself: Node's fetch connects without consulting the pre-screen's resolution, so without this a name
+  // could resolve to a public address for the screen and to an internal one for the socket.
+  if (registry.context === undefined) registry.context = await outboundContext();
 
   // 1. global fetch — synchronous install, so it's active the instant this returns (no startup race).
   const originalFetch = globalThis.fetch;
@@ -477,6 +485,8 @@ export async function installEgressGuard({
       let host = null;
       try {
         host = new URL(u).hostname;
+        const record = outboundRecord(registry);
+        if (record && host) record.hosts.add(normalizeHost(host));
       } catch {
         host = null;
       }
@@ -486,7 +496,11 @@ export async function installEgressGuard({
       if (resolved.includes(true)) throw refusal(host ?? u);
     };
 
-    const guarded = async (input, init) => {
+    // The call runs with its own outbound record: the hosts it goes to (every redirect hop added as it
+    // is screened) and the addresses the pre-screen checked for them.
+    const guarded = (input, init) =>
+      registry.context ? registry.context.run({ [OUTBOUND]: { hosts: new Set(), addresses: new Set() } }, () => guardedFetch(input, init)) : guardedFetch(input, init);
+    const guardedFetch = async (input, init) => {
       const callerRedirect = (init && init.redirect) || (input && input.redirect) || 'follow';
 
       // Caller manages redirects itself (manual/error) → screen once, and the call goes on exactly as it
@@ -729,6 +743,19 @@ export async function installEgressGuard({
     }
   }
   if (patchedAny) syncBuiltins();
+
+  // node:net — every TCP and TLS connection goes through `Socket.prototype.connect`. A connection opened
+  // by a call the guard screened is screened at connect too, through a resolver that hands the socket the
+  // addresses it checked; with `sockets`, every connection the process opens is.
+  if (!registry.surfaces.has('node:net')) {
+    try {
+      const net = await import('node:net');
+      const release = patchSocketConnect(net.default ?? net, registry);
+      if (release) registry.surfaces.set('node:net', { release });
+    } catch {
+      /* no node:net on this runtime */
+    }
+  }
 
   // WebSocket egress is intentionally NOT screened. The WebSocket constructor is synchronous, so
   // the only check possible inline is a textual hostname match — which cannot screen what a name
@@ -1002,6 +1029,7 @@ export function withScreeningLookup(args, target, block, lookup, skip) {
       return cb(err);
     }
   };
+  screeningLookup[SCREENING] = true;
   return injectLookupOption(args, screeningLookup);
 }
 
@@ -1031,4 +1059,131 @@ function injectLookupOption(args, lookup) {
   const cbIdx = rest.findIndex((a) => typeof a === 'function');
   if (cbIdx === -1) return [first, { lookup }, ...rest];
   return [first, ...rest.slice(0, cbIdx), { lookup }, ...rest.slice(cbIdx)];
+}
+
+// What the guard's own fetch calls carry in their context: the hosts the call goes to and the addresses
+// already screened for them. Shared by name, so every copy of this module reads every copy's record.
+const OUTBOUND = Symbol.for('patchstack.connect.outbound');
+
+/** The outbound record of the fetch call this code runs in, or null. */
+function outboundRecord(registry) {
+  try {
+    const store = registry.context?.getStore();
+    const record = store && typeof store === 'object' ? store[OUTBOUND] : null;
+    return record && record.hosts instanceof Set && record.addresses instanceof Set ? record : null;
+  } catch {
+    return null;
+  }
+}
+// A resolver that already screens what it returns.
+const SCREENING = Symbol.for('patchstack.connect.screening-lookup');
+
+/** An AsyncLocalStorage for the outbound context, or null where the runtime has none. */
+async function outboundContext() {
+  try {
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    return typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The host, port and options of a `Socket.prototype.connect` call, in the forms Node accepts: the
+ * normalised array `net.connect` passes, an options object, or `(port[, host][, callback])`. Null for a
+ * Unix socket or a named pipe, which reach no network address.
+ */
+function socketTarget(args) {
+  const first = args[0];
+  let options;
+  if (Array.isArray(first)) options = first[0];
+  else if (first && typeof first === 'object') options = first;
+  else if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) {
+    options = { port: first, host: typeof args[1] === 'string' ? args[1] : undefined };
+  } else return null;
+  if (!options || typeof options !== 'object' || typeof options.path === 'string') return null;
+  const host = normalizeHost(options.host || 'localhost');
+  const authority = host.includes(':') ? `[${host}]` : host;
+  return { options, host, url: `tcp://${authority}:${options.port ?? ''}`, method: 'CONNECT' };
+}
+
+/** The arguments with `lookup` set on the connection's options, in the form they came in. */
+function withSocketLookup(args, options, lookup) {
+  const first = args[0];
+  if (Array.isArray(first)) {
+    const copy = first.slice();
+    // `net.connect` marks its normalised arguments with a symbol; the copy carries it too.
+    for (const key of Object.getOwnPropertySymbols(first)) copy[key] = first[key];
+    copy[0] = { ...options, lookup };
+    return [copy, ...args.slice(1)];
+  }
+  if (first && typeof first === 'object') return [{ ...options, lookup }, ...args.slice(1)];
+  const callback = args.find((a) => typeof a === 'function');
+  return callback ? [{ ...options, lookup }, callback] : [{ ...options, lookup }];
+}
+
+/** Whether a registered screen asked for every connection. */
+function hasSocketScreens(registry) {
+  for (const each of registry.screens) if (each.sockets) return true;
+  return false;
+}
+
+function patchSocketConnect(net, registry) {
+  const Socket = net?.Socket;
+  const original = Socket?.prototype?.connect;
+  if (typeof original !== 'function' || original.__patchstackGuarded || typeof net.isIP !== 'function') return null;
+  const guardedConnect = function connect(...args) {
+    if (registry.screens.size === 0) return Reflect.apply(original, this, args);
+    const record = outboundRecord(registry);
+    if (record === null && !hasSocketScreens(registry)) return Reflect.apply(original, this, args);
+    let target;
+    try {
+      target = socketTarget(args);
+    } catch {
+      target = null;
+    }
+    if (!target) return Reflect.apply(original, this, args);
+    // A connection to a host a screened fetch goes to answers to every screen, for the addresses the
+    // pre-screen did not already check (a second answer from DNS); any other connection (a proxy on the
+    // way, a client the application runs alongside) only to the screens that asked for every connection.
+    const ofCall = record !== null && record.hosts.has(target.host);
+    const screens = ofCall ? [...registry.screens] : [...registry.screens].filter((each) => each.sockets);
+    if (screens.length === 0) return Reflect.apply(original, this, args);
+    if (net.isIP(target.host) !== 0) {
+      // A literal address the fetch named was screened as its host already.
+      if (ofCall && !screens.some((each) => each.sockets)) return Reflect.apply(original, this, args);
+      if (anyRefuses(screens, target.url, target.host, target.method)) {
+        const error = refusal(target.host);
+        // As a failed connection reports itself: asynchronously, through the socket.
+        process.nextTick(() => this.destroy(error));
+        return this;
+      }
+      return Reflect.apply(original, this, args);
+    }
+    const resolving = screens.filter((each) => each.dns && !each.dns.isExempt(target.host));
+    const own = target.options.lookup;
+    // Nothing to resolve through, or a resolver that already screens: the connection goes on as it came.
+    if (resolving.length === 0 || (typeof own === 'function' && own[SCREENING] === true)) return Reflect.apply(original, this, args);
+    // An address the pre-screen already checked for this call is not asked about, or reported, twice.
+    const block = (url, host, method) => !(ofCall && record.addresses.has(host)) && anyRefuses(resolving, url, host, method);
+    const skip = (reason, detail) => {
+      for (const each of resolving) each.skip(reason, detail);
+    };
+    let screened;
+    try {
+      // `withScreeningLookup` composes with a resolver the options carry, and hands back new options.
+      const [options] = withScreeningLookup([target.options], target, block, resolving[0].dns.lookup, skip);
+      screened = withSocketLookup(args, target.options, options.lookup);
+    } catch {
+      screened = args;
+    }
+    return Reflect.apply(original, this, screened);
+  };
+  guardedConnect.__patchstackGuarded = true;
+  Socket.prototype.connect = guardedConnect;
+  return () => {
+    if (Socket.prototype.connect !== guardedConnect) return false;
+    Socket.prototype.connect = original;
+    return true;
+  };
 }
