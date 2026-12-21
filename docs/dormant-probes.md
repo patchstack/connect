@@ -585,48 +585,48 @@ Optimised (default flags)
 
 | workload | baseline | dormant | one probe on elsewhere | probe on in the hot path |
 |---|---:|---:|---:|---:|
-| qs.parse | 1797.7 <sub>min 1730.7, IQR 50.9</sub> | 1814.1 (+0.9%) <sub>min 1714.3, IQR 69.9</sub> | 1808.4 (+0.6%) <sub>min 1705.0, IQR 61.4</sub> | 1826.0 (+1.6%) <sub>min 1733.5, IQR 70.0</sub> |
-| semver.satisfies | 695.0 <sub>min 648.4, IQR 43.2</sub> | 701.9 (+1.0%) <sub>min 656.1, IQR 32.1</sub> | 694.7 (-0.0%) <sub>min 651.9, IQR 44.2</sub> | 706.6 (+1.7%) <sub>min 669.7, IQR 48.9</sub> |
-| yaml.parse | 33954.0 <sub>min 32027.9, IQR 1351.4</sub> | 34154.2 (+0.6%) <sub>min 32120.2, IQR 966.6</sub> | 34243.4 (+0.9%) <sub>min 32198.3, IQR 1290.4</sub> | 34578.7 (+1.8%) <sub>min 32708.7, IQR 1392.4</sub> |
-| small sloppy function | 0.6 <sub>min 0.5, IQR 0.1</sub> | 0.6 (+8.1%) <sub>min 0.5, IQR 0.1</sub> | 0.6 (+5.0%) <sub>min 0.5, IQR 0.1</sub> | 17.5 (+3006.1%) <sub>min 16.5, IQR 0.6</sub> |
-| helper chain | 1.3 <sub>min 1.1, IQR 0.1</sub> | 1.3 (+3.0%) <sub>min 1.1, IQR 0.1</sub> | 1.3 (+3.5%) <sub>min 1.1, IQR 0.1</sub> | 15.0 (+1082.2%) <sub>min 14.1, IQR 0.5</sub> |
-| tiny function (probe kept) | 0.6 <sub>min 0.5, IQR 0.4</sub> | 0.6 (+6.7%) <sub>min 0.5, IQR 0.4</sub> | 0.6 (-0.0%) <sub>min 0.5, IQR 0.4</sub> | 15.0 (+2497.9%) <sub>min 14.0, IQR 0.7</sub> |
+| qs.parse | 1554.6 <sub>min 1504.4, IQR 29.1</sub> | 1592.6 (+2.4%) <sub>min 1545.8, IQR 53.3</sub> | 1579.7 (+1.6%) <sub>min 1546.6, IQR 49.1</sub> | 1604.5 (+3.2%) <sub>min 1562.7, IQR 57.3</sub> |
+| semver.satisfies | 607.2 <sub>min 564.4, IQR 23.5</sub> | 606.1 (-0.2%) <sub>min 564.6, IQR 23.0</sub> | 586.0 (-3.5%) <sub>min 562.6, IQR 32.0</sub> | 623.3 (+2.6%) <sub>min 585.4, IQR 38.6</sub> |
+| yaml.parse | 29430.9 <sub>min 28609.9, IQR 1406.9</sub> | 29534.4 (+0.4%) <sub>min 28732.7, IQR 1089.1</sub> | 29534.7 (+0.4%) <sub>min 29020.2, IQR 807.6</sub> | 29803.9 (+1.3%) <sub>min 29191.7, IQR 882.9</sub> |
+| small sloppy function | 0.5 <sub>min 0.5, IQR 0.1</sub> | 0.5 (+0.0%) <sub>min 0.5, IQR 0.1</sub> | 0.5 (+6.9%) <sub>min 0.5, IQR 0.2</sub> | 17.9 (+3451.8%) <sub>min 17.0, IQR 3.4</sub> |
+| helper chain | 1.1 <sub>min 1.1, IQR 0.1</sub> | 1.1 (-1.8%) <sub>min 1.1, IQR 0.1</sub> | 1.2 (+6.4%) <sub>min 1.1, IQR 0.1</sub> | 17.8 (+1450.2%) <sub>min 17.1, IQR 1.7</sub> |
+| tiny function (probe kept) | 0.5 <sub>min 0.5, IQR 0.4</sub> | 0.5 (+1.5%) <sub>min 0.5, IQR 0.4</sub> | 0.5 (+1.5%) <sub>min 0.5, IQR 0.4</sub> | 18.1 (+3279.8%) <sub>min 17.0, IQR 2.7</sub> |
 
 Interpreter and baseline compiler only (--max-opt=0)
 
 | workload | baseline | dormant | one probe on elsewhere | probe on in the hot path |
 |---|---:|---:|---:|---:|
-| qs.parse | 7297.5 <sub>min 7054.9, IQR 219.9</sub> | 7520.2 (+3.1%) <sub>min 7309.9, IQR 198.3</sub> | 7533.2 (+3.2%) <sub>min 7360.0, IQR 118.6</sub> | 7958.0 (+9.1%) <sub>min 7853.7, IQR 82.0</sub> |
-| semver.satisfies | 2773.7 <sub>min 2685.7, IQR 70.3</sub> | 2831.4 (+2.1%) <sub>min 2734.1, IQR 72.6</sub> | 2848.1 (+2.7%) <sub>min 2739.5, IQR 48.4</sub> | 3170.2 (+14.3%) <sub>min 3064.1, IQR 65.4</sub> |
-| small sloppy function | 55.0 <sub>min 52.4, IQR 1.0</sub> | 56.1 (+2.1%) <sub>min 55.1, IQR 0.9</sub> | 56.7 (+3.2%) <sub>min 54.3, IQR 1.4</sub> | 286.5 (+421.2%) <sub>min 281.8, IQR 3.2</sub> |
-| helper chain | 82.0 <sub>min 79.7, IQR 1.0</sub> | 84.0 (+2.5%) <sub>min 81.2, IQR 1.1</sub> | 83.6 (+1.9%) <sub>min 82.1, IQR 1.1</sub> | 315.6 (+285.0%) <sub>min 311.2, IQR 4.9</sub> |
-| tiny function (probe kept) | 40.1 <sub>min 38.9, IQR 1.9</sub> | 40.5 (+1.0%) <sub>min 38.8, IQR 1.3</sub> | 41.3 (+3.1%) <sub>min 40.2, IQR 0.9</sub> | 270.9 (+575.6%) <sub>min 265.1, IQR 4.1</sub> |
+| qs.parse | 6570.2 <sub>min 6366.5, IQR 7466.0</sub> | 7355.3 (+11.9%) <sub>min 6859.0, IQR 6296.0</sub> | 7026.7 (+6.9%) <sub>min 6781.4, IQR 5074.7</sub> | 7701.7 (+17.2%) <sub>min 7221.1, IQR 7263.7</sub> |
+| semver.satisfies | 2444.0 <sub>min 2368.5, IQR 308.9</sub> | 2572.5 (+5.3%) <sub>min 2511.4, IQR 184.0</sub> | 2643.0 (+8.1%) <sub>min 2525.9, IQR 232.5</sub> | 2897.6 (+18.6%) <sub>min 2842.9, IQR 94.3</sub> |
+| small sloppy function | 47.7 <sub>min 47.0, IQR 3.0</sub> | 49.7 (+4.2%) <sub>min 48.4, IQR 4.5</sub> | 49.8 (+4.6%) <sub>min 49.0, IQR 5.3</sub> | 277.8 (+482.8%) <sub>min 270.3, IQR 25.8</sub> |
+| helper chain | 71.3 <sub>min 70.2, IQR 117.4</sub> | 73.6 (+3.2%) <sub>min 73.2, IQR 58.2</sub> | 74.4 (+4.3%) <sub>min 73.3, IQR 105.9</sub> | 304.8 (+327.3%) <sub>min 303.6, IQR 189.6</sub> |
+| tiny function (probe kept) | 35.6 <sub>min 35.1, IQR 39.3</sub> | 36.9 (+3.8%) <sub>min 35.6, IQR 31.7</sub> | 37.1 (+4.3%) <sub>min 36.8, IQR 49.9</sub> | 260.3 (+631.5%) <sub>min 257.8, IQR 287.9</sub> |
 
 Load-time hooks: require express, yaml, ws, semver, qs and webpack (median)
 
 | run | load ms | heap after load (MB) |
 |---|---:|---:|
-| no hooks | 50 | 8.3 |
-| hooks, cold plan cache | 294 (+485.8%) | 29.2 (+253.2%) |
-| hooks, warm plan cache | 57 (+14.5%) | 10.5 (+26.7%) |
+| no hooks | 45 | 8.3 |
+| hooks, cold plan cache | 258 (+469.4%) | 31.6 (+282.5%) |
+| hooks, warm plan cache | 51 (+12.2%) | 12.7 (+54.1%) |
 
 webpack 5, express + yaml + semver + qs, persistent cache
 
 | build | cold ms | rebuild after an app change, ms (median) |
 |---|---:|---:|
-| no probes | 177 | 79 |
-| probes | 301 (+69.9%) | 77 (-1.7%) |
+| no probes | 154 | 68 |
+| probes | 331 (+114.7%) | 75 (+10.8%) |
 
 Worst inputs for one check evaluation (median of 5)
 
 | input | ms | verdict |
 |---|---:|---|
-| deniedKeys, 1k x the same 5k-key object | 9.37 | inconclusive |
-| deep_key match, 1k x the same 5k-key object | 9.39 | inconclusive |
-| deniedKeys over 200k keys | 34.15 | inconclusive |
-| maxKeys over 200k keys | 19.45 | true |
+| deniedKeys, 1k x the same 5k-key object | 8.50 | inconclusive |
+| deep_key match, 1k x the same 5k-key object | 8.06 | inconclusive |
+| deniedKeys over 200k keys | 27.71 | inconclusive |
+| maxKeys over 200k keys | 16.69 | true |
 | maxDepth on a 50k-deep chain | 0.02 | true |
-| deniedKeys on a 5M-element array | 5.51 | inconclusive |
+| deniedKeys on a 5M-element array | 4.41 | inconclusive |
 | regex on a 10 MB string | 0.00 | inconclusive |
 
 Server bundle (express, yaml, ws, semver, qs), esbuild, minified
@@ -634,31 +634,31 @@ Server bundle (express, yaml, ws, semver, qs), esbuild, minified
 | build | probes | raw bytes | gzip bytes | probe map, gzip |
 |---|---:|---:|---:|---:|
 | no probes | 0 | 1009084 | 331921 | - |
-| Node: names in the probe map | 1573 | 1133657 (+12.3%) | 351977 (+6.0%) | 22345 |
-| Node: + return probes | 1573 | 1192821 (+18.2%) | 360138 (+8.5%) | 22259 |
-| edge: names inline, every package | 1573 | 1179603 (+16.9%) | 371058 (+11.8%) | 22345 |
-| edge: default (packages with advisories) | 420 | 1057206 (+4.8%) | 343378 (+3.5%) | 6379 |
+| Node: names in the probe map | 1573 | 1278306 (+26.7%) | 365784 (+10.2%) | 22597 |
+| Node: + return probes | 1573 | 1319104 (+30.7%) | 372830 (+12.3%) | 22643 |
+| edge: names inline, every package | 1573 | 1324240 (+31.2%) | 385581 (+16.2%) | 22597 |
+| edge: default (packages with advisories) | 420 | 1095802 (+8.6%) | 348403 (+5.0%) | 6481 |
 
 React SSR bundle (react, react-dom/server), esbuild, minified
 
 | build | probes | raw bytes | gzip bytes | probe map, gzip |
 |---|---:|---:|---:|---:|
 | no probes | 0 | 602887 | 182015 | - |
-| Node: names in the probe map | 1291 | 679600 (+12.7%) | 194863 (+7.1%) | 12088 |
-| Node: + return probes | 1291 | 721780 (+19.7%) | 201777 (+10.9%) | 11849 |
-| edge: names inline, every package | 1291 | 732028 (+21.4%) | 212985 (+17.0%) | 12088 |
+| Node: names in the probe map | 1291 | 812311 (+34.7%) | 208054 (+14.3%) | 12200 |
+| Node: + return probes | 1291 | 840393 (+39.4%) | 213252 (+17.2%) | 11738 |
+| edge: names inline, every package | 1291 | 864739 (+43.4%) | 226552 (+24.5%) | 12200 |
 | edge: default (packages with advisories) | 0 | 602888 (+0.0%) | 182013 (-0.0%) | - |
 
-With every probe dormant, real workloads run within about 1% of the uninstrumented build, inside
+With every probe dormant, real workloads run within about 2% of the uninstrumented build, inside
 run-to-run noise. A probe that is on costs nothing outside its own function; in its own function it adds
 about 15 ns per call with a simple check, which only shows against a function that does almost nothing
 itself. Functions V8 inlines (the helper chain) keep inlining, since the one-line helpers carry no probe.
-Without the optimising compilers, dormant probes cost 1-3%. The load-time hooks load TypeScript and plan
+Without the optimising compilers, dormant probes cost 3-12% (1-3% before probe sites took patch answers; the site is now about 100 bytes of bytecode, against 31). The load-time hooks load TypeScript and plan
 every file on the first start (about a quarter of a second here); after that the plan cache brings start-up
 within about 15%. webpack's first build pays for the transform; rebuilds read instrumented modules from its
 cache like any other. No input takes one check past about 35 ms, and what a check cannot finish within its
-budget is inconclusive. Size: under Node the names go to the probe map and a bundle grows about 6-16% gzip
-(6-7% for the React bundle above, about 16% for a Nitro server that bundles its dependencies); an edge
+budget is inconclusive. Size: under Node the names go to the probe map and a bundle grows about 10-14% gzip
+for the bundles above (6-7% before probe sites took patch answers); an edge
 bundle instruments only packages with advisories by default.
 <!-- bench:end -->
 
