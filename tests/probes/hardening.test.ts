@@ -199,6 +199,26 @@ describe('probes lint', () => {
     expect(probeRuleLintProblems({ ...rule, check: { on: 'arg:0', type: 'maxLength', value: 5 } })).toEqual({ errors: [], warnings: [] });
   });
 
+  it('refuses a patch or caller block whose check only asks what kind of value it reads, however written', async () => {
+    const { probeRuleLintProblems } = await import('../../src/protect/probes/rules.js');
+    const patch = { id: 'p', probe: { package: 'lib', function: 'f', versions: '<2' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'arg:0.x', value: 1 }] };
+    const caller = { id: 'c', probe: { package: 'lib', function: 'f' }, mode: 'block', scope: 'caller' };
+    const kindOnly = [
+      { on: 'arg:0', type: 'brand', value: 'Array' },
+      { all: [{ on: 'arg:0', type: 'brand', value: 'Array' }, { not: { on: 'arg:1', type: 'typeof', value: 'function' } }] },
+      { on: 'arg:0', type: 'constructorName', value: ['Object'] },
+    ];
+    for (const check of kindOnly) {
+      expect(probeRuleLintProblems({ ...patch, check }).errors.join(), JSON.stringify(check)).toMatch(/asks only what kind of value it reads/);
+      expect(probeRuleLintProblems({ ...caller, check }).errors.join(), JSON.stringify(check)).toMatch(/caller-scope block whose check asks only/);
+      // Reviewed: a warning instead.
+      expect(probeRuleLintProblems({ ...patch, check }, { allowRisky: true }).warnings.join()).toMatch(/kind of value/);
+    }
+    // A part that narrows the call (a length, a pattern, a key) is enough; a request-scope block is not affected.
+    expect(probeRuleLintProblems({ ...patch, check: { all: [{ on: 'arg:0', type: 'brand', value: 'Array' }, { on: 'arg:0', type: 'maxLength', value: 100 }] } }).errors).toEqual([]);
+    expect(probeRuleLintProblems({ ...caller, scope: undefined, check: kindOnly[0] }).errors).toEqual([]);
+  });
+
   it('warns on a typeof that reads as "is" and on names objects usually inherit', async () => {
     const { probeRuleLintProblems } = await import('../../src/protect/probes/rules.js');
     const rule = { id: 'b', probe: { package: 'lib', function: 'f' }, mode: 'block' };

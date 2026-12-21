@@ -191,14 +191,16 @@ rules use, at most once a minute per rule and probe.
 An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
 `PATCHSTACK_PROBES=0`):
 
-- `X-Patchstack-Probes: experimental-7`, the probe rule format the guard reads: a capability, the same on
+- `X-Patchstack-Probes: experimental-8`, the probe rule format the guard reads: a capability, the same on
   every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
   know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
   `action: "patch"` only to `experimental-3` and later, and the comparing, counting, kind and state checks
   and the `experimental_site` field (below) only to `experimental-4` and later, `fromRequest` only to
   `experimental-5` and later, and the `class` field and `where` on `fromRequest` (so the shell and path class rules) only to
-  `experimental-6` and later, and the `inconclusive` and `outsideRequest` fields only to `experimental-7`
-  and later. A cached bundle is revalidated (`If-None-Match`)
+  `experimental-6` and later, the `inconclusive` and `outsideRequest` fields only to `experimental-7`
+  and later, and the `inherited` check and the `$env.<NAME>` and `$now` variables only to
+  `experimental-8` and later. An `experimental-8` client also rejects a rule whose pattern is outside the
+  linear-time subset (below), so every pattern delivered to it should be in that subset. A cached bundle is revalidated (`If-None-Match`)
   only by a fetch with the same claim, so a cache written without probes, or for an older format, never
   earns a 304 that keeps probe rules from the guard.
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
@@ -292,6 +294,26 @@ for each request, so a block in Nitro or Nuxt server code answers 403 on the Nod
 edge presets alike (`requestSeam: false` leaves it out). The Fastify plugin runs each request from its
 `onRequest` hook on as a probe request on the raw response, for Fastify started through `inject` or a
 serverless adapter rather than a Node server.
+
+### A server that is an installed package
+
+Some servers are a dependency started from its bin (a CMS such as Directus or d9, a tile or proxy
+server, a tool server): the application has no entry file for `protect` to wire. Start the bin's script
+with the preload instead, in the start script, with `PATCHSTACK_SITE_UUID`, `PATCHSTACK_API_KEY` and
+`PATCHSTACK_PROBES=1` in the environment:
+
+```bash
+npx @patchstack/connect probes start-line terriajs-server -- --port 3001
+# prints: node --import @patchstack/connect/register ./node_modules/terriajs-server/<its bin script> --port 3001
+```
+
+`probes start-line` resolves the bin in `node_modules/.bin` to the script it links to and prints the line;
+a bin that is not a Node script cannot take the preload, and it says so. This is a start line, not a
+wrapper that starts the server for you: no process sits between the platform and the server, so signals,
+the exit code and stdin reach it as before and a process manager watches the real server; and the preload
+is on the command line, not in `NODE_OPTIONS`, so the processes the server starts (workers, image tools,
+child servers) start without it. `protect` does not rewrite such a start script itself: it cannot tell a
+script that starts a dependency's server from one that runs a dependency's tool.
 
 ### Next.js servers (`next start`, standalone `server.js`)
 
@@ -486,6 +508,12 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and does not
   block, unless the rule says `inconclusive: "block"` (below). `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
+- `inherited` (no value) holds where the last key of `on` is not an own property of the object before
+  it, but is found as data (not a function) on that object's prototype chain: what a polluted
+  `Object.prototype` gives a read like `config.proxy`. An absent key, an own one, a class's methods and
+  getters do not hold; a proxy on the way leaves it inconclusive. `{any: [{on: "arg:0.proxy", type:
+  "inherited"}, {on: "arg:0.baseURL", type: "inherited"}]}` on the function that reads a client's options
+  blocks a request whose options a polluted prototype filled in.
 - Patterns (`regex`, a `regex` match, and the `strip` and `replace` steps of a patch) must run in time
   proportional to the text they read, which is what lets a check read a whole value. A rule with any other
   pattern is rejected, with the reason, at delivery and by `probes lint`; it never runs in a reduced form.
@@ -517,7 +545,12 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   only with `hostIn` and `in`.
 - Variables. `$site.hosts` is the site's own hostnames; `$site.<name>` a value the site sets (an expected
   JWT audience, a depth limit); `$request.host` the current request's host; `$request.<key>` and
-  `$instance.<key>` what a state leaf kept. The site's hostnames are never taken from the request being
+  `$instance.<key>` what a state leaf kept; `$env.<NAME>` one of the proxy variables HTTP clients follow
+  (`NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, each also in lower case), read from the process's environment
+  when the rule is applied, never from a request, absent where it is not set, and read by `hostIn` as
+  proxy-from-env reads a NO_PROXY list (`example.com` that host, `.example.com` the hosts under it, `*`
+  every host); `$now` the time, in milliseconds, when the check runs (`{on: "arg:0.exp", type: "lessThan",
+  ref: "$now", factor: 0.001}` for a token whose `exp`, in seconds, has passed). The site's hostnames are never taken from the request being
   checked. They are merged from the hostnames delivered with the rules (`experimental_site: { hosts,
   values }` in the bundle), the platform's environment as the process starts (Vercel `VERCEL_URL`,
   `VERCEL_BRANCH_URL`, `VERCEL_PROJECT_PRODUCTION_URL`; Netlify `URL`, `DEPLOY_PRIME_URL`, `DEPLOY_URL`;
@@ -618,8 +651,10 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   for them and for anything the runtime would reject. Lint errors (exit 1) are rules that should not be
   delivered as they are: a patch without `probe.versions`, a patch or a `caller` block whose check holds
   for nearly every call, two patch rules on one target, `hostIn` against `$request.host`, and patches
-  that change an object the caller holds (`in_place`) or return a fixed value; `--allow-risky` turns the
-  last two into warnings for a rule reviewed for them. Warnings: a check that walks large values,
+  that change an object the caller holds (`in_place`) or return a fixed value, and a patch or `caller`
+  block whose check only asks what kind of value it reads (`typeof`, `brand`, `constructorName`, in any
+  combination: `brand: "Array"` holds on every call of a function that is always passed an array);
+  `--allow-risky` turns the last three into warnings for a rule reviewed for them. Warnings: a check that walks large values,
   `outsideRequest: "block"`, a `typeof` with one type that is not under `not` (it holds where the value is
   *not* that type, which reads the other way round), and a path through a name objects usually inherit
   rather than own (`nodeType`, `tagName`, `documentElement`, `byteLength` and the like), which a check,
@@ -677,15 +712,24 @@ Many fixes do not reject input: they normalise it, drop a key, or fall back to a
 rule does the same to the call its check matches. It needs a patch site: a probe that can take new
 parameter values and an early return. Those cost more bytes than a probe that only checks, so a build
 writes them where patches are likely, and block-only sites (`if(typeof $ps…=="function")$ps…(this,a,b)`,
-as before patch rules) everywhere else:
+as before patch rules) everywhere else, where the code goes into a bundle; on a Node server every file
+gets patch sites:
 
 - `patchSites` (in each build plugin's options, `installProbeHooks` and `instrumentOnDisk`),
   `--patch-sites` on `probes instrument`, `PATCHSTACK_PROBES_PATCH_SITES` or `probes.patchSites` in
   `.patchstackrc.json`: `true` (or `*`) for every instrumented file, `false` (or `0`) for none, or a list
   of package names, file patterns and profiles, as for `include`.
-- Default (`DEFAULT_PATCH_SITES`): `profile:advisories` and every framework profile. A profile only
-  matches a framework that is installed, so this is the packages with published advisories plus the
-  detected framework.
+- Default on a Node server, where file size costs nothing: every instrumented file. That is the load-time
+  hooks, and `probes instrument` when it instruments every dependency (`*`, or no `--include`, as the
+  installer writes it for a server without a bundler). Measured on Node 22 and 24 with the load-time hooks
+  and a warm plan cache, requiring express, yaml, ws, semver, qs and webpack takes about 4 ms more than
+  with the two tiers (53 ms against 49 on Node 24, 57 against 53 on Node 22; 40 and 44 without probes);
+  dormant work (yaml parsing, Express requests over HTTP) stays within about 1% of the two tiers.
+- Default for a bundle, and for `probes instrument` with a narrower `--include` (whose files a bundler
+  may read: Next.js middleware, an edge build): `DEFAULT_PATCH_SITES`, which is `profile:advisories` and
+  every framework profile. A profile only matches a framework that is installed, so this is the packages
+  with published advisories plus the detected framework. On disk, a tree instrumented with the earlier
+  default keeps its sites until `probes restore`; `probes instrument` says so.
 - A block-only site runs block and report rules, entry and return checks alike, and a patch on the return
   value where return probes are compiled in. A patch at function entry (new parameter values, an early
   return) aimed at one is not applied and is listed under `rebuild` in the rule state; the coverage header

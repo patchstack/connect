@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -41,6 +41,23 @@ describe.skipIf(skip)('load-time hooks', () => {
     try {
       const entry = app(dir);
       expect(await run(dir, entry)).toEqual({ value: 42, modules: 1, marker: null });
+    } finally {
+      remove();
+    }
+  });
+
+  it('give every package patch sites by default: a Node process, never a bundle', async () => {
+    const { dir, remove } = scratchDir('hooks-patch-sites');
+    try {
+      const entry = app(dir);
+      const preload = await bundleForNode(join(repoRoot, 'tests', 'probes', 'hook-preload.ts'), 'hook-preload');
+      const cacheDir = join(dir, '.probe-cache');
+      runNode(['--import', preload, entry], { cwd: dir, env: { PS_TEST_CACHE_DIR: cacheDir, PS_TEST_PATCH_SITES: 'default' } });
+      // esm-in-js is in no default patch set: its plan has patch sites only because the hooks default to all.
+      const cached = readdirSync(cacheDir).filter((f) => f.endsWith('.json')).map((f) => readFileSync(join(cacheDir, f), 'utf8')).join('\n');
+      expect(cached).toContain('esm-in-js');
+      expect(cached).toMatch(/"patchSites":\s*true/);
+      expect(cached).not.toMatch(/"patchSites":\s*false/);
     } finally {
       remove();
     }

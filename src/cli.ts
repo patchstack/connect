@@ -205,9 +205,11 @@ Usage:
                                                      node_modules (default: here), for runtimes with no
                                                      build plugin or load-time hooks. Safe to run again.
                                                      --include a,b  --exclude a,b  --return-probes
-                                                     --patch-sites a,b|*|0 (default: packages with
-                                                     advisories and the framework profiles; the rest
-                                                     block and report only)
+                                                     --patch-sites a,b|*|0 (default: every package
+                                                     when every dependency is instrumented; with a
+                                                     narrower --include, packages with advisories
+                                                     and the framework profiles, the rest block and
+                                                     report only)
                                                      --dry-run. Entries: package names, file
                                                      patterns (next/dist/server/**), profiles:
                                                      profile:advisories, nextjs, express, fastify,
@@ -216,6 +218,9 @@ Usage:
                                                      where it cannot instrument (what the installer
                                                      writes, so it never fails a build or install)
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
+  patchstack-connect probes start-line <bin> [-- a] For a server that is itself an installed package:
+                                                     print the start line that runs its bin with the
+                                                     preload (node --import), no wrapper process
   patchstack-connect probes lint <rules.json>        Check probe rules: what the runtime would reject,
                                                      targets that break with the next release (a
                                                      hashed chunk named in probe.file), and rules not
@@ -453,6 +458,11 @@ function parseArgs(argv: string[]): ParsedArgs {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    // Everything after `--` is passed on as it is (`probes start-line <bin> -- --port 8080`).
+    if (arg === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
     if (!arg.startsWith('--')) {
       positional.push(arg);
       continue;
@@ -2758,6 +2768,19 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     if (result.failed.length > 0) console.error(`Could not restore ${result.failed.length} files, first: ${result.failed[0]}`);
     return result.failed.length > 0 ? 1 : 0;
   }
+  if (action === 'start-line') {
+    // A server that is itself a package: the start line that runs its bin with the preload.
+    const { serverStartLine } = await import('./probes/start-line.js');
+    const [, bin = '', ...rest] = args.positional;
+    const result = serverStartLine(process.cwd(), bin, rest);
+    if ('problem' in result) {
+      console.error(`patchstack probes start-line: ${result.problem}.`);
+      return 1;
+    }
+    console.log(result.line);
+    console.error('Put this in the start script, with PATCHSTACK_SITE_UUID, PATCHSTACK_API_KEY and PATCHSTACK_PROBES=1 in the environment.');
+    return 0;
+  }
   if (action === 'lint') {
     // A probe rule file: a list of rules, or a rule bundle carrying them in `experimental_probes`.
     const { readFileSync } = await import('node:fs');
@@ -2790,7 +2813,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
     return rejected.length > 0 || errors > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json> [--allow-risky]');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
   return 1;
 }
 

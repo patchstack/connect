@@ -6,7 +6,7 @@ const freeze = (value) => {
 
 export const PROBE_CONTRACT = freeze({
   "$comment": "EXPERIMENTAL probe rule schema. Not part of rule-contract.json or any published rule contract version; pending a future contract version that adopts it. Probe rules travel in the rule bundle field named below, which consumers of the current contract ignore. src/protect/probes/probe-contract.js is generated from this file by scripts/emit-probe-contract.mjs.",
-  "version": "experimental-7",
+  "version": "experimental-8",
   "bundle_field": "experimental_probes",
   "site_field": "experimental_site",
   "site_description": "Optional. { hosts: [hostname or *.pattern], values: { name: scalar or list } }, the site's own hostnames and named values for $site.hosts and $site.<name>. The guard merges hosts with those of its platform's environment and its local configuration; an empty set leaves a check that needs it inconclusive.",
@@ -106,7 +106,8 @@ export const PROBE_CONTRACT = freeze({
     "calls",
     "total",
     "remember",
-    "fromRequest"
+    "fromRequest",
+    "inherited"
   ],
   "typeof_values": [
     "string",
@@ -164,7 +165,17 @@ export const PROBE_CONTRACT = freeze({
     "$site.<name>",
     "$request.host",
     "$request.<key>",
-    "$instance.<key>"
+    "$instance.<key>",
+    "$env.<NAME>",
+    "$now"
+  ],
+  "env_variables": [
+    "NO_PROXY",
+    "no_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy"
   ],
   "check_fields": [
     "on",
@@ -181,7 +192,7 @@ export const PROBE_CONTRACT = freeze({
     "request",
     "instance"
   ],
-  "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, never blocking or patching. count counts the elements (where: a check on item, item.key, item.value). calls, total and remember keep state per request or per this, under key, and count only when reached. fromRequest holds where the value equals one of the current request's values or field names, or holds one of its strings of 8 to 256 characters: the inputs at the coordinates in value (get.<name>, post.<path>, cookie.<name>, query, body; the coordinates the input map links to the package call), or every query and body value. With where (a check on item, holding no fromRequest), only a request input that passes it counts, and request strings of 3 characters or more are looked for inside the value. Outside any request it does not hold; where a coordinate cannot be read and nothing matched, it is inconclusive.",
+  "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, never blocking or patching. count counts the elements (where: a check on item, item.key, item.value). calls, total and remember keep state per request or per this, under key, and count only when reached. fromRequest holds where the value equals one of the current request's values or field names, or holds one of its strings of 8 to 256 characters: the inputs at the coordinates in value (get.<name>, post.<path>, cookie.<name>, query, body; the coordinates the input map links to the package call), or every query and body value. inherited holds where the last key of on is not an own property of the object before it but is a data property (not a function) on its prototype chain, as a polluted Object.prototype gives one: an absent key does not hold. $env.<NAME> is one of the environment variables listed in env_variables, read when the rule is applied, never from the request; $now is the time in milliseconds since the epoch when the check runs. With where (a check on item, holding no fromRequest), only a request input that passes it counts, and request strings of 3 characters or more are looked for inside the value. Outside any request it does not hold; where a coordinate cannot be read and nothing matched, it is inconclusive.",
   "check_match": "any request-engine match type in rule-contract.json except those listed in unusable_match_types; it compares one scalar value (an object never matches), except deep_key, which takes a single key",
   "unusable_match_types": [
     "cross_origin",

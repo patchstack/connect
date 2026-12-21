@@ -97,7 +97,9 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null, cacheFi
   const cacheDir = options.cacheDir === false ? null : (options.cacheDir ?? defaultCacheDir());
   const cache = openPlanCache(cacheDir, cacheFile);
   const returnFor = (name: string) => returnProbesFor(name, options.returnProbes);
-  const patches = patchSiteFilter(options.patchSites);
+  // Load-time hooks serve a Node process and never a bundle: every instrumented file gets patch sites
+  // unless the options say otherwise.
+  const patches = patchSiteFilter(options.patchSites ?? true);
   let compilerMissing = false;
   return (file, source, name) => {
     const located = packageFileOf(file);

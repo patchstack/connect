@@ -110,10 +110,14 @@ export interface DiskProbeResult {
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
   const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, patchSitesMissing: [] };
+  // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
+  // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
+  // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
+  const patchSites = options.patchSites ?? (options.include === undefined || options.include.includes('*') ? true : undefined);
   const settings = JSON.stringify({
     include: options.include ?? null,
     exclude: options.exclude ?? [],
-    patchSites: options.patchSites ?? null,
+    patchSites: patchSites ?? null,
     returnProbes: options.returnProbes ?? false,
     trivialFunctions: options.trivialFunctions === true,
   });
@@ -126,7 +130,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
       ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
       : options.include;
     const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
-    const patches = patchSiteFilter(options.patchSites);
+    const patches = patchSiteFilter(patchSites);
     const release = options.dryRun ? () => {} : lock(root);
     let earlier: string | null = null;
     try {

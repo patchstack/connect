@@ -61,12 +61,30 @@ const MIN_FROM_REQUEST_WHERE_LENGTH = 3;
 const MAX_REGEX_TEXT = 1024 * 1024;
 const MAX_FROM_REQUEST_TEXT = 4096;
 const VARIABLE = /^\$(site|request|instance)\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
+// The environment variables `$env.<NAME>` may read: the proxy settings HTTP clients follow.
+const ENV_VARIABLES = new Set(PROBE_CONTRACT.env_variables);
+
+/**
+ * An allowed environment variable's value: a string, undefined where it is not set (the ref is then
+ * absent), or `UNRESOLVED` where the runtime has no environment to read. Read through `globalThis`, with
+ * no static import, as the rest of the protect runtime.
+ */
+function environmentValue(name) {
+  try {
+    const env = globalThis.process?.env;
+    if (!env || typeof env !== 'object') return UNRESOLVED;
+    const value = env[name];
+    return typeof value === 'string' ? value.slice(0, CHECK_LIMITS.maxStringValue * 8) : undefined;
+  } catch {
+    return UNRESOLVED;
+  }
+}
 /** Most keys a state leaf keeps per request or per `this`. */
 export const MAX_STATE_KEYS = 64;
 /** What a variable that is not resolved reads as: a check that needs it is inconclusive. */
 export const UNRESOLVED = Symbol('unresolved');
 const NUMERIC_TYPES = new Set(['maxLength', 'maxDepth', 'maxKeys']);
-const VALUELESS_TYPES = new Set(['absent', 'present', 'falsy', 'truthy']);
+const VALUELESS_TYPES = new Set(['absent', 'present', 'falsy', 'truthy', 'inherited']);
 // Whole-request match types have no meaning on a function argument.
 const UNUSABLE_MATCH_TYPES = new Set(PROBE_CONTRACT.unusable_match_types);
 
@@ -121,6 +139,9 @@ export function checkProblem(check, phase = { entry: false, exit: false }, depth
   }
   const extra = extraProblem(check, phase, depth, count, item);
   if (extra) return extra;
+  if (check.type === 'inherited' && (target.path.length === 0 || target.path[target.path.length - 1] === '*')) {
+    return 'inherited reads a key of an object: on must end in a property name';
+  }
   if (hasOwn(check, 'ref')) return null;
   return leafProblem(check.type, check.value);
 }
@@ -184,7 +205,13 @@ function parseRef(ref, item) {
   if (typeof ref !== 'string' || ref.length > 512) return 'ref must name arg:<n>, args, this, return or a variable';
   const variable = VARIABLE.exec(ref);
   if (variable) return { variable: variable[1], name: variable[2] };
-  if (ref.startsWith('$')) return `unknown variable "${ref.slice(0, 64)}" (known: $site.hosts, $site.<name>, $request.host, $request.<key>, $instance.<key>)`;
+  if (ref === '$now') return { variable: 'now', name: '' };
+  const env = /^\$env\.([A-Za-z_][A-Za-z0-9_]{0,63})$/.exec(ref);
+  if (env) {
+    if (!ENV_VARIABLES.has(env[1])) return `$env reads only ${[...ENV_VARIABLES].join(', ')}`;
+    return { variable: 'env', name: env[1] };
+  }
+  if (ref.startsWith('$')) return `unknown variable "${ref.slice(0, 64)}" (known: $site.hosts, $site.<name>, $request.host, $request.<key>, $instance.<key>, $env.<NAME>, $now)`;
   return parseTarget(ref, item);
 }
 
@@ -324,6 +351,12 @@ function compileNode(check, phase, uses) {
   const target = parseTarget(check.on, true);
   if (target.source === 'return') phase.exit = true;
   else if (target.source !== 'item') phase.entry = true;
+  if (check.type === 'inherited') {
+    // Read up to the object that should own the key, then ask where the key comes from.
+    const key = target.path[target.path.length - 1];
+    const parent = target.path.slice(0, -1);
+    return (ctx, budget) => anyAt(rootOf(target, ctx), parent, 0, (v, b) => inheritedData(v, key, b), budget, ctx);
+  }
   const leaf = hasOwn(check, 'match') ? engineLeaf(check.match) : nativeLeaf(check, phase, uses);
   const { path } = target;
   return (ctx, budget) => anyAt(rootOf(target, ctx), path, 0, leaf, budget, ctx);
@@ -346,6 +379,12 @@ function rootOf({ source, index }, ctx) {
  */
 function compileRef(ref, phase, uses) {
   const parsed = parseRef(ref, true);
+  if (parsed.variable === 'now') return () => Date.now();
+  if (parsed.variable === 'env') {
+    // Read once, as the rule is compiled: the process's own configuration, never anything a request sets.
+    const value = environmentValue(parsed.name);
+    return Object.assign(() => value, { fromEnv: true });
+  }
   if (parsed.variable !== undefined) {
     const { variable: kind, name } = parsed;
     if (kind === 'request') uses.request = true;
@@ -480,6 +519,31 @@ function read(value, key, budget) {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Whether `value` lacks `key` as an own property but finds it as a data property, other than a function,
+ * on its prototype chain: what a polluted `Object.prototype` (or any prototype given data) supplies to a
+ * read like `config.proxy`. A class's methods (functions) and getters (accessors) do not count. Undefined
+ * where a proxy stands on the way or the budget runs out.
+ */
+function inheritedData(value, key, budget) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  if (isProxyValue(value)) return undefined;
+  try {
+    if (hasOwn(value, key)) return false;
+    let proto = Object.getPrototypeOf(value);
+    for (let depth = 0; proto !== null && depth < 32; depth++) {
+      if (!spend(budget)) return undefined;
+      if (isProxyValue(proto)) return undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, key);
+      if (descriptor !== undefined) return hasOwn(descriptor, 'value') && typeof descriptor.value !== 'function';
+      proto = Object.getPrototypeOf(proto);
+    }
+  } catch {
+    return undefined;
+  }
+  return false;
 }
 
 /** Whether `key` is an accessor somewhere on the value's prototype chain, `Object.prototype` aside. */
@@ -1057,6 +1121,7 @@ function operandLeaf(check, phase, uses) {
   const factor = typeof check.factor === 'number' ? check.factor : 1;
   const operand = hasOwn(check, 'ref') ? compileRef(check.ref, phase, uses) : () => value;
   const fromSite = operand.fromSite === true;
+  const fromEnv = operand.fromEnv === true;
   const listed = type === 'in' && !hasOwn(check, 'ref') ? new Set(value) : null;
   const hosts = type === 'hostIn' && !hasOwn(check, 'ref') ? hostList(value) : null;
   return (v, budget, ctx) => {
@@ -1104,6 +1169,22 @@ function operandLeaf(check, phase, uses) {
         // The site's hostnames are normalised already; a list read from the call is normalised here.
         let set = hosts;
         if (set === null && fromSite && Array.isArray(o)) set = o;
+        if (set === null && fromEnv && typeof o === 'string') {
+          // A NO_PROXY list, read as proxy-from-env (axios, and others) reads it: entries split on commas
+          // and spaces, ports ignored; `example.com` is that host only, `.example.com` and `*.example.com`
+          // the hosts under it, `*` every host.
+          const entries = o.split(/[\s,]+/, CHECK_LIMITS.maxListItems).filter(Boolean);
+          if (entries.includes('*')) return typeof v === 'string' && normalizeHost(v) !== null;
+          const names = [];
+          for (const entry of entries) {
+            const under = /^\*?\./.test(entry);
+            const host = normalizeHost(entry.replace(/^\*?\./, ''));
+            if (host === null || host.startsWith('*.')) continue;
+            const name = under ? normalizeHost(`*.${host}`) : host;
+            if (name !== null) names.push(name);
+          }
+          set = names;
+        }
         if (set === null && typeof o === 'string') {
           // One host, origin or URL read from the call (the host a redirect starts from): that hostname
           // exactly, never a `*.` pattern, and nothing to compare with when it is not a hostname.

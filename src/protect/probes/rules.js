@@ -146,6 +146,18 @@ function nearlyAlways(check) {
   return check.type === 'present' || check.type === 'truthy';
 }
 
+// Leaves that ask only what kind of value is there. Whether one narrows the call depends on what the
+// target is passed: `brand: "Array"` on an argument that is always an array holds on every call.
+const KIND_TYPES = new Set(['present', 'truthy', 'absent', 'falsy', 'typeof', 'brand', 'constructorName']);
+
+/** Whether every leaf of the check asks only about the kind of value (no value, length, key or pattern). */
+function kindOnly(check, depth = 0) {
+  if (!check || typeof check !== 'object' || depth > 16) return false;
+  for (const key of ['all', 'any']) if (Array.isArray(check[key])) return check[key].length > 0 && check[key].every((c) => kindOnly(c, depth + 1));
+  if (check.not) return kindOnly(check.not, depth + 1);
+  return check.match === undefined && check.ref === undefined && KIND_TYPES.has(check.type);
+}
+
 /** Leaves of a check tree, `where` included. */
 function leavesOf(check, out = [], depth = 0) {
   if (!check || typeof check !== 'object' || depth > 16) return out;
@@ -229,6 +241,11 @@ export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } =
   }
   const blocks = rule?.action === undefined || rule.action === 'block';
   if (blocks && rule?.scope === 'caller' && nearlyAlways(rule.check)) errors.push('a caller-scope block whose check holds for nearly every call blocks wherever the target runs: narrow it with all');
+  // However it is written: a check that only asks what kind of value it reads holds on every call where
+  // the target is always passed that kind.
+  if ((patch || (blocks && rule?.scope === 'caller')) && !nearlyAlways(rule.check) && kindOnly(rule.check)) {
+    risky(`a ${patch ? 'patch' : 'caller-scope block'} whose check asks only what kind of value it reads (typeof, brand, constructorName, present) holds on every call where the target is always passed that kind: narrow it with all, or run with --allow-risky after a review`);
+  }
   const leaves = leavesOf(rule?.check);
   if (leaves.some((l) => l.type === 'hostIn' && l.ref === '$request.host')) {
     errors.push('hostIn with $request.host is decided by the request being checked, and inconclusive behind a proxy that is not trusted: compare with $site.hosts');

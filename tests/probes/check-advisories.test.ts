@@ -387,6 +387,62 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(t([{ host: 'api.test' }, 'not a host/'])).toBeUndefined();
   });
 
+  it('tell a key the object inherits as data (a polluted prototype) from one it owns or lacks', async () => {
+    const { probeRuleLintProblems } = await import('../../src/protect/probes/rules.js');
+    const t = (on: string, args: unknown[]) => compileCheck({ on, type: 'inherited' }).test(args, undefined, undefined, { left: 1000 });
+    expect(checkProblem({ on: 'arg:0.proxy', type: 'inherited' })).toBeNull();
+    expect(checkProblem({ on: 'arg:0', type: 'inherited' })).toMatch(/end in a property name/);
+    expect(checkProblem({ on: 'arg:0.proxy', type: 'inherited', value: true })).toMatch(/takes no value/);
+    expect(t('arg:0.proxy', [{}])).toBe(false);
+    expect(t('arg:0.proxy', [{ proxy: { host: 'p.test' } }])).toBe(false);
+    const polluted = Object.create({ proxy: { host: 'p.test' }, baseURL: 'http://p.test' });
+    expect(t('arg:0.proxy', [polluted])).toBe(true);
+    expect(t('arg:0.config.baseURL', [{ config: polluted }])).toBe(true);
+    try {
+      (Object.prototype as any).proxy = { host: 'p.test' };
+      expect(t('arg:0.proxy', [{}])).toBe(true);
+    } finally {
+      delete (Object.prototype as any).proxy;
+    }
+    // A class's methods and getters are inherited by design; a proxy is not looked into.
+    class Client { get proxy() { return null; } request() {} }
+    expect(t('arg:0.proxy', [new Client()])).toBe(false);
+    expect(t('arg:0.request', [new Client()])).toBe(false);
+    expect(t('arg:0.proxy', [new Proxy({}, {})])).toBeUndefined();
+    // The gadget shape, blocking only, lints clean: no --allow-risky, with request or caller scope.
+    const gadget = { id: 'G', probe: { package: 'axios', function: 'dispatchRequest' }, action: 'block', mode: 'block', check: { any: ['proxy', 'baseURL', 'socketPath'].map((k) => ({ on: `arg:0.${k}`, type: 'inherited' })) } };
+    expect(probeRuleLintProblems(gadget)).toEqual({ errors: [], warnings: [] });
+    expect(probeRuleLintProblems({ ...gadget, scope: 'caller' })).toEqual({ errors: [], warnings: [] });
+  });
+
+  it('read allowed environment variables and the time as refs, never anything else', () => {
+    const t = (check: unknown, args: unknown[]) => compileCheck(check).test(args, undefined, undefined, { left: 1000 });
+    expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$env.PATH' })).toMatch(/\$env reads only NO_PROXY/);
+    expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$env.HTTPS_PROXY' })).toBeNull();
+    const saved = process.env.NO_PROXY;
+    process.env.NO_PROXY = 'internal.test, .corp.test,localhost:8080';
+    try {
+      // Read as proxy-from-env reads it: a plain entry is that host, a leading dot the hosts under it.
+      const unproxied = (host: string) => t({ on: 'arg:0', type: 'hostIn', ref: '$env.NO_PROXY' }, [host]);
+      expect([unproxied('internal.test'), unproxied('a.internal.test'), unproxied('a.corp.test'), unproxied('corp.test'), unproxied('localhost'), unproxied('other.test')])
+        .toEqual([true, false, true, false, true, false]);
+      process.env.NO_PROXY = '*';
+      expect(t({ on: 'arg:0', type: 'hostIn', ref: '$env.NO_PROXY' }, ['any.test'])).toBe(true);
+      delete process.env.NO_PROXY;
+      // Not set: absent, so nothing to compare with.
+      expect(t({ on: 'arg:0', type: 'equals', ref: '$env.NO_PROXY' }, ['x'])).toBeUndefined();
+    } finally {
+      if (saved === undefined) delete process.env.NO_PROXY;
+      else process.env.NO_PROXY = saved;
+    }
+    // $now is milliseconds; a factor of 0.001 compares with seconds (a JWT's exp).
+    const expired = { on: 'arg:0.exp', type: 'lessThan', ref: '$now', factor: 0.001 };
+    expect(checkProblem(expired)).toBeNull();
+    expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) - 10 }])).toBe(true);
+    expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) + 600 }])).toBe(false);
+    expect(checkProblem({ on: 'arg:0', type: 'lessThan', ref: '$nowish' })).toMatch(/unknown variable/);
+  });
+
   it('leave a comparison undecided where its operand is absent, not a scalar, or a path not yet resolved', () => {
     const t = (check: unknown, args: unknown[]) => compileCheck(check).test(args, undefined, undefined, { left: 1000 });
     expect(t({ on: 'arg:0', type: 'notEquals', ref: 'arg:1.missing' }, ['a', {}])).toBeUndefined();
@@ -418,7 +474,7 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0', type: 'notEquals', ref: '$site.hosts' })).toMatch(/hostIn or in/);
     expect(checkProblem({ on: 'item', type: 'present' })).toMatch(/item/);
     expect(checkProblem({ on: 'arg:0', type: 'equals', value: 1, ref: 'arg:1' })).toMatch(/either value or ref/);
-    expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$env.HOME' })).toMatch(/unknown variable/);
+    expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$env.HOME' })).toMatch(/\$env reads only/);
     expect(checkProblem({ on: 'arg:0', type: 'equals', ref: 'arg:1.*' })).toMatch(/no \*/);
     expect(checkProblem({ on: 'arg:0', type: 'equals', ref: 'return' })).toMatch(/both the arguments and the return value/);
     expect(checkProblem({ on: 'arg:0', type: 'regex', value: '/a/', ref: 'arg:1' })).toMatch(/takes no ref/);
