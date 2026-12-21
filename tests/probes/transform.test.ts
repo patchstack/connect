@@ -104,19 +104,19 @@ describe('dormant probe transform', () => {
 
   it('passes `this` as undefined in a derived constructor, where touching it before super() throws', () => {
     const out = transform('class A { constructor() { this.a = 1; } } class B extends A { constructor() { const x = 1; super(); this.b = x; } } module.exports = B;')!;
-    expect(out.code).toContain(`__psf=typeof ${F(out.plan, 1)}=="function"&&${F(out.plan, 1)};if(__psf)__psf.p?__psf.p("-",void 0):__psf(void 0);`);
+    expect(out.code).toContain(`__psf=typeof ${F(out.plan, 1)}=="function"&&${F(out.plan, 1)};if(__psf)__psf.p("-",void 0);`);
     const B = evaluate(out.code);
     expect(new B().b).toBe(1);
   });
 
   it('passes the parameter list where a function has no usable `arguments`', () => {
     const out = transform('const f = (a, { b }, ...rest) => a; function g(arguments) { return arguments; }')!;
-    expect(out.code).toContain(`__psf.p("R10+",void 0,a,void 0,...rest):__psf(void 0,a,void 0,...rest)`);
+    expect(out.code).toContain(`__psf.p("R10+",void 0,a,void 0,...rest)))`);
     // A patch gives new values to the parameters it can: the destructured one keeps its place.
     expect(out.code).toContain('__psr=__psr.a;a=__psr[0];rest=__psr[2]');
     // A parameter named `arguments` is passed, and never assigned.
     // A `function` may be called with `new`, where it must not return early: the descriptor says so per call.
-    expect(out.code).toContain('__psf.p(new.target?"-0":"R0",this,arguments):__psf(this,arguments))){if(__psr.r)return __psr.v;}');
+    expect(out.code).toContain('__psf.p(new.target?"-0":"R0",this,arguments))){if(__psr.r)return __psr.v;}');
   });
 
   it('passes `arguments` only where the function reads it or destructures a parameter', () => {
@@ -135,21 +135,23 @@ describe('dormant probe transform', () => {
       const at = out.code.indexOf(`typeof ${F(p, k)}=="function"`);
       return out.code.slice(at, out.code.indexOf('{', at + 40) + 1);
     };
-    const passes = (k: number, call: string, plain: string) => {
+    const passes = (k: number, call: string) => {
       // Every function here is a `function`, so the descriptor turns `-` when it is called with `new`.
       const described = call.replace(/"R([^"]*)"/, 'new.target?"-$1":"R$1"');
-      expect(site(k)).toContain(`?__psf.${described}:__psf${plain}`);
+      expect(site(k)).toContain(`(__psr=__psf.${described})`);
+      // No fallback for a runtime without patch sites: such a runtime never registers this file.
+      expect(site(k)).not.toContain('?__psf.');
     };
-    passes(0, 'p("R11",this,a,b)', '(this,a,b)');
-    passes(1, 'q("R1*",this,arguments)', '.a(this,arguments)');
-    passes(2, 'q("R1*",this,arguments)', '.a(this,arguments)');
-    passes(4, 'p("R1",this,a)', '(this,a)'); // `inner`: the `arguments` belongs to the nested function
-    passes(5, 'q("R*",this,arguments)', '.a(this,arguments)');
+    passes(0, 'p("R11",this,a,b)');
+    passes(1, 'q("R1*",this,arguments)');
+    passes(2, 'q("R1*",this,arguments)');
+    passes(4, 'p("R1",this,a)'); // `inner`: the `arguments` belongs to the nested function
+    passes(5, 'q("R*",this,arguments)');
     // A default no longer costs an `arguments` object on every call: the value the function uses is passed.
-    passes(6, 'p("R1",this,a)', '(this,a)');
-    passes(7, 'q("R1*",this,arguments)', '.a(this,arguments)');
-    passes(8, 'p("R1+",this,a,...more)', '(this,a,...more)');
-    passes(9, 'q("R0*",this,arguments)', '.a(this,arguments)');
+    passes(6, 'p("R1",this,a)');
+    passes(7, 'q("R1*",this,arguments)');
+    passes(8, 'p("R1+",this,a,...more)');
+    passes(9, 'q("R0*",this,arguments)');
   });
 
   it('keeps a function that is stringified and evaluated elsewhere working', () => {
@@ -171,7 +173,7 @@ describe('dormant probe transform', () => {
     expect(plain.code).not.toContain('__psv');
     const withReturn = transform('function f(a) { return a; } module.exports = f;', { returnProbes: true })!;
     const f0 = F(withReturn.plan, 0);
-    expect(withReturn.code).toContain(`var __psv,__psr,__psf=typeof ${f0}=="function"&&${f0};if(__psf&&(__psr=__psf.p?__psf.p(new.target?"-1":"R1",this,a):__psf(this,a))){`);
+    expect(withReturn.code).toContain(`var __psv,__psr,__psf=typeof ${f0}=="function"&&${f0};if(__psf&&(__psr=__psf.p(new.target?"-1":"R1",this,a))){`);
     expect(withReturn.code).toContain('__psf?__psf.r(__psv,this):__psv');
     expect(evaluate(withReturn.code)(7)).toBe(7);
   });
@@ -182,7 +184,7 @@ describe('dormant probe transform', () => {
     const again = planProbes(source, { file, package: pkg })!;
     expect(one.key).toBe(again.key);
     expect(one.key).toBe(fileKey(one.prefix, source, false));
-    expect(one.key).toMatch(/^[0-9a-z]{10}$/);
+    expect(one.key).toMatch(/^_[0-9a-z]{10}$/);
     // Another source, another version or return probes give another key.
     expect(planProbes(source + ' ', { file, package: pkg })!.key).not.toBe(one.key);
     expect(planProbes(source, { file, package: { ...pkg, version: '1.2.4' } })!.key).not.toBe(one.key);

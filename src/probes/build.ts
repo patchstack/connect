@@ -208,7 +208,7 @@ export class ProbeBuildSession {
           const map = JSON.parse(readFileSync(path, 'utf8')) as Partial<ProbeMap>;
           if (map.version !== 2 || !map.modules || typeof map.modules !== 'object') return;
           for (const [key, entry] of Object.entries(map.modules)) {
-            if (/^[0-9a-z]{10}$/.test(key) && Array.isArray(entry?.names) && typeof entry.fingerprints === 'string') this.add([key, entry]);
+            if (/^_?[0-9a-z]{10}$/.test(key) && Array.isArray(entry?.names) && typeof entry.fingerprints === 'string') this.add([key, entry]);
           }
         } catch {
           // A map that does not read leaves those probes without names, as if there were none.

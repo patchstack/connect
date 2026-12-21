@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { runInThisContext } from 'node:vm';
 import { renderPlan, planProbes, transformProbes, siteDescriptor } from '../../src/probes/transform.js';
-import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus } from '../../src/protect/probes/runtime.js';
+import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus, ProbeBlockedError } from '../../src/protect/probes/runtime.js';
+import { probeCoverage } from '../../src/protect/probes/link.js';
 import { probeRuleProblem } from '../../src/protect/probes/rules.js';
 import { summarise } from '../../src/protect/probes/patch.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -277,12 +278,37 @@ describe('patch rules', () => {
     const source = 'exports.f = function f(s) { return s; };';
     const file = '/app/node_modules/lib/index.js';
     const plan = planProbes(source, { file, package: { name: 'lib', version: '1.0.0', dir: '/app/node_modules/lib' }, trivialFunctions: true })!;
-    // The registration of an earlier build: flags without the patch-site bit.
-    const code = renderPlan(source, plan, { prelude: 'inline' }).code.replace(/(\.r\("[0-9a-z]+",\d+,"[^"]*",)2/, '$10');
+    // What an earlier build wrote: a key without the patch mark, flags without the patch-site bit, and a
+    // probe that calls the hook itself.
+    const code = renderPlan(source, plan, { prelude: 'inline' }).code
+      .replace(/\$ps_/g, '$ps')
+      .replace(/(\.r\(")_([0-9a-z]+",\d+,"[^"]*",)2/, '$1$20')
+      .replace(/__psf\.p\(new\.target\?"-1":"R1",this,s\)/, '__psf(this,s)');
+    expect(code).toContain('__psf(this,s)');
     const module = { exports: {} as any };
     runInThisContext(`(function (module, exports) {${code}\n})`)(module, module.exports);
     const result = activateProbeRules([patchRule([{ op: 'return', value: 1 }])]);
     expect(result.unsupported).toEqual([{ id: 'P1', reason: expect.stringContaining('predates patch rules') }]);
+    // Its probes still run block rules, and the coverage says how many such modules there are.
+    configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: true });
+    activateProbeRules([{ id: 'B1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, action: 'block', mode: 'block' }]);
+    expect(() => module.exports.f('too long')).toThrow(ProbeBlockedError);
+    expect(module.exports.f('y')).toBe('y');
+    expect(events).toEqual([expect.objectContaining({ ruleId: 'B1', blocked: true })]);
+    expect(probeCoverage()).toMatch(/;legacy=1;/);
+  });
+
+  it('leave a module built for patch sites dormant under a runtime that predates them', () => {
+    const source = 'exports.f = function f(s) { return s; };';
+    const plan = planProbes(source, { file: '/app/node_modules/lib/index.js', package: { name: 'lib', version: '1.0.0', dir: '/app/node_modules/lib' }, trivialFunctions: true })!;
+    // A runtime from before patch sites accepts only keys of ten base-36 characters.
+    expect(/^[0-9a-z]{10}$/.test(plan.key)).toBe(false);
+    // With only the stub (no runtime takes the module), the function runs as written.
+    const code = renderPlan(source, plan, { prelude: 'inline' }).code;
+    const module = { exports: {} as any };
+    runInThisContext(`(function (module, exports) {${code}\n})`)(module, module.exports);
+    expect(module.exports.f('x')).toBe('x');
+    expect((globalThis as any)[`$ps${plan.key}0`]).toBe(0);
   });
 
   it('validate patch rules', () => {

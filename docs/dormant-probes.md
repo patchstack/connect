@@ -14,12 +14,12 @@ At build time (a bundler plugin) or load time (a Node module hook), Connect inse
 start of every function in `node_modules` that can do something by itself:
 
 ```js
-function parse(str, opts) {var __psr,__psf=typeof $ps1x8k2q0a3=="function"&&$ps1x8k2q0a3;if(__psf&&(__psr=__psf.p?__psf.p(new.target?"-11":"R11",this,str,opts):__psf(this,str,opts))){if(__psr.r)return __psr.v;__psr=__psr.a;str=__psr[0];opts=__psr[1]}
+function parse(str, opts) {var __psr,__psf=typeof $ps_1x8k2q0a30=="function"&&$ps_1x8k2q0a30;if(__psf&&(__psr=__psf.p(new.target?"-11":"R11",this,str,opts))){if(__psr.r)return __psr.v;__psr=__psr.a;str=__psr[0];opts=__psr[1]}
   // the original body, unchanged
 }
 ```
 
-`$ps1x8k2q0a3` is a global that holds `0`. While it is `0` the branch is never taken, and the JIT compiles
+`$ps_1x8k2q0a30` is a global that holds `0`. While it is `0` the branch is never taken, and the JIT compiles
 it down to a load and a test that predicts perfectly: the probe is dormant. Every probe has its own global,
 so a probe that is on costs nothing in any other function. The `typeof` keeps a function that is
 stringified and evaluated somewhere the flag does not exist (another realm, a browser page) running as if it
@@ -31,11 +31,19 @@ take: `R` where the function may return early (not a generator, not a constructo
 called with `new`), then a character per parameter, `1` for one that can be given a new value, `0` for one
 that cannot (destructured, or one with a default where `arguments` is passed), `+` for a rest parameter
 (given back as one array), and `*` where the body reads `arguments`. New values are read back by index, not
-by destructuring, so the site uses no iterator and stays small in bytecode. A runtime from before patch
-rules has no `p`, and the probe calls it as before.
+by destructuring, so the site uses no iterator and stays small in bytecode.
+
+The site has no fallback for a runtime from before patch sites, which has no `p`. The installed package
+provides both the code that instruments and the runtime, so they normally match. Where they do not, the key
+in the global's name (`_` then ten base-36 characters) is one that an older runtime refuses, so it leaves the
+file dormant rather than give the probe a hook it cannot call: the function runs as written, unprotected,
+and nothing breaks. Rebuilding with the installed version fixes it. The other way round, a newer runtime
+accepts the keys of earlier builds and runs block and report rules on them; patch rules aimed at them are
+reported as unsupported, and the coverage header counts them (`legacy=N`), so the service can ask for a
+rebuild.
 
 A function passes its parameters. A function that reads `arguments` itself (or calls `eval`), or whose
-parameters are destructured, passes `arguments` instead (`$ps….a(this, arguments)`). Naming `arguments` in a
+parameters are destructured, passes `arguments` instead (`$ps….q(site, this, arguments)`). Naming `arguments` in a
 sloppy-mode function with plain parameters would make V8 keep them in a heap context, which costs something
 even while dormant, so this is only done where the function already pays for it.
 

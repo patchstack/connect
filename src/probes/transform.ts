@@ -3,8 +3,8 @@
 // Every function in a dependency gets a check at the top of its body that does nothing until a rule
 // switches it on:
 //
-//   function parse(str, opts) { var __psr,__psf=typeof $ps0k3x9q2a7=="function"&&$ps0k3x9q2a7;
-//     if(__psf&&(__psr=__psf.p?__psf.p(new.target?"-11":"R11",this,str,opts):__psf(this,str,opts))){
+//   function parse(str, opts) { var __psr,__psf=typeof $ps_0k3x9q2a70=="function"&&$ps_0k3x9q2a70;
+//     if(__psf&&(__psr=__psf.p(new.target?"-11":"R11",this,str,opts))){
 //     if(__psr.r)return __psr.v;__psr=__psr.a;str=__psr[0];opts=__psr[1]} …original body… }
 //
 // Each probe reads its own global, named after the file's key and the function's index in the file. While
@@ -38,12 +38,15 @@ import { probeIdPrefix, packageInfo, type PackageInfo } from './package-info.js'
 import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 6;
+export const TRANSFORM_VERSION = 7;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
 
-/** Characters of a file key: base 36, about 41 bits. */
+/** Marks the key of a file whose probes are patch sites (see `fileKey`). */
+export const PATCH_KEY_MARK = '_';
+
+/** Characters of a file key after its mark: base 36, about 41 bits. */
 export const KEY_LENGTH = 10;
 
 /** A function this short whose body only returns an expression without calls is left without a probe. */
@@ -202,8 +205,11 @@ export function fileKey(prefix: string, source: string, returnProbes: boolean, t
     .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}\u0000${prefix}\u0000`)
     .update(source)
     .digest('hex');
-  // 52 bits, exact in a double, folded into ten base-36 characters (about 51.7 bits).
-  return (parseInt(hex.slice(0, 13), 16) % 36 ** KEY_LENGTH).toString(36).padStart(KEY_LENGTH, '0');
+  // 52 bits, exact in a double, folded into ten base-36 characters (about 51.7 bits). The leading `_` says
+  // the file's probes are patch sites, which call the runtime's `p` with no fallback: a runtime from before
+  // them only accepts keys of base-36 characters, so it leaves such a file dormant rather than give its
+  // probes a hook they cannot call. No earlier key or flag contains a `_`, so none can collide.
+  return PATCH_KEY_MARK + (parseInt(hex.slice(0, 13), 16) % 36 ** KEY_LENGTH).toString(36).padStart(KEY_LENGTH, '0');
 }
 
 /** The global a probe reads. */
@@ -277,7 +283,7 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
 
 const IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;
 const PARAMETER = /^(?:\.\.\.)?[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$|^void 0$/u;
-const KEY = new RegExp(`^[0-9a-z]{${KEY_LENGTH}}$`);
+const KEY = new RegExp(`^${PATCH_KEY_MARK}[0-9a-z]{${KEY_LENGTH}}$`);
 const FINGERPRINT = new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`);
 
 /**
@@ -419,10 +425,8 @@ function entryText(plan: ProbePlan, k: number, site: ProbeSite): string {
   const lead = site.lead ? ';' : '';
   const described = siteDescriptor(site);
   const descriptor = site.constructible && site.canReturn ? `new.target?${JSON.stringify(`-${described.slice(1)}`)}:${JSON.stringify(described)}` : JSON.stringify(described);
-  // A runtime older than patch sites has no `p`: the probe then calls it as before, and gets nothing back.
-  const patch = site.args === null ? `__psf.q(${descriptor},${self},arguments)` : `__psf.p(${[descriptor, self, ...site.args].join(',')})`;
-  const plain = site.args === null ? `__psf.a(${self},arguments)` : `__psf(${[self, ...site.args].join(',')})`;
-  const call = `__psf.p?${patch}:${plain}`;
+  // Only a runtime that knows patch sites registers this file (see `fileKey`), so `p` is always there.
+  const call = site.args === null ? `__psf.q(${descriptor},${self},arguments)` : `__psf.p(${[descriptor, self, ...site.args].join(',')})`;
   const assign = assignmentText(site.params);
   const answer = (site.canReturn ? 'if(__psr.r)return __psr.v;' : '') + assign;
   const declare = `${lead}var ${plan.returnProbes ? '__psv,' : ''}__psr,__psf=typeof ${flag}=="function"&&${flag};`;

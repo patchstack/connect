@@ -153,7 +153,7 @@ describe('probe runtime', () => {
     expect(v2.parse('too long')).toBe('too long');
 
     const [found] = findProbes('pkg@2.0.0:other.js:exports.parse');
-    expect(found!.probe).toMatch(/^\$ps[0-9a-z]{11}$/);
+    expect(found!.probe).toMatch(/^\$ps_[0-9a-z]{11}$/);
     activateProbeRules([rule({ probe: { package: 'pkg', fingerprint: found!.fingerprint } })]);
     expect(() => v1.parse('too long')).toThrow();
     expect(() => v2.parse('too long')).toThrow();

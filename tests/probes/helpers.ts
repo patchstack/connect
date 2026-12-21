@@ -15,7 +15,7 @@ export function resetProbeGlobals(): void {
   const g = globalThis as Record<string, unknown>;
   delete g.__patchstack_probes;
   for (const key of Object.getOwnPropertyNames(globalThis)) {
-    if (/^\$ps[0-9a-z]{9,}$/.test(key)) delete g[key];
+    if (/^\$ps_?[0-9a-z]{9,}$/.test(key)) delete g[key];
   }
 }
 

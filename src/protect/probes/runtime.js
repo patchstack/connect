@@ -242,7 +242,10 @@ function nodeFiles() {
 }
 
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-const KEY = new RegExp(`^[0-9a-z]{${KEY_LENGTH}}$`);
+// A file key: ten base-36 characters, after a `_` where the file's probes are patch sites that call `p`
+// with no fallback (a build since that change; an older runtime refuses such a key and leaves it dormant).
+const KEY = new RegExp(`^_?[0-9a-z]{${KEY_LENGTH}}$`);
+const keyLength = (q) => (q.charAt(FLAG_PREFIX.length) === '_' ? KEY_LENGTH + 1 : KEY_LENGTH);
 const FINGERPRINTS = /^(?:[0-9a-f]{8})*$/;
 
 /** Install the runtime (once per global scope) and return the registry, or null if the scope refuses it. */
@@ -335,7 +338,7 @@ export function installProbeRuntime() {
       prefix,
       returnProbes: (flags & 1) === 1,
       // Its probes take new parameter values and early returns (a build since patch rules).
-      patchSites: (flags & 2) === 2,
+      patchSites: key.charAt(0) === '_' || (flags & 2) === 2,
       name: at > 0 ? pkg.slice(0, at) : pkg,
       version: at > 0 ? pkg.slice(at + 1) : '',
       parsedVersion: null,
@@ -462,8 +465,9 @@ export function installProbeRuntime() {
   const idOf = (q) => {
     const known = ids.get(q);
     if (known !== undefined) return known;
-    const key = q.slice(FLAG_PREFIX.length, FLAG_PREFIX.length + KEY_LENGTH);
-    const k = parseInt(q.slice(FLAG_PREFIX.length + KEY_LENGTH), 36);
+    const length = keyLength(q);
+    const key = q.slice(FLAG_PREFIX.length, FLAG_PREFIX.length + length);
+    const k = parseInt(q.slice(FLAG_PREFIX.length + length), 36);
     const mod = state.modules.get(key);
     if (!mod) return q;
     if (!mod.names) return `${mod.prefix}#${k}`;

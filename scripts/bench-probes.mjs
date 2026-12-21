@@ -406,7 +406,7 @@ async function sizeTable(title, entry, paths) {
       label,
       raw: bytes.length,
       gzip: gzipSync(bytes).length,
-      probes: new Set(text.match(/\$ps[0-9a-z]{9,}/g) ?? []).size,
+      probes: new Set(text.match(/\$ps_?[0-9a-z]{9,}/g) ?? []).size,
       manifest: existsSync(map) ? gzipSync(readFileSync(map)).length : null,
     });
   }
