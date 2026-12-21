@@ -16,6 +16,9 @@
 //     "scope": "request"
 //   }
 //
+// A rule with `action: "patch"` also carries `patch`, the operations that change a matching call instead of
+// stopping it (see `patch.js`).
+//
 // `probe` names the target: the package, optionally a version range and a file, and the function by its
 // qualified name, by the fingerprint of its source, or both. A fingerprint finds the same function in a
 // package's CommonJS and ESM builds and in minified or unnamed code. `action` is what a violation does
@@ -24,6 +27,7 @@
 // request handler receives the error; `caller` also outside a request, for a target whose callers are
 // known to catch what it throws (a parser called inside a library's own try/catch).
 import { checkProblem } from './checks.js';
+import { patchProblem } from './patch.js';
 import { isReadableRange } from './semver.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 
@@ -45,7 +49,8 @@ export function probeRuleProblem(rule) {
     return 'probe rule needs an id';
   }
   if (rule.kind !== undefined && rule.kind !== 'probe') return 'kind must be "probe"';
-  if (rule.action !== undefined && !PROBE_RULE_ACTIONS.includes(rule.action)) return 'action must be block, log or configuration';
+  if (rule.action !== undefined && !PROBE_RULE_ACTIONS.includes(rule.action)) return 'action must be block, log, configuration or patch';
+  if ((rule.action === 'patch') !== (rule.patch !== undefined)) return rule.action === 'patch' ? 'a patch rule needs a patch list' : 'patch is only for action "patch"';
   if (rule.mode !== undefined && !PROBE_RULE_MODES.includes(rule.mode)) return 'mode must be monitor or block';
   if (rule.scope !== undefined && !PROBE_RULE_SCOPES.includes(rule.scope)) return 'scope must be request or caller';
   if (rule.title !== undefined && (typeof rule.title !== 'string' || rule.title.length > PROBE_RULE_LIMITS.maxFieldLength)) {
@@ -69,7 +74,10 @@ export function probeRuleProblem(rule) {
     return `probe.fingerprint must be ${PROBE_CONTRACT.fingerprint.length} hex characters`;
   }
   if (target.versions !== undefined && !isReadableRange(target.versions)) return 'probe.versions is not a readable version range';
-  return checkProblem(rule.check);
+  const phase = { entry: false, exit: false };
+  const problem = checkProblem(rule.check, phase);
+  if (problem) return problem;
+  return rule.action === 'patch' ? patchProblem(rule.patch, phase) : null;
 }
 
 // Packages that ship their code in build chunks whose file names carry a content hash, which changes

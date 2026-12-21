@@ -12,7 +12,7 @@ import { installProbeRuntime } from '../protect/probes/runtime.js';
 import { packageFileOf } from './build.js';
 import { fileFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
-import { renderPlan, TRANSFORM_VERSION } from './transform.js';
+import { registrationFlags, renderPlan, TRANSFORM_VERSION } from './transform.js';
 
 export interface ProbeHookOptions {
   /** Also compile return-value probes in — for every package, or only the listed ones. */
@@ -99,7 +99,7 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null, cacheFi
     if (!plan) return null;
     const found = plan;
     const register = ps
-      ? () => ps.r(found.key, found.probes.length, found.prefix, found.returnProbes ? 1 : 0, found.probes.map((p) => p.name), found.probes.map((p) => p.fingerprint).join(''))
+      ? () => ps.r(found.key, found.probes.length, found.prefix, registrationFlags(found), found.probes.map((p) => p.name), found.probes.map((p) => p.fingerprint).join(''))
       : () => {};
     const out = ps
       ? renderPlan(source, plan, { prelude: 'none', sourceMap: options.sourceMaps === true, sourceName: file })

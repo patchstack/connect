@@ -3,13 +3,21 @@
 // Every function in a dependency gets a check at the top of its body that does nothing until a rule
 // switches it on:
 //
-//   function parse(str, opts) { if (typeof $ps0k3x9q2a7=="function")$ps0k3x9q2a7(this, str, opts); …original body… }
+//   function parse(str, opts) { var __psr,__psf=typeof $ps0k3x9q2a7=="function"&&$ps0k3x9q2a7;
+//     if(__psf&&(__psr=__psf.p?__psf.p(new.target?"-11":"R11",this,str,opts):__psf(this,str,opts))){
+//     if(__psr.r)return __psr.v;__psr=__psr.a;str=__psr[0];opts=__psr[1]} …original body… }
 //
 // Each probe reads its own global, named after the file's key and the function's index in the file. While
 // that global holds 0 the engine treats the read as a constant and drops the branch, so a dormant probe
 // costs nothing measurable once the function is optimised; writing one global only affects the code that
 // reads it. When a rule switches a probe on, the runtime writes a function into its global, and the probe
-// calls it with `this` and the call's arguments.
+// calls it with `this` and the call's arguments. What it answers is data: nothing, or new values for the
+// parameters, or a value to return instead of running the body (a patch rule). The quoted descriptor says
+// what the site can take: `R` where the function may return early (not a generator, a constructor, or a
+// `function` called with `new`), else `-`; then one character per parameter, `1` for one that can be given
+// a new value, `0` for one that cannot (destructured, or defaulted where `arguments` is passed), `+` for a
+// rest parameter (given back as one array), and a final `*` where the body reads `arguments`. New values
+// are read back by index, not by destructuring: no iterator, and a few bytes of bytecode.
 //
 // A file's key is a hash of its probe ID prefix (package, version, path) and its source, so the same file
 // gets the same globals in every build, every process and every worker, whatever order files are
@@ -30,7 +38,7 @@ import { probeIdPrefix, packageInfo, type PackageInfo } from './package-info.js'
 import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 3;
+export const TRANSFORM_VERSION = 6;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -80,6 +88,15 @@ export interface ProbeSite {
   noThis: boolean;
   /** The body's directive prologue ends without a semicolon, so the check starts with one. */
   lead: boolean;
+  /**
+   * The parameters a patch may give new values: a name, `...name` for a rest parameter, or `void 0` for
+   * one that cannot be assigned (destructured).
+   */
+  params: string[];
+  /** The function may return before its body runs: not a generator, and not a constructor. */
+  canReturn: boolean;
+  /** A `function` that may be called with `new`, where it must not return early. */
+  constructible: boolean;
 }
 
 /** Insertion kinds, rendered from fixed templates. */
@@ -292,7 +309,10 @@ export function checkPlan(
     if (!Number.isSafeInteger(probe.line) || !Number.isSafeInteger(probe.endLine)) return 'probe line missing';
   }
   for (const site of p.sites) {
-    if (!site || typeof site.noThis !== 'boolean' || typeof site.lead !== 'boolean') return 'bad site';
+    if (!site || typeof site.noThis !== 'boolean' || typeof site.lead !== 'boolean' || typeof site.canReturn !== 'boolean' || typeof site.constructible !== 'boolean') return 'bad site';
+    if (!Array.isArray(site.params) || site.params.length > MAX_SITE_PARAMS || site.params.some((a) => typeof a !== 'string' || !PARAMETER.test(a))) {
+      return 'bad parameter list';
+    }
     if (site.args !== null && (!Array.isArray(site.args) || site.args.some((a) => typeof a !== 'string' || !PARAMETER.test(a)))) {
       return 'bad parameter list';
     }
@@ -397,19 +417,58 @@ function entryText(plan: ProbePlan, k: number, site: ProbeSite): string {
   const flag = flagName(plan.key, k);
   const self = site.noThis ? 'void 0' : 'this';
   const lead = site.lead ? ';' : '';
-  const call = (f: string) => (site.args === null ? `${f}.a(${self},arguments)` : `${f}(${[self, ...site.args].join(',')})`);
-  if (plan.returnProbes) return `${lead}var __psv,__psf=typeof ${flag}=="function"&&${flag};if(__psf)${call('__psf')};`;
-  return `${lead}if(typeof ${flag}=="function")${call(flag)};`;
+  const described = siteDescriptor(site);
+  const descriptor = site.constructible && site.canReturn ? `new.target?${JSON.stringify(`-${described.slice(1)}`)}:${JSON.stringify(described)}` : JSON.stringify(described);
+  // A runtime older than patch sites has no `p`: the probe then calls it as before, and gets nothing back.
+  const patch = site.args === null ? `__psf.q(${descriptor},${self},arguments)` : `__psf.p(${[descriptor, self, ...site.args].join(',')})`;
+  const plain = site.args === null ? `__psf.a(${self},arguments)` : `__psf(${[self, ...site.args].join(',')})`;
+  const call = `__psf.p?${patch}:${plain}`;
+  const assign = assignmentText(site.params);
+  const answer = (site.canReturn ? 'if(__psr.r)return __psr.v;' : '') + assign;
+  const declare = `${lead}var ${plan.returnProbes ? '__psv,' : ''}__psr,__psf=typeof ${flag}=="function"&&${flag};`;
+  if (answer === '') return `${declare}if(__psf)${call};`;
+  return `${declare}if(__psf&&(__psr=${call})){${answer}}`;
+}
+
+/** At most this many parameters are described to the runtime; a later one keeps its value. */
+const MAX_SITE_PARAMS = 32;
+
+/** What a probe site can take from a patch rule, as the runtime reads it (see the header). */
+export function siteDescriptor(site: ProbeSite): string {
+  let text = site.canReturn ? 'R' : '-';
+  for (const p of site.params) {
+    if (p.startsWith('...')) {
+      text += '+';
+      break;
+    }
+    text += p === 'void 0' ? '0' : '1';
+  }
+  return site.args === null ? `${text}*` : text;
+}
+
+/** `__psr=__psr.a;a=__psr[0];rest=__psr[2]`: the parameters given new values, or '' when none can be. */
+function assignmentText(params: string[]): string {
+  const parts: string[] = [];
+  params.forEach((p, i) => {
+    if (p === 'void 0') return;
+    parts.push(`${p.startsWith('...') ? p.slice(3) : p}=__psr[${i}]`);
+  });
+  return parts.length === 0 ? '' : `__psr=__psr.a;${parts.join(';')}`;
+}
+
+/** A module's registration flags: 1, return probes are compiled in; 2, its probes are patch sites. */
+export function registrationFlags(plan: ProbePlan): number {
+  return plan.returnProbes ? 3 : 2;
 }
 
 /**
- * The per-module registration: key, probe count, ID prefix, whether return probes are compiled in, and —
+ * The per-module registration: key, probe count, ID prefix, its flags, and —
  * when the names travel inline — the names as a JSON array and the fingerprints as one string.
  */
 function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'manifest', stubModule?: string): string {
   if (mode === 'none') return '';
   if (mode === 'shared' && stubModule === undefined) throw new Error('a shared prelude needs the stub module');
-  const fields = [JSON.stringify(plan.key), String(plan.probes.length), JSON.stringify(plan.prefix), plan.returnProbes ? '1' : '0'];
+  const fields = [JSON.stringify(plan.key), String(plan.probes.length), JSON.stringify(plan.prefix), String(registrationFlags(plan))];
   if (names === 'inline') {
     fields.push(JSON.stringify(plan.probes.map((p) => p.name)), JSON.stringify(plan.probes.map((p) => p.fingerprint).join('')));
   }
@@ -638,7 +697,15 @@ class Planner {
         line: this.sf.getLineAndCharacterOfPosition(start).line + 1,
         endLine: this.sf.getLineAndCharacterOfPosition(Math.max(start, fn.end - 1)).line + 1,
       });
-      const site: ProbeSite = { args: null, noThis: arrow || derivedCtor, lead: this.needsSemicolon(fn) };
+      const generator = (fn as { asteriskToken?: TS.AsteriskToken }).asteriskToken !== undefined;
+      const site: ProbeSite = {
+        args: null,
+        noThis: arrow || derivedCtor,
+        lead: this.needsSemicolon(fn),
+        params: this.parameterList(fn),
+        canReturn: !generator && kind !== 'constructor',
+        constructible: kind === 'function' && !arrow && !generator && !isAsyncFunction(ts, fn),
+      };
       this.sites.push(site);
       if (ts.isBlock(body)) {
         this.ops.push([this.bodyStart(body), Op.Entry, k]);
@@ -654,6 +721,9 @@ class Planner {
       }
       // Decided once the body has been read: what the probe passes depends on whether it uses `arguments`.
       site.args = this.argumentsList(fn, frame);
+      // Where the probe passes `arguments`, a parameter with a default holds a value `arguments` does not:
+      // a patch's answer, built from `arguments`, would overwrite it.
+      if (site.args === null) site.params = site.params.map((p, i) => (this.parameterInitialized(fn, i) ? 'void 0' : p));
     }
     this.names.pop();
     this.frame = outer;
@@ -782,6 +852,25 @@ class Planner {
       if (!ts.isIdentifier(p.name) || !IDENTIFIER.test(p.name.text)) return 'void 0';
       return (p.dotDotDotToken ? '...' : '') + p.name.text;
     });
+  }
+
+  /** The parameters by name, for a patch's new values: `void 0` for one that cannot be assigned. */
+  private parameterList(fn: TS.FunctionLikeDeclaration): string[] {
+    const ts = this.ts;
+    const out: string[] = [];
+    for (const p of fn.parameters) {
+      if (ts.isIdentifier(p.name) && p.name.text === 'this') continue;
+      if (out.length === MAX_SITE_PARAMS) break;
+      const named = ts.isIdentifier(p.name) && IDENTIFIER.test(p.name.text) && p.name.text !== 'arguments' && p.name.text !== 'eval';
+      out.push(!named ? 'void 0' : (p.dotDotDotToken ? '...' : '') + (p.name as TS.Identifier).text);
+    }
+    return out;
+  }
+
+  private parameterInitialized(fn: TS.FunctionLikeDeclaration, i: number): boolean {
+    const ts = this.ts;
+    const parameters = fn.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'));
+    return parameters[i]?.initializer !== undefined;
   }
 
   private shadowsArguments(fn: TS.FunctionLikeDeclaration): boolean {
@@ -1048,4 +1137,8 @@ function sourceMapFor(source: string, edits: Edit[], sourceName: string): RawSou
   advanceTo(source.length + 1);
   lines.push(segments.join(','));
   return { version: 3, sources: [sourceName], names: [], mappings: lines.join(';') };
+}
+
+function isAsyncFunction(ts: typeof TS, fn: TS.FunctionLikeDeclaration): boolean {
+  return ts.canHaveModifiers(fn) ? (ts.getModifiers(fn) ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) : false;
 }

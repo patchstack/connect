@@ -586,6 +586,17 @@ export type ProbeCheck =
   | { on: string; type: string; value?: unknown }
   | { on: string; match: { type: string; value?: unknown; [key: string]: unknown } };
 
+/** One operation of a patch rule; see the docs for each. `at`, `from` and `keys_from` are check targets. */
+export type ProbePatchOp =
+  | { op: 'delete'; at: string; keys?: string[]; keys_from?: string; in_place?: boolean }
+  | { op: 'set'; at: string; value?: unknown; from?: string; generator?: 'undefined' | 'random_hex'; length?: number; if_absent?: boolean; type?: 'string' | 'number' | 'boolean' | 'null' | 'undefined' | 'object' | 'array' | 'bytes'; in_place?: boolean }
+  | { op: 'rename'; at: string; from: string; to: string; in_place?: boolean }
+  | { op: 'rewrite'; at: string; steps: Array<{ fn: 'lower' | 'upper' | 'trim' | 'percent_decode' | 'percent_encode' | 'strip' | 'collapse' | 'cut_at' | 'truncate' | 'replace'; pattern?: string; with?: string; char?: string; length?: number }>; in_place?: boolean }
+  | { op: 'clamp'; at: string; min?: number; max?: number; mask?: number; max_length?: number; in_place?: boolean }
+  | { op: 'coerce'; at: string; to: 'string' | 'number' | 'boolean' | 'bytes'; in_place?: boolean }
+  | { op: 'return'; value?: unknown; from?: string; generator?: 'undefined' | 'random_hex'; length?: number }
+  | { op: 'callback_error'; callback: string; message: string; code?: string };
+
 /** EXPERIMENTAL: not part of the published rule contract yet. */
 export interface ProbeRule {
   id: string | number;
@@ -595,9 +606,13 @@ export interface ProbeRule {
   check: ProbeCheck;
   /**
    * `block` throws where `scope` allows and reports; `log` only reports; `configuration` reports a match as
-   * an unsafe configuration of the application (a trusted proxy range, a key it loads) and never blocks.
+   * an unsafe configuration of the application (a trusted proxy range, a key it loads) and never blocks;
+   * `patch` changes a matching call with the operations in `patch` instead of stopping it.
    */
-  action?: 'block' | 'log' | 'configuration';
+  action?: 'block' | 'log' | 'configuration' | 'patch';
+  /** With `action: "patch"`: at most four operations, applied in order. */
+  patch?: ProbePatchOp[];
+  /** `monitor` only reports (for a patch: what it would change); `block` enforces (for a patch: makes the change). */
   mode?: 'monitor' | 'block';
   /**
    * Where a block may throw. `request` (default): only where the request handler receives the error.
@@ -611,9 +626,15 @@ export interface ProbeEvent {
   ruleId: string;
   probe: string;
   phase: 'entry' | 'return';
-  action: 'block' | 'log' | 'configuration';
+  action: 'block' | 'log' | 'configuration' | 'patch';
   mode: 'monitor' | 'block';
   blocked: boolean;
+  /** A patch rule changed the call. */
+  patched?: boolean;
+  /** What a patch rule changed, or would have in monitor mode: values summarised, secrets hidden. */
+  changes?: Array<{ op: string; at: string; before: string; after: string }>;
+  /** Why a patch rule's change could not be made; the call ran unchanged. */
+  patchError?: string;
   /** The check ran out of budget or met text past its size cap: neither a pass nor a violation. Never blocks. */
   inconclusive?: true;
   /** A blocking rule matched outside a request, where a throw would reach no handler, so it only reported. */
@@ -641,7 +662,7 @@ export interface ProbeStatus {
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
   rules: Array<{ id: string; action: string; mode: string; phase: string; probes: number }>;
-  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number };
+  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number };
 }
 
 export interface ProbeActivateOptions {
@@ -677,6 +698,13 @@ export declare class ProbeBlockedError extends Error {
 export declare function installProbeRuntime(): ProbeRegistry | null;
 export declare function activateProbeRules(rules: unknown, options?: ProbeActivateOptions): ProbeActivation;
 export declare function deactivateProbeRules(options?: ProbeActivateOptions): ProbeActivation;
+/**
+ * Apply the `configuration` probe rules of the newest bundle given (the last that is a rules bundle) as a
+ * guard's module loads, to report only, so rules about settings an application makes at startup see them.
+ * The first protection that applies probe rules takes them over and reports what they found. False where
+ * nothing was applied. Never throws.
+ */
+export declare function startProbeRules(bundles: unknown[] | unknown): boolean;
 export declare function probeStatus(): ProbeStatus | null;
 export declare function configureProbes(options: {
   report?: ((event: ProbeEvent) => void) | null;

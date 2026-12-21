@@ -6,7 +6,7 @@ import { runInThisContext } from 'node:vm';
 import { createProtection } from '../../src/protect/runtime.js';
 import { transformProbes } from '../../src/probes/transform.js';
 import { configureProbes, probeStatus, ProbeBlockedError } from '../../src/protect/probes/runtime.js';
-import { linkProbes, PROBE_DETECTION_INTERVAL_MS } from '../../src/protect/probes/link.js';
+import { endStartupProbes, linkProbes, PROBE_DETECTION_INTERVAL_MS, startProbeRules } from '../../src/protect/probes/link.js';
 import { normalizeBundle } from '../../src/protect/rules/source.js';
 import { resetProbeGlobals } from './helpers.js';
 
@@ -464,7 +464,7 @@ describe('probe rules delivered with the rule bundle', () => {
     } as never;
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
-      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-2');
+      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-3');
       await protection.refresh!();
       expect(calls.at(-1)!['X-Patchstack-Probe-Rules']).toBe('active=P1;pending=P2;unsupported=;rejected=');
       await protection.stop();
@@ -538,6 +538,44 @@ describe('probe detections', () => {
       expect(probeStatus()!.stats).toMatchObject({ unsafeConfiguration: 3, violations: 0, blocked: 0, notBlockedOutsideRequest: 0 });
       link.detach();
     } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('apply the configuration rules a guard holds as it loads, to report only, and hand them to its protection', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const lib = loadLib();
+      const rule = { ...probeRule, id: 'C1', action: 'configuration', mode: 'block' };
+      const blocking = { ...probeRule, id: 'B1', scope: 'caller', mode: 'block' };
+      const stale = { ...rule, id: 'C0' };
+      // The guard's module: its bundled rules (with a rule since withdrawn), and the newer bundle it fetched.
+      expect(startProbeRules([{ firewall: [], experimental_probes: [stale] }, { firewall: [], experimental_probes: [rule, blocking] }])).toBe(true);
+      // The application sets itself up before any request: reported, and only the configuration rule runs.
+      expect(lib.parse('trust everything')).toBe('trust everything');
+      expect(warn.mock.calls.map((c) => c[0])).toEqual(['[patchstack] probe rule C1 found an unsafe configuration passed to lib@1.0.0:index.js:exports.parse']);
+      expect(probeStatus()!.rules.map((r: any) => r.id)).toEqual(['C1']);
+      // The first request builds the protection: it takes the rules over and reports what they found.
+      const events: any[] = [];
+      const protection = await createProtection({ rules: { firewall: [], experimental_probes: [rule] }, mode: 'block', probes: { onProbe: (e) => events.push(e) } });
+      expect(events).toEqual([expect.objectContaining({ ruleId: 'C1', unsafeConfiguration: true })]);
+      expect(probeStatus()!.rules).toHaveLength(1);
+      // Said once, not again by the protection.
+      expect(warn).toHaveBeenCalledTimes(1);
+      await protection.stop();
+      // A protection that applies no probe rules ends them.
+      expect(startProbeRules({ firewall: [], experimental_probes: [rule] })).toBe(true);
+      const off = await createProtection({ rules: { firewall: [] }, mode: 'block', probes: false });
+      expect(probeStatus()!.rules).toHaveLength(0);
+      await off.stop();
+      // Nothing to apply (no bundle, no configuration rule), or probes switched off: nothing starts.
+      expect(startProbeRules([undefined, { firewall: [] }])).toBe(false);
+      expect(startProbeRules({ firewall: [], experimental_probes: [blocking] })).toBe(false);
+      process.env.PATCHSTACK_PROBES = 'off';
+      expect(startProbeRules({ firewall: [], experimental_probes: [rule] })).toBe(false);
+    } finally {
+      delete process.env.PATCHSTACK_PROBES;
+      endStartupProbes();
       warn.mockRestore();
     }
   });

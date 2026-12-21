@@ -11,5 +11,5 @@ import * as S from 'edgecases/strict.mjs';
   // Function source text and stack columns change by design; source maps restore the columns.
   delete R.toStr;
   delete R.fnCtorStack;
-  console.log(JSON.stringify({ ...R, strict: S.R, strictThis: S.t(), active: probeStatus().stats.hits > 0 }));
+  console.log(JSON.stringify({ ...R, strict: S.R, strictThis: S.t(), active: probeStatus().stats.hits > 0, patched: probeStatus().stats.patched > 0 }));
 })();

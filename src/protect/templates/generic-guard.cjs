@@ -1,6 +1,6 @@
 // Patchstack runtime protection — GENERIC guard (CommonJS). Managed by `patchstack-connect protect`.
 // Wire whichever helper fits your server into your request path, then run `protect --check`.
-const { createProtection, sentinelAnswer, VERIFY_HEADER } = require("@patchstack/connect/protect");
+const { createProtection, sentinelAnswer, startProbeRules, VERIFY_HEADER } = require("@patchstack/connect/protect");
 // The fallback bundle is optional at RUNTIME. This file is imported on the app's own module path, so a
 // throw here is the app failing to boot rather than protection failing open — and a rules file can be
 // absent for ordinary reasons: a bundler that copied no JSON, a partial deploy, a half-written edit.
@@ -12,6 +12,20 @@ try {
 } catch (err) {
   console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
 }
+
+// The configuration probe rules the guard already holds apply as this file loads, to report only, so a
+// rule about a setting the app makes at startup sees it; the protection built on the first request takes
+// them over. The last bundle it fetched wins over the bundled one, read as the rule store reads it.
+let cachedRules;
+try {
+  const cache = ".patchstack/patchstack-rules.json";
+  const fs = require("node:fs");
+  const found = fs.lstatSync(cache);
+  if (found.isFile() && found.size <= 16 * 1024 * 1024) cachedRules = JSON.parse(fs.readFileSync(cache, "utf8")).bundle;
+} catch {
+  // Nothing fetched yet: the bundled rules only.
+}
+startProbeRules([fallbackRules, cachedRules]);
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
 let protection;

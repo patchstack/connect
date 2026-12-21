@@ -18,7 +18,7 @@ import { pathToFileURL } from 'node:url';
  */
 const TEMPLATE_DIR = new URL('../../src/protect/templates/', import.meta.url);
 /** The seam imports the verification sentinel from the package, so a stubbed package has to carry it. */
-const INERT = "sentinelAnswer: async () => null, VERIFY_HEADER: 'x-patchstack-verify'";
+const INERT = "sentinelAnswer: async () => null, VERIFY_HEADER: 'x-patchstack-verify', startProbeRules: () => false";
 const RUNTIME_TEMPLATES = readdirSync(new URL(TEMPLATE_DIR)).filter((name) => /\.(?:js|cjs)$/.test(name));
 const WHOLE_FILE = readFileSync(new URL('rules.json', TEMPLATE_DIR), 'utf8');
 
@@ -60,7 +60,7 @@ async function loadGuard(name: string, rules: string | null): Promise<Record<str
     join(dir, stub),
     commonjs
       ? `module.exports = { createProtection: ${record}, ${INERT} };\n`
-      : `export const createProtection = ${record};\nexport const sentinelAnswer = async () => null;\nexport const VERIFY_HEADER = 'x-patchstack-verify';\n`,
+      : `export const createProtection = ${record};\nexport const sentinelAnswer = async () => null;\nexport const VERIFY_HEADER = 'x-patchstack-verify';\nexport const startProbeRules = () => false;\n`,
   );
 
   const source = readFileSync(new URL(name, TEMPLATE_DIR), 'utf8').replace(

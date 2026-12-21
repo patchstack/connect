@@ -32,11 +32,18 @@ function logFromEnvironment() {
 export function describeProbeEvent(event) {
   let verb = event.blocked ? 'blocked' : event.action === 'block' ? 'would block' : 'flagged';
   if (event.inconclusive) verb = 'could not finish checking';
+  else if (event.action === 'patch') verb = event.patched ? 'patched' : event.patchError ? 'could not patch' : 'would patch (monitor mode)';
   else if (event.unsafeConfiguration) verb = 'found an unsafe configuration passed to';
   else if (event.outsideRequest) verb = 'flagged';
   else if (event.action === 'block' && event.mode !== 'block') verb = 'would block (monitor mode)';
   const where = event.request ? ` in ${event.request.method ?? '?'} ${event.request.path ?? '?'}` : '';
-  const why = event.outsideRequest ? ', outside a request it could answer, so not blocked' : '';
+  let why = event.outsideRequest ? ', outside a request it could answer, so not blocked' : '';
+  if (event.action === 'patch') {
+    if (event.patchError) why = `: ${event.patchError}; the call ran unchanged`;
+    else if (Array.isArray(event.changes) && event.changes.length > 0) {
+      why = `: ${event.changes.slice(0, 4).map((c) => `${c.op} ${c.at} ${c.before} -> ${c.after}`).join('; ')}`;
+    }
+  }
   return `[patchstack] probe rule ${event.ruleId} ${verb} ${event.probe}${where}${why}`;
 }
 
@@ -68,6 +75,81 @@ function countLink(ps, delta) {
 }
 // Every linked protection, by owner: an event goes to the protection whose rule raised it, an error to all.
 const links = new Map();
+
+/** The owner of the probe rules a guard applies as its module loads, before its protection exists. */
+const STARTUP_OWNER = 'startup';
+/** Startup events kept for the protection that takes the rules over, which reports them as its own. */
+const STARTUP_EVENTS = 64;
+let startupEvents = [];
+
+/**
+ * The `configuration` rules of the newest bundle given: the last that is a rules bundle at all, as the
+ * protection itself prefers the bundle it fetched to the one it shipped with, so a rule withdrawn since
+ * is not applied from an older copy.
+ */
+function startupRules(bundles) {
+  const list = Array.isArray(bundles) ? bundles : [bundles];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const bundle = list[i];
+    if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.firewall)) continue;
+    const rules = Array.isArray(bundle.experimental_probes) ? bundle.experimental_probes : [];
+    return rules.filter((rule) => rule && typeof rule === 'object' && rule.action === 'configuration');
+  }
+  return [];
+}
+
+/**
+ * Apply the `configuration` probe rules a guard already holds — from the last bundle it fetched, else
+ * its bundled rules — as its module loads. The protection is built on the first request, after the
+ * application has set itself up; a rule about a setting the application makes at startup (a trusted
+ * proxy range, a key it loads) would see nothing by then. Only configuration rules start here, and only
+ * to report: nothing blocks or changes a call before the protection, with its mode and its options, is
+ * built. The first protection that links takes them over, and reports what they found as its own; one
+ * that applies no probe rules ends them. Where no protection is ever built, they stay on and keep saying
+ * what they find in the application's log. Never throws; false where nothing applied.
+ */
+export function startProbeRules(bundles) {
+  try {
+    if (links.size > 0 || linkedProbeOwners() > 0) return false;
+    const rules = startupRules(bundles);
+    if (rules.length === 0) return false;
+    const ps = installProbeRuntime();
+    if (!ps || probeStatus()?.disabled) return false;
+    const said = new Set();
+    startupEvents = [];
+    links.set(STARTUP_OWNER, {
+      report(event) {
+        if (startupEvents.length < STARTUP_EVENTS) startupEvents.push(event);
+        // What a configuration rule finds is said in the application's log at once, as a linked
+        // protection says it.
+        const key = `${event.ruleId}\u0000${event.probe}`;
+        if (event.unsafeConfiguration && !said.has(key) && said.size < 1000) {
+          said.add(key);
+          console.warn(describeProbeEvent(event));
+        }
+      },
+      error: () => {},
+    });
+    ps.configure({ reportWithOwner: dispatchReport, onError: dispatchError });
+    ps.activate(rules, { owner: STARTUP_OWNER, forceMonitor: true, reportEveryMs: 0 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** End the startup probe rules; the events they raised go to `take`, when given. */
+export function endStartupProbes(take) {
+  try {
+    installProbeRuntime()?.activate([], { owner: STARTUP_OWNER });
+  } catch {
+    // No runtime: nothing was started.
+  }
+  const events = startupEvents;
+  startupEvents = [];
+  links.delete(STARTUP_OWNER);
+  if (typeof take === 'function') for (const event of events) take(event);
+}
 
 function dispatchReport(event, owner) {
   links.get(owner)?.report(event);
@@ -109,6 +191,7 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
   const configurationsSaid = new Set();
   const throttled = new Map();
   let last = { active: [], pending: [], rejected: [], unsupported: [] };
+  let tookOver = false;
 
   // Probe detections travel the detection path request rules use, at most one per rule and probe a minute.
   const detect = (event) => {
@@ -121,9 +204,14 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
     throttled.set(key, t);
     record({
       // An unsafe configuration is a finding of its own kind, never a block that did not happen.
-      rule: event.unsafeConfiguration ? { id: event.ruleId, category: 'probe-configuration', action: 'log' } : { id: event.ruleId, category: 'probe', action: event.action },
+      // A patch changes the call rather than stopping it: a finding of its own kind too.
+      rule: event.unsafeConfiguration
+        ? { id: event.ruleId, category: 'probe-configuration', action: 'log' }
+        : event.action === 'patch'
+          ? { id: event.ruleId, category: 'probe-patch', action: 'log' }
+          : { id: event.ruleId, category: 'probe', action: event.action },
       phase: 'probe',
-      mode: event.blocked ? 'block' : 'dry-run',
+      mode: event.blocked || event.patched ? 'block' : 'dry-run',
       method: typeof event.request?.method === 'string' ? event.request.method : null,
       path: typeof event.request?.path === 'string' ? event.request.path : null,
     });
@@ -166,6 +254,16 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
         reportEveryMs: onProbe || logging ? 0 : PROBE_DETECTION_INTERVAL_MS,
         now,
       });
+      // This protection's rules are on: the ones its guard applied as it loaded give way, and what they
+      // found is reported here.
+      if (!tookOver) {
+        tookOver = true;
+        endStartupProbes((event) => {
+          const said = event.unsafeConfiguration ? `${event.ruleId}\u0000${event.probe}` : null;
+          if (said) configurationsSaid.add(said);
+          links.get(owner)?.report(event);
+        });
+      }
       for (const entry of [...last.rejected, ...last.unsupported]) {
         notify(onError, new Error(`Patchstack probe rule ${entry.id} is not active: ${entry.reason}`), 'onError');
       }

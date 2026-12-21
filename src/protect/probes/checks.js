@@ -186,6 +186,34 @@ function compileNode(check, phase) {
   };
 }
 
+/** A check target (`arg:1.headers`) as `{ source, index, path }`, or why it cannot be one. */
+export function parseCheckTarget(on) {
+  return parseTarget(on);
+}
+
+/** What `readPath` returns for a value behind an accessor it may not run. */
+export const UNREADABLE_VALUE = Symbol('unreadable');
+
+/**
+ * The value at a plain path (no `*`) from `root`, read as checks read: own data properties and the
+ * built-in reads, never an application's getter (`UNREADABLE_VALUE`).
+ */
+export function readPath(root, path, budget) {
+  let value = root;
+  for (const segment of path) {
+    if (!spend(budget)) return UNREADABLE_VALUE;
+    value = read(value, segment, budget);
+    if (value === UNREADABLE) return UNREADABLE_VALUE;
+  }
+  return value;
+}
+
+/** One property, as `readPath` reads it. */
+export function readProperty(value, key, budget) {
+  const v = read(value, key, budget);
+  return v === UNREADABLE ? UNREADABLE_VALUE : v;
+}
+
 /** Takes one unit of budget; false once it is spent. */
 function spend(budget) {
   return --budget.left >= 0;

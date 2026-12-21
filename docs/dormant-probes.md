@@ -14,7 +14,7 @@ At build time (a bundler plugin) or load time (a Node module hook), Connect inse
 start of every function in `node_modules` that can do something by itself:
 
 ```js
-function parse(str, opts) {if(typeof $ps1x8k2q0a3=="function")$ps1x8k2q0a3(this,str,opts);
+function parse(str, opts) {var __psr,__psf=typeof $ps1x8k2q0a3=="function"&&$ps1x8k2q0a3;if(__psf&&(__psr=__psf.p?__psf.p(new.target?"-11":"R11",this,str,opts):__psf(this,str,opts))){if(__psr.r)return __psr.v;__psr=__psr.a;str=__psr[0];opts=__psr[1]}
   // the original body, unchanged
 }
 ```
@@ -24,6 +24,15 @@ it down to a load and a test that predicts perfectly: the probe is dormant. Ever
 so a probe that is on costs nothing in any other function. The `typeof` keeps a function that is
 stringified and evaluated somewhere the flag does not exist (another realm, a browser page) running as if it
 had no probe. Dropping it was measured and saves nothing once V8 optimises the function.
+
+What the probe takes back is data, for a patch rule: nothing (the usual case), new values for the
+parameters, or a value to return without running the body. The quoted descriptor says what this site can
+take: `R` where the function may return early (not a generator, not a constructor, and not a `function`
+called with `new`), then a character per parameter, `1` for one that can be given a new value, `0` for one
+that cannot (destructured, or one with a default where `arguments` is passed), `+` for a rest parameter
+(given back as one array), and `*` where the body reads `arguments`. New values are read back by index, not
+by destructuring, so the site uses no iterator and stays small in bytecode. A runtime from before patch
+rules has no `p`, and the probe calls it as before.
 
 A function passes its parameters. A function that reads `arguments` itself (or calls `eval`), or whose
 parameters are destructured, passes `arguments` instead (`$ps….a(this, arguments)`). Naming `arguments` in a
@@ -169,8 +178,9 @@ modules loaded by then. Nothing is logged otherwise.
 the request-context support, and any key conflicts. Probe hits also travel the detection path request
 rules use, at most once a minute per rule and probe. The rules fetch says which probe rules took effect
 (`X-Patchstack-Probe-Rules: active=…;pending=…;unsupported=…;rejected=…`) and that the site can run
-them (`X-Patchstack-Probes: experimental-2`; `experimental-1` clients reject `action: "configuration"`,
-so rule delivery sends those only to `experimental-2` and later).
+them (`X-Patchstack-Probes: experimental-3`). A client rejects an action it does not know, so rule
+delivery sends `action: "configuration"` only to `experimental-2` and later, and `action: "patch"` only
+to `experimental-3` and later.
 
 Several protections in one process each keep their own probe rules; the runtime applies all of them, and
 stopping one removes only its rules.
@@ -430,8 +440,14 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   blocks, and is never counted or reported as a call that went unblocked outside a request. It sees a
   setting that reaches its target while probe rules are active: one read per request or per token, or
   applied after the guard has its rules. A setting applied once at startup before that, such as an
-  Express `trust proxy` set before the installed guard builds its protection on the first request, is
-  not seen.
+  Express `trust proxy` set as the app starts, is seen where the guard holds the rule as its module
+  loads: the installed guards apply the `configuration` rules of the last bundle they fetched
+  (`.patchstack/patchstack-rules.json`, read as the rule store reads it), else of their bundled
+  `rules.json`, at once (`startProbeRules`), to report only. Nothing else starts before the protection:
+  no rule blocks or patches a call until the protection, with its mode and options, is built on the
+  first request, and it takes the configuration rules over and reports what they found. A rule
+  delivered for the first time is seen from the next start.
+- `action: "patch"`: the call is changed instead of stopped, by the operations in `patch` (below).
 - Positional names: an unnamed function is named by its place in the file (`anon@1369:19.lookup`), which
   any rebuild or release moves. `probes lint` and the runtime warn about a target named that way without
   a `fingerprint`; add the fingerprint, which `findProbes()` and the probe map give.
@@ -443,6 +459,68 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   ID and probe are on non-enumerable fields, so an application that serialises the error does not reveal
   its dependencies, and its stack is the message alone, with no frames: a development error page that
   prints it (Express's, with `NODE_ENV` unset) shows no package name or path.
+
+### Patch rules
+
+Many fixes do not reject input: they normalise it, drop a key, or fall back to a safe value. A patch
+rule does the same to the call its check matches:
+
+```json
+{
+  "id": "reply-from-connection",
+  "probe": { "package": "@fastify/reply-from", "versions": "< 9.8.0", "function": "buildHeaders" },
+  "check": { "on": "arg:0.connection", "type": "present" },
+  "action": "patch",
+  "mode": "block",
+  "patch": [{ "op": "delete", "at": "arg:0", "keys": ["connection"], "keys_from": "arg:0.connection" }]
+}
+```
+
+| op | does | fields |
+|---|---|---|
+| `delete` | removes own keys of the object at `at`; `keys_from` names a field holding a comma list of more (matched without case) | `keys`, `keys_from` |
+| `set` | writes a JSON `value`, another value of the call (`from`, e.g. `arg:0.buffer`), or a generated one (`generator`: `undefined`, `random_hex` with `length`) | `if_absent`, `type` |
+| `rename` | moves an own key | `from`, `to` |
+| `rewrite` | a string through `steps`: `lower`, `upper`, `trim`, `percent_decode`, `percent_encode`, `strip` (`pattern`), `collapse` (`char`), `cut_at` (`char`), `truncate` (`length`), `replace` (`pattern`, `with`: a literal with `$1`-`$9`) | `steps` |
+| `clamp` | a number into `min`/`max` or through a bit `mask`; a string or array to `max_length` | |
+| `coerce` | an exact conversion `to` `string`, `number` (a decimal string), `boolean` (`"true"`/`"false"`/`"1"`/`"0"`), `bytes` (an array of byte values) | `to` |
+| `return` | skips the body and returns a `value`, `from` or `generator` (an `async` function returns it as a promise) | |
+| `callback_error` | skips the body and calls the function's own callback (`callback: "arg:1"`) with an error (`code`, `message`), on a later tick; what the callback throws is reported, not thrown | |
+
+- At most four operations, applied in order; `return` and `callback_error` come last. `at` is `arg:<n>`,
+  `this` or `return` with a property path (no `*`, never `__proto__`, `constructor` or `prototype`).
+- **Copy on write.** An argument the patch changes is copied first (a shallow copy of each plain object
+  or array along the path), and the copy becomes the parameter's new value; the caller's object is not
+  touched. `in_place: true` changes the object the caller passed instead, and is the only way to change
+  `this`, a class instance or a `Map`. One argument is changed one way: a rule that changes it both in
+  place and on a copy is rejected. Reads and writes go to own data properties only: no getter or setter
+  ever runs, and a frozen object or an accessor fails the patch.
+- **Type-safe.** `set` keeps the slot's type unless `type` says otherwise; `rewrite` takes only a string,
+  `clamp` a number, string or array; anything else fails the patch rather than being converted.
+- **Bounded.** Copies of at most 1,024 keys or 65,536 elements, strings of at most 65,536 characters,
+  1,000 regex matches, all drawn from the check budget; patterns are screened like every other regex.
+- **Never worse than no patch.** The whole patch is worked out before anything is written. One that
+  cannot be made (a type that does not match, a parameter the site cannot reassign, a spent budget) is
+  reported with `patchError` and the call runs unchanged; nothing is thrown, so a patch is safe where a
+  block cannot throw (a stream listener, a timer).
+- **Monitor mode** works the patch out and reports it (`changes`: each operation with the value before
+  and after, summarised to 64 characters; a value is hidden where its field or its source is named like a
+  secret, or its text carries a named credential, a bearer credential or a JSON Web Token), and changes
+  nothing.
+  `mode: "block"` makes the change, under the protection's block mode; a dry-run guard only reports.
+- With a check on the return value (return probes compiled in), every operation targets the return value.
+- The first patch rule that applies to a call decides it; others matching the same call report
+  `patchError`. A blocking rule matching the same call still throws. Patches apply inside and outside
+  requests, and on edge runtimes.
+- A package instrumented before patch rules (an earlier build, or files left on disk by an earlier
+  `probes instrument`) reports the rule as unsupported until it is instrumented again.
+- Events: `action: "patch"`, `patched`, `changes`, `patchError`; detections in category `probe-patch`;
+  `stats.patched` and `stats.patchFailed`. Rule delivery sends patch rules only to clients that claim
+  `experimental-3` or later.
+
+`tests/probes/patch-advisories.test.ts` reproduces the fixed behaviour for each advisory the coverage
+study lists as fixed by a change rather than a rejection, from mock versions of the vulnerable and the
+fixed function.
 
 ## Limits
 

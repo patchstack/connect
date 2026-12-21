@@ -10,11 +10,12 @@ import { runIn, unavailable, type Environment } from './environments.js';
 // generators, `new.target`, classes with derived constructors, `super`, accessors, private fields and
 // static blocks, object methods, concise and nested arrows, directives, labels, hoisting, a parameter
 // named `arguments`, and direct `eval`. Each environment must produce exactly what the same environment
-// produces without instrumentation: with every probe dormant, and with every probe active.
+// produces without instrumentation: with every probe dormant, with every probe active, and with a patch on
+// every probe that gives its parameters the values they already have.
 const fixture = join(fixturesRoot, 'edgecases');
 const pkgDir = join(fixture, 'node_modules', 'edgecases');
 
-function rules(returnProbes: boolean): string {
+function rules(returnProbes: boolean, patch = false): string {
   const out: unknown[] = [];
   for (const file of ['index.js', 'strict.mjs']) {
     const plan = planProbes(readFileSync(join(pkgDir, file), 'utf8'), { file: join(pkgDir, file) })!;
@@ -22,14 +23,19 @@ function rules(returnProbes: boolean): string {
       const target = { package: 'edgecases', file, function: probe.name };
       out.push({ id: `e${out.length}`, probe: target, check: { on: 'args', type: 'maxKeys', value: 1_000_000 }, action: 'log' });
       if (returnProbes) out.push({ id: `e${out.length}`, probe: target, check: { on: 'return', type: 'present' }, action: 'log' });
+      // A patch that gives the first parameter the value it already has: every site that can take new
+      // values assigns its parameters, and every other one reports that it cannot.
+      if (patch) {
+        out.push({ id: `e${out.length}`, probe: target, check: { on: 'args', type: 'present' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'arg:0', from: 'arg:0' }] });
+      }
     }
   }
   return `export const RULES = ${JSON.stringify(out)};\n`;
 }
 
 const parse = (text: string) => {
-  const { active, ...rest } = JSON.parse(text.trim().split('\n').pop()!);
-  return { active, rest };
+  const { active, patched, ...rest } = JSON.parse(text.trim().split('\n').pop()!);
+  return { active, patched, rest };
 };
 
 // The CommonJS run requires the ESM file of the package, which needs require(esm).
@@ -47,10 +53,13 @@ describe('edge-case correctness under dormant probes', () => {
       const dormant = parse(await runIn(env, base));
       const active = parse(await runIn(env, { ...base, files: { ...files, 'rules.mjs': rules(false) } }));
       const withReturn = parse(await runIn(env, { ...base, returnProbes: true, files: { ...files, 'rules.mjs': rules(true) } }));
+      const patched = parse(await runIn(env, { ...base, files: { ...files, 'rules.mjs': rules(false, true) } }));
       expect(dormant.rest).toEqual(baseline.rest);
       expect(active.rest).toEqual(baseline.rest);
       expect(withReturn.rest).toEqual(baseline.rest);
-      expect([dormant.active, active.active, withReturn.active]).toEqual([false, true, true]);
+      expect(patched.rest).toEqual(baseline.rest);
+      expect([dormant.active, active.active, withReturn.active, patched.active]).toEqual([false, true, true, true]);
+      expect([active.patched, patched.patched]).toEqual([false, true]);
     }, 120_000);
   }
 });

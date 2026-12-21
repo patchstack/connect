@@ -4,8 +4,12 @@
 // whichever helper below fits your server into your request path (see the plan the CLI printed),
 // then run `patchstack-connect protect --check` to confirm it's hooked up. The engine ships inside
 // @patchstack/connect — nothing else to install.
-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
+import { createProtection, sentinelAnswer, startProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./rules.json";
+
+// The configuration probe rules the guard ships with apply as this file loads, to report only, so a rule
+// about a setting the app makes at startup sees it; the protection built on the first request takes them over.
+startProbeRules([fallbackRules]);
 
 // Baked by `patchstack-connect protect` from .patchstackrc.json when available.
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";

@@ -47,7 +47,7 @@ import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
-import { linkedProbeOwners, linkProbes, probeCapability } from './probes/link.js';
+import { endStartupProbes, linkedProbeOwners, linkProbes, probeCapability } from './probes/link.js';
 import { instrumentedCodePresent, PROBE_BLOCKED_CODE, probeStatus as currentProbeStatus } from './probes/runtime.js';
 import { refuseResponse } from './probes/refuse.js';
 import { installNodeServerSeam } from './probes/server-seam.js';
@@ -82,6 +82,7 @@ export {
   PROBE_BLOCKED_CODE,
   PROBE_MAP_FILE,
 } from './probes/runtime.js';
+export { startProbeRules } from './probes/link.js';
 
 // Server-function guard. Modern Lovable apps mutate data through TanStack server functions
 // (browser → server fn → server-side Supabase client), which bypass the browser-side tunnel the
@@ -599,6 +600,9 @@ export async function createProtection(options = {}) {
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
   probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
+  // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
+  // rules (on its first bundle), and end here where this one applies none.
+  if (!probes) endStartupProbes();
   // On Node, every request and upgrade the process's HTTP servers receive runs as a probe request, from
   // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.

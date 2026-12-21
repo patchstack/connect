@@ -1,0 +1,757 @@
+// Patch rules: a declarative change to a call, made where a rule would otherwise block it.
+//
+// Many upstream fixes do not reject input: they normalise it (lower-case a path, trim a key, strip CR and
+// LF), drop a key, fall back to a safe value or skip the work. A probe rule with `action: "patch"` does the
+// same to the call it matches, from a closed set of operations:
+//
+//   delete          remove own keys of an object (`keys`, and the comma list in another field, `keys_from`)
+//   set             write a JSON literal, another value of the call (`from`), or a generated value
+//   rename          move an own key to another name
+//   rewrite         a string through fixed steps: lower, upper, trim, percent_decode, percent_encode,
+//                   strip(pattern), collapse(char), cut_at(char), truncate(length), replace(pattern, with)
+//   clamp           a number into min/max or through a bit mask; a string or array to a length
+//   coerce          a value to another type where the conversion is exact: string, number, boolean, bytes
+//   return          skip the body and return a value (at entry; never in a generator or a constructor)
+//   callback_error  skip the body and call the function's own callback with an error
+//
+// At most four operations a rule, applied in order; `return` and `callback_error` come last. Operations on
+// `return` (the return value) need return probes and a check on the return value.
+//
+// What a patch never does: evaluate rule text as code (the steps are this file's functions, a pattern is
+// screened like every request-rule regex and a replacement is a literal with `$1`-`$9`); run an
+// application's getter or setter (it reads and writes own data properties, and a value behind an accessor
+// fails the patch); or change an object the caller owns unless the operation says `in_place: true`. By
+// default it copies on write: the argument it changes is replaced by a shallow copy along the path, given
+// to the function as the new parameter value. Only plain objects and arrays are copied; anything else
+// (a class instance, a Map) can only be changed in place. `this` is only ever changed in place.
+//
+// Every operation is checked before anything is written: a type that does not match, a frozen object, a
+// parameter the site cannot reassign, a spent budget, each fails the whole patch, which is then reported
+// and the call runs unchanged. In monitor mode the patch is worked out the same way and reported with the
+// values before and after (summarised, with secrets hidden), and nothing changes.
+//
+// Nothing here needs a Node built-in: patches run on edge runtimes as they do on Node.
+import { parseCheckTarget, readPath, readProperty, UNREADABLE_VALUE } from './checks.js';
+import { safeRegExp } from '../engine/engine.js';
+import { PROBE_CONTRACT } from './probe-contract.js';
+
+export const PATCH_OPS = PROBE_CONTRACT.patch_ops;
+export const REWRITE_STEPS = PROBE_CONTRACT.rewrite_steps;
+export const PATCH_LIMITS = PROBE_CONTRACT.patch_limits;
+
+const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const COERCE_TYPES = ['string', 'number', 'boolean', 'bytes'];
+const SET_TYPES = ['string', 'number', 'boolean', 'null', 'undefined', 'object', 'array', 'bytes'];
+const GENERATORS = ['undefined', 'random_hex'];
+const LAST_OPS = new Set(['return', 'callback_error']);
+
+const FIELDS = {
+  delete: ['op', 'at', 'keys', 'keys_from', 'in_place'],
+  set: ['op', 'at', 'value', 'from', 'generator', 'length', 'if_absent', 'type', 'in_place'],
+  rename: ['op', 'at', 'from', 'to', 'in_place'],
+  rewrite: ['op', 'at', 'steps', 'in_place'],
+  clamp: ['op', 'at', 'min', 'max', 'mask', 'max_length', 'in_place'],
+  coerce: ['op', 'at', 'to', 'in_place'],
+  return: ['op', 'value', 'from', 'generator', 'length'],
+  callback_error: ['op', 'callback', 'code', 'message'],
+};
+
+const STEP_FIELDS = {
+  lower: [], upper: [], trim: [], percent_decode: [], percent_encode: [],
+  strip: ['pattern'], collapse: ['char'], cut_at: ['char'], truncate: ['length'], replace: ['pattern', 'with'],
+};
+
+// ---- validation ----
+
+/** A patch path: a check target without `*`, `args` or a key no object should be given. */
+function pathProblem(at, name) {
+  const target = parseCheckTarget(at);
+  if (typeof target === 'string') return `${name}: ${target}`;
+  if (target.source === 'args') return `${name} must name arg:<n>, this or return, not args`;
+  if (target.path.some((s) => s === '*')) return `${name} cannot fan out with *`;
+  if (target.path.some((s) => FORBIDDEN_KEYS.has(s))) return `${name} names a key a patch never touches`;
+  return null;
+}
+
+function sourceProblem(op) {
+  const sources = ['value', 'from', 'generator'].filter((k) => hasOwn(op, k));
+  if (op.op === 'set' && sources.length !== 1) return 'set needs exactly one of value, from or generator';
+  if (sources.length > 1) return `${op.op} takes at most one of value, from or generator`;
+  if (hasOwn(op, 'value')) {
+    let text;
+    try {
+      text = JSON.stringify(op.value);
+    } catch {
+      text = undefined;
+    }
+    if (text === undefined || text.length > PATCH_LIMITS.maxValueLength) return `value must be JSON of at most ${PATCH_LIMITS.maxValueLength} characters`;
+  }
+  if (hasOwn(op, 'from')) {
+    const problem = pathProblem(op.from, 'from');
+    if (problem) return problem;
+  }
+  if (hasOwn(op, 'generator') && !GENERATORS.includes(op.generator)) return `generator must be one of ${GENERATORS.join(', ')}`;
+  if (op.generator === 'random_hex') {
+    if (!Number.isInteger(op.length) || op.length < 1 || op.length > 64) return 'random_hex needs a length from 1 to 64';
+  } else if (hasOwn(op, 'length')) return 'length is only for random_hex';
+  return null;
+}
+
+function keyProblem(key, name) {
+  if (typeof key !== 'string' || key === '' || key.length > 128) return `${name} must be a key of 1 to 128 characters`;
+  if (FORBIDDEN_KEYS.has(key)) return `${name} names a key a patch never touches`;
+  return null;
+}
+
+function stepProblem(step) {
+  if (!step || typeof step !== 'object' || Array.isArray(step)) return 'a rewrite step must be an object';
+  if (!REWRITE_STEPS.includes(step.fn)) return `rewrite step "${String(step.fn).slice(0, 32)}" is not one of ${REWRITE_STEPS.join(', ')}`;
+  for (const key of Object.keys(step)) {
+    if (key !== 'fn' && !STEP_FIELDS[step.fn].includes(key)) return `unknown field "${key.slice(0, 32)}" in rewrite step ${step.fn}`;
+  }
+  if (step.fn === 'strip' || step.fn === 'replace') {
+    if (globalPattern(step.pattern) === null) return `${step.fn} needs an accepted pattern (/…/flags)`;
+  }
+  if (step.fn === 'replace' && (typeof step.with !== 'string' || step.with.length > 256 || /\$(?![1-9]|\$)/.test(step.with))) {
+    return 'replace needs a literal of at most 256 characters, using only $1-$9 and $$';
+  }
+  if ((step.fn === 'collapse' || step.fn === 'cut_at') && (typeof step.char !== 'string' || step.char.length !== 1)) {
+    return `${step.fn} needs a single character`;
+  }
+  if (step.fn === 'truncate' && !(Number.isInteger(step.length) && step.length >= 0 && step.length <= PATCH_LIMITS.maxTextLength)) {
+    return 'truncate needs a length';
+  }
+  return null;
+}
+
+function opProblem(op) {
+  if (!op || typeof op !== 'object' || Array.isArray(op)) return 'a patch operation must be an object';
+  if (!PATCH_OPS.includes(op.op)) return `patch op "${String(op.op).slice(0, 32)}" is not one of ${PATCH_OPS.join(', ')}`;
+  for (const key of Object.keys(op)) {
+    if (!FIELDS[op.op].includes(key)) return `unknown field "${key.slice(0, 32)}" in ${op.op}`;
+  }
+  if (hasOwn(op, 'in_place') && typeof op.in_place !== 'boolean') return 'in_place must be true or false';
+  if (FIELDS[op.op].includes('at')) {
+    const problem = pathProblem(op.at, 'at');
+    if (problem) return problem;
+    const target = parseCheckTarget(op.at);
+    if (target.source === 'this' && op.in_place !== true) return 'a patch changes this only in place: set in_place: true';
+    if (target.path.length === 0 && ['delete', 'rename'].includes(op.op) && target.source === 'this' && op.in_place !== true) {
+      return `${op.op} on this needs in_place: true`;
+    }
+  }
+  switch (op.op) {
+    case 'delete': {
+      if (!hasOwn(op, 'keys') && !hasOwn(op, 'keys_from')) return 'delete needs keys, keys_from or both';
+      if (hasOwn(op, 'keys')) {
+        if (!Array.isArray(op.keys) || op.keys.length === 0 || op.keys.length > PATCH_LIMITS.maxDeleteKeys) return `keys must list 1 to ${PATCH_LIMITS.maxDeleteKeys} keys`;
+        for (const key of op.keys) {
+          const problem = keyProblem(key, 'keys');
+          if (problem) return problem;
+        }
+      }
+      if (hasOwn(op, 'keys_from')) return pathProblem(op.keys_from, 'keys_from');
+      return null;
+    }
+    case 'set':
+      if (hasOwn(op, 'if_absent') && typeof op.if_absent !== 'boolean') return 'if_absent must be true or false';
+      if (hasOwn(op, 'type') && !SET_TYPES.includes(op.type)) return `type must be one of ${SET_TYPES.join(', ')}`;
+      return sourceProblem(op);
+    case 'rename':
+      return keyProblem(op.from, 'from') ?? keyProblem(op.to, 'to') ?? (op.from === op.to ? 'rename needs two different keys' : null);
+    case 'rewrite': {
+      if (!Array.isArray(op.steps) || op.steps.length === 0 || op.steps.length > PATCH_LIMITS.maxSteps) return `steps must list 1 to ${PATCH_LIMITS.maxSteps} steps`;
+      for (const step of op.steps) {
+        const problem = stepProblem(step);
+        if (problem) return problem;
+      }
+      return null;
+    }
+    case 'clamp': {
+      const given = ['min', 'max', 'mask', 'max_length'].filter((k) => hasOwn(op, k));
+      if (given.length === 0) return 'clamp needs min, max, mask or max_length';
+      for (const k of ['min', 'max']) if (hasOwn(op, k) && !Number.isFinite(op[k])) return `${k} must be a number`;
+      if (hasOwn(op, 'min') && hasOwn(op, 'max') && op.min > op.max) return 'min is above max';
+      if (hasOwn(op, 'mask') && !(Number.isInteger(op.mask) && op.mask >= 0 && op.mask <= 0x7fffffff)) return 'mask must be a non-negative 31-bit integer';
+      if (hasOwn(op, 'max_length') && !(Number.isInteger(op.max_length) && op.max_length >= 0)) return 'max_length must be a non-negative integer';
+      if (hasOwn(op, 'max_length') && given.length > 1) return 'max_length is for strings and arrays, and cannot be combined with min, max or mask';
+      return null;
+    }
+    case 'coerce':
+      return COERCE_TYPES.includes(op.to) ? null : `to must be one of ${COERCE_TYPES.join(', ')}`;
+    case 'return':
+      return sourceProblem(op);
+    case 'callback_error': {
+      if (typeof op.callback !== 'string' || !/^arg:\d{1,2}$/.test(op.callback)) return 'callback must name an argument, arg:<n>';
+      if (typeof op.message !== 'string' || op.message.length > 256) return 'callback_error needs a message of at most 256 characters';
+      if (hasOwn(op, 'code') && (typeof op.code !== 'string' || !/^[A-Za-z0-9_.-]{1,64}$/.test(op.code))) return 'code must be a short identifier';
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Why a rule's patch cannot be used, or null. `phase` is the check's: `exit` when it reads the return
+ * value, when every operation must work on the return value too.
+ */
+export function patchProblem(patch, phase) {
+  if (!Array.isArray(patch) || patch.length === 0 || patch.length > PATCH_LIMITS.maxOps) return `patch must list 1 to ${PATCH_LIMITS.maxOps} operations`;
+  for (let i = 0; i < patch.length; i++) {
+    const problem = opProblem(patch[i]);
+    if (problem) return `patch[${i}]: ${problem}`;
+    const op = patch[i];
+    if (LAST_OPS.has(op.op) && i !== patch.length - 1) return `patch[${i}]: ${op.op} must be the last operation`;
+    const writesReturn = typeof op.at === 'string' && op.at.startsWith('return');
+    const readsReturn = typeof op.from === 'string' && op.from.startsWith('return');
+    if (phase.exit) {
+      if (LAST_OPS.has(op.op)) return `patch[${i}]: ${op.op} is only for a check on the arguments, before the body runs`;
+      if (!writesReturn || (op.op === 'delete' && typeof op.keys_from === 'string' && !op.keys_from.startsWith('return'))) {
+        return `patch[${i}]: with a check on the return value, a patch changes the return value only`;
+      }
+    } else if (writesReturn || readsReturn || (typeof op.keys_from === 'string' && op.keys_from.startsWith('return'))) {
+      return `patch[${i}]: changing the return value needs a check on the return value`;
+    }
+  }
+  // A copy is made from the caller's object as it stands, so an in-place write to the same value would
+  // reach the caller and never the function: one value is changed one way.
+  const ways = new Map();
+  for (let i = 0; i < patch.length; i++) {
+    if (typeof patch[i].at !== 'string') continue;
+    const t = parseCheckTarget(patch[i].at);
+    const root = t.source === 'arg' ? `arg:${t.index}` : t.source;
+    const way = patch[i].in_place === true;
+    if (ways.has(root) && ways.get(root) !== way) return `patch[${i}]: ${root} is changed both in place and on a copy; use in_place on every operation on it, or on none`;
+    ways.set(root, way);
+  }
+  return null;
+}
+
+// ---- running ----
+
+/** A `g` copy of an accepted pattern, for every match; null when the pattern is not accepted. */
+function globalPattern(pattern) {
+  const re = safeRegExp(pattern);
+  if (re === null) return null;
+  return re.global ? re : new RegExp(re.source, `${re.flags}g`);
+}
+
+class PatchFailure extends Error {}
+
+/** The first `n` elements of an array, read as own data: an index with a getter fails, and is not run. */
+function copyElements(array, n, spend) {
+  const copy = new Array(n);
+  for (let i = 0; i < n; i++) {
+    spend();
+    const d = Object.getOwnPropertyDescriptor(array, i);
+    if (d === undefined) continue;
+    if (!hasOwn(d, 'value')) fail('the array has an accessor, so it can only be changed in place');
+    copy[i] = d.value;
+  }
+  return copy;
+}
+const fail = (reason) => {
+  throw new PatchFailure(reason);
+};
+
+/** What a site's descriptor (see the transform) says about parameter `i`. */
+function assignable(descriptor, i) {
+  if (typeof descriptor !== 'string') return false;
+  for (let k = 1; k < descriptor.length; k++) {
+    const c = descriptor[k];
+    if (c === '+') return i >= k - 1;
+    if (c === '*') return i >= k - 1;
+    if (k - 1 === i) return c === '1';
+  }
+  return false;
+}
+
+const typeName = (v) => {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'array';
+  if (ArrayBuffer.isView(v)) return 'bytes';
+  return typeof v;
+};
+
+function isPlainObject(v) {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function randomHex(length) {
+  const bytes = new Uint8Array(Math.ceil(length / 2));
+  globalThis.crypto.getRandomValues(bytes);
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out.slice(0, length);
+}
+
+// ---- summaries for reports ----
+
+const SENSITIVE = /pass|secret|token|auth|cookie|session|signature|credential|private|key/i;
+// Text that carries a secret whatever it is called: a named credential (`access_token=`, `password:`),
+// a bearer credential, or a JSON Web Token.
+const SECRET_TEXT = /(?:pass|secret|token|auth|session|signature|credential|api[_-]?key)[\w-]{0,16}["']?\s*[=:]|\bbearer\s|\beyJ[\w-]{8,}\./i;
+
+/**
+ * A short description of a value for a report: never more than a short prefix of a string, and nothing of
+ * a value whose name, whose source, or whose text says it may be a secret.
+ */
+export function summarise(value, name = '', from = '') {
+  const hidden = SENSITIVE.test(name) || SENSITIVE.test(from) || (typeof value === 'string' && SECRET_TEXT.test(value.slice(0, 4096)));
+  const t = typeName(value);
+  let text;
+  if (t === 'string') {
+    if (hidden) text = `[hidden string, ${value.length} characters]`;
+    else {
+      const head = JSON.stringify(value.slice(0, 64));
+      text = value.length > 64 ? `${head}… (${value.length} characters)` : head;
+    }
+  } else if (t === 'number' || t === 'boolean' || t === 'undefined' || t === 'null' || t === 'bigint') {
+    text = hidden && t !== 'undefined' && t !== 'null' ? `[hidden ${t}]` : String(value);
+  } else if (t === 'array') text = `array(${value.length})`;
+  else if (t === 'bytes') text = `bytes(${value.byteLength})`;
+  else if (t === 'function') text = 'function';
+  else if (t === 'object') {
+    let keys = [];
+    try {
+      for (const k in value) {
+        if (!hasOwn(value, k)) continue;
+        keys.push(k.length > 32 ? `${k.slice(0, 32)}…` : k);
+        if (keys.length > 8) break;
+      }
+    } catch {
+      keys = ['?'];
+    }
+    text = `object{${keys.slice(0, 8).join(',')}${keys.length > 8 ? ',…' : ''}}`;
+  } else text = t;
+  return text.length > PATCH_LIMITS.maxSummary ? `${text.slice(0, PATCH_LIMITS.maxSummary - 1)}…` : text;
+}
+
+// ---- rewrite steps ----
+
+function rewriteStep(text, step) {
+  switch (step.fn) {
+    case 'lower':
+      return text.toLowerCase();
+    case 'upper':
+      return text.toUpperCase();
+    case 'trim':
+      return text.trim();
+    case 'percent_decode':
+      try {
+        return decodeURIComponent(text);
+      } catch {
+        return fail('the text is not valid percent-encoding');
+      }
+    case 'percent_encode':
+      try {
+        return encodeURIComponent(text);
+      } catch {
+        return fail('the text has a lone surrogate');
+      }
+    case 'collapse': {
+      const c = step.char;
+      let out = '';
+      for (let i = 0; i < text.length; i++) if (!(text[i] === c && out.endsWith(c))) out += text[i];
+      return out;
+    }
+    case 'cut_at': {
+      const at = text.indexOf(step.char);
+      return at === -1 ? text : text.slice(0, at);
+    }
+    case 'truncate':
+      return text.length > step.length ? text.slice(0, step.length) : text;
+    case 'strip':
+    case 'replace': {
+      const re = globalPattern(step.pattern);
+      let count = 0;
+      const out = text.replace(re, (...m) => {
+        if (++count > PATCH_LIMITS.maxReplaceMatches) fail(`more than ${PATCH_LIMITS.maxReplaceMatches} matches`);
+        if (step.fn === 'strip') return '';
+        return step.with.replace(/\$([1-9$])/g, (_, d) => (d === '$' ? '$' : typeof m[Number(d)] === 'string' ? m[Number(d)] : ''));
+      });
+      return out;
+    }
+  }
+  return fail('unknown step');
+}
+
+// ---- compile ----
+
+/**
+ * Compile a validated patch into `{ run(call) }`. `run` works the whole patch out on copies and returns
+ * `{ changes, args, value, exit, callback, commit }`, or throws `PatchFailure` with the reason; nothing
+ * the caller can see changes until the caller commits. `call` is `{ args, self, ret, site, budget }`.
+ */
+export function compilePatch(patch) {
+  const ops = patch.map((op) => {
+    const compiled = { ...op };
+    if (typeof op.at === 'string') compiled.target = parseCheckTarget(op.at);
+    if (typeof op.from === 'string' && op.op !== 'rename') compiled.source = parseCheckTarget(op.from);
+    if (typeof op.keys_from === 'string') compiled.keysFrom = parseCheckTarget(op.keys_from);
+    if (hasOwn(op, 'value')) compiled.json = JSON.stringify(op.value);
+    if (op.op === 'callback_error') compiled.callbackIndex = Number(op.callback.slice(4));
+    return compiled;
+  });
+  return { run: (call) => runPatch(ops, call) };
+}
+
+function runPatch(ops, call) {
+  const { args, self, site, budget } = call;
+  const state = {
+    args: null,
+    ret: call.ret,
+    retChanged: false,
+    copies: new Map(),
+    writes: [],
+    // In-place writes made so far, by object and key, so a later operation reads what an earlier one wrote.
+    pending: new Map(),
+    changes: [],
+    exit: null,
+    callback: null,
+  };
+  const spendOne = () => {
+    if (--budget.left < 0) fail('the patch went over its budget');
+  };
+  const rootOf = (target) => {
+    if (target.source === 'arg') {
+      const list = state.args ?? args;
+      return list == null || target.index >= list.length ? undefined : list[target.index];
+    }
+    return target.source === 'this' ? self : state.ret;
+  };
+  const setRoot = (target, value) => {
+    if (target.source === 'arg') {
+      if (!assignable(site, target.index)) fail(`parameter ${target.index} cannot be given a new value at this probe (a destructured parameter, or a build without patch sites)`);
+      // Past its parameters, a site that passes `arguments` takes new values into that object, and only
+      // for arguments the call has.
+      if (site.endsWith('*') && target.index >= site.length - 2 && (args == null || target.index >= args.length)) {
+        fail(`the call has no argument ${target.index} to give a new value`);
+      }
+      if (state.args === null) {
+        if (args == null || args.length > PATCH_LIMITS.maxCopyLength) fail('too many arguments to copy');
+        state.args = Array.prototype.slice.call(args);
+      }
+      while (state.args.length <= target.index) state.args.push(undefined);
+      state.args[target.index] = value;
+    } else if (target.source === 'return') {
+      state.ret = value;
+      state.retChanged = true;
+    } else fail('this cannot be replaced');
+  };
+  const copyOf = (value) => {
+    const known = state.copies.get(value);
+    if (known) return known;
+    let copy;
+    if (Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype) {
+      if (value.length > PATCH_LIMITS.maxCopyLength) fail('the array is too long to copy');
+      copy = copyElements(value, value.length, spendOne);
+    } else if (isPlainObject(value)) {
+      const keys = Reflect.ownKeys(value);
+      if (keys.length > PATCH_LIMITS.maxCopyKeys) fail('the object has too many keys to copy');
+      copy = Object.create(Object.getPrototypeOf(value));
+      for (const key of keys) {
+        spendOne();
+        const d = Object.getOwnPropertyDescriptor(value, key);
+        if (!d || !hasOwn(d, 'value')) fail('the object has an accessor, so it can only be changed in place');
+        Object.defineProperty(copy, key, { value: d.value, writable: true, enumerable: d.enumerable, configurable: true });
+      }
+    } else {
+      fail(`a ${typeName(value)} that is not a plain object or array can only be changed in place (in_place: true)`);
+    }
+    state.copies.set(value, copy);
+    state.copies.set(copy, copy);
+    return copy;
+  };
+  const isCopy = (o) => state.copies.get(o) === o;
+  const DELETED = state;
+  /** A property as the operations so far left it: a copy's own data, or the caller's object with pending writes. */
+  const current = (o, key) => {
+    if (isCopy(o)) return ownData(o, key);
+    const written = state.pending.get(o);
+    if (written !== undefined && written.has(key)) {
+      const v = written.get(key);
+      return v === DELETED ? undefined : v;
+    }
+    return readProperty(o, key, budget);
+  };
+  const has = (o, key) => {
+    if (isCopy(o)) return hasOwn(o, key);
+    const written = state.pending.get(o);
+    if (written !== undefined && written.has(key)) return written.get(key) !== DELETED;
+    return hasOwn(o, key);
+  };
+  const remember = (o, key, value) => {
+    let written = state.pending.get(o);
+    if (written === undefined) state.pending.set(o, (written = new Map()));
+    written.set(key, value);
+  };
+  /** The object at `path` (all of it), copied along the way unless in place; the root rewired to the copy. */
+  const objectAt = (target, path, inPlace) => {
+    let value = rootOf(target);
+    if (value === null || typeof value !== 'object') {
+      if (path.length === 0) fail(`${target.source === 'arg' ? `argument ${target.index}` : target.source} is not an object`);
+    }
+    if (!inPlace) {
+      if (value === null || typeof value !== 'object') fail('not an object');
+      const copy = copyOf(value);
+      if (copy !== value) setRoot(target, copy);
+      value = copy;
+    }
+    for (const segment of path) {
+      spendOne();
+      const child = current(value, segment);
+      if (child === UNREADABLE_VALUE) fail(`${segment} is behind an accessor`);
+      if (child === null || typeof child !== 'object') fail(`${segment} is not an object`);
+      if (inPlace) value = child;
+      else {
+        const copy = copyOf(child);
+        if (copy !== child) writeNow(value, segment, copy);
+        value = copy;
+      }
+    }
+    return value;
+  };
+  const ownData = (o, key) => {
+    const d = Object.getOwnPropertyDescriptor(o, key);
+    if (d === undefined) return undefined;
+    return hasOwn(d, 'value') ? d.value : UNREADABLE_VALUE;
+  };
+  const writeNow = (o, key, value) => {
+    Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
+  };
+  /** A write into an object: now on a copy, at commit on an object the caller holds, once checked. */
+  const write = (o, key, value) => {
+    if (isCopy(o)) return writeNow(o, key, value);
+    const d = Object.getOwnPropertyDescriptor(o, key);
+    if (d !== undefined && !(hasOwn(d, 'value') && d.writable)) fail(`${String(key)} is not a writable data property`);
+    if (d === undefined && !Object.isExtensible(o)) fail('the object takes no new keys');
+    remember(o, key, value);
+    state.writes.push(() => {
+      if (d === undefined) Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
+      else Object.defineProperty(o, key, { value });
+    });
+  };
+  const remove = (o, key) => {
+    if (isCopy(o)) {
+      delete o[key];
+      return;
+    }
+    const d = Object.getOwnPropertyDescriptor(o, key);
+    if (d !== undefined && !d.configurable) fail(`${String(key)} cannot be removed`);
+    remember(o, key, DELETED);
+    state.writes.push(() => {
+      delete o[key];
+    });
+  };
+  /** The slot an operation writes: its current value, and how to write it. */
+  const slotAt = (op) => {
+    const { target } = op;
+    if (target.path.length === 0) {
+      return { name: op.at, current: rootOf(target), present: true, set: (v) => setRoot(target, v) };
+    }
+    const parent = objectAt(target, target.path.slice(0, -1), op.in_place === true);
+    const key = target.path[target.path.length - 1];
+    const value = current(parent, key);
+    if (value === UNREADABLE_VALUE) fail(`${key} is behind an accessor`);
+    return { name: key, current: value, present: has(parent, key), set: (v) => write(parent, key, v) };
+  };
+  /** The value at a target as the operations so far left it. */
+  const valueAt = (target, name) => {
+    let v = rootOf(target);
+    for (const segment of target.path) {
+      spendOne();
+      v = v !== null && typeof v === 'object' ? current(v, segment) : readPath(v, [segment], budget);
+      if (v === UNREADABLE_VALUE) fail(`${name} is behind an accessor`);
+    }
+    return v;
+  };
+  const valueOf = (op) => {
+    if (op.json !== undefined) return JSON.parse(op.json);
+    if (op.source !== undefined) return valueAt(op.source, op.from);
+    if (op.generator === 'random_hex') return randomHex(op.length);
+    return undefined;
+  };
+  const changed = (op, name, before, after) => {
+    state.changes.push({ op: op.op, at: op.at ?? op.callback ?? 'call', before: summarise(before, name), after: summarise(after, name, op.from) });
+  };
+
+  for (const op of ops) {
+    spendOne();
+    switch (op.op) {
+      case 'delete': {
+        // The list of names is read before anything is removed: it is often in a key the operation removes.
+        const list = op.keysFrom === undefined ? undefined : valueAt(op.keysFrom, op.keys_from);
+        const o = objectAt(op.target, op.target.path, op.in_place === true);
+        const removed = [];
+        for (const key of op.keys ?? []) {
+          spendOne();
+          if (has(o, key)) {
+            remove(o, key);
+            removed.push(key);
+          }
+        }
+        if (op.keysFrom !== undefined) {
+          if (typeof list === 'string') {
+            const names = list.split(',').map((t) => t.trim().toLowerCase()).filter((t) => t !== '' && !FORBIDDEN_KEYS.has(t));
+            if (names.length > PATCH_LIMITS.maxDeleteKeys) fail(`${op.keys_from} names more than ${PATCH_LIMITS.maxDeleteKeys} keys`);
+            const wanted = new Set(names);
+            let seen = 0;
+            for (const key in o) {
+              if (!hasOwn(o, key)) continue;
+              if (++seen > PATCH_LIMITS.maxCopyKeys) fail('the object has too many keys');
+              spendOne();
+              if (wanted.has(key.toLowerCase()) && has(o, key)) {
+                remove(o, key);
+                removed.push(key);
+              }
+            }
+          } else if (list !== undefined && list !== null) fail(`${op.keys_from} is not a string`);
+        }
+        if (removed.length > 0) state.changes.push({ op: 'delete', at: op.at, before: summarise(removed.join(',')), after: '(removed)' });
+        break;
+      }
+      case 'set': {
+        const slot = slotAt(op);
+        if (op.if_absent === true && slot.present && slot.current !== undefined) break;
+        const value = valueOf(op);
+        const want = op.type ?? (slot.current === undefined ? null : typeName(slot.current));
+        if (want !== null && typeName(value) !== want) fail(`the new value is a ${typeName(value)}, not a ${want}`);
+        slot.set(value);
+        changed(op, slot.name, slot.current, value);
+        break;
+      }
+      case 'rename': {
+        const o = objectAt(op.target, op.target.path, op.in_place === true);
+        if (!has(o, op.from)) break;
+        if (has(o, op.to)) fail(`${op.to} is already there`);
+        const value = current(o, op.from);
+        if (value === UNREADABLE_VALUE) fail(`${op.from} is behind an accessor`);
+        write(o, op.to, value);
+        remove(o, op.from);
+        state.changes.push({ op: 'rename', at: op.at, before: summarise(op.from), after: summarise(op.to) });
+        break;
+      }
+      case 'rewrite': {
+        const slot = slotAt(op);
+        if (slot.current === undefined) break;
+        if (typeof slot.current !== 'string') fail(`${op.at} is a ${typeName(slot.current)}, not a string`);
+        if (slot.current.length > PATCH_LIMITS.maxTextLength) fail(`${op.at} is longer than ${PATCH_LIMITS.maxTextLength} characters`);
+        let text = slot.current;
+        for (const step of op.steps) {
+          budget.left -= 1 + (text.length >> 6);
+          if (budget.left < 0) fail('the patch went over its budget');
+          text = rewriteStep(text, step);
+          if (text.length > PATCH_LIMITS.maxTextLength) fail(`${op.at} would be longer than ${PATCH_LIMITS.maxTextLength} characters`);
+        }
+        if (text !== slot.current) {
+          slot.set(text);
+          changed(op, slot.name, slot.current, text);
+        }
+        break;
+      }
+      case 'clamp': {
+        const slot = slotAt(op);
+        const v = slot.current;
+        if (v === undefined) break;
+        let next = v;
+        if (hasOwn(op, 'max_length')) {
+          if (typeof v === 'string') next = v.length > op.max_length ? v.slice(0, op.max_length) : v;
+          else if (Array.isArray(v)) next = v.length > op.max_length ? copyElements(v, op.max_length, spendOne) : v;
+          else fail(`${op.at} is a ${typeName(v)}, not a string or array`);
+        } else {
+          if (typeof v !== 'number' || Number.isNaN(v)) fail(`${op.at} is a ${typeName(v)}, not a number`);
+          if (hasOwn(op, 'mask')) {
+            if (!Number.isInteger(v) || v < 0 || v > 0xffffffff) fail(`${op.at} is not a non-negative integer, which a mask needs`);
+            next = (next & op.mask) >>> 0;
+          }
+          if (hasOwn(op, 'min') && next < op.min) next = op.min;
+          if (hasOwn(op, 'max') && next > op.max) next = op.max;
+        }
+        if (next !== v) {
+          slot.set(next);
+          changed(op, slot.name, v, next);
+        }
+        break;
+      }
+      case 'coerce': {
+        const slot = slotAt(op);
+        const v = slot.current;
+        const next = coerce(v, op.to);
+        if (next !== v) {
+          slot.set(next);
+          changed(op, slot.name, v, next);
+        }
+        break;
+      }
+      case 'return': {
+        if (typeof site !== 'string' || site[0] !== 'R') fail('this call cannot return early (a generator, a constructor, a function called with new, or a build without patch sites)');
+        const value = valueOf(op);
+        state.exit = { value };
+        state.changes.push({ op: 'return', at: 'call', before: '(body)', after: summarise(value, '', op.from) });
+        break;
+      }
+      case 'callback_error': {
+        if (typeof site !== 'string' || site[0] !== 'R') fail('this call cannot return early (a generator, a constructor, a function called with new, or a build without patch sites)');
+        const list = state.args ?? args;
+        const fn = list == null ? undefined : list[op.callbackIndex];
+        if (typeof fn !== 'function') fail(`${op.callback} is not a function`);
+        const error = new Error(op.message);
+        if (op.code !== undefined) error.code = op.code;
+        state.exit = { value: undefined };
+        state.callback = { fn, error };
+        state.changes.push({ op: 'callback_error', at: op.callback, before: '(body)', after: `error ${op.code ?? ''}`.trim() });
+        break;
+      }
+    }
+  }
+  return {
+    changes: state.changes,
+    args: state.args,
+    ret: state.retChanged ? { value: state.ret } : null,
+    exit: state.exit,
+    callback: state.callback,
+    commit() {
+      for (const w of state.writes) w();
+    },
+  };
+}
+
+/** Exact conversions only: anything else fails the patch rather than guess. */
+function coerce(v, to) {
+  const t = typeName(v);
+  if (v === undefined) return v;
+  if (to === 'string') {
+    if (t === 'string') return v;
+    if (t === 'number' || t === 'boolean' || t === 'bigint') return String(v);
+    return fail(`a ${t} has no exact string form`);
+  }
+  if (to === 'number') {
+    if (t === 'number') return v;
+    if (t === 'string' && /^-?(?:0|[1-9]\d{0,15})(?:\.\d{1,15})?$/.test(v)) return Number(v);
+    if (t === 'boolean') return v ? 1 : 0;
+    return fail(`a ${t} is not a decimal number`);
+  }
+  if (to === 'boolean') {
+    if (t === 'boolean') return v;
+    if (v === 'true' || v === '1' || v === 1) return true;
+    if (v === 'false' || v === '0' || v === 0) return false;
+    return fail(`a ${t} is not true or false`);
+  }
+  // bytes: an array of byte values becomes bytes; other values are left to the function.
+  if (t === 'bytes') return v;
+  if (t !== 'array') return fail(`a ${t} is not a list of bytes`);
+  if (v.length > PATCH_LIMITS.maxCopyLength) return fail('the array is too long to convert');
+  const out = typeof globalThis.Buffer === 'function' && typeof globalThis.Buffer.alloc === 'function' ? globalThis.Buffer.alloc(v.length) : new Uint8Array(v.length);
+  for (let i = 0; i < v.length; i++) {
+    const b = v[i];
+    if (!(Number.isInteger(b) && b >= 0 && b <= 255)) return fail(`element ${i} is not a byte`);
+    out[i] = b;
+  }
+  return out;
+}
+
+export { PatchFailure };

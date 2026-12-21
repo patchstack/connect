@@ -136,10 +136,12 @@ async function seamWith(name: string): Promise<Record<string, any>> {
           `module.exports = {\n` +
           `  createProtection: async () => (${protection}),\n` +
           `  VERIFY_HEADER: "x-patchstack-verify",\n` +
+          `  startProbeRules: () => false,\n` +
           `  sentinelAnswer: async (offered) => (await load()).sentinelAnswer(offered),\n` +
           `};\n`
       : `export { sentinelAnswer, VERIFY_HEADER } from ${JSON.stringify(sentinelPath)};\n` +
-          `export const createProtection = async () => (${protection});\n`,
+          `export const createProtection = async () => (${protection});\n` +
+          `export const startProbeRules = () => false;\n`,
   );
   writeFileSync(join(dir, 'rules.json'), RULES);
   writeFileSync(join(dir, 'rules-stub.mjs'), `export default ${RULES};\n`);

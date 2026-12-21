@@ -52,7 +52,7 @@ async function loadGuard(name: string): Promise<{ getProtection: () => Promise<u
   const file = join(dir, 'guard.mjs');
   // Nothing is added to the template's own exports: it exports `getProtection` itself, and a second
   // `export { getProtection }` alongside it is a duplicate export — a SyntaxError, not a re-export.
-  writeFileSync(file, ['const createProtection = (options) => globalThis.__psCreate(options);', source].join('\n'));
+  writeFileSync(file, ['const createProtection = (options) => globalThis.__psCreate(options);', 'const startProbeRules = () => false;', source].join('\n'));
 
   const refused = nodeRefuses(file);
   if (refused) throw new Error(`Node will not parse the guard this test wrote:\n${refused}`);

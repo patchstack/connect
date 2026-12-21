@@ -2,7 +2,8 @@
 //
 // Instrumented code (see `src/probes/transform.ts`) reads one global per function, `$ps<key><k>`, where
 // `key` identifies the file and `k` the function in it:
-//   - every function starts with `if (typeof $ps… == "function") $ps…(this, …args)`;
+//   - every function starts with a check that calls `$ps….p(site, this, …args)` once the global is a
+//     function, and takes what it answers: nothing, new parameter values, or a value to return (a patch);
 //   - with return probes compiled in, `return x` passes `x` through `$ps….r(x, this)`;
 //   - every module registers itself with `__patchstack_probes.r(key, count, prefix, flags[, names, fingerprints])`.
 // This file upgrades that registry in place. Turning a probe on writes a function into its global and
@@ -15,6 +16,7 @@
 // works on the same registry and the same rules.
 import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
 import { CHECK_LIMITS, compileCheck } from './checks.js';
+import { compilePatch, PatchFailure } from './patch.js';
 import { PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
 
@@ -72,6 +74,7 @@ function defaultReport(event) {
   seen.add(key);
   let verb = event.blocked ? 'blocked' : event.action === 'block' ? 'would block' : 'flagged';
   if (event.inconclusive) verb = 'could not finish checking';
+  else if (event.action === 'patch') verb = event.patched ? 'patched' : event.patchError ? 'could not patch' : 'would patch';
   else if (event.unsafeConfiguration) verb = 'found an unsafe configuration passed to';
   else if (event.outsideRequest) verb = 'flagged (outside a request, so not blocked)';
   console.warn(`[patchstack] probe rule ${event.ruleId} ${verb} ${event.unsafeConfiguration ? '' : 'a call to '}${event.probe}`);
@@ -243,6 +246,21 @@ const KEY = new RegExp(`^[0-9a-z]{${KEY_LENGTH}}$`);
 const FINGERPRINTS = /^(?:[0-9a-f]{8})*$/;
 
 /** Install the runtime (once per global scope) and return the registry, or null if the scope refuses it. */
+const arraySlice = Array.prototype.slice;
+
+/**
+ * New parameter values in the shape a site reads them back by index: as passed, except that a rest
+ * parameter (`+` in the descriptor) takes everything from its place on as one array.
+ */
+function siteArguments(site, args) {
+  const at = typeof site === 'string' ? site.indexOf('+') : -1;
+  if (at === -1) return args;
+  const out = arraySlice.call(args, 0, at - 1);
+  while (out.length < at - 1) out.push(undefined);
+  out.push(arraySlice.call(args, at - 1));
+  return out;
+}
+
 export function installProbeRuntime() {
   const ps = ensureRegistry();
   if (!ps) return null;
@@ -280,7 +298,7 @@ export function installProbeRuntime() {
     enforcing: 0,
     warnedNoContext: false,
     busy: 0,
-    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0 },
+    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0, patched: 0, patchFailed: 0 },
     errorsReported: new Set(),
     warned: new Set(),
   };
@@ -316,6 +334,8 @@ export function installProbeRuntime() {
       count,
       prefix,
       returnProbes: (flags & 1) === 1,
+      // Its probes take new parameter values and early returns (a build since patch rules).
+      patchSites: (flags & 2) === 2,
       name: at > 0 ? pkg.slice(0, at) : pkg,
       version: at > 0 ? pkg.slice(at + 1) : '',
       parsedVersion: null,
@@ -466,10 +486,16 @@ export function installProbeRuntime() {
   const hookFor = (q) => {
     let hook = state.hooks.get(q);
     if (hook) return hook;
+    // A build before patch sites calls the hook itself or `a`; since then, `p` and `q` with the site's
+    // descriptor, and the probe takes what they answer.
     hook = function patchstackProbe(self, ...args) {
-      enter(q, args, self);
+      enter(q, args, self, null, false);
     };
-    hook.a = (self, args) => enter(q, args, self);
+    hook.a = (self, args) => {
+      enter(q, args, self, null, false);
+    };
+    hook.p = (site, self, ...args) => enter(q, args, self, site, false);
+    hook.q = (site, self, args) => enter(q, args, self, site, true);
     hook.r = (value, self) => leave(q, value, self);
     state.hooks.set(q, hook);
     return hook;
@@ -514,6 +540,7 @@ export function installProbeRuntime() {
       scope: rule.scope ?? 'request',
       phase: checked.phase,
       test: checked.test,
+      patch: rule.action === 'patch' ? compilePatch(rule.patch) : null,
       probes: new Set(),
       unsupported: null,
       unnamed: null,
@@ -528,6 +555,10 @@ export function installProbeRuntime() {
     if (t.versions !== undefined && !(mod.parsedVersion && satisfies(mod.parsedVersion, t.versions))) return [];
     if (compiled.phase === 'return' && !mod.returnProbes) {
       compiled.unsupported = 'the build that instrumented this package did not compile return probes in';
+      return [];
+    }
+    if (compiled.patch !== null && compiled.phase === 'entry' && !mod.patchSites) {
+      compiled.unsupported = 'the build that instrumented this package predates patch rules: instrument it again with this version';
       return [];
     }
     if (!namesOf(mod)) {
@@ -703,7 +734,61 @@ export function installProbeRuntime() {
     }
   };
 
-  const evaluate = (compiled, q, args, self, ret) => {
+  /** Whether this event is reported, for a rule whose events only feed a throttled report. */
+  const reportable = (compiled, key) => {
+    if (!(compiled.reportEveryMs > 0)) return true;
+    const t = compiled.now();
+    const last = compiled.reported.get(key);
+    if (last !== undefined && t - last < compiled.reportEveryMs) return false;
+    if (compiled.reported.size >= 4096) compiled.reported.delete(compiled.reported.keys().next().value);
+    compiled.reported.set(key, t);
+    return true;
+  };
+
+  /**
+   * A patch rule's match: the patch is worked out (never applied here) and reported. Answers what the
+   * call should take, `{ compiled, result }`, or null. A patch never throws: one that cannot be worked out
+   * is reported and the call runs unchanged. `free` is false once another patch rule changed this call.
+   */
+  const patchCall = (compiled, q, args, self, ret, site, free, inconclusive, request) => {
+    const enforcing = compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
+    let result = null;
+    let error = null;
+    if (!inconclusive && !free) error = 'another patch rule already changed this call';
+    else if (!inconclusive) {
+      try {
+        result = compiled.patch.run({ args, self, ret, site, budget: { left: CHECK_LIMITS.budget } });
+      } catch (e) {
+        error = e instanceof PatchFailure ? e.message : 'the patch could not be worked out';
+      }
+    }
+    const patched = enforcing && result !== null;
+    if (patched) state.stats.patched++;
+    else if (error !== null && free) state.stats.patchFailed++;
+    if (reportable(compiled, patched ? `${q}!` : q)) {
+      try {
+        state.report({
+          type: 'probe',
+          ruleId: compiled.id,
+          probe: idOf(q),
+          phase: compiled.phase,
+          action: 'patch',
+          mode: compiled.mode,
+          blocked: false,
+          patched,
+          ...(result !== null ? { changes: result.changes } : {}),
+          ...(error !== null ? { patchError: error } : {}),
+          ...(inconclusive ? { inconclusive: true } : {}),
+          ...(request ? { request } : {}),
+        }, compiled.owner);
+      } catch {
+        // Reporting never changes what the call does.
+      }
+    }
+    return patched ? { compiled, result } : null;
+  };
+
+  const evaluate = (compiled, q, args, self, ret, site = null, free = true) => {
     let verdict;
     try {
       verdict = compiled.test(args, self, ret, { left: CHECK_LIMITS.budget });
@@ -720,6 +805,7 @@ export function installProbeRuntime() {
     if (inconclusive) state.stats.inconclusive++;
     else if (configuration) state.stats.unsafeConfiguration++;
     else state.stats.violations++;
+    if (compiled.patch !== null) return patchCall(compiled, q, args, self, ret, site, free, inconclusive, request);
     const enforcing = !inconclusive && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
     // A throw outside a request reaches no handler that turns it into a response — in an event listener or
     // a timer it ends the process — so a block only happens inside a request the protection is handling.
@@ -729,19 +815,7 @@ export function installProbeRuntime() {
     const blocked = enforcing && !outsideRequest;
     if (outsideRequest) state.stats.notBlockedOutsideRequest++;
     // A rule whose events only feed a throttled report skips building the event inside its window.
-    let report = true;
-    if (compiled.reportEveryMs > 0) {
-      const key = blocked ? `${q}!` : q;
-      const t = compiled.now();
-      const last = compiled.reported.get(key);
-      if (last !== undefined && t - last < compiled.reportEveryMs) {
-        report = false;
-      } else {
-        if (compiled.reported.size >= 4096) compiled.reported.delete(compiled.reported.keys().next().value);
-        compiled.reported.set(key, t);
-      }
-    }
-    if (report) try {
+    if (reportable(compiled, blocked ? `${q}!` : q)) try {
       state.report({
         type: 'probe',
         ruleId: compiled.id,
@@ -772,18 +846,61 @@ export function installProbeRuntime() {
       }
       throw error;
     }
+    return null;
   };
 
-  function enter(q, args, self) {
+  /** Make a patch's writes to objects the caller holds; false (reported) where one could not be made. */
+  const commitPatch = (patch) => {
+    try {
+      patch.result.commit();
+      return true;
+    } catch (error) {
+      state.stats.patchFailed++;
+      reportError(patch.compiled, error);
+      return false;
+    }
+  };
+
+  /**
+   * At a function's entry: the rules' checks in order. A block throws; the first patch that applies
+   * decides what the probe takes: `{ r: 1, v }` to return `v` without running the body, `{ r: 0, a }` for
+   * new parameter values, or nothing. `live` is the function's own `arguments`, written too.
+   */
+  function enter(q, args, self, site, live) {
     const list = state.entry.get(q);
-    if (list === undefined || state.busy > 0) return;
+    if (list === undefined || state.busy > 0) return undefined;
     state.stats.hits++;
     state.busy++;
+    let patch = null;
     try {
-      for (let i = 0; i < list.length; i++) evaluate(list[i], q, args, self, undefined);
+      for (let i = 0; i < list.length; i++) {
+        const r = evaluate(list[i], q, args, self, undefined, site, patch === null);
+        if (r) patch = r;
+      }
     } finally {
       state.busy--;
     }
+    if (patch === null || !commitPatch(patch)) return undefined;
+    const { result } = patch;
+    if (live && result.args !== null) {
+      for (let i = 0; i < result.args.length && i < args.length; i++) if (args[i] !== result.args[i]) args[i] = result.args[i];
+    }
+    // The function's own callback hears the error the fixed version gives it, on a later tick as an
+    // asynchronous API calls back; what the callback throws is reported, never thrown into the caller.
+    if (result.callback !== null) {
+      const { fn, error } = result.callback;
+      const ruleId = patch.compiled.id;
+      queueMicrotask(() => {
+        try {
+          fn(error);
+        } catch (thrown) {
+          safeError(new Error(`Patchstack probe rule ${ruleId} called a callback with the patched error, and the callback threw: ${String(thrown instanceof Error ? thrown.message : thrown).slice(0, 200)}`));
+        }
+      });
+    }
+    if (result.exit !== null) return { r: 1, v: result.exit.value };
+    if (result.args !== null) return { r: 0, a: siteArguments(site, result.args) };
+    return undefined;
   }
 
   function leave(q, value, self) {
@@ -791,12 +908,17 @@ export function installProbeRuntime() {
     if (list === undefined || state.busy > 0) return value;
     state.stats.hits++;
     state.busy++;
+    let patch = null;
     try {
-      for (let i = 0; i < list.length; i++) evaluate(list[i], q, undefined, self, value);
+      for (let i = 0; i < list.length; i++) {
+        const r = evaluate(list[i], q, undefined, self, value, null, patch === null);
+        if (r) patch = r;
+      }
     } finally {
       state.busy--;
     }
-    return value;
+    if (patch === null || !commitPatch(patch)) return value;
+    return patch.result.ret !== null ? patch.result.ret.value : value;
   }
 
   function summary(owner, rejected) {

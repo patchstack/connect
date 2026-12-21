@@ -1,0 +1,347 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { runInThisContext } from 'node:vm';
+import { renderPlan, planProbes, transformProbes, siteDescriptor } from '../../src/probes/transform.js';
+import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus } from '../../src/protect/probes/runtime.js';
+import { probeRuleProblem } from '../../src/protect/probes/rules.js';
+import { summarise } from '../../src/protect/probes/patch.js';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { resetProbeGlobals, scratchDir } from './helpers.js';
+import { runIn } from './environments.js';
+
+/** Instrument a CommonJS module of package `lib` and evaluate it in this realm. */
+function load(source: string, opts: { name?: string; returnProbes?: boolean } = {}): any {
+  const name = opts.name ?? 'lib';
+  const dir = `/app/node_modules/${name}`;
+  const out = transformProbes(source, {
+    file: `${dir}/index.js`,
+    package: { name, version: '1.0.0', dir },
+    prelude: 'inline',
+    returnProbes: opts.returnProbes,
+    trivialFunctions: true,
+  })!;
+  const module = { exports: {} as any };
+  runInThisContext(`(function (module, exports) {${out.code}\n})`)(module, module.exports);
+  return module.exports;
+}
+
+let events: any[] = [];
+const patchRule = (patch: unknown[], over: Record<string, unknown> = {}) => ({
+  id: 'P1',
+  probe: { package: 'lib', function: 'exports.f' },
+  check: { on: 'arg:0', type: 'present' },
+  action: 'patch',
+  mode: 'block',
+  patch,
+  ...over,
+});
+const activate = (...rules: any[]) => {
+  const result = activateProbeRules(rules);
+  expect(result.rejected).toEqual([]);
+  expect(result.unsupported).toEqual([]);
+  return result;
+};
+
+describe('patch rules', () => {
+  beforeEach(() => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    events = [];
+    configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: false });
+  });
+
+  it('describe what each probe site can take', () => {
+    const site = (src: string) => {
+      const plan = planProbes(src, { file: '/app/node_modules/lib/index.js', trivialFunctions: true })!;
+      return siteDescriptor(plan.sites[0]!);
+    };
+    expect(site('function f(a, b) { return a + b; }')).toBe('R11');
+    expect(site('function f(a, { b }, ...rest) { return a; }')).toBe('R10+*');
+    expect(site('function* f(a) { yield a; }')).toBe('-1');
+    expect(site('class A { constructor(a) { this.a = a; } }')).toBe('-1');
+    expect(site('function f() { return arguments[0]; }')).toBe('R*');
+    expect(site('async function f(a) { return a; }')).toBe('R1');
+  });
+
+  it('give a parameter a new value, and copy an argument before changing it', () => {
+    const lib = load('exports.f = function f(opts, n) { return [opts.mode, opts.keep, n]; };');
+    activate(patchRule([
+      { op: 'clamp', at: 'arg:0.mode', mask: 0o777 },
+      { op: 'set', at: 'arg:1', value: 2 },
+    ]));
+    const opts = { mode: 0o4755, keep: 'yes' };
+    expect(lib.f(opts, 1)).toEqual([0o755, 'yes', 2]);
+    // The caller's object is unchanged.
+    expect(opts).toEqual({ mode: 0o4755, keep: 'yes' });
+    expect(events[0]).toMatchObject({ action: 'patch', patched: true, changes: [
+      { op: 'clamp', at: 'arg:0.mode', before: String(0o4755), after: String(0o755) },
+      { op: 'set', at: 'arg:1', before: '1', after: '2' },
+    ] });
+    expect(probeStatus()!.stats).toMatchObject({ patched: 1, patchFailed: 0 });
+  });
+
+  it('change an object the caller passed only when the operation says in_place', () => {
+    const lib = load('exports.f = function f(h) { return Object.keys(h).join(","); };');
+    activate(patchRule([{ op: 'delete', at: 'arg:0', keys: ['connection'], keys_from: 'arg:0.connection', in_place: true }]));
+    const headers = { connection: 'keep-alive, X-Internal', 'x-internal': '1', accept: '*/*' };
+    expect(lib.f(headers)).toBe('accept');
+    expect(headers).toEqual({ accept: '*/*' });
+  });
+
+  it('rewrite strings through fixed steps', () => {
+    const lib = load('exports.f = function f(s) { return s; };');
+    const run = (steps: unknown[], input: string) => {
+      deactivateProbeRules();
+      activate(patchRule([{ op: 'rewrite', at: 'arg:0', steps }]));
+      return lib.f(input);
+    };
+    expect(run([{ fn: 'lower' }, { fn: 'trim' }], '  Application/JSON ')).toBe('application/json');
+    expect(run([{ fn: 'percent_decode' }, { fn: 'collapse', char: '/' }], '/a%2F%2F/b//c')).toBe('/a/b/c');
+    expect(run([{ fn: 'cut_at', char: '?' }], '/@fs/x?import')).toBe('/@fs/x');
+    expect(run([{ fn: 'strip', pattern: '/[\\r\\n]/' }], 'id\r\nevent: x')).toBe('idevent: x');
+    expect(run([{ fn: 'replace', pattern: '/^::ffff:(\\d+\\.\\d+\\.\\d+\\.\\d+)$/i', with: '$1' }], '::ffff:10.0.0.1')).toBe('10.0.0.1');
+    expect(run([{ fn: 'truncate', length: 3 }], 'abcdef')).toBe('abc');
+    expect(run([{ fn: 'percent_encode' }], 'a.b/c')).toBe('a.b%2Fc');
+  });
+
+  it('return a value without running the body, and call the function\'s own callback with an error', async () => {
+    const lib = load(`
+      let ran = 0;
+      exports.f = function f(id) { ran++; return 'body'; };
+      exports.g = function g(chunk, cb) { ran++; cb(null); };
+      exports.ran = () => ran;
+    `);
+    activate(patchRule([{ op: 'return', value: null }]));
+    expect(lib.f('x')).toBeNull();
+    expect(lib.ran()).toBe(0);
+    deactivateProbeRules();
+    activate(patchRule([{ op: 'callback_error', callback: 'arg:1', code: 'WS_ERR_TOO_MANY', message: 'too many fragments' }], { probe: { package: 'lib', function: 'exports.g' } }));
+    let got: any;
+    expect(lib.g('c', (e: any) => (got = e))).toBeUndefined();
+    // On a later tick, as an asynchronous API calls back.
+    expect(got).toBeUndefined();
+    await Promise.resolve();
+    expect(got).toMatchObject({ code: 'WS_ERR_TOO_MANY', message: 'too many fragments' });
+    expect(lib.ran()).toBe(0);
+    // A callback that throws is reported, not thrown into the caller or left uncaught.
+    const errors: Error[] = [];
+    configureProbes({ report: (e: any) => events.push(e), onError: (e: Error) => errors.push(e), blockOutsideRequests: false });
+    expect(lib.g('c', () => { throw new Error('callback failed'); })).toBeUndefined();
+    await Promise.resolve();
+    expect(errors.map((e) => e.message)).toEqual([expect.stringContaining('the callback threw: callback failed')]);
+  });
+
+  it('never return early from a function called with new', () => {
+    const lib = load('exports.f = function f(a) { this.a = a; return undefined; };');
+    activate(patchRule([{ op: 'return', value: null }]));
+    expect(lib.f('x')).toBeNull();
+    const made = new lib.f('x');
+    expect(made.a).toBe('x');
+    expect(events.at(-1)).toMatchObject({ patched: false, patchError: expect.stringContaining('called with new') });
+  });
+
+  it('give a rest parameter its new values as one array, and an arguments site only the arguments the call has', () => {
+    const lib = load(`
+      exports.f = function f(a, ...rest) { return [a, rest]; };
+      exports.g = function g(a) { return [a, arguments.length, arguments[1]]; };
+    `);
+    activate(patchRule([{ op: 'set', at: 'arg:2', value: 'z' }]));
+    expect(lib.f('a', 'b', 'c')).toEqual(['a', ['b', 'z']]);
+    deactivateProbeRules();
+    activate(patchRule([{ op: 'set', at: 'arg:1', value: 'z' }], { probe: { package: 'lib', function: 'exports.g' } }));
+    expect(lib.g('a', 'b')).toEqual(['a', 2, 'z']);
+    expect(lib.g('a')).toEqual(['a', 1, undefined]);
+    expect(events.at(-1)).toMatchObject({ patched: false, patchError: expect.stringContaining('has no argument 1') });
+  });
+
+  it('copy an array without running a getter on it', () => {
+    const lib = load('exports.f = function f(list) { return list[0]; };');
+    activate(patchRule([{ op: 'set', at: 'arg:0.0', value: 'safe' }]));
+    let reads = 0;
+    const list = ['a', 'b'];
+    Object.defineProperty(list, 1, { get: () => (reads++, 'b'), enumerable: true });
+    expect(lib.f(list)).toBe('a');
+    expect(reads).toBe(0);
+    expect(events.at(-1)).toMatchObject({ patched: false, patchError: expect.stringContaining('accessor') });
+  });
+
+  it('keep an async function returning a promise, and refuse to return early from a generator', async () => {
+    const lib = load(`
+      exports.f = async function f(x) { return 'body'; };
+      exports.g = function* g(x) { yield 'body'; };
+    `);
+    activate(patchRule([{ op: 'return', value: 'fallback' }]));
+    await expect(lib.f(1)).resolves.toBe('fallback');
+    deactivateProbeRules();
+    activate(patchRule([{ op: 'return', value: 'fallback' }], { probe: { package: 'lib', function: 'exports.g' } }));
+    expect([...lib.g(1)]).toEqual(['body']);
+    expect(events.at(-1)).toMatchObject({ patched: false, patchError: expect.stringContaining('cannot return early') });
+  });
+
+  it('report the change in monitor mode and make none', () => {
+    const lib = load('exports.f = function f(s) { return s; };');
+    activate(patchRule([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'trim' }] }], { mode: 'monitor' }));
+    expect(lib.f('  key  ')).toBe('  key  ');
+    expect(events[0]).toMatchObject({ patched: false, changes: [{ op: 'rewrite', at: 'arg:0', before: '"  key  "', after: '"key"' }] });
+    expect(events[0].patchError).toBeUndefined();
+  });
+
+  it('run the call unchanged and report it when the patch cannot be made', () => {
+    const lib = load(`
+      exports.f = function f(o) { return o; };
+      exports.d = function d({ a }) { return a; };
+    `);
+    // A type that does not match, a frozen object changed in place, a class instance copied.
+    for (const [patch, input, reason] of [
+      [[{ op: 'rewrite', at: 'arg:0.a', steps: [{ fn: 'lower' }] }], { a: 1 }, 'not a string'],
+      [[{ op: 'set', at: 'arg:0.a', value: 2, in_place: true }], Object.freeze({ a: 1 }), 'not a writable data property'],
+      [[{ op: 'set', at: 'arg:0.a', value: 2 }], new (class X { a = 1; })(), 'can only be changed in place'],
+      [[{ op: 'set', at: 'arg:0.a', value: 'two' }], { a: 1 }, 'not a number'],
+    ] as const) {
+      deactivateProbeRules();
+      events = [];
+      activate(patchRule(patch as unknown[]));
+      expect(lib.f(input)).toBe(input);
+      expect(events[0]).toMatchObject({ patched: false, patchError: expect.stringContaining(reason) });
+    }
+    // Nothing is written when a later operation fails.
+    deactivateProbeRules();
+    const o = { a: 1, b: 'x' };
+    activate(patchRule([{ op: 'set', at: 'arg:0.a', value: 2, in_place: true }, { op: 'clamp', at: 'arg:0.b', max: 1, in_place: true }]));
+    lib.f(o);
+    expect(o).toEqual({ a: 1, b: 'x' });
+    // A destructured parameter cannot be given a new value.
+    deactivateProbeRules();
+    events = [];
+    activate(patchRule([{ op: 'set', at: 'arg:0', value: { a: 2 } }], { probe: { package: 'lib', function: 'exports.d' } }));
+    expect(lib.d({ a: 1 })).toBe(1);
+    expect(events[0].patchError).toContain('cannot be given a new value');
+    expect(probeStatus()!.stats.patchFailed).toBeGreaterThan(0);
+  });
+
+  it('never run an application getter or setter', () => {
+    const lib = load('exports.f = function f(o) { return o.x; };');
+    let gets = 0;
+    let sets = 0;
+    const o = { get x() { gets++; return 'g'; }, set x(v) { sets++; } };
+    activate(patchRule([{ op: 'rewrite', at: 'arg:0.x', steps: [{ fn: 'upper' }], in_place: true }]));
+    lib.f(o);
+    deactivateProbeRules();
+    activate(patchRule([{ op: 'set', at: 'arg:0.x', value: 'v' }]));
+    lib.f(o);
+    expect(gets).toBe(2); // the function's own reads only
+    expect(sets).toBe(0);
+  });
+
+  it('change the function\'s own arguments where its body reads them', () => {
+    const lib = load('exports.f = function f() { return arguments[0]; };');
+    activate(patchRule([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'lower' }] }]));
+    expect(lib.f('ABC')).toBe('abc');
+  });
+
+  it('change this only in place', () => {
+    const lib = load('exports.F = class F { constructor() { this._boundary = "0123"; } boundary() { return this._boundary; } };');
+    activate(patchRule([{ op: 'set', at: 'this._boundary', generator: 'random_hex', length: 24, in_place: true }], {
+      probe: { package: 'lib', function: 'F.boundary' },
+      check: { on: 'this._boundary', type: 'present' },
+    }));
+    const b = new lib.F().boundary();
+    expect(b).toMatch(/^[0-9a-f]{24}$/);
+    expect(probeRuleProblem(patchRule([{ op: 'set', at: 'this.x', value: 1 }]))).toContain('only in place');
+  });
+
+  it('replace a return value where return probes are compiled in', () => {
+    const lib = load('exports.f = function f(s) { return { ok: s, extra: 1 }; };', { returnProbes: true });
+    activate(patchRule([{ op: 'delete', at: 'return', keys: ['extra'] }], { check: { on: 'return.extra', type: 'present' } }));
+    expect(lib.f('a')).toEqual({ ok: 'a' });
+  });
+
+  it('take the first patch that applies, and still let a block stop the call', () => {
+    const lib = load('exports.f = function f(s) { return s; };');
+    activate(
+      patchRule([{ op: 'set', at: 'arg:0', value: 'first' }]),
+      patchRule([{ op: 'set', at: 'arg:0', value: 'second' }], { id: 'P2' }),
+    );
+    expect(lib.f('x')).toBe('first');
+    expect(events.find((e) => e.ruleId === 'P2')).toMatchObject({ patched: false, patchError: expect.stringContaining('another patch rule') });
+    deactivateProbeRules();
+    activate(
+      patchRule([{ op: 'set', at: 'arg:0', value: 'patched' }]),
+      { id: 'B1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, action: 'block', mode: 'block', scope: 'caller' },
+    );
+    const holder = { s: 'long input' };
+    expect(() => lib.f(holder.s)).toThrow();
+  });
+
+  it('leave a module instrumented before patch rules to report the rule as unsupported', () => {
+    const source = 'exports.f = function f(s) { return s; };';
+    const file = '/app/node_modules/lib/index.js';
+    const plan = planProbes(source, { file, package: { name: 'lib', version: '1.0.0', dir: '/app/node_modules/lib' }, trivialFunctions: true })!;
+    // The registration of an earlier build: flags without the patch-site bit.
+    const code = renderPlan(source, plan, { prelude: 'inline' }).code.replace(/(\.r\("[0-9a-z]+",\d+,"[^"]*",)2/, '$10');
+    const module = { exports: {} as any };
+    runInThisContext(`(function (module, exports) {${code}\n})`)(module, module.exports);
+    const result = activateProbeRules([patchRule([{ op: 'return', value: 1 }])]);
+    expect(result.unsupported).toEqual([{ id: 'P1', reason: expect.stringContaining('predates patch rules') }]);
+  });
+
+  it('validate patch rules', () => {
+    const problem = (patch: unknown, over: Record<string, unknown> = {}) => probeRuleProblem(patchRule(patch as unknown[], over));
+    expect(problem([{ op: 'return', value: 1 }])).toBeNull();
+    expect(problem([])).toContain('1 to 4');
+    expect(problem([{ op: 'eval', at: 'arg:0' }])).toContain('is not one of');
+    expect(problem([{ op: 'set', at: 'arg:0.__proto__.x', value: 1 }])).toContain('never touches');
+    expect(problem([{ op: 'return' }, { op: 'set', at: 'arg:0', value: 1 }])).toContain('must be the last');
+    expect(problem([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'replace', pattern: '/(a+)+$/', with: '' }] }])).toContain('accepted pattern');
+    expect(problem([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'replace', pattern: '/a/', with: '$&' }] }])).toContain('$1-$9');
+    expect(problem([{ op: 'set', at: 'return', value: 1 }])).toContain('check on the return value');
+    expect(problem([{ op: 'set', at: 'arg:0', value: 1 }], { check: { on: 'return', type: 'present' } })).toContain('return value only');
+    expect(probeRuleProblem({ ...patchRule([{ op: 'return' }]), action: 'block' })).toContain('only for action "patch"');
+    expect(probeRuleProblem({ ...patchRule([]), patch: undefined })).toContain('needs a patch list');
+    expect(problem([{ op: 'set', at: 'arg:0', value: 'x'.repeat(2000) }])).toContain('JSON of at most');
+    // One value is changed one way: an in-place write would reach the caller and not the copy.
+    expect(problem([{ op: 'set', at: 'arg:0.x', value: 9, in_place: true }, { op: 'set', at: 'arg:0.y', value: 8 }])).toContain('both in place and on a copy');
+    expect(problem([{ op: 'set', at: 'arg:0.x', value: 9, in_place: true }, { op: 'set', at: 'arg:1.y', value: 8 }])).toBeNull();
+  });
+
+  it('summarise values for reports and hide secrets', () => {
+    expect(summarise('x'.repeat(100))).toMatch(/^"x{64}"… \(100 characters\)$/);
+    expect(summarise('hunter2', 'password')).toBe('[hidden string, 7 characters]');
+    // Hidden where the value came from a field named like a secret, or reads like one.
+    expect(summarise('hunter2hunter2', '', 'arg:0.password')).toBe('[hidden string, 14 characters]');
+    expect(summarise('https://x/?access_token=abc')).toBe('[hidden string, 27 characters]');
+    expect(summarise({ a: 1, b: 2 })).toBe('object{a,b}');
+    expect(summarise([1, 2, 3])).toBe('array(3)');
+    expect(summarise(Buffer.from('ab'))).toBe('bytes(2)');
+  });
+
+  it('patch on an edge runtime: no Node globals, no code generation', async () => {
+    const { dir: fixture, remove } = scratchDir('patch-edge');
+    try {
+      const lib = join(fixture, 'node_modules', 'lib');
+      mkdirSync(lib, { recursive: true });
+      writeFileSync(join(lib, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0', main: 'index.js' }));
+      writeFileSync(join(lib, 'index.js'), [
+        'exports.path = function path(p) { return String(p); };',
+        'exports.bytes = function bytes(b) { return Object.prototype.toString.call(b) + b.length; };',
+        'exports.Form = class Form { boundary() { this._b = "x"; return this._b; } };',
+      ].join('\n'));
+      writeFileSync(join(fixture, 'entry.mjs'), `
+        import { activateProbeRules, configureProbes, probeStatus } from './runtime.mjs';
+        const events = [];
+        configureProbes({ report: (e) => events.push(e) });
+        activateProbeRules(${JSON.stringify([
+          { id: 'a', probe: { package: 'lib', function: 'exports.path' }, check: { on: 'arg:0', type: 'regex', value: '/[A-Z]/' }, action: 'patch', mode: 'block', patch: [{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'lower' }, { fn: 'collapse', char: '/' }] }] },
+          { id: 'b', probe: { package: 'lib', function: 'exports.bytes' }, check: { not: { on: 'arg:0', type: 'typeof', value: 'array' } }, action: 'patch', mode: 'block', patch: [{ op: 'coerce', at: 'arg:0', to: 'bytes' }] },
+          { id: 'c', probe: { package: 'lib', function: 'Form.boundary' }, check: { on: 'this', type: 'present' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'this._b', generator: 'random_hex', length: 8, in_place: true }, { op: 'return', from: 'this._b' }] },
+        ])});
+        import('lib').then(({ default: lib }) => console.log(JSON.stringify({ path: lib.path('//ADMIN//x'), bytes: lib.bytes([1, 2]), boundary: new lib.Form().boundary(), patched: probeStatus().stats.patched, errors: events.filter((e) => e.patchError) })));
+      `);
+      const out = JSON.parse((await runIn('edge', { fixture, entry: 'entry.mjs', include: ['lib'] })).trim().split('\n').pop()!);
+      expect(out).toMatchObject({ path: '/admin/x', bytes: '[object Uint8Array]2', patched: 3, errors: [] });
+      expect(out.boundary).toMatch(/^[0-9a-f]{8}$/);
+    } finally {
+      remove();
+    }
+  }, 60_000);
+});

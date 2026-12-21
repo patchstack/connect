@@ -89,7 +89,7 @@ async function loadPlugin(rules = RULES): Promise<(fastify: unknown) => Promise<
 
   // The imports this strips include the verification sentinel, so it is supplied inert: none of these
   // requests is a verification, and the seam has to behave as it does for ordinary traffic.
-  const preamble = 'const sentinelAnswer = async () => null;\nconst VERIFY_HEADER = "x-patchstack-verify";\n';
+  const preamble = 'const sentinelAnswer = async () => null;\nconst VERIFY_HEADER = "x-patchstack-verify";\nconst startProbeRules = () => false;\n';
 
   const protection = await createProtection({ mode: 'block', rules: rules as never, reportDetections: false, reportFirewallLog: false });
   protections.push(protection);

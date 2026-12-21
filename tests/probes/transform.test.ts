@@ -104,15 +104,19 @@ describe('dormant probe transform', () => {
 
   it('passes `this` as undefined in a derived constructor, where touching it before super() throws', () => {
     const out = transform('class A { constructor() { this.a = 1; } } class B extends A { constructor() { const x = 1; super(); this.b = x; } } module.exports = B;')!;
-    expect(out.code).toContain(`if(typeof ${F(out.plan, 1)}=="function")${F(out.plan, 1)}(void 0);`);
+    expect(out.code).toContain(`__psf=typeof ${F(out.plan, 1)}=="function"&&${F(out.plan, 1)};if(__psf)__psf.p?__psf.p("-",void 0):__psf(void 0);`);
     const B = evaluate(out.code);
     expect(new B().b).toBe(1);
   });
 
   it('passes the parameter list where a function has no usable `arguments`', () => {
     const out = transform('const f = (a, { b }, ...rest) => a; function g(arguments) { return arguments; }')!;
-    expect(out.code).toContain(`${F(out.plan, 0)}(void 0,a,void 0,...rest)`);
-    expect(out.code).toContain(`${F(out.plan, 1)}(this,arguments)`);
+    expect(out.code).toContain(`__psf.p("R10+",void 0,a,void 0,...rest):__psf(void 0,a,void 0,...rest)`);
+    // A patch gives new values to the parameters it can: the destructured one keeps its place.
+    expect(out.code).toContain('__psr=__psr.a;a=__psr[0];rest=__psr[2]');
+    // A parameter named `arguments` is passed, and never assigned.
+    // A `function` may be called with `new`, where it must not return early: the descriptor says so per call.
+    expect(out.code).toContain('__psf.p(new.target?"-0":"R0",this,arguments):__psf(this,arguments))){if(__psr.r)return __psr.v;}');
   });
 
   it('passes `arguments` only where the function reads it or destructures a parameter', () => {
@@ -127,16 +131,25 @@ describe('dormant probe transform', () => {
         ' function destructures({ a }) { return a; }',
     )!;
     const p = out.plan;
-    expect(out.code).toContain(`${F(p, 0)}(this,a,b)`);
-    expect(out.code).toContain(`${F(p, 1)}.a(this,arguments)`);
-    expect(out.code).toContain(`${F(p, 2)}.a(this,arguments)`);
-    expect(out.code).toContain(`${F(p, 4)}(this,a)`); // `inner`: the `arguments` belongs to the nested function
-    expect(out.code).toContain(`${F(p, 5)}.a(this,arguments)`);
+    const site = (k: number) => {
+      const at = out.code.indexOf(`typeof ${F(p, k)}=="function"`);
+      return out.code.slice(at, out.code.indexOf('{', at + 40) + 1);
+    };
+    const passes = (k: number, call: string, plain: string) => {
+      // Every function here is a `function`, so the descriptor turns `-` when it is called with `new`.
+      const described = call.replace(/"R([^"]*)"/, 'new.target?"-$1":"R$1"');
+      expect(site(k)).toContain(`?__psf.${described}:__psf${plain}`);
+    };
+    passes(0, 'p("R11",this,a,b)', '(this,a,b)');
+    passes(1, 'q("R1*",this,arguments)', '.a(this,arguments)');
+    passes(2, 'q("R1*",this,arguments)', '.a(this,arguments)');
+    passes(4, 'p("R1",this,a)', '(this,a)'); // `inner`: the `arguments` belongs to the nested function
+    passes(5, 'q("R*",this,arguments)', '.a(this,arguments)');
     // A default no longer costs an `arguments` object on every call: the value the function uses is passed.
-    expect(out.code).toContain(`${F(p, 6)}(this,a)`);
-    expect(out.code).toContain(`${F(p, 7)}.a(this,arguments)`);
-    expect(out.code).toContain(`${F(p, 8)}(this,a,...more)`);
-    expect(out.code).toContain(`${F(p, 9)}.a(this,arguments)`);
+    passes(6, 'p("R1",this,a)', '(this,a)');
+    passes(7, 'q("R1*",this,arguments)', '.a(this,arguments)');
+    passes(8, 'p("R1+",this,a,...more)', '(this,a,...more)');
+    passes(9, 'q("R0*",this,arguments)', '.a(this,arguments)');
   });
 
   it('keeps a function that is stringified and evaluated elsewhere working', () => {
@@ -155,10 +168,10 @@ describe('dormant probe transform', () => {
 
   it('compiles return probes in only when asked', () => {
     const plain = transform('function f(a) { return a; }')!;
-    expect(plain.code).not.toContain('__psf');
+    expect(plain.code).not.toContain('__psv');
     const withReturn = transform('function f(a) { return a; } module.exports = f;', { returnProbes: true })!;
     const f0 = F(withReturn.plan, 0);
-    expect(withReturn.code).toContain(`var __psv,__psf=typeof ${f0}=="function"&&${f0};if(__psf)__psf(this,a);`);
+    expect(withReturn.code).toContain(`var __psv,__psr,__psf=typeof ${f0}=="function"&&${f0};if(__psf&&(__psr=__psf.p?__psf.p(new.target?"-1":"R1",this,a):__psf(this,a))){`);
     expect(withReturn.code).toContain('__psf?__psf.r(__psv,this):__psv');
     expect(evaluate(withReturn.code)(7)).toBe(7);
   });
@@ -177,8 +190,8 @@ describe('dormant probe transform', () => {
     // Trivial functions change which functions get probes, so they change the key too.
     expect(planProbes(source, { file, package: pkg, trivialFunctions: true })!.key).not.toBe(one.key);
     const out = renderPlan(source, one, { prelude: 'none' });
-    expect(out.code).toContain(`if(typeof $ps${one.key}0=="function")`);
-    expect(out.code).toContain(`if(typeof $ps${one.key}1=="function")`);
+    expect(out.code).toContain(`__psf=typeof $ps${one.key}0=="function"`);
+    expect(out.code).toContain(`__psf=typeof $ps${one.key}1=="function"`);
   });
 
   it('keeps probe names exact whatever characters they hold', () => {
@@ -212,14 +225,14 @@ describe('dormant probe transform', () => {
     evaluate(out.code);
     const g = globalThis as any;
     expect(g.__patchstack_probes.m).toEqual([
-      [out.plan.key, 1, 'demo@1.2.3:lib/index.js:', 0, ['module.exports'], expect.stringMatching(/^[0-9a-f]{8}$/)],
+      [out.plan.key, 1, 'demo@1.2.3:lib/index.js:', 2, ['module.exports'], expect.stringMatching(/^[0-9a-f]{8}$/)],
     ]);
     expect(Object.getOwnPropertyDescriptor(globalThis, F(out.plan, 0))).toMatchObject({ value: 0, enumerable: false, writable: true });
   });
 
   it('can leave the names to the probe map', () => {
     const out = transformProbes('function f() { return g(); }', { file, package: pkg, prelude: 'register', names: 'manifest' })!;
-    expect(out.code).toContain(`.r("${out.plan.key}",1,"demo@1.2.3:lib/index.js:",0);`);
+    expect(out.code).toContain(`.r("${out.plan.key}",1,"demo@1.2.3:lib/index.js:",2);`);
   });
 
   it('leaves trivial functions without a probe, names them the same, and lists them', () => {
@@ -362,7 +375,7 @@ describe('source maps', () => {
     const out = transformProbes(source, { file, package: pkg, prelude: 'register', sourceMap: true, trivialFunctions: true })!;
     const lines = decode(out.map!.mappings);
     const generated = out.code.split('\n');
-    for (const word of ['helper', 'return', 'y * 2']) {
+    for (const word of ['helper', 'return helper', 'y * 2']) {
       const origLine = source.split('\n').findIndex((l) => l.includes(word));
       const genCol = generated[origLine]!.indexOf(word);
       const segment = [...lines[origLine]!].reverse().find(([gen]) => gen <= genCol)!;
