@@ -270,6 +270,109 @@ describe('probe rules delivered with the rule bundle', () => {
     await protection.stop();
   });
 
+  it('keep the server seam\'s request inside the express() and node() guards, so later work and late body parsers block', async () => {
+    const http = await import('node:http');
+    const lib = loadLib();
+    const events: any[] = [];
+    const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block', probes: true });
+    configureProbes({ report: (e: any) => events.push(e) });
+    expect(probeStatus()!.stats.blocked).toBe(0);
+    // An Express 4 router: it calls each middleware and handler and ignores what they return.
+    const chain = (steps: ((req: any, res: any, next: () => void) => unknown)[]) => (req: any, res: any) => {
+      let i = 0;
+      const next = () => {
+        const step = steps[i++];
+        if (step) step(req, res, next);
+      };
+      next();
+    };
+    // A body parser placed after the guard: it reads the stream and calls on from its `end` listener.
+    const textBody = (req: any, _res: any, next: () => void) => {
+      if (req.readableEnded || req.headers['content-type'] !== 'text/plain') return next();
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (c: string) => (body += c));
+      req.on('end', () => {
+        req.body = lib.parse(body);
+        next();
+      });
+    };
+    const answer = (res: any, text: string) => {
+      if (!res.headersSent) res.end(text);
+    };
+    const routes = (guard: any) => chain([
+      (req: any, res: any, next: () => void) => {
+        req.originalUrl = req.url;
+        res.status = (code: number) => ((res.statusCode = code), res);
+        res.type = () => res;
+        res.json = (v: unknown) => res.end(JSON.stringify(v));
+        res.send = (v: string) => res.end(v);
+        next();
+      },
+      // As the installed guard does: the protection is ready, and its middleware runs, a few promises later.
+      (req: any, res: any, next: () => void) => void Promise.resolve().then(() => guard(req, res, next)),
+      textBody,
+      (req: any, res: any) => {
+        if (req.url.startsWith('/body')) return answer(res, `body ${req.body}`);
+        // An async handler Express 4 does not await: the probe runs in a promise continuation.
+        return (async () => {
+          await new Promise((r) => setImmediate(r));
+          answer(res, `async ${lib.parse(new URL(req.url, 'http://x').searchParams.get('q') ?? '')}`);
+        })();
+      },
+    ]);
+    const send = (port: number, path: string, body = '') => new Promise<{ status: number; text: string }>((resolve, reject) => {
+      const type = path.startsWith('/body') ? 'text/plain' : 'application/json';
+      const req = http.request({ port, path, method: 'POST', agent: false, headers: { 'content-type': type } }, (res) => {
+        let text = '';
+        res.on('data', (c) => (text += c));
+        res.on('end', () => resolve({ status: res.statusCode!, text }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    // The test runner listens for unhandled rejections itself; an application here has no listener.
+    const runners = process.rawListeners('unhandledRejection');
+    process.removeAllListeners('unhandledRejection');
+    try {
+      for (const guard of [protection.express(), protection.node({ inspectBody: false })]) {
+        const server = http.createServer(routes(guard));
+        await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+        const { port } = server.address() as any;
+        try {
+          expect(await send(port, '/async?q=ok')).toEqual({ status: 200, text: 'async ok' });
+          expect((await send(port, '/async?q=too-long')).status).toBe(403);
+          expect(await send(port, '/body', 'ok')).toEqual({ status: 200, text: 'body ok' });
+          expect((await send(port, '/body', 'too long')).status).toBe(403);
+          expect(await send(port, '/async?q=fine')).toEqual({ status: 200, text: 'async fine' });
+        } finally {
+          await new Promise((r) => server.close(r));
+        }
+      }
+      expect(events.filter((e) => e.outsideRequest)).toEqual([]);
+      expect(probeStatus()!.stats).toMatchObject({ blocked: 4, notBlockedOutsideRequest: 0 });
+
+      // An application listener of its own may end the process on any unhandled rejection: there a block
+      // in the unawaited promise chain only reports. The body parser's block is synchronous and still 403.
+      const own = () => {};
+      process.on('unhandledRejection', own);
+      const server = http.createServer(routes(protection.express()));
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      const { port } = server.address() as any;
+      try {
+        expect(await send(port, '/async?q=too-long')).toEqual({ status: 200, text: 'async too-long' });
+        expect((await send(port, '/body', 'too long')).status).toBe(403);
+      } finally {
+        await new Promise((r) => server.close(r));
+        process.removeListener('unhandledRejection', own);
+      }
+      expect(probeStatus()!.stats).toMatchObject({ blocked: 5, notBlockedOutsideRequest: 1 });
+    } finally {
+      for (const listener of runners) process.on('unhandledRejection', listener as never);
+      await protection.stop();
+    }
+  });
+
   it('run each Nitro request as a probe request through the runtime plugin', async () => {
     const lib = loadLib();
     const protection = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block', probes: true });
@@ -361,7 +464,7 @@ describe('probe rules delivered with the rule bundle', () => {
     } as never;
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
-      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-1');
+      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-2');
       await protection.refresh!();
       expect(calls.at(-1)!['X-Patchstack-Probe-Rules']).toBe('active=P1;pending=P2;unsupported=;rejected=');
       await protection.stop();
@@ -413,6 +516,72 @@ describe('probe detections', () => {
     expect(built).toBe(1);
     expect(ps.status().stats.violations).toBe(100);
     link.detach();
+  });
+
+  it('report an unsafe configuration as one, once in the log, never as a call that went unblocked', () => {
+    const recorded: any[] = [];
+    const events: any[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const link = linkProbes({ onProbe: (e) => events.push(e) }, { record: (d) => recorded.push(d) });
+      const lib = loadLib();
+      link.apply([{ ...probeRule, id: 'C1', action: 'configuration', mode: 'block' }], 'block');
+      // At startup, outside any request, as a library reads the application's settings.
+      expect(lib.parse('::ffff:10.0.0.0/8')).toBe('::ffff:10.0.0.0/8');
+      expect(lib.parse('::ffff:10.0.0.0/8')).toBe('::ffff:10.0.0.0/8');
+      expect(link.run({ method: 'GET', path: '/a' }, () => lib.parse('too long inside'))).toBe('too long inside');
+      expect(events).toHaveLength(3);
+      expect(events[0]).toEqual({ type: 'probe', ruleId: 'C1', probe: 'lib@1.0.0:index.js:exports.parse', phase: 'entry', action: 'configuration', mode: 'block', blocked: false, unsafeConfiguration: true });
+      expect(events.some((e) => e.outsideRequest)).toBe(false);
+      expect(recorded).toEqual([expect.objectContaining({ rule: { id: 'C1', category: 'probe-configuration', action: 'log' }, mode: 'dry-run' })]);
+      expect(warn.mock.calls.map((c) => c[0])).toEqual(['[patchstack] probe rule C1 found an unsafe configuration passed to lib@1.0.0:index.js:exports.parse']);
+      expect(probeStatus()!.stats).toMatchObject({ unsafeConfiguration: 3, violations: 0, blocked: 0, notBlockedOutsideRequest: 0 });
+      link.detach();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('go to the application\'s log, bounded, with `log` or PATCHSTACK_PROBES_LOG', () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const lib = loadLib();
+    try {
+      let now = 0;
+      const link = linkProbes({ log: true }, { now: () => now });
+      link.apply([probeRule], 'block');
+      expect(() => link.run({ method: 'POST', path: '/a' }, () => lib.parse('too long'))).toThrow(ProbeBlockedError);
+      lib.parse('too long');
+      expect(info.mock.calls.map((c) => c[0])).toEqual([
+        '[patchstack] probe rule P1 blocked lib@1.0.0:index.js:exports.parse in POST /a',
+        '[patchstack] probe rule P1 flagged lib@1.0.0:index.js:exports.parse, outside a request it could answer, so not blocked',
+      ]);
+      for (let i = 0; i < 100; i++) lib.parse('too long');
+      expect(info).toHaveBeenCalledTimes(60);
+      now += 60_000;
+      lib.parse('too long');
+      expect(info.mock.calls.slice(60).map((c) => c[0])).toEqual([
+        '[patchstack] 42 more probe events in the last minute were not logged',
+        expect.stringContaining('so not blocked'),
+      ]);
+      link.detach();
+
+      info.mockClear();
+      const quiet = linkProbes(true, {});
+      quiet.apply([probeRule], 'block');
+      lib.parse('too long');
+      expect(info).not.toHaveBeenCalled();
+      quiet.detach();
+
+      process.env.PATCHSTACK_PROBES_LOG = '1';
+      const fromEnv = linkProbes(true, {});
+      fromEnv.apply([probeRule], 'block');
+      lib.parse('too long');
+      expect(info).toHaveBeenCalledTimes(1);
+      fromEnv.detach();
+    } finally {
+      delete process.env.PATCHSTACK_PROBES_LOG;
+      info.mockRestore();
+    }
   });
 
   it('bound the activation state they report', () => {

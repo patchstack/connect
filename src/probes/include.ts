@@ -30,10 +30,10 @@ export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-d
  * hands requests to. Not build tooling, compilers or client code.
  *   - `nextjs`: the Node server (`dist/server`, the CommonJS build) and the bundled request runtimes
  *     (`dist/compiled/next-server/*.prod.js`, which also carry the React server).
- *   - `express`: Express's own code (4 in `lib`, 5 split into `router`), and the query, body, path,
- *     static-file, cookie and multipart parsers it uses.
- *   - `fastify`: Fastify's request pipeline, its router and query parser, and the official plugins whose
- *     fixes have advisories.
+ *   - `express`: Express's own code (4 in `lib`, 5 split into `router`), the query, body, path,
+ *     static-file, cookie and multipart parsers it uses, and `proxy-addr`, which reads its `trust proxy`.
+ *   - `fastify`: Fastify's request pipeline, its router and query parser, the official plugins whose
+ *     fixes have advisories, and the JWT libraries `@fastify/jwt` verifies tokens with.
  *   - `hono`: Hono, whose ESM and CommonJS builds both live under `dist`.
  *   - `nitro`: h3, Nitro's server runtime (v2 `nitropack`, v3 `nitro`) and Nuxt's app and server runtime.
  *   - `astro`: Astro's request pipeline, rendering and image endpoint, and the adapter helpers it runs.
@@ -43,26 +43,56 @@ export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-d
  *     Router server adapters.
  *   - `realtime`: WebSocket and socket.io servers and multipart parsers.
  *   - `advisories`: the packages with published advisories (`ADVISORY_PACKAGES`), the installer's base set.
+ *   - `next-externals`: on disk only, the app's production dependencies that Next.js leaves out of its
+ *     server build and loads from `node_modules` (its `serverExternalPackages` defaults, such as mongoose,
+ *     mongodb, pg and firebase-admin), with the packages they depend on.
  */
 export const PROBE_PROFILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   advisories: ADVISORY_PACKAGES,
   nextjs: Object.freeze(['next/dist/server/**', 'next/dist/compiled/next-server/*.prod.js']),
-  express: Object.freeze(['express/lib/**', 'express/index.js', 'router', 'qs', 'body-parser', 'path-to-regexp', 'send', 'serve-static', 'cookie', 'multer', 'append-field', 'busboy', 'dicer']),
-  fastify: Object.freeze(['fastify/fastify.js', 'fastify/lib/**', 'find-my-way', 'fast-querystring', 'secure-json-parse', '@fastify/static', '@fastify/multipart', '@fastify/busboy', '@fastify/express', '@fastify/reply-from', '@fastify/formbody', '@fastify/cookie']),
+  express: Object.freeze(['express/lib/**', 'express/index.js', 'router', 'qs', 'body-parser', 'path-to-regexp', 'send', 'serve-static', 'cookie', 'multer', 'append-field', 'busboy', 'dicer', 'proxy-addr']),
+  fastify: Object.freeze(['fastify/fastify.js', 'fastify/lib/**', 'find-my-way', 'fast-querystring', 'secure-json-parse', '@fastify/static', '@fastify/multipart', '@fastify/busboy', '@fastify/express', '@fastify/reply-from', '@fastify/formbody', '@fastify/cookie', '@fastify/jwt', 'fast-jwt', 'get-jwks']),
   hono: Object.freeze(['hono/dist/**']),
   nitro: Object.freeze(['h3', 'nitropack/dist/runtime/**', 'nitro/dist/runtime/**', 'nuxt/dist/app/**', 'nuxt/dist/core/runtime/**']),
   astro: Object.freeze(['astro/dist/core/**', 'astro/dist/runtime/**', 'astro/dist/assets/**', 'astro/dist/actions/runtime/**', 'astro/dist/i18n/**', '@astrojs/internal-helpers', '@astrojs/node']),
   sveltekit: Object.freeze(['@sveltejs/kit/src/runtime/**', '@sveltejs/kit/src/exports/node/**']),
   'react-router': Object.freeze(['react-router/dist/**', '@react-router/node', '@react-router/express', '@remix-run/server-runtime', '@remix-run/node', '@remix-run/express']),
   realtime: Object.freeze(['ws', 'engine.io', 'engine.io-parser', 'socket.io', 'socket.io-parser', 'busboy', 'dicer', 'multer', 'append-field', '@fastify/busboy']),
+  // Resolved by `probes instrument` from the app's own node_modules (`nextExternals` in disk.ts); a build
+  // plugin has nothing to add for it, since the packages it stands for are never part of a build.
+  'next-externals': Object.freeze([]),
 });
 
 /**
- * The edge targets' default set: the packages with advisories, and the profiles of the frameworks that
- * deploy to edge runtimes, so a Workers build of Hono, Nitro, Astro, SvelteKit or React Router has probes
- * in its framework without an `include`.
+ * Next.js's default `serverExternalPackages` that run in a deployed server, as of Next.js 16; `probes
+ * instrument` also reads the list from the installed Next.js. Build, test and lint tools on Next.js's list
+ * are left out.
  */
-export const EDGE_FRAMEWORK_PROFILES: readonly string[] = Object.freeze(['profile:hono', 'profile:nitro', 'profile:astro', 'profile:sveltekit', 'profile:react-router', '@tanstack/start-server-core']);
+export const NEXT_DEFAULT_EXTERNALS: readonly string[] = Object.freeze([
+  '@appsignal/nodejs', '@aws-sdk/client-s3', '@aws-sdk/s3-presigned-post', '@blockfrost/blockfrost-js', '@highlight-run/node',
+  '@huggingface/transformers', '@jpg-store/lucid-cardano', '@libsql/client', '@mikro-orm/core', '@mikro-orm/knex', '@node-rs/argon2',
+  '@node-rs/bcrypt', '@prisma/client', '@react-pdf/renderer', '@sentry/profiling-node', '@sparticuz/chromium', '@sparticuz/chromium-min',
+  '@statsig/statsig-node-core', '@xenova/transformers', '@zenstackhq/runtime', 'argon2', 'aws-crt', 'bcrypt', 'better-sqlite3', 'canvas',
+  'chromadb-default-embed', 'config', 'cpu-features', 'dd-trace', 'express', 'firebase-admin', 'htmlrewriter', 'isolated-vm', 'jsdom',
+  'keyv', 'libsql', 'mdx-bundler', 'mongodb', 'mongoose', 'newrelic', 'next-mdx-remote', 'next-seo', 'node-cron', 'node-pty',
+  'node-web-audio-api', 'onnxruntime-node', 'oslo', 'pg', 'pino', 'pino-pretty', 'pino-roll', 'puppeteer', 'puppeteer-core', 'ravendb',
+  'sharp', 'shiki', 'sqlite3', 'thread-stream', 'vscode-oniguruma', 'websocket', 'zeromq',
+]);
+
+/** Tools on Next.js's external list that never serve a request: not instrumented as externals. */
+export const NEXT_EXTERNAL_TOOLS: readonly string[] = Object.freeze([
+  '@alinea/generated', '@next/safe-image-optimization', '@swc/core', 'autoprefixer', 'cypress', 'eslint', 'import-in-the-middle', 'jest',
+  'playwright', 'playwright-core', 'postcss', 'prettier', 'prisma', 'require-in-the-middle', 'rimraf', 'ts-morph', 'ts-node', 'typescript',
+  'webpack',
+]);
+
+/**
+ * The edge targets' default set besides the packages with advisories: the profiles of the frameworks that
+ * deploy to edge runtimes, so a Workers build of Hono, Nitro, Astro, SvelteKit or React Router has probes
+ * in its framework without an `include`, and the edge middleware libraries with advisories (Clerk's route
+ * matching runs in Next.js middleware).
+ */
+export const EDGE_FRAMEWORK_PROFILES: readonly string[] = Object.freeze(['profile:hono', 'profile:nitro', 'profile:astro', 'profile:sveltekit', 'profile:react-router', '@tanstack/start-server-core', '@clerk/shared']);
 
 const PROFILE = /^profile:([a-z0-9-]+)$/;
 

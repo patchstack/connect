@@ -72,8 +72,9 @@ function defaultReport(event) {
   seen.add(key);
   let verb = event.blocked ? 'blocked' : event.action === 'block' ? 'would block' : 'flagged';
   if (event.inconclusive) verb = 'could not finish checking';
+  else if (event.unsafeConfiguration) verb = 'found an unsafe configuration passed to';
   else if (event.outsideRequest) verb = 'flagged (outside a request, so not blocked)';
-  console.warn(`[patchstack] probe rule ${event.ruleId} ${verb} a call to ${event.probe}`);
+  console.warn(`[patchstack] probe rule ${event.ruleId} ${verb} ${event.unsafeConfiguration ? '' : 'a call to '}${event.probe}`);
 }
 
 /** `node:async_hooks` where the runtime offers it without a static import (Node 20.16 and 22.3 on). */
@@ -188,6 +189,7 @@ function unhandledRejectionMode() {
     for (let i = flags.length - 1; i >= 0; i--) {
       const m = /^--unhandled-rejections=([a-z-]+)$/.exec(flags[i]);
       if (m) return m[1];
+      if (flags[i] === '--unhandled-rejections' && /^[a-z-]+$/.test(flags[i + 1] ?? '')) return flags[i + 1];
     }
   } catch {
     // The default.
@@ -272,11 +274,13 @@ export function installProbeRuntime() {
     tracking: null,
     continuation: null,
     fatalUncaught: uncaughtIsFatal(),
+    // Node reads the mode once at start-up; a later change to NODE_OPTIONS does not alter it.
+    rejectionMode: unhandledRejectionMode(),
     // Compiled rules that may block; with none, requests run without a request context at all.
     enforcing: 0,
     warnedNoContext: false,
     busy: 0,
-    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0 },
+    stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0 },
     errorsReported: new Set(),
     warned: new Set(),
   };
@@ -609,7 +613,21 @@ export function installProbeRuntime() {
     }
     if (resource === frame.entry) return true;
     // A throw in a promise continuation rejects that promise; the rejection guard answers it if nothing awaits it.
-    return frame.awaited === true && (resource instanceof Promise || (state.continuation !== null && resource === state.continuation));
+    if (frame.awaited !== true || !(resource instanceof Promise || (state.continuation !== null && resource === state.continuation))) return false;
+    // A request whose router does not await its handlers (Express 4's, through a guard's middleware in the
+    // server seam's request) relies on that guard alone. Node also calls the application's own `unhandledRejection` listeners, which may end the
+    // process, and `--unhandled-rejections=strict` raises before any listener: there it only reports.
+    return frame.contained !== true || rejectionsContainable();
+  };
+  const rejectionsContainable = () => {
+    try {
+      if (!state.fatalUncaught) return true;
+      // Strict mode raises the rejection as an uncaught exception before any rejection listener runs.
+      if (state.rejectionMode === 'strict') return process.listeners('uncaughtException').every((listener) => listener === onUncaught);
+      return process.listeners('unhandledRejection').every((listener) => listener === onRejection);
+    } catch {
+      return false;
+    }
   };
 
   // A block is meant to end one call, never the process. Two ways it could get further are watched from
@@ -697,7 +715,10 @@ export function installProbeRuntime() {
     const inconclusive = verdict !== true;
     const frame = currentFrame();
     const request = frame?.request ?? null;
+    // A configuration rule's match is a finding about how the application is set up, not a call to stop.
+    const configuration = !inconclusive && compiled.action === 'configuration';
     if (inconclusive) state.stats.inconclusive++;
+    else if (configuration) state.stats.unsafeConfiguration++;
     else state.stats.violations++;
     const enforcing = !inconclusive && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
     // A throw outside a request reaches no handler that turns it into a response — in an event listener or
@@ -731,6 +752,7 @@ export function installProbeRuntime() {
         blocked,
         ...(inconclusive ? { inconclusive: true } : {}),
         ...(outsideRequest ? { outsideRequest: true } : {}),
+        ...(configuration ? { unsafeConfiguration: true } : {}),
         ...(request ? { request } : {}),
       }, compiled.owner);
     } catch {
@@ -891,14 +913,32 @@ export function installProbeRuntime() {
   // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
   define('runInRequest', function runInRequest(request, fn, ...args) {
     if (!state.context || state.enforcing === 0 || state.forceMonitor) return fn(...args);
-    const { response, awaited, onBlock, ...described } = request ?? {};
+    const { response, awaited, contained, onBlock, ...described } = request ?? {};
+    // The same response already has an open request around this call (the server seam's, with a guard's
+    // middleware inside it): `fn` runs in that one, so what it knows — that a rejection in the request's
+    // promise chain is answered — still holds in what `fn` starts. A narrower request opened here would
+    // take its place for everything `fn` starts, and turn those blocks into reports. The caller's own
+    // `onBlock` answers the same response as the outer request's, so the outer one stands.
+    const outer = response ? currentFrame() : null;
+    if (outer !== null && frames.has(outer) && outer.open === true && outer.response === response) {
+      // A caller whose router does not await its handlers (Express 4, `node()`) leaves a rejection in the
+      // request's promise chain to the runtime's guard alone, which is safe only while nothing else listens.
+      if (awaited !== true) outer.contained = true;
+      const sync = outer.sync;
+      outer.sync = true;
+      try {
+        return state.context.run(outer, fn, ...args);
+      } finally {
+        outer.sync = sync;
+      }
+    }
     let entry = null;
     try {
       entry = state.tracking?.() ?? null;
     } catch {
       entry = null;
     }
-    const frame = { request: described, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
+    const frame = { request: described, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
     frames.add(frame);
     const close = () => {
       frame.open = false;

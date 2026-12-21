@@ -263,9 +263,11 @@ export interface CreateProtectionOptions {
    * upgrade a Node HTTP server receives, which this protection runs as a probe request (`serverSeam`, on
    * by default); elsewhere it reports. `onProbe` receives every violation (default: one console warning per
    * rule and function). `manifest` is a build's probe map, for a runtime that cannot read it from beside
-   * the build (an edge build with names left out of the bundle).
+   * the build (an edge build with names left out of the bundle). `log` writes each probe event to the
+   * application's log, at most 60 lines a minute; `PATCHSTACK_PROBES_LOG=1` does the same for a guard
+   * whose options cannot be changed. A `configuration` rule's match is logged once per rule either way.
    */
-  probes?: boolean | { onProbe?: (event: ProbeEvent) => void; manifest?: object; serverSeam?: boolean };
+  probes?: boolean | { onProbe?: (event: ProbeEvent) => void; manifest?: object; serverSeam?: boolean; log?: boolean };
   /** Explicit rule bundle (used as the token-less fallback). */
   rules?: unknown;
   /** Patchstack WAF token — pull live per-site rules from the API. */
@@ -591,7 +593,11 @@ export interface ProbeRule {
   title?: string;
   probe: { package: string; versions?: string; file?: string; function?: string; fingerprint?: string };
   check: ProbeCheck;
-  action?: 'block' | 'log';
+  /**
+   * `block` throws where `scope` allows and reports; `log` only reports; `configuration` reports a match as
+   * an unsafe configuration of the application (a trusted proxy range, a key it loads) and never blocks.
+   */
+  action?: 'block' | 'log' | 'configuration';
   mode?: 'monitor' | 'block';
   /**
    * Where a block may throw. `request` (default): only where the request handler receives the error.
@@ -605,13 +611,15 @@ export interface ProbeEvent {
   ruleId: string;
   probe: string;
   phase: 'entry' | 'return';
-  action: 'block' | 'log';
+  action: 'block' | 'log' | 'configuration';
   mode: 'monitor' | 'block';
   blocked: boolean;
   /** The check ran out of budget or met text past its size cap: neither a pass nor a violation. Never blocks. */
   inconclusive?: true;
   /** A blocking rule matched outside a request, where a throw would reach no handler, so it only reported. */
   outsideRequest?: true;
+  /** A `configuration` rule matched: the application passed an unsafe setting to the target. Never blocks. */
+  unsafeConfiguration?: true;
   /** The request the call was part of. */
   request?: { method: string | null; path: string | null };
 }
@@ -633,7 +641,7 @@ export interface ProbeStatus {
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
   rules: Array<{ id: string; action: string; mode: string; phase: string; probes: number }>;
-  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number };
+  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number };
 }
 
 export interface ProbeActivateOptions {

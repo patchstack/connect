@@ -244,7 +244,11 @@ describe('Vite plugin', () => {
     // What the config keeps external stays external.
     expect(bundled).toMatch(/from ["']kept["']/);
     expect(await build('unlisted', patchstackProbes({ include: ['other'] }))).toMatch(/from ["']edgecases["']/);
-    expect(patchstackProbes().config({}, { command: 'build' })).toEqual({ ssr: { noExternal: [...ADVISORY_PACKAGES] } });
+    // The default bundles the packages with advisories, less those that load parts of themselves by name.
+    const defaults = patchstackProbes().config({}, { command: 'build' })!.ssr.noExternal as string[];
+    expect(defaults).toEqual(expect.arrayContaining(['qs', 'liquidjs', 'jsonata', 'handlebars']));
+    expect(ADVISORY_PACKAGES.filter((n) => !defaults.includes(n)).sort()).toEqual(['@adonisjs/bodyparser', '@mikro-orm/core', '@payloadcms/drizzle', 'jspdf', 'mongoose', 'next-auth', 'protobufjs', 'sequelize']);
+    expect((patchstackProbes({ include: ['*', 'mongoose'] }).config({}, { command: 'build' })!.ssr.noExternal as string[])).toContain('mongoose');
     const external = await build('external', patchstackProbes({ bundleDependencies: false }));
     expect(external).not.toContain('edgecases@1.0.0');
     expect(patchstackProbes().config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();

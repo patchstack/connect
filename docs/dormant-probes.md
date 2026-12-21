@@ -121,8 +121,18 @@ body parsing that run before any guard are part of the request too. A block must
   page of its own.
 - After that, in Node, a throw is allowed only in the request's own continuation: the resource the
   request began in, or a promise continuation where the caller awaits the handler: `fetch(handler)`,
-  `express()` under Express 5 (whose router passes a rejected handler to its error handling) and the
-  Next.js server seam. Not `node()`, nor `express()` under Express 4, which ignores a handler's promise. A throw there rejects that promise, never stops the process. A timer or
+  `express()` under Express 5 (whose router passes a rejected handler to its error handling), the
+  Node and Next.js server seams, and `express()` and `node()` under Express 4 inside the Node server
+  seam: there the guard's middleware keeps the request the seam opened for the same response, so a
+  block in an `async` handler's continuation, or in a body parser registered after the guard, is
+  answered 403 wherever the guard stands in the middleware order. Since Express 4 ignores a handler's
+  promise, such a block becomes an unhandled rejection that only the runtime's own listener answers; it
+  is thrown only while that listener is the process's only `unhandledRejection` listener and
+  `--unhandled-rejections` is not `strict`, and reported otherwise, since an application's own listener
+  may end the process (under `--unhandled-rejections=strict`, while its own `uncaughtException`
+  listener is the only one). A plain Node handler with no guard, which Node does not await either, keeps
+  the seam's request and throws there. Without the seam (`serverSeam: false`), `node()` and Express 4's `express()`
+  report there. A throw there rejects that promise, never stops the process. A timer or
   stream callback the request started, an event listener, code still running after the response went
   out, and a promise nobody awaits get a report instead.
 - A block that still ends up as an unhandled rejection (an Express 4 async route, whose promise Express
@@ -159,7 +169,8 @@ modules loaded by then. Nothing is logged otherwise.
 the request-context support, and any key conflicts. Probe hits also travel the detection path request
 rules use, at most once a minute per rule and probe. The rules fetch says which probe rules took effect
 (`X-Patchstack-Probe-Rules: active=…;pending=…;unsupported=…;rejected=…`) and that the site can run
-them (`X-Patchstack-Probes: experimental-1`).
+them (`X-Patchstack-Probes: experimental-2`; `experimental-1` clients reject `action: "configuration"`,
+so rule delivery sends those only to `experimental-2` and later).
 
 Several protections in one process each keep their own probe rules; the runtime applies all of them, and
 stopping one removes only its rules.
@@ -271,7 +282,7 @@ still works.
 | webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
 | Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). Sets `bundlePagesRouterDependencies: true` unless the config sets it or `bundleDependencies: false`, and lists the probe map in `outputFileTracingIncludes` so standalone output carries it. Packages in `serverExternalPackages` stay external. |
 | No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
-| Any of the above, from the installer | `npx @patchstack/connect protect` (and `setup`) adds dormant probes by default, choosing what needs no NODE_OPTIONS and never the load-time hooks (on the benchmarks they cost 0.5-1 s at start-up and 45-120 MB): the plugin or module for a Vite or Nuxt config it can read; for Next.js the config wrapper, `probes instrument` before `next build` in the build script, and the `instrumentation.ts` hook (created, or merged into an existing `register()` function); for React Router and SvelteKit also `probes instrument` before the build (React Router's runtime stays external to the server build; adapter-node's bundler copies the instrumented `@sveltejs/kit/node` into `build/handler.js`); for Astro, Express, Fastify, NestJS and other servers without a bundler (Hono, Koa), `probes instrument` in the build script, or in `postinstall` where there is none. The step goes before the build only where a Connect build plugin is in the config (it puts the originals back in browser bundles); anywhere else it goes after the build, so no other bundler reads an instrumented file, and a server bundled without the plugin gets probes in the packages it keeps external. What `probes instrument` covers is `profile:advisories` (the packages with published advisories) and the framework's profile (`nextjs`, `react-router`, `sveltekit`, `astro`, `express`, `fastify`, `hono`, `nitro`), plus `profile:realtime` where the app depends on `ws`, `socket.io`, `engine.io`, `@fastify/websocket` or `express-ws`. The step it writes carries `--best-effort`: where it cannot instrument (no `node_modules`, a read-only folder, Yarn Plug'n'Play, another run holding the lock) it warns and exits 0, so it never fails a build or an install; in a workspace package it also instruments the workspace root's `node_modules`, where the package manager hoists dependencies. `--no-probes` leaves probes out; `--probes` is accepted and changes nothing. Running it again changes nothing; `protect --remove-probes` takes out what it added (the step wherever it now stands in the script, the Vite plugin, the Nuxt module, the Next.js wrapper and hook), in the app and in each workspace package, including what earlier versions wrote. Where a file has a shape it cannot edit, it prints the line to add. |
+| Any of the above, from the installer | `npx @patchstack/connect protect` (and `setup`) adds dormant probes by default, choosing what needs no NODE_OPTIONS and never the load-time hooks (on the benchmarks they cost 0.5-1 s at start-up and 45-120 MB): the plugin or module for a Vite or Nuxt config it can read; for Next.js the config wrapper, `probes instrument` before `next build` in the build script, and the `instrumentation.ts` hook (created, or merged into an existing `register()` function); for React Router and SvelteKit also `probes instrument` before the build (React Router's runtime stays external to the server build; adapter-node's bundler copies the instrumented `@sveltejs/kit/node` into `build/handler.js`); for Astro, Express, Fastify, NestJS and other servers without a bundler (Hono, Koa), `probes instrument` in the build script, or in `postinstall` where there is none. The step goes before the build only where a Connect build plugin is in the config (it puts the originals back in browser bundles); anywhere else it goes after the build, so no other bundler reads an instrumented file, and a server bundled without the plugin gets probes in the packages it keeps external. What `probes instrument` covers: on a Node server whose dependencies stay in `node_modules` (Express, Fastify, NestJS, Koa, Hono with `@hono/node-server` and other servers without a bundler; SvelteKit with `@sveltejs/adapter-node`, Astro with `@astrojs/node`, React Router with its Node server), `*` (every production dependency, framework internals left out), `profile:advisories` and the framework's profile, so a dependency carries probes before an advisory for it is published; for Next.js, `profile:advisories`, `profile:nextjs`, `profile:next-externals` (the production dependencies Next.js keeps out of its server build, such as mongoose, mongodb, pg and firebase-admin, and what they load) and the packages the config lists in `serverExternalPackages`; anywhere the server may run on an edge runtime (a `wrangler` config or dependency, a Cloudflare, Vercel or Netlify adapter, Hono without its Node server), only `profile:advisories` and the framework's profile. `profile:realtime` is added where the app depends on `ws`, `socket.io`, `engine.io`, `@fastify/websocket` or `express-ws`. The step it writes carries `--best-effort`: where it cannot instrument (no `node_modules`, a read-only folder, Yarn Plug'n'Play, another run holding the lock) it warns and exits 0, so it never fails a build or an install, and an `--include` entry this version does not know (a profile a newer installer wrote) is left out with a warning while the rest is instrumented; in a workspace package it also instruments the workspace root's `node_modules`, where the package manager hoists dependencies. `--no-probes` leaves probes out; `--probes` is accepted and changes nothing. Running it again changes nothing; `protect --remove-probes` takes out what it added (the step wherever it now stands in the script, the Vite plugin, the Nuxt module, the Next.js wrapper and hook), in the app and in each workspace package, including what earlier versions wrote. Where a file has a shape it cannot edit, it prints the line to add. |
 
 TypeScript and JSX sources in dependencies (`.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`; never `.d.ts`) are
 instrumented by the build plugins, each parsed as its extension says. The load-time and on-disk paths
@@ -283,7 +294,7 @@ Options common to every integration: `include` (what to instrument, below, or `'
 the load-time hooks, `plans-v3-build.json`; `false` turns it off). Edge targets instrument by default only
 packages with published advisories (`ADVISORY_PACKAGES`) and the profiles of the frameworks that deploy
 to edge runtimes (`EDGE_FRAMEWORK_PROFILES`: Hono, Nitro and h3, Astro, SvelteKit, React Router, TanStack
-Start's server core), since each probe costs a global and bundle bytes where both are scarce;
+Start's server core, and `@clerk/shared`, whose route matching runs in Next.js middleware), since each probe costs a global and bundle bytes where both are scarce;
 `include: '*'` instruments everything. Measured on minified Worker bundles of the framework alone, the
 framework profiles add 7.2 KB gzip to Hono 4 (478 probe references), 4.0 KB to h3 1 (182) and 19.5 KB to
 React Router 7 (988); an application's own code and dependencies come on top of the base size. Everywhere, framework internals are
@@ -303,7 +314,10 @@ An `include` or `exclude` entry is one of:
   `['*', 'profile:nextjs']` adds to the default rather than replace it.
 
 Naming a framework package, by name, pattern or profile, takes it in. `exclude` wins over `include`. The
-Vite plugin bundles the packages the entries name (a pattern bundles its package).
+Vite plugin bundles the packages the entries name (a pattern bundles its package); by default it bundles
+the packages with advisories, less those that load drivers, dialects or optional parts by name at run
+time (mongoose, sequelize, `@mikro-orm/core`, `@payloadcms/drizzle`, protobufjs, jspdf, next-auth,
+`@adonisjs/bodyparser`), which `probes instrument` covers where they are installed.
 
 Profiles, each limited to the files where a framework's security fixes land and the parsers it hands
 requests to:
@@ -312,8 +326,9 @@ requests to:
 |---|---|
 | `advisories` | the packages with published advisories (`ADVISORY_PACKAGES`) |
 | `nextjs` | `next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js` |
-| `express` | `express/lib/**`, `express/index.js`, `router`, `qs`, `body-parser`, `path-to-regexp`, `send`, `serve-static`, `cookie`, `multer`, `append-field`, `busboy`, `dicer` |
-| `fastify` | `fastify/fastify.js`, `fastify/lib/**`, `find-my-way`, `fast-querystring`, `secure-json-parse`, `@fastify/static`, `@fastify/multipart`, `@fastify/busboy`, `@fastify/express`, `@fastify/reply-from`, `@fastify/formbody`, `@fastify/cookie` |
+| `next-externals` | on disk only: the app's production dependencies on Next.js's default `serverExternalPackages` list (read from the installed Next.js, and known to this version), with the packages they load; build, lint and test tools on that list are left out |
+| `express` | `express/lib/**`, `express/index.js`, `router`, `qs`, `body-parser`, `path-to-regexp`, `send`, `serve-static`, `cookie`, `multer`, `append-field`, `busboy`, `dicer`, `proxy-addr` |
+| `fastify` | `fastify/fastify.js`, `fastify/lib/**`, `find-my-way`, `fast-querystring`, `secure-json-parse`, `@fastify/static`, `@fastify/multipart`, `@fastify/busboy`, `@fastify/express`, `@fastify/reply-from`, `@fastify/formbody`, `@fastify/cookie`, `@fastify/jwt`, `fast-jwt`, `get-jwks` |
 | `hono` | `hono/dist/**` |
 | `nitro` | `h3`, `nitropack/dist/runtime/**`, `nitro/dist/runtime/**`, `nuxt/dist/app/**`, `nuxt/dist/core/runtime/**` |
 | `astro` | `astro/dist/core/**`, `astro/dist/runtime/**`, `astro/dist/assets/**`, `astro/dist/actions/runtime/**`, `astro/dist/i18n/**`, `@astrojs/internal-helpers`, `@astrojs/node` |
@@ -334,8 +349,11 @@ off by default and can be switched on per package.
 default adds them: the build plugin, wrapper or module, the `probes instrument` step and, for Next.js,
 the `instrumentation.ts` hook. The guard files it wrote before are left as they are, or upgraded through
 their checksums as on any run; a guard file the app changed is never touched. A `probes instrument`
-step already in a script, with whatever include it has, is kept as it is, and the installer says what it
-would choose now. Nothing changes in an app
+step this or an earlier version wrote from profiles alone (with or without `*`) is brought up to today's
+include where it stands in the script (an Express app's `--include "profile:advisories,profile:express"`
+becomes `"*,profile:advisories,profile:express"`, and narrows again when an edge deploy target appears);
+one that names packages (changed by hand, or carrying the `serverExternalPackages` a Next.js config
+listed) is kept as it is, and the installer says what it would choose now. Nothing changes in an app
 until it is rebuilt with the new build step; a guard applies probe rules only once instrumented code has
 loaded, so an app that is not rebuilt runs as before. `protect --no-probes` on an install leaves its
 probe wiring in place; `protect --remove-probes` takes it out.
@@ -403,9 +421,24 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   give most chunks the same stem (`chunk`), so it narrows little, and the function or fingerprint decides. The runtime reports such targets through
   `onError`, once per rule, and `npx @patchstack/connect probes lint <rules.json>` checks a rule file
   for them and for anything the runtime would reject.
-- `action`: `block` (default) or `log`. `mode`: `monitor` (default) or `block`. A rule blocks only when its
-  action is `block`, its mode is `block`, protection runs in block mode, and the call happens inside a
-  request.
+- `action`: `block` (default), `log` or `configuration`. `mode`: `monitor` (default) or `block`. A rule
+  blocks only when its action is `block`, its mode is `block`, protection runs in block mode, and the call
+  happens inside a request. A `configuration` rule targets a function that receives the application's own
+  settings (proxy-addr's trusted ranges, a key fast-jwt is given): a match is reported as an unsafe
+  configuration (`unsafeConfiguration: true` on the event, category `probe-configuration` on the
+  detection, `stats.unsafeConfiguration`), said once per rule and function in the application's log, never
+  blocks, and is never counted or reported as a call that went unblocked outside a request. It sees a
+  setting that reaches its target while probe rules are active: one read per request or per token, or
+  applied after the guard has its rules. A setting applied once at startup before that, such as an
+  Express `trust proxy` set before the installed guard builds its protection on the first request, is
+  not seen.
+- Positional names: an unnamed function is named by its place in the file (`anon@1369:19.lookup`), which
+  any rebuild or release moves. `probes lint` and the runtime warn about a target named that way without
+  a `fingerprint`; add the fingerprint, which `findProbes()` and the probe map give.
+- Probe events in the application's log: `PATCHSTACK_PROBES_LOG=1` (or `probes: { log: true }`) writes one
+  line per probe event, what the rule did, to which function and in which request (`[patchstack] probe
+  rule R blocked liquidjs@10.25.7:dist/liquid.node.js:Value.getFilter in POST /liquid`), at most 60
+  lines a minute, for an installed guard whose options cannot be changed.
 - A blocked call throws `ProbeBlockedError` with the message `Blocked by Patchstack` and status 403. The rule
   ID and probe are on non-enumerable fields, so an application that serialises the error does not reveal
   its dependencies, and its stack is the message alone, with no frames: a development error page that

@@ -7,15 +7,16 @@ import { instrumentOnDisk } from '../../src/probes/disk.js';
 
 // A plain Express app, deployed as is: `probes instrument` from its build script, then `node server.js`
 // with no preload and no NODE_OPTIONS. A probe in a dependency blocks inside a request, in the handler
-// itself and, where the router awaits handlers (Express 5), after an `await`; the request is answered 403
-// even where the app catches the error and answers it with its own page. Express 4 ignores a handler's
-// promise, so there a block after an `await` would reach no one: it is reported and the call goes on.
-// Express 5 is the repository's own; set PS_TEST_EXPRESS4 to an Express 4 package folder to run the same
-// checks on it.
-const versions: [string, string, boolean][] = [['Express 5', join(repoRoot, 'node_modules', 'express'), true]];
-if (process.env.PS_TEST_EXPRESS4) versions.push(['Express 4', process.env.PS_TEST_EXPRESS4, false]);
+// itself and after an `await`; the request is answered 403 even where the app catches the error and
+// answers it with its own page. Express 4 ignores a handler's promise; the guard's middleware keeps the
+// request the Node server seam opened, whose blocks are answered either way.
+// Express 5 and Express 4 (the `express4` dev dependency) both.
+const versions: [string, string][] = [
+  ['Express 5', join(repoRoot, 'node_modules', 'express')],
+  ['Express 4', join(repoRoot, 'node_modules', 'express4')],
+];
 
-describe.each(versions)('%s app instrumented on disk, started without a preload', (_name, expressDir, awaits) => {
+describe.each(versions)('%s app instrumented on disk, started without a preload', (_name, expressDir) => {
   const scratch = scratchDir('express-deploy');
   const app = join(scratch.dir, 'app');
   let child: ChildProcess;
@@ -55,13 +56,9 @@ describe.each(versions)('%s app instrumented on disk, started without a preload'
   });
 
   for (const route of ['sync', 'async', 'caught']) {
-    it(`answers 403 for a block in a ${route} handler where the router awaits it, and passes benign input`, async () => {
+    it(`answers 403 for a block in a ${route} handler, and passes benign input`, async () => {
       expect(await (await fetch(`${base}/${route}?q=ok`)).text()).toBe('ok OK');
       const blocked = await fetch(`${base}/${route}?q=too-long`);
-      if (route !== 'sync' && !awaits) {
-        expect(blocked.status).toBe(200);
-        return;
-      }
       expect(blocked.status).toBe(403);
       expect(blocked.headers.get('cache-control')).not.toMatch(/public/);
       expect(await blocked.text()).toContain('blocked by Patchstack');

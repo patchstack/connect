@@ -6,7 +6,7 @@ const freeze = (value) => {
 
 export const PROBE_CONTRACT = freeze({
   "$comment": "EXPERIMENTAL probe rule schema. Not part of rule-contract.json or any published rule contract version; pending a future contract version that adopts it. Probe rules travel in the rule bundle field named below, which consumers of the current contract ignore. src/protect/probes/probe-contract.js is generated from this file by scripts/emit-probe-contract.mjs.",
-  "version": "experimental-1",
+  "version": "experimental-2",
   "bundle_field": "experimental_probes",
   "kind": "probe",
   "rule_fields": [
@@ -32,8 +32,10 @@ export const PROBE_CONTRACT = freeze({
   },
   "actions": [
     "block",
-    "log"
+    "log",
+    "configuration"
   ],
+  "action_description": "block: a violation throws where the scope allows it, and is reported. log: a violation is only reported. configuration: the target sees the application's own configuration (a trusted proxy range, a key it loads), usually at startup; a match is reported as an unsafe configuration, never blocks, and is never counted as a call that should have been blocked.",
   "modes": [
     "monitor",
     "block"

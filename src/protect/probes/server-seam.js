@@ -28,7 +28,7 @@ const isBlock = (error) => error !== null && typeof error === 'object' && error.
 function pathOf(url) {
   if (typeof url !== 'string') return null;
   const at = url.search(/[?#]/);
-  return at === -1 ? url : url.slice(0, at);
+  return (at === -1 ? url : url.slice(0, at)).slice(0, 512);
 }
 
 function builtin(name) {

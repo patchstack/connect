@@ -115,17 +115,17 @@ describe('protect --probes', () => {
     const built = app({}, { express: '5' }, { build: 'tsc -p .', start: 'node dist/server.js' });
     const before = text(built, 'package.json');
     expect(wireProbes(built, 'express')).toEqual({ changed: ['package.json'], hint: null });
-    expect(JSON.parse(text(built, 'package.json')).scripts).toEqual({ build: 'tsc -p . && patchstack-connect probes instrument --include "profile:advisories,profile:express" --best-effort', start: 'node dist/server.js' });
+    expect(JSON.parse(text(built, 'package.json')).scripts).toEqual({ build: 'tsc -p . && patchstack-connect probes instrument --include "*,profile:advisories,profile:express" --best-effort', start: 'node dist/server.js' });
     expect(wireProbes(built, 'express').changed).toEqual([]);
     expect(unwireProbes(built).changed).toEqual(['package.json']);
     expect(text(built, 'package.json')).toBe(before);
 
     const plain = app({}, { fastify: '5' }, { start: 'node server.js' });
     wireProbes(plain, 'fastify');
-    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:fastify" --best-effort');
+    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe('patchstack-connect probes instrument --include "*,profile:advisories,profile:fastify" --best-effort');
     const hooked = app({}, { koa: '2' }, { postinstall: 'prisma generate' });
     wireProbes(hooked, 'generic');
-    expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument --include "profile:advisories" --best-effort');
+    expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument --include "*,profile:advisories" --best-effort');
     unwireProbes(hooked);
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
   });
@@ -137,14 +137,65 @@ describe('protect --probes', () => {
       return /--include "([^"]*)"/.exec(JSON.parse(text(dir, 'package.json')).scripts.build)?.[1];
     };
     expect(include('astro', { astro: '5' })).toBe('profile:advisories,profile:astro');
-    expect(include('nestjs', { '@nestjs/core': '11' })).toBe('profile:advisories,profile:express');
-    expect(include('nestjs', { '@nestjs/core': '11', '@nestjs/platform-fastify': '11' })).toBe('profile:advisories,profile:fastify');
-    expect(include('generic', { hono: '4' })).toBe('profile:advisories,profile:hono');
-    expect(include('express', { express: '5', 'socket.io': '4' })).toBe('profile:advisories,profile:express,profile:realtime');
+    expect(include('nestjs', { '@nestjs/core': '11' })).toBe('*,profile:advisories,profile:express');
+    expect(include('nestjs', { '@nestjs/core': '11', '@nestjs/platform-fastify': '11' })).toBe('*,profile:advisories,profile:fastify');
+    expect(include('generic', { koa: '2' })).toBe('*,profile:advisories');
+    expect(include('express', { express: '5', 'socket.io': '4' })).toBe('*,profile:advisories,profile:express,profile:realtime');
     // A Vite stack with no framework profile gets the instrument step only for a realtime server.
     const vite = app({ 'vite.config.ts': 'export default {};\n' }, { ws: '8' }, { build: 'vite build' });
     expect(wireProbes(vite, 'tanstack-start').changed).toEqual(['vite.config.ts', 'package.json']);
     expect(JSON.parse(text(vite, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:realtime" --best-effort && vite build');
+  });
+
+  it('instrument every production dependency on a Node server, and only the curated set where the server may run on an edge runtime', () => {
+    const include = (stack: string, deps: Record<string, string>, files: Record<string, string> = {}) => {
+      const dir = app({ 'vite.config.ts': 'export default {};\n', ...files }, deps, { build: 'vite build' });
+      wireProbes(dir, stack);
+      return /--include "([^"]*)"/.exec(JSON.parse(text(dir, 'package.json')).scripts.build)?.[1];
+    };
+    expect(include('sveltekit', { '@sveltejs/adapter-node': '5' })).toBe('*,profile:advisories,profile:sveltekit');
+    expect(include('sveltekit', { '@sveltejs/adapter-cloudflare': '7' })).toBe('profile:advisories,profile:sveltekit');
+    expect(include('react-router', { '@react-router/node': '7', '@react-router/serve': '7' })).toBe('*,profile:advisories,profile:react-router');
+    expect(include('react-router', { '@react-router/node': '7', '@cloudflare/vite-plugin': '1' })).toBe('profile:advisories,profile:react-router');
+    expect(include('astro', { astro: '5', '@astrojs/node': '9' })).toBe('*,profile:advisories,profile:astro');
+    expect(include('express', { express: '5' })).toBe('*,profile:advisories,profile:express');
+    expect(include('generic', { hono: '4' }, { 'wrangler.toml': 'name = "app"\n' })).toBe('profile:advisories,profile:hono');
+    // Hono runs anywhere; on Node only with its Node server.
+    expect(include('generic', { hono: '4' })).toBe('profile:advisories,profile:hono');
+    expect(include('generic', { hono: '4', '@hono/node-server': '1' })).toBe('*,profile:advisories,profile:hono');
+    expect(include('astro', { astro: '5', '@astrojs/node': '9', '@astrojs/netlify': '6' })).toBe('profile:advisories,profile:astro');
+  });
+
+  it('give Next.js the packages its config keeps out of the server build', () => {
+    const config = "export default {\n  serverExternalPackages: ['@acme/db', 'pino', process.env.X],\n  experimental: { serverComponentsExternalPackages: ['knex'] },\n};\n";
+    const dir = app({ ...guard, 'next.config.mjs': config }, { next: '16.0.0' }, { build: 'next build' });
+    wireProbes(dir, 'nextjs');
+    const build = JSON.parse(text(dir, 'package.json')).scripts.build;
+    expect(build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:nextjs,profile:next-externals,@acme/db,knex,pino" --best-effort && next build');
+    unwireProbes(dir);
+    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('next build');
+  });
+
+  it('bring a step an earlier version wrote up to today\'s include, and keep one changed by hand', () => {
+    const earlier = app({}, { express: '4' }, { build: 'tsc && patchstack-connect probes instrument --include "profile:advisories,profile:express" --best-effort', start: 'node dist/server.js' });
+    expect(wireProbes(earlier, 'express').changed).toEqual(['package.json']);
+    expect(JSON.parse(text(earlier, 'package.json')).scripts.build).toBe('tsc && patchstack-connect probes instrument --include "*,profile:advisories,profile:express" --best-effort');
+    expect(wireProbes(earlier, 'express').changed).toEqual([]);
+    // This version's own step follows the app: an edge deploy target added later narrows it.
+    writeFileSync(path.join(earlier, 'wrangler.toml'), 'name = "app"\n');
+    expect(wireProbes(earlier, 'express').changed).toEqual(['package.json']);
+    expect(JSON.parse(text(earlier, 'package.json')).scripts.build).toBe('tsc && patchstack-connect probes instrument --include "profile:advisories,profile:express" --best-effort');
+    // A legacy upper-case package name from a Next.js config is still the installer's own step to remove.
+    const next = app({ 'next.config.mjs': "export default { serverExternalPackages: ['JSONStream'] };\n" }, { next: '16.0.0' }, { build: 'next build' });
+    wireProbes(next, 'nextjs');
+    expect(JSON.parse(text(next, 'package.json')).scripts.build).toContain(',JSONStream" --best-effort && next build');
+    unwireProbes(next);
+    expect(JSON.parse(text(next, 'package.json')).scripts.build).toBe('next build');
+    for (const own of ['tsc && patchstack-connect probes instrument --include "qs,lodash"', 'tsc && patchstack-connect probes instrument --include "profile:advisories,profile:express,lodash" --best-effort']) {
+      const edited = app({}, { express: '4' }, { build: own });
+      expect(wireProbes(edited, 'express').changed).toEqual([]);
+      expect(JSON.parse(text(edited, 'package.json')).scripts.build).toBe(own);
+    }
   });
 
   it('take the step out wherever setup put it in the chain, and the Vite plugin and Nuxt module with it', async () => {
@@ -213,7 +264,7 @@ describe('protect --probes', () => {
     const dir = app({ ...guard, 'next.config.mjs': 'export default { reactStrictMode: true };\n' }, { next: '16.0.0' }, { build: 'next build', start: 'next start' });
     const result = wireProbes(dir, 'nextjs');
     expect(result).toEqual({ changed: ['next.config.mjs', 'package.json', 'instrumentation.ts'], hint: null });
-    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:nextjs" --best-effort && next build');
+    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:nextjs,profile:next-externals" --best-effort && next build');
     const hook = text(dir, 'instrumentation.ts');
     expect(hook).toContain('export async function register() {');
     expect(hook).toContain('process.env.NEXT_RUNTIME === "nodejs"');
@@ -255,7 +306,7 @@ describe('protect --probes', () => {
     const crlf = app({}, { express: '5' });
     writeFileSync(path.join(crlf, 'package.json'), '{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "tsc"\r\n  }\r\n}\r\n');
     wireProbes(crlf, 'express');
-    expect(text(crlf, 'package.json')).toBe('{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "tsc && patchstack-connect probes instrument --include \\"profile:advisories,profile:express\\" --best-effort"\r\n  }\r\n}\r\n');
+    expect(text(crlf, 'package.json')).toBe('{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "tsc && patchstack-connect probes instrument --include \\"*,profile:advisories,profile:express\\" --best-effort"\r\n  }\r\n}\r\n');
 
     const cjs = "module.exports = { other: 1 };\n";
     const dir = app({ ...guard, 'instrumentation.js': cjs, 'next.config.mjs': 'export default {};\n' }, { next: '16.0.0' });

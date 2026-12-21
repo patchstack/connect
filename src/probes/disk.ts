@@ -39,7 +39,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
-import { FRAMEWORK_PACKAGES, fileFilter } from './include.js';
+import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter } from './include.js';
 import { compiler, planProbes, renderPlan } from './transform.js';
 
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
@@ -96,7 +96,10 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   for (const root of roots) {
     // The default set: the production dependencies, framework internals left out unless named.
     const production = productionPackages(root);
-    const selects = fileFilter(options.include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
+    const include = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
+      ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
+      : options.include;
+    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
     const release = options.dryRun ? () => {} : lock(root);
     try {
       for (const file of scripts(root)) {
@@ -232,6 +235,34 @@ function nodeModulesRoots(dir: string): string[] {
   return existsSync(nested) ? [nested] : [];
 }
 
+const NEXT_EXTERNALS = 'profile:next-externals';
+
+/**
+ * What `profile:next-externals` stands for under `root`: the production dependencies that Next.js keeps
+ * out of its server build — its default `serverExternalPackages`, from the installed Next.js where it can
+ * be read and from the list known to this version — and the packages those load in turn. Framework
+ * internals and build tools are left out. Empty where the app does not depend on Next.js.
+ */
+function nextExternals(root: string, production: Set<string> | null): string[] {
+  const next = resolvePackage(dirname(root), 'next');
+  if (next === null) return [];
+  const listed = new Set(NEXT_DEFAULT_EXTERNALS);
+  for (const name of ['server-external-packages.jsonc', 'server-external-packages.json']) {
+    try {
+      // JSON with line comments: Next.js 15 and later. A package name never holds `//`.
+      const text = readFileSync(join(next, 'dist', 'lib', name), 'utf8').replace(/\/\/.*$/gm, '').replace(/,(\s*\])/, '$1');
+      for (const entry of JSON.parse(text) as unknown[]) if (typeof entry === 'string') listed.add(entry);
+      break;
+    } catch {
+      // Not in this version; the known list stands.
+    }
+  }
+  for (const tool of NEXT_EXTERNAL_TOOLS) listed.delete(tool);
+  const used = [...listed].filter((name) => production === null || production.has(name));
+  const closure = dependencyClosure(dirname(root), used);
+  return [...closure].filter((name) => !FRAMEWORK_PACKAGES.includes(name) && !NEXT_EXTERNAL_TOOLS.includes(name) && (production === null || production.has(name)));
+}
+
 /**
  * The names of the packages the application needs at run time: `dependencies`, `optionalDependencies`
  * and `peerDependencies` of the package.json beside `node_modules`, and theirs, resolved the way Node
@@ -244,14 +275,22 @@ function productionPackages(root: string): Set<string> | null {
   } catch {
     return null;
   }
-  const runtimeDeps = (pkg: Record<string, unknown>) => [
+  return dependencyClosure(dirname(root), runtimeDependencies(manifest));
+}
+
+function runtimeDependencies(pkg: Record<string, unknown>): string[] {
+  return [
     ...Object.keys((pkg.dependencies as object | undefined) ?? {}),
     ...Object.keys((pkg.optionalDependencies as object | undefined) ?? {}),
     ...Object.keys((pkg.peerDependencies as object | undefined) ?? {}),
   ];
+}
+
+/** `start` and every package they need at run time, resolved from `from` the way Node resolves them. */
+function dependencyClosure(base: string, start: readonly string[]): Set<string> {
   const names = new Set<string>();
   const seen = new Set<string>();
-  const queue: Array<[string, string]> = runtimeDeps(manifest).map((name) => [dirname(root), name]);
+  const queue: Array<[string, string]> = start.map((name) => [base, name]);
   while (queue.length > 0) {
     const [from, name] = queue.pop()!;
     const dir = resolvePackage(from, name);
@@ -260,7 +299,7 @@ function productionPackages(root: string): Set<string> | null {
     seen.add(dir);
     try {
       const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
-      for (const dep of runtimeDeps(pkg)) queue.push([dir, dep]);
+      for (const dep of runtimeDependencies(pkg)) queue.push([dir, dep]);
     } catch {
       // A package without a readable package.json brings nothing else in.
     }

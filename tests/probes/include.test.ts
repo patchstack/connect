@@ -34,7 +34,12 @@ describe('include and exclude', () => {
   });
 
   it('ship a valid profile per framework, and take the edge frameworks into the edge default set', () => {
-    expect(Object.keys(PROBE_PROFILES).sort()).toEqual(['advisories', 'astro', 'express', 'fastify', 'hono', 'nextjs', 'nitro', 'react-router', 'realtime', 'sveltekit']);
+    expect(Object.keys(PROBE_PROFILES).sort()).toEqual(['advisories', 'astro', 'express', 'fastify', 'hono', 'next-externals', 'nextjs', 'nitro', 'react-router', 'realtime', 'sveltekit']);
+    // Resolved from the app's node_modules on disk; nothing for a build plugin.
+    expect(expandEntries(['profile:next-externals'])).toEqual([]);
+    expect(PROBE_PROFILES.express).toContain('proxy-addr');
+    expect(PROBE_PROFILES.fastify).toEqual(expect.arrayContaining(['fast-jwt', 'get-jwks']));
+    expect(ADVISORY_PACKAGES).toEqual(expect.arrayContaining(['liquidjs', 'jsonata', 'mongoose', 'sequelize', '@mikro-orm/core', 'protobufjs', 'sanitize-html', '@auth/core', 'next-auth']));
     for (const [name, entries] of Object.entries(PROBE_PROFILES)) {
       for (const entry of entries) expect(includeEntryProblem(entry), `${name}: ${entry}`).toBeNull();
     }
@@ -50,6 +55,7 @@ describe('include and exclude', () => {
     expect(edge('@sveltejs/kit', 'src/runtime/server/respond.js')).toBe(true);
     expect(edge('qs', 'lib/parse.js')).toBe(true);
     expect(edge('express', 'lib/router/layer.js')).toBe(false);
+    expect(edge('@clerk/shared', 'dist/pathMatcher-AB12cd34.mjs')).toBe(true);
   });
 
   it('expands profiles, and takes `*` in a list as the default set', () => {

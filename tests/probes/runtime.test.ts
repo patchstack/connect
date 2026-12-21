@@ -664,6 +664,16 @@ describe('probe rules for packages that ship hashed chunks', () => {
     expect(probeRuleWarnings({ id: 'Q', probe: { package: 'qs', file: 'lib/parse.js', function: 'parseObject' } })).toEqual([]);
   });
 
+  it('warn about a target named by its line and column without a fingerprint', () => {
+    const rule = (probe: object) => ({ id: 'A', probe: { package: 'jsonata', ...probe }, check: { on: 'arg:1', type: 'present' } });
+    for (const name of ['anon@1:323.anon@1369:19.lookup', 'anon@12:4', 'Parser.anon@3:10']) {
+      expect(probeRuleWarnings(rule({ function: name }))).toEqual([expect.stringMatching(/line and column.*probe\.fingerprint/)]);
+      expect(probeRuleWarnings(rule({ function: name, fingerprint: '1a2b3c4d' }))).toEqual([]);
+    }
+    expect(probeRuleWarnings(rule({ function: 'anonymous.lookup' }))).toEqual([]);
+    expect(probeRuleWarnings(rule({ fingerprint: '1a2b3c4d' }))).toEqual([]);
+  });
+
   it('resolve a rule naming one build of a chunk in the next build, and say so once', () => {
     resetProbeGlobals();
     const errors: string[] = [];

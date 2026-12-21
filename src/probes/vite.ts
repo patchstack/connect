@@ -35,13 +35,21 @@ export interface ViteProbeOptions extends ProbeBuildOptions {
   /** Where the server code runs. Default: `edge` for an environment that resolves `workerd`, `worker` or `edge-light`, or targets `webworker`; otherwise `node`. */
   target?: ProbeTarget;
   /**
-   * Bundle the packages `include` lists (by default, those with published advisories) into the SSR build
-   * so they get probes (`ssr.noExternal`). Default true, unless the config sets `ssr.noExternal` itself.
+   * Bundle the packages `include` lists (by default, those with published advisories, less the ORMs and
+   * others that load parts of themselves by name at run time) into the SSR build so they get probes
+   * (`ssr.noExternal`). Default true, unless the config sets `ssr.noExternal` itself.
    * Set false for a server that must load its dependencies from `node_modules` at run time, and use the
    * load-time hooks or the on-disk path for them.
    */
   bundleDependencies?: boolean;
 }
+
+/**
+ * Packages with advisories that the default list leaves external: they load drivers, dialects or optional
+ * parts by name at run time, which a bundle cannot follow. On a Node server `probes instrument` gives them
+ * probes where they are installed; naming one in `include` bundles it anyway.
+ */
+const KEEP_EXTERNAL = new Set(['mongoose', 'sequelize', '@mikro-orm/core', '@payloadcms/drizzle', 'protobufjs', 'jspdf', 'next-auth', '@adonisjs/bodyparser']);
 
 interface UserConfigLike {
   ssr?: { noExternal?: unknown };
@@ -130,7 +138,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       if (user?.ssr?.noExternal !== undefined) return null;
       // Package names only: a file pattern or profile bundles its package. `*` keeps the default list.
       const include = Array.isArray(options.include) ? options.include : ['*'];
-      bundling = [...new Set([...includedPackageNames(include), ...(include.includes('*') ? ADVISORY_PACKAGES : [])])];
+      bundling = [...new Set([...includedPackageNames(include), ...(include.includes('*') ? ADVISORY_PACKAGES.filter((name) => !KEEP_EXTERNAL.has(name)) : [])])];
       return { ssr: { noExternal: [...bundling] } };
     },
     buildEnd(error) {

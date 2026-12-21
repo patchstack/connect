@@ -45,7 +45,7 @@ export function probeRuleProblem(rule) {
     return 'probe rule needs an id';
   }
   if (rule.kind !== undefined && rule.kind !== 'probe') return 'kind must be "probe"';
-  if (rule.action !== undefined && !PROBE_RULE_ACTIONS.includes(rule.action)) return 'action must be block or log';
+  if (rule.action !== undefined && !PROBE_RULE_ACTIONS.includes(rule.action)) return 'action must be block, log or configuration';
   if (rule.mode !== undefined && !PROBE_RULE_MODES.includes(rule.mode)) return 'mode must be monitor or block';
   if (rule.scope !== undefined && !PROBE_RULE_SCOPES.includes(rule.scope)) return 'scope must be request or caller';
   if (rule.title !== undefined && (typeof rule.title !== 'string' || rule.title.length > PROBE_RULE_LIMITS.maxFieldLength)) {
@@ -97,6 +97,9 @@ export function probeFileMatches(ruleFile, moduleFile) {
   return stem !== null && hashedFileStem(moduleFile) === stem;
 }
 
+// A segment of the qualified name given to an unnamed function: `anon@<line>:<column>`.
+const POSITIONAL_NAME = /(?:^|\.)anon@\d+:\d+(?:\.|$)/;
+
 /**
  * Advice about a usable probe rule: targets that work today but break with the next release of the
  * package. Rules for packages that ship hashed chunks should leave `file` out and target the function by
@@ -105,7 +108,13 @@ export function probeFileMatches(ruleFile, moduleFile) {
 export function probeRuleWarnings(rule) {
   const warnings = [];
   const target = rule?.probe;
-  if (!target || typeof target !== 'object' || typeof target.file !== 'string') return warnings;
+  if (!target || typeof target !== 'object') return warnings;
+  // An unnamed function is named by where it sits in its file (`anon@12:4`), which any rebuild or release
+  // of the package moves; its fingerprint, taken from its source, stays the same.
+  if (typeof target.function === 'string' && POSITIONAL_NAME.test(target.function) && target.fingerprint === undefined) {
+    warnings.push(`probe.function "${target.function.slice(0, 128)}" names an unnamed function by its line and column, which any rebuild or release of the package changes: add probe.fingerprint (findProbes() and the probe map give it)`);
+  }
+  if (typeof target.file !== 'string') return warnings;
   if (hashedFileStem(target.file) !== null) {
     warnings.push(`probe.file "${target.file.slice(0, 128)}" names a build chunk with a content hash; it matches any chunk with the same stem in its folder, under any hash, and a release can move the function to another chunk: leave file out and target by function or fingerprint`);
   } else if (HASHED_CHUNK_PACKAGES.includes(target.package)) {

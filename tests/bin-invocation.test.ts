@@ -110,7 +110,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n");
         spawnSync(process.execPath, [bin, 'protect', ...flags], { cwd: project, encoding: 'utf8' });
         const build = JSON.parse(readFileSync(path.join(project, 'package.json'), 'utf8')).scripts.build;
-        expect(build.includes('probes instrument --include "profile:advisories,profile:express"'), flags.join(' ') || 'no flag').toBe(expected);
+        expect(build.includes('probes instrument --include "*,profile:advisories,profile:express"'), flags.join(' ') || 'no flag').toBe(expected);
       } finally {
         rmSync(project, { recursive: true, force: true });
       }
@@ -132,10 +132,31 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       mkdirSync(path.join(project, 'node_modules', 'qs'), { recursive: true });
       writeFileSync(path.join(project, 'node_modules', 'qs', 'package.json'), JSON.stringify({ name: 'qs', version: '6.10.2' }));
       writeFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
-      const hoisted = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs', '--best-effort'], { cwd: path.join(project, 'apps', 'web'), encoding: 'utf8' });
+      // A profile this version does not know (a step a newer installer wrote) is left out, the rest instrumented.
+      const hoisted = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'profile:from-the-future,qs', '--best-effort'], { cwd: path.join(project, 'apps', 'web'), encoding: 'utf8' });
       expect(hoisted.status).toBe(0);
+      expect(hoisted.stderr).toContain('unknown profile "from-the-future"');
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'profile:from-the-future'], { cwd: project, encoding: 'utf8' }).status).toBe(1);
       expect(hoisted.stdout).toContain("instrumenting the root's node_modules too");
       expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toContain('__patchstack_probes');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('probes lint warns about a target named by line and column without a fingerprint', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-lint-'));
+    try {
+      const rule = (id: string, probe: object) => ({ id, kind: 'probe', probe: { package: 'jsonata', ...probe }, check: { on: 'arg:1', type: 'present' }, action: 'block', mode: 'block' });
+      writeFileSync(path.join(project, 'rules.json'), JSON.stringify([
+        rule('positional', { function: 'anon@1:323.anon@1369:19.lookup' }),
+        rule('fingerprinted', { function: 'anon@1:323.anon@1369:19.lookup', fingerprint: '1a2b3c4d' }),
+        rule('named', { function: 'Value.getFilter' }),
+      ]));
+      const result = spawnSync(process.execPath, [bin, 'probes', 'lint', 'rules.json'], { cwd: project, encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      expect(result.stderr.trim().split('\n')).toEqual([expect.stringMatching(/^warning positional: probe\.function "anon@1:323\.anon@1369:19\.lookup" names an unnamed function by its line and column/)]);
+      expect(result.stdout).toContain('3 probe rules usable, 0 rejected, 1 warnings.');
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

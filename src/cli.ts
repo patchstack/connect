@@ -2627,14 +2627,27 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       return 1;
     };
     const { includeEntryProblem } = await import('./probes/include.js');
-    const entries = [...(list('include') ?? []).map((e) => [e, false] as const), ...(list('exclude') ?? []).map((e) => [e, true] as const)];
-    for (const [entry, exclude] of entries) {
-      const problem = includeEntryProblem(entry, { exclude });
-      if (problem) {
-        console.error(`--include / --exclude: ${problem}`);
-        return 1;
+    // A step written by a newer installer may name a profile this version does not know: with
+    // `--best-effort` that entry is left out and the rest is instrumented.
+    const usable = (name: string, exclude: boolean): string[] | undefined | null => {
+      const entries = list(name);
+      if (entries === undefined) return undefined;
+      const kept: string[] = [];
+      for (const entry of entries) {
+        const problem = includeEntryProblem(entry, { exclude });
+        if (problem === null) kept.push(entry);
+        else if (bestEffort) console.warn(`patchstack probes instrument: --${name}: ${problem} (left out).`);
+        else {
+          console.error(`--include / --exclude: ${problem}`);
+          return null;
+        }
       }
-    }
+      return kept;
+    };
+    const include = args.flags.has('all') ? undefined : usable('include', false);
+    const exclude = usable('exclude', true);
+    if (include === null || exclude === null) return 1;
+    if (include !== undefined && include.length === 0) return failed('--include: no usable entry');
     // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
     const targets = instrumentTargets(dir);
     let code = 0;
@@ -2643,8 +2656,8 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       let result;
       try {
         result = instrumentOnDisk(target, {
-          include: args.flags.has('all') ? '*' : list('include'),
-          exclude: list('exclude'),
+          include: args.flags.has('all') ? '*' : include,
+          exclude,
           returnProbes: args.flags.has('return-probes'),
           dryRun: args.flags.has('dry-run'),
         });

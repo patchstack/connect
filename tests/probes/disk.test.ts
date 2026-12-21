@@ -106,6 +106,49 @@ describe('on-disk probes', () => {
     }
   });
 
+  it('instrument the packages Next.js loads from node_modules rather than bundling, and what they load', () => {
+    const { dir, remove } = scratchDir('disk-next-externals');
+    try {
+      const pkg = (name: string, deps: Record<string, string> = {}) => {
+        const at = join(dir, 'node_modules', name);
+        mkdirSync(at, { recursive: true });
+        writeFileSync(join(at, 'package.json'), JSON.stringify({ name, version: '1.0.0', dependencies: deps }));
+        writeFileSync(join(at, 'index.js'), LIB);
+        return join(at, 'index.js');
+      };
+      const next = pkg('next', { react: '1' });
+      const react = pkg('react');
+      mkdirSync(join(dir, 'node_modules', 'next', 'dist', 'lib'), { recursive: true });
+      // The list as Next.js 16 ships it: JSON with line comments. `acme-orm` stands for a newer entry.
+      writeFileSync(join(dir, 'node_modules', 'next', 'dist', 'lib', 'server-external-packages.jsonc'), '[\n  // a comment\n  "acme-orm",\n  "eslint",\n  "mongoose"\n]\n');
+      const mongoose = pkg('mongoose', { mongodb: '1' });
+      const mongodb = pkg('mongodb', { bson: '1' });
+      const bson = pkg('bson');
+      const orm = pkg('acme-orm');
+      const lint = pkg('eslint');
+      const bundled = pkg('bundled-lib');
+      const unused = pkg('pg');
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { next: '16', react: '19', mongoose: '8', 'acme-orm': '1', eslint: '9', 'bundled-lib': '1' } }));
+      expect(instrumentOnDisk(dir, { include: ['profile:next-externals'] })).toMatchObject({ instrumented: 4, failed: [] });
+      for (const file of [mongoose, mongodb, bson, orm]) expect(readFileSync(file, 'utf8')).toContain('__patchstack_probes');
+      // Next.js and React, a lint tool on the list, a package the build bundles, and one the app does not use.
+      for (const file of [next, react, lint, bundled, unused]) expect(readFileSync(file, 'utf8')).toBe(LIB);
+      // An app without Next.js: nothing.
+      const { dir: other, remove: removeOther } = scratchDir('disk-no-next');
+      try {
+        mkdirSync(join(other, 'node_modules', 'mongoose'), { recursive: true });
+        writeFileSync(join(other, 'node_modules', 'mongoose', 'package.json'), JSON.stringify({ name: 'mongoose', version: '8.0.0' }));
+        writeFileSync(join(other, 'node_modules', 'mongoose', 'index.js'), LIB);
+        writeFileSync(join(other, 'package.json'), JSON.stringify({ dependencies: { mongoose: '8' } }));
+        expect(instrumentOnDisk(other, { include: ['profile:next-externals'] }).instrumented).toBe(0);
+      } finally {
+        removeOther();
+      }
+    } finally {
+      remove();
+    }
+  });
+
   it('restore byte for byte a file that is not UTF-8, keeping the original as bytes', () => {
     const { dir, remove } = scratchDir('disk-bytes');
     try {

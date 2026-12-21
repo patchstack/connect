@@ -10,8 +10,11 @@
 //   - Servers without a bundler (Express, Fastify, NestJS, Hono, Koa, or any other with a guard), Astro,
 //     React Router and SvelteKit: `probes instrument` in the build script, or in `postinstall` where there
 //     is no build script.
-// What `probes instrument` covers is the packages with published advisories and the framework's profile,
-// plus the realtime profile where the app serves WebSockets or socket.io (`probeInclude`).
+// What `probes instrument` covers (`probeInclude`): on a Node server, every production dependency, the
+// packages with published advisories and the framework's profile, so a dependency has probes before an
+// advisory for it is published; for Next.js, its own server and the packages it leaves out of its build;
+// anywhere the server may be an edge runtime, the advisory packages and the framework's profile only. The
+// realtime profile is added where the app serves WebSockets or socket.io.
 //
 // Only a file whose shape is plain enough to read is edited, by inserting text at positions taken from
 // its syntax tree; the rest of the file is kept byte for byte. What is already there is left alone, so
@@ -69,11 +72,48 @@ const STACK_PROFILE: Readonly<Record<string, string | null>> = {
 };
 /** Packages that mean the app serves WebSockets or socket.io: `profile:realtime` is added for them. */
 const REALTIME = ['ws', 'socket.io', 'engine.io', '@fastify/websocket', 'express-ws'];
+/** Packages that mean the server may be built for an edge runtime (Workers), where every byte counts. */
+const EDGE_DEPLOY = [
+  'wrangler', '@cloudflare/vite-plugin', '@cloudflare/workers-types', '@astrojs/cloudflare', '@astrojs/vercel', '@astrojs/netlify',
+  '@sveltejs/adapter-cloudflare', '@sveltejs/adapter-vercel', '@sveltejs/adapter-netlify', '@react-router/cloudflare', '@vercel/edge',
+  '@netlify/edge-functions',
+];
+const EDGE_CONFIG = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
+/**
+ * Where the stack's server runs on Node with its dependencies in node_modules, so on-disk probes cost
+ * nothing in any bundle: the servers without a bundler, and the Vite and Astro stacks with their Node
+ * adapter. Next.js bundles its server itself (the config wrapper instruments every package it bundles).
+ */
+const NODE_ADAPTERS: Readonly<Record<string, readonly string[] | true>> = {
+  express: true,
+  fastify: true,
+  nestjs: true,
+  generic: true,
+  astro: ['@astrojs/node'],
+  sveltekit: ['@sveltejs/adapter-node'],
+  'react-router': ['@react-router/node', '@react-router/serve', '@react-router/express', '@remix-run/node'],
+};
+
+/** Whether the app at `cwd`, wired by `stack`, runs its server on Node from node_modules. */
+function nodeServer(cwd: string, stack: string): boolean {
+  const adapters = NODE_ADAPTERS[stack];
+  if (adapters === undefined) return false;
+  if (EDGE_DEPLOY.some((name) => hasDependency(cwd, name)) || EDGE_CONFIG.some((name) => existsSync(join(cwd, name)))) return false;
+  // Hono runs anywhere: on Node only with its Node server.
+  if (stack === 'generic' && hasDependency(cwd, 'hono') && !hasDependency(cwd, '@hono/node-server')) return false;
+  return adapters === true || adapters.some((name) => hasDependency(cwd, name));
+}
 
 /**
- * The on-disk include for the app at `cwd` wired by `stack`: the packages with published advisories, the
- * stack's framework profile, and the realtime profile where the app has a WebSocket or socket.io server.
- * Null where the stack needs nothing on disk.
+ * The on-disk include for the app at `cwd` wired by `stack`:
+ *   - on a Node server, every production dependency (`*`), the packages with published advisories and
+ *     the stack's framework profile;
+ *   - for Next.js, the packages with advisories, its server, the packages it loads from node_modules
+ *     rather than bundling (`profile:next-externals`) and those the config names in
+ *     `serverExternalPackages`;
+ *   - elsewhere, the packages with advisories and the framework profile;
+ * and the realtime profile where the app has a WebSocket or socket.io server. Null where the stack needs
+ * nothing on disk.
  */
 export function probeInclude(cwd: string, stack: string): string | null {
   let profile = STACK_PROFILE[stack];
@@ -83,8 +123,44 @@ export function probeInclude(cwd: string, stack: string): string | null {
   }
   const realtime = REALTIME.some((name) => hasDependency(cwd, name));
   if (profile === undefined && !realtime) return null;
-  return ['profile:advisories', ...(profile ? [`profile:${profile}`] : []), ...(realtime ? ['profile:realtime'] : [])].join(',');
+  const node = nodeServer(cwd, stack);
+  return [
+    ...(node ? ['*'] : []),
+    'profile:advisories',
+    ...(profile ? [`profile:${profile}`] : []),
+    ...(stack === 'nextjs' ? ['profile:next-externals', ...configuredNextExternals(cwd)] : []),
+    ...(realtime ? ['profile:realtime'] : []),
+  ].join(',');
 }
+
+/**
+ * The package names a Next.js config lists in `serverExternalPackages` (or, before Next.js 15,
+ * `experimental.serverComponentsExternalPackages`) as string literals. Nothing where the config cannot be
+ * read that way.
+ */
+function configuredNextExternals(cwd: string): string[] {
+  const file = EXTENSIONS.map((ext) => `next.config.${ext}`).find((name) => existsSync(join(cwd, name)));
+  const ts = file ? sourceCompiler(cwd) : null;
+  if (!file || !ts) return [];
+  const tree = parsedSource(ts, file, read(join(cwd, file)));
+  if (!tree) return [];
+  const names = new Set<string>();
+  const visit = (node: tsType.Node): void => {
+    if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) && /^(?:serverExternalPackages|serverComponentsExternalPackages)$/.test(node.name.text)) {
+      const list = unwrap(ts, node.initializer);
+      if (ts.isArrayLiteralExpression(list)) {
+        for (const element of list.elements) {
+          if (ts.isStringLiteral(element) && PACKAGE_NAME.test(element.text)) names.add(element.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  return [...names].sort();
+}
+
+const PACKAGE_NAME = /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/i;
 
 const RUNTIME_HINT =
   'dormant probes for a server without a build step: run `npx @patchstack/connect probes instrument` after each install ' +
@@ -284,10 +360,23 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
   const pkg = readPackageJson(cwd);
   if (!pkg) return manual('no package.json this can read');
   const scripts = (pkg.data.scripts ?? {}) as Record<string, unknown>;
-  const existing = Object.values(scripts).find((v): v is string => typeof v === 'string' && NAMES_INSTRUMENT.test(v));
-  if (existing !== undefined) {
-    // Kept as it is, whatever it instruments: say what the installer would choose now, where it differs.
-    if (include !== null && !existing.includes(include)) log(`dormant probes: a \`probes instrument\` step is already in package.json and is kept; the installer would now use \`--include "${include}"\``);
+  const existingName = Object.keys(scripts).find((name) => typeof scripts[name] === 'string' && NAMES_INSTRUMENT.test(scripts[name] as string));
+  if (existingName !== undefined) {
+    // A step exactly as this installer, or an earlier version of it, wrote it becomes today's, where it
+    // stands in the chain; one written or changed by hand is kept, with a note where it differs.
+    const parts = (scripts[existingName] as string).split(' && ');
+    const at = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
+    const step = at === -1 ? '' : parts[at]!.trim();
+    if (step === command) return { changed: [], hint: null };
+    if (at !== -1 && UPGRADABLE_STEP.test(step)) {
+      parts[at] = command;
+      scripts[existingName] = parts.join(' && ');
+      pkg.data.scripts = scripts;
+      writePackageJson(cwd, pkg);
+      log(`updated the \`probes instrument\` step in package.json ${existingName} script to \`${command}\``);
+      return { changed: ['package.json'], hint: null };
+    }
+    if (include !== null && !step.includes(include)) log(`dormant probes: a \`probes instrument\` step is already in package.json and is kept; the installer would now use \`--include "${include}"\``);
     return { changed: [], hint: null };
   }
   const build = scripts.build;
@@ -306,8 +395,14 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
   return { changed: ['package.json'], hint: null };
 }
 
+/**
+ * A step as this or an earlier version wrote it from profiles alone, which a re-run brings up to
+ * today's include. Not one naming packages, which may be the application's own.
+ */
+const UPGRADABLE_STEP = /^patchstack-connect probes instrument(?: --include "(?:(?:\*,)?profile:advisories(?:,profile:[a-z-]+)*|\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?$/;
+
 /** A part of a script chain that this, or an earlier version, wrote. */
-const WRITTEN_STEP = /^patchstack-connect probes instrument(?: --include "(?:profile:advisories(?:,profile:[a-z-]+)*|\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?$/;
+const WRITTEN_STEP = /^patchstack-connect probes instrument(?: --include "(?:(?:\*,)?profile:advisories(?:,profile:[a-z-]+)*(?:,(?:@[a-zA-Z0-9._~-]+\/)?[a-zA-Z0-9._~-]+)*(?:,profile:realtime)?|\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?$/;
 
 function unwireInstrumentScript(cwd: string): string[] {
   const pkg = readPackageJson(cwd);
