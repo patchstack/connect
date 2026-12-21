@@ -189,12 +189,13 @@ rules use, at most once a minute per rule and probe.
 An authenticated rules fetch carries these probe headers unless probes are off (`probes: false` or
 `PATCHSTACK_PROBES=0`):
 
-- `X-Patchstack-Probes: experimental-5`, the probe rule format the guard reads: a capability, the same on
+- `X-Patchstack-Probes: experimental-6`, the probe rule format the guard reads: a capability, the same on
   every fetch. It is sent with no instrumented code loaded too. A client rejects an action it does not
   know, so rule delivery sends `action: "configuration"` only to `experimental-2` and later, and
   `action: "patch"` only to `experimental-3` and later, and the comparing, counting, kind and state checks
-  and the `experimental_site` field (below) only to `experimental-4` and later, and `fromRequest` only to
-  `experimental-5` and later. A cached bundle is revalidated (`If-None-Match`)
+  and the `experimental_site` field (below) only to `experimental-4` and later, `fromRequest` only to
+  `experimental-5` and later, and the `class` field and `where` on `fromRequest` (so the shell and path class rules) only to
+  `experimental-6` and later. A cached bundle is revalidated (`If-None-Match`)
   only by a fetch with the same claim, so a cache written without probes, or for an older format, never
   earns a 304 that keeps probe rules from the guard.
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
@@ -334,7 +335,7 @@ still works.
 | Nuxt, Nitro | `modules: [patchstackProbesNuxt()]` in the Nuxt config, or `modules: [patchstackProbesNitro()]` in the Nitro config. Adds the plugin to Nitro's own Rollup build, and the runtime plugin that runs each request as a probe request (above); presets that run outside Node get the edge target; Node presets bundle their dependencies (`noExternals`) unless `bundleDependencies: false`. |
 | esbuild | `patchstackProbesEsbuild()` in `plugins`. Node and neutral platforms; `client: true` for `platform: 'browser'`, or `target: 'edge'` for a Worker built as a browser bundle. Put it before plugins that load files themselves: it instruments files in the `file` namespace only. |
 | Bun | `Bun.build({ plugins: [patchstackProbesEsbuild()] })`: the same plugin. The banner goes through Bun's `banner` option and the probe map beside `outdir`. |
-| Deno, Supabase Edge Functions | Pre-bundle with esbuild and the plugin (`target: 'edge'`); files in Deno's npm cache (`<DENO_DIR>/npm/<registry>/<name>/<version>/`) count as dependencies, as do files in a `node_modules` folder (`nodeModulesDir`). Deploy the bundle as the function. |
+| Deno, Supabase Edge Functions | Pre-bundle with esbuild and the plugin (`target: 'edge'`, `conditions: ['deno']`, `platform: 'neutral'`); files in Deno's npm cache (`<DENO_DIR>/npm/<registry>/<name>/<version>/`) count as dependencies, as do files in a `node_modules` folder (`nodeModulesDir`). Hand `Deno.serve` the handler wrapped in `protection.fetch(handler)`, so each request runs as a probe request and a block answers 403, and deploy the bundle as the function's entry point. |
 | webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
 | Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). Sets `bundlePagesRouterDependencies: true` unless the config sets it or `bundleDependencies: false`, and lists the probe map in `outputFileTracingIncludes` so standalone output carries it. Packages in `serverExternalPackages` stay external. |
 | No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
@@ -531,9 +532,15 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   values and names of up to 4,096 characters: the query string from the request's URL, and the body a
   Node framework parsed onto `req.body` by then (a JSON text body is parsed; other text is not read). A
   body that was not parsed (a fetch `Request`'s, or under the Node server seam) is not read: where a
-  coordinate cannot be read and nothing else matched, the check is inconclusive, as it is outside a
-  request. Like state checks, a `fromRequest` rule runs every request in a request frame, in monitor mode
-  too.
+  coordinate cannot be read and nothing else matched, the check is inconclusive. Outside any request (at
+  startup, in a timer no request started) nothing came from a request, and the check does not hold. Like state checks, a `fromRequest` rule runs every request in a request frame, in monitor mode
+  too. With `where`, a check on `item` (it holds no `fromRequest` of its own), only a request input that
+  passes it counts, and request strings of 3 characters or more are looked for inside the value:
+  `{on: "arg:0", type: "fromRequest", where: {on: "item", type: "regex", value: "/[;&|$]/"}}` holds for a
+  command that holds a request value with shell syntax in it, not for a command the application wrote with
+  a pipe around a plain request value.
+- `class`: the generic class a rule belongs to (below), carried on its probe events (`ruleClass`) and in
+  `probeStatus().rules`.
 - `scope`: `request` (default) or `caller`. With `request`, a block throws only where the request's
   handler receives the error, as above, and is reported everywhere else. `caller` says the target's callers
   are known to catch what it throws (a parser that runs inside a library callback that catches, such as
@@ -578,6 +585,24 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   ID and probe are on non-enumerable fields, so an application that serialises the error does not reveal
   its dependencies, and its stack is the message alone, with no frames: a development error page that
   prints it (Express's, with `NODE_ENV` unset) shows no package name or path.
+
+### Generic class rules
+
+A class rule makes one check for a class of input at the calls of every package where that input does
+harm, whatever advisory a version has. `classProbeRules({ classes, mode })` from
+`@patchstack/connect/probes` gives them as ordinary probe rules, one per package function, each with
+`class` set, in monitor mode unless `mode: "block"`; `PROBE_CLASSES` lists the sinks, and rule delivery
+sends them like any other probe rule.
+
+| Class | Sinks | Check |
+|---|---|---|
+| `prototype-pollution` | lodash's merge, mergeWith, defaultsDeep, set, setWith and zipObjectDeep (by fingerprint, full build and per-method files, 4.17.15 to 4.18), lodash.merge, deepmerge, set-value, dot-prop `set` | `__proto__`, or `prototype` under `constructor`, as keys anywhere in the merged source or as segments of the property path (a dotted string, brackets or a list of keys). `constructor` or `prototype` alone is an ordinary field name. |
+| `shell-metacharacters` | shelljs `exec` | A request input with shell syntax (`;`, `&`, `\|`, a backtick, `$`, `<`, `>`, a line break) that reached the command. A value the application quoted correctly (`'Total $20'`) holds too: keep this class in monitor mode unless the application never passes request text to a shell. |
+| `path-traversal-write` | fs-extra `outputFile`, `outputFileSync` | A request input with a `..` segment that reached the path written to. |
+
+The last two compare with the request's inputs (`fromRequest`), so they hold only inside a request whose
+inputs can be read, and a request value shorter than 3 characters is found only as the whole argument.
+Node's own `child_process` and `fs` are not instrumented: class rules see a call through a package.
 
 ### Patch rules
 

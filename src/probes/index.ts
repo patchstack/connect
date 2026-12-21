@@ -20,6 +20,7 @@ export {
 } from './build.js';
 export { ADVISORY_PACKAGES } from './advisory-packages.js';
 export { fromRequestCoordinates, type FromRequestQuery } from './from-request.js';
+export { classCheck, classProbeRules, PROBE_CLASSES, type ClassProbeRuleOptions, type ClassRuleSink, type ProbeClass } from './class-rules.js';
 export { HASHED_CHUNK_PACKAGES, probeFileMatches, probeRuleWarnings } from '../protect/probes/rules.js';
 export { EDGE_FRAMEWORK_PROFILES, FRAMEWORK_PACKAGES, PROBE_PROFILES, includeEntryProblem } from './include.js';
 export { installNextServerSeam, installNodeServerSeam } from './next-server.js';

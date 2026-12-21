@@ -38,6 +38,7 @@ export const PROBE_RULE_FIELDS = PROBE_CONTRACT.rule_fields;
 export const PROBE_TARGET_FIELDS = PROBE_CONTRACT.target_fields;
 export const PROBE_FINGERPRINT = new RegExp(`^[0-9a-f]{${PROBE_CONTRACT.fingerprint.length}}$`);
 export const PROBE_RULE_LIMITS = PROBE_CONTRACT.rule_limits;
+export const PROBE_RULE_CLASS = new RegExp(PROBE_CONTRACT.class_pattern);
 
 /** Why a probe rule cannot be used, or null. */
 export function probeRuleProblem(rule) {
@@ -53,6 +54,9 @@ export function probeRuleProblem(rule) {
   if ((rule.action === 'patch') !== (rule.patch !== undefined)) return rule.action === 'patch' ? 'a patch rule needs a patch list' : 'patch is only for action "patch"';
   if (rule.mode !== undefined && !PROBE_RULE_MODES.includes(rule.mode)) return 'mode must be monitor or block';
   if (rule.scope !== undefined && !PROBE_RULE_SCOPES.includes(rule.scope)) return 'scope must be request or caller';
+  if (rule.class !== undefined && (typeof rule.class !== 'string' || !PROBE_RULE_CLASS.test(rule.class))) {
+    return 'class must be a lower-case name (letters, digits and hyphens, up to 64)';
+  }
   if (rule.title !== undefined && (typeof rule.title !== 'string' || rule.title.length > PROBE_RULE_LIMITS.maxFieldLength)) {
     return 'title must be a string';
   }

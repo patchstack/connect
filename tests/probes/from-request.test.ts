@@ -63,12 +63,12 @@ describe('fromRequest', () => {
     expect(outcome(() => runInProbeRequest({ ...request, inputs: inputs({ 'get.target': ['a'] }) }, () => axios.request({ url: 'https://api.payments.test/charge' })))).toBe('ran');
   });
 
-  it('stays inconclusive without a request, or where the request\'s inputs cannot be read', () => {
+  it('finds nothing outside a request, and stays inconclusive where the request\'s inputs cannot be read', () => {
     const { name, exports: axios } = load(`exports.request = function request(config) { return config.url; };`);
     activateProbeRules([{ id: 'jr5f', probe: { package: name, function: 'exports.request' }, mode: 'block', check: absoluteUrlFromRequest }]);
+    // At startup or in a timer of no request, no value came from a request: no report at all.
     expect(outcome(() => axios.request({ url: 'http://169.254.169.254/' }))).toBe('ran');
-    expect(events.some((e) => e.inconclusive === true)).toBe(true);
-    events = [];
+    expect(events).toEqual([]);
     // The body is not known (a fetch Request's, say): `post.target` cannot be read, `get.target` can.
     // Nothing matched, but the input not read might have: inconclusive, and still so under `not`.
     expect(outcome(() => runInProbeRequest({ method: 'POST', path: '/', inputs: inputs({ 'get.target': [] }) }, () => axios.request({ url: 'http://169.254.169.254/' })))).toBe('ran');
@@ -166,6 +166,8 @@ describe('fromRequest', () => {
   it('refuses coordinates it does not know', () => {
     expect(checkProblem({ on: 'arg:0', type: 'fromRequest', value: ['header.x'] })).toMatch(/coordinates/);
     expect(checkProblem({ on: 'arg:0', type: 'fromRequest', value: [] })).toMatch(/coordinates/);
+    expect(checkProblem({ on: 'arg:0', type: 'fromRequest', where: { not: { on: 'item', type: 'fromRequest' } } })).toMatch(/takes no fromRequest/);
+    expect(checkProblem({ on: 'arg:0', type: 'fromRequest', where: { on: 'item', type: 'regex', value: '/;/' } })).toBeNull();
     expect(checkProblem({ on: 'arg:0', type: 'fromRequest', value: ['get.url', 'cookie.session', 'query', 'body', 'post.a.b'] })).toBeNull();
   });
 });

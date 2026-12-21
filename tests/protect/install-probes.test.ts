@@ -130,6 +130,14 @@ describe('protect --probes', () => {
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
   });
 
+  it('add probes where the guard is left for the plan to finish, as with several server files', () => {
+    const server = "const express = require('express');\nconst app = express();\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n";
+    const dir = app({ 'server.js': server, 'server-seamonly.js': server, 'server-textfirst.js': server }, { express: '4' }, { start: 'node server.js' });
+    const result = runProtect(dir, { probes: true });
+    expect(JSON.parse(text(dir, 'package.json')).scripts.postinstall ?? '').toContain('patchstack-connect probes instrument');
+    if (result.status !== 'wired') expect('changed' in result && result.changed).toContain('package.json');
+  });
+
   it('take the framework profile the stack needs, and the realtime profile where the app serves WebSockets', () => {
     const include = (stack: string, deps: Record<string, string>) => {
       const dir = app({}, deps, { build: 'tsc' });

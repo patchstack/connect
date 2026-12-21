@@ -639,11 +639,15 @@ export interface ProbeRule {
    * `caller`: also outside a request, for a target whose callers are known to catch what it throws.
    */
   scope?: 'request' | 'caller';
+  /** The generic class the rule belongs to (`prototype-pollution`, `shell-metacharacters`, `path-traversal-write`). */
+  class?: string;
 }
 
 export interface ProbeEvent {
   type: 'probe';
   ruleId: string;
+  /** The rule's `class`, when it has one. */
+  ruleClass?: string;
   probe: string;
   phase: 'entry' | 'return';
   action: 'block' | 'log' | 'configuration' | 'patch';
@@ -689,7 +693,7 @@ export interface ProbeStatus {
   probes: number;
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
-  rules: Array<{ id: string; action: string; mode: string; phase: string; probes: number }>;
+  rules: Array<{ id: string; class?: string; action: string; mode: string; phase: string; probes: number }>;
   stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number };
 }
 

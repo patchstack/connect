@@ -464,7 +464,7 @@ describe('probe rules delivered with the rule bundle', () => {
     } as never;
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
-      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-5');
+      expect(calls[0]!['X-Patchstack-Probes']).toBe('experimental-6');
       // This guard opted out of reporting, so the coverage leaves the package names out.
       expect(calls[0]!['X-Patchstack-Probe-Coverage']).toMatch(/^modules=1;packages=1;digest=[0-9a-f]{8};site=none$/);
       await protection.refresh!();
@@ -515,7 +515,7 @@ describe('probe rule delivery', () => {
     const calls: Array<Record<string, string>> = [];
     try {
       const protection = await createProtection(pulse(() => ({ firewall: [], experimental_probes: [probeRule] }), calls, cacheDir));
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-5', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-6', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(protection.probeStatus()).toBeNull();
       // A dependency loads after the guard was built: the next refresh links it, with the rules held so far.
       const lib = loadLib();
@@ -629,7 +629,7 @@ describe('probe rule delivery', () => {
     calls.length = 0;
     try {
       const protection = await createProtection({ ...(pulse(() => ({ firewall: [], experimental_probes: [{ id: 'bad' }] }), calls, heldDir) as object), onRuleRejected: (r: unknown) => rejected.push(r) } as never);
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-5', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': 'experimental-6', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(rejected).toEqual([]);
       expect((globalThis as any).__patchstack_probes).toBeUndefined();
       await protection.stop();

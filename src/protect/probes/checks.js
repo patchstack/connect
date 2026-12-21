@@ -56,6 +56,8 @@ export const REQUEST_COORDINATE = /^(?:(?:get|post)\.[^\s]{1,256}|cookie\.[^\s.]
 export const MIN_FROM_REQUEST_LENGTH = 8;
 /** The longest request string looked for inside a longer value, and the longest value looked in. */
 const MAX_FROM_REQUEST_CONTAINED = 256;
+/** With `where`, the shortest request string looked for inside a longer value. */
+const MIN_FROM_REQUEST_WHERE_LENGTH = 3;
 const MAX_FROM_REQUEST_TEXT = 4096;
 const VARIABLE = /^\$(site|request|instance)\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
 /** Most keys a state leaf keeps per request or per `this`. */
@@ -122,6 +124,14 @@ export function checkProblem(check, phase = { entry: false, exit: false }, depth
   return leafProblem(check.type, check.value);
 }
 
+/** Whether a check tree holds a fromRequest leaf (inside one, every input would match itself). */
+function mentionsFromRequest(node, depth = 0) {
+  if (node === null || typeof node !== 'object' || depth > CHECK_LIMITS.maxNesting + 1) return false;
+  if (node.type === 'fromRequest') return true;
+  for (const key of ['all', 'any']) if (Array.isArray(node[key]) && node[key].some((c) => mentionsFromRequest(c, depth + 1))) return true;
+  return mentionsFromRequest(node.not, depth + 1) || mentionsFromRequest(node.where, depth + 1);
+}
+
 /** Records which phase a target reads; why it cannot, when it mixes arguments with the return value. */
 function markPhase(target, phase) {
   if (target.source === 'item') return null;
@@ -153,7 +163,8 @@ function extraProblem(check, phase, depth, count, item) {
     if (typeof check.factor !== 'number' || !(check.factor > 0) || check.factor > 1e6) return 'factor must be a positive number up to 1000000';
   }
   if (hasOwn(check, 'where')) {
-    if (type !== 'count') return 'only count takes where';
+    if (type !== 'count' && type !== 'fromRequest') return 'only count and fromRequest take where';
+    if (type === 'fromRequest' && mentionsFromRequest(check.where)) return 'a fromRequest where takes no fromRequest';
     const problem = checkProblem(check.where, phase, depth + 1, count, true);
     if (problem) return `where: ${problem}`;
   }
@@ -248,7 +259,7 @@ function parseTarget(on, item = false) {
   const m = TARGET.exec(on);
   if (!m) return `on "${on.slice(0, 64)}" must name arg:<n>, args, this or return`;
   const source = m[1] !== undefined ? 'arg' : on.startsWith('args') ? 'args' : on.startsWith('this') ? 'this' : on.startsWith('item') ? 'item' : 'return';
-  if (source === 'item' && !item) return 'item is read only in a count\'s where';
+  if (source === 'item' && !item) return 'item is read only in a where (of count or fromRequest)';
   const path = m[2] === undefined ? [] : m[2].split('.');
   if (path.length > CHECK_LIMITS.maxPathSegments) return `path is longer than ${CHECK_LIMITS.maxPathSegments} segments`;
   if (path.some((s) => s === '' || s.length > CHECK_LIMITS.maxSegmentLength)) return 'path has an empty or oversized segment';
@@ -827,11 +838,14 @@ function nativeLeaf(check, phase, uses) {
     case 'fromRequest': {
       uses.request = true;
       const coordinates = Array.isArray(value) ? value : null;
+      // With `where`, only a request input that passes it (as `item`) counts: shell syntax the request
+      // sent, not shell syntax the application wrote around a request value.
+      const where = hasOwn(check, 'where') ? compileNode(check.where, phase, uses) : null;
       // Whether the value came from the current request: it equals one of the request's values or field
       // names, or holds one of its strings of 8 to 256 characters (a URL built around a query parameter).
       // Names and numbers match whole values only. Lazy: the inputs are read when a check first asks, once
       // per request. A coordinate that could not be read leaves a check that found nothing inconclusive.
-      return (v, budget) => {
+      return (v, budget, ctx) => {
         if (typeof v !== 'string' && typeof v !== 'number') return false;
         const text = String(v);
         if (text.length > CHECK_LIMITS.maxTextLength) return undefined;
@@ -843,16 +857,39 @@ function nativeLeaf(check, phase, uses) {
           inputs = UNRESOLVED;
         }
         if (inputs === UNRESOLVED || inputs === null || typeof inputs !== 'object') return undefined;
-        if (inputs.exact.has(text)) return true;
+        let unknown = !inputs.complete;
+        // Whether a request input that reached the value counts: true, false, or undefined when unknown.
+        const counts = (input) => (where === null ? true : where({ ...ctx, item: input }, budget));
+        if (inputs.exact.has(text)) {
+          const hit = counts(text);
+          if (hit === true) return true;
+          if (hit !== false) unknown = true;
+        }
+        if (typeof v === 'string' && where !== null && text.length <= MAX_FROM_REQUEST_TEXT) {
+          // With `where`, shorter request strings (`x;id`, `../x`) are looked for inside the value too: only
+          // those that pass `where` count, which keeps an ordinary short value from matching.
+          const cost = 1 + (text.length >> 8);
+          for (const input of inputs.exact) {
+            if (input.length < MIN_FROM_REQUEST_WHERE_LENGTH || input.length >= MIN_FROM_REQUEST_LENGTH || input === text) continue;
+            for (let i = 0; i < cost; i++) if (!spend(budget)) return undefined;
+            if (!text.includes(input)) continue;
+            const hit = counts(input);
+            if (hit === true) return true;
+            if (hit !== false) unknown = true;
+          }
+        }
         if (typeof v === 'string' && text.length >= MIN_FROM_REQUEST_LENGTH && text.length <= MAX_FROM_REQUEST_TEXT) {
           // Each search costs by the length looked in, so a long value against many inputs stays bounded.
           const cost = 1 + (text.length >> 8);
           for (const input of inputs.contained) {
             for (let i = 0; i < cost; i++) if (!spend(budget)) return undefined;
-            if (input.length <= MAX_FROM_REQUEST_CONTAINED && text.includes(input)) return true;
+            if (input.length > MAX_FROM_REQUEST_CONTAINED || input === text || !text.includes(input)) continue;
+            const hit = counts(input);
+            if (hit === true) return true;
+            if (hit !== false) unknown = true;
           }
         }
-        return inputs.complete ? false : undefined;
+        return unknown ? undefined : false;
       };
     }
     case 'brand': {

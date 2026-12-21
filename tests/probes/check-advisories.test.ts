@@ -413,7 +413,7 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0', type: 'ownKeyOf' })).toMatch(/needs a ref/);
     expect(checkProblem({ on: 'arg:0', type: 'brand', value: 'Thing' })).toMatch(/brand needs/);
     expect(checkProblem({ on: 'arg:0', type: 'count', value: -1 })).toMatch(/non-negative integer/);
-    expect(checkProblem({ on: 'arg:0', type: 'present', where: { on: 'item', type: 'present' } })).toMatch(/only count takes where/);
+    expect(checkProblem({ on: 'arg:0', type: 'present', where: { on: 'item', type: 'present' } })).toMatch(/only count and fromRequest take where/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', scope: 'request' })).toMatch(/needs a key/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'k', scope: 'global' })).toMatch(/scope/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'host', scope: 'request' })).toMatch(/host/);

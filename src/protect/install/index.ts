@@ -66,6 +66,11 @@ function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
     if (result.changed.length > 0) break;
   }
 
+  // A guard left for the plan to finish still gets its probes: the dependencies are the app's either way,
+  // and the plan's last step is only where the guard is loaded.
+  if (first !== null && first.status === 'scaffolded' && opts.probes) {
+    first = { ...first, changed: [...first.changed, ...wireProbes(cwd, first.adapter).changed] };
+  }
   return first;
 }
 

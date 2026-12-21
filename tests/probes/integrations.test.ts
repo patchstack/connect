@@ -841,6 +841,54 @@ describe("Deno's npm cache", () => {
   });
 });
 
+describe('Deno and Supabase Edge Functions', () => {
+  const deno = (() => {
+    const binary = process.env.PS_TEST_DENO || 'deno';
+    try {
+      execFileSync(binary, ['--version'], { encoding: 'utf8' });
+      return binary;
+    } catch {
+      return null;
+    }
+  })();
+  // An Edge Function is a module that hands `Deno.serve` its handler. Bundled with the esbuild plugin for
+  // the edge, the guard's fetch wrapper runs each request as a probe request, and a block answers 403.
+  it.skipIf(deno === null)('bundles a function with the esbuild plugin, and a block under Deno.serve answers 403', async () => {
+    const { dir, remove } = scratchDir('deno-function');
+    try {
+      const pkg = join(dir, 'node_modules', 'lib');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+      writeFileSync(join(pkg, 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      writeFileSync(join(dir, 'index.ts'), [
+        `import { createProtection } from ${JSON.stringify(join(repoRoot, 'dist', 'protect.edge.js'))};`,
+        "import lib from 'lib';",
+        "const rule = { id: 'r', kind: 'probe', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'maxLength', value: 5 }, action: 'block', mode: 'block' };",
+        "const protection = await createProtection({ rules: { firewall: [], experimental_probes: [rule] }, mode: 'block', probes: true, cache: false, reportDetections: false });",
+        "const handler = (req: Request) => new Response(JSON.stringify(lib.parse(new URL(req.url).searchParams.get('q') ?? '')));",
+        'const server = Deno.serve({ port: 0, hostname: "127.0.0.1", onListen() {} }, protection.fetch(handler));',
+        'const base = `http://127.0.0.1:${server.addr.port}`;',
+        'const short = await fetch(`${base}/?q=a%26b`);',
+        'const long = await fetch(`${base}/?q=toolongvalue`);',
+        'console.log(JSON.stringify({ short: [short.status, await short.json()], long: long.status, blocked: protection.probeStatus()?.stats?.blocked }));',
+        'await long.body?.cancel();',
+        'await server.shutdown();',
+        'await protection.stop();',
+      ].join('\n'));
+      const esbuild = await import('esbuild');
+      await esbuild.build({
+        entryPoints: [join(dir, 'index.ts')], bundle: true, format: 'esm', platform: 'neutral', mainFields: ['module', 'main'],
+        conditions: ['deno', 'import'], outfile: join(dir, 'out', 'index.js'), logLevel: 'silent',
+        plugins: [patchstackProbesEsbuild({ target: 'edge', include: ['lib'] })],
+      });
+      const out = execFileSync(deno!, ['run', '-A', '--no-config', join(dir, 'out', 'index.js')], { cwd: dir, encoding: 'utf8' });
+      expect(JSON.parse(out.trim().split('\n').pop()!)).toEqual({ short: [200, ['a', 'b']], long: 403, blocked: 1 });
+    } finally {
+      remove();
+    }
+  }, 120_000);
+});
+
 describe('Bun.build', () => {
   const bun = (() => {
     try {

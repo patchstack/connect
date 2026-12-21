@@ -91,6 +91,9 @@ function readRequestInputs(read, coordinates) {
   return any ? { exact, contained, complete } : UNRESOLVED;
 }
 
+/** The inputs outside any request: none, and that is all of them. */
+const NO_REQUEST_INPUTS = Object.freeze({ exact: new Set(), contained: Object.freeze([]), complete: true });
+
 /** File name of the probe map a build writes next to its output. */
 export const PROBE_MAP_FILE = 'patchstack-probes.json';
 
@@ -614,6 +617,7 @@ export function installProbeRuntime() {
     }
     return {
       id: String(rule.id),
+      ruleClass: typeof rule.class === 'string' ? rule.class : null,
       owner,
       target: rule.probe,
       action: rule.action ?? 'block',
@@ -753,6 +757,9 @@ export function installProbeRuntime() {
     // strings: read once per request and coordinates, when a check first asks, and bounded.
     requestInputs(coordinates) {
       const frame = currentFrame();
+      // Outside any request (startup, a timer of no request), where requests are tracked: no value came
+      // from one. Without request tracking it is not known.
+      if (frame === null && state.context !== null && state.requestState) return NO_REQUEST_INPUTS;
       if (frame === null || !frames.has(frame) || typeof frame.inputs !== 'function') return UNRESOLVED;
       const list = coordinates ?? DEFAULT_INPUT_COORDINATES;
       const key = list.join('\u0000');
@@ -927,6 +934,7 @@ export function installProbeRuntime() {
         state.report({
           type: 'probe',
           ruleId: compiled.id,
+          ...(compiled.ruleClass !== null ? { ruleClass: compiled.ruleClass } : {}),
           probe: idOf(q),
           phase: compiled.phase,
           action: 'patch',
@@ -976,6 +984,7 @@ export function installProbeRuntime() {
       state.report({
         type: 'probe',
         ruleId: compiled.id,
+        ...(compiled.ruleClass !== null ? { ruleClass: compiled.ruleClass } : {}),
         probe: idOf(q),
         phase: compiled.phase,
         action: compiled.action,
@@ -1344,7 +1353,7 @@ export function installProbeRuntime() {
       modules: state.modules.size,
       probes,
       conflicts: state.conflicts.size,
-      rules: state.rules.map((c) => ({ id: c.id, action: c.action, mode: c.mode, phase: c.phase, probes: c.probes.size })),
+      rules: state.rules.map((c) => ({ id: c.id, ...(c.ruleClass !== null ? { class: c.ruleClass } : {}), action: c.action, mode: c.mode, phase: c.phase, probes: c.probes.size })),
       stats: { ...state.stats },
       // The site's hostnames for `$site.hosts`, and the sources that gave them and its values.
       site: { hosts: [...state.site.hosts], sources: [...state.site.sources] },
