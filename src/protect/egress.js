@@ -865,9 +865,15 @@ function patchHttpModule(http, registry) {
     return args;
   };
 
+  // Credentials a client re-sends after a redirect to another site are taken off (below).
+  const redirects = redirectTracker(registry);
   const wrap = (original) =>
     function (...args) {
-      return original.apply(this, guardArgs(args));
+      const hop = redirects.prepare(args);
+      const sent = guardArgs(hop.args);
+      const request = original.apply(this, sent);
+      redirects.watch(request, hop, sent);
+      return request;
     };
 
   const guardedRequest = wrap(originalRequest);
@@ -885,11 +891,14 @@ function patchHttpModule(http, registry) {
   let GuardedClientRequest;
   if (OriginalClientRequest) {
     GuardedClientRequest = function ClientRequest(...args) {
-      const screened = guardArgs(args);
+      const hop = redirects.prepare(args);
+      const screened = guardArgs(hop.args);
 
-      return new.target
+      const request = new.target
         ? Reflect.construct(OriginalClientRequest, screened, new.target)
         : Reflect.construct(OriginalClientRequest, screened);
+      redirects.watch(request, hop, screened);
+      return request;
     };
     GuardedClientRequest.prototype = OriginalClientRequest.prototype;
     Object.setPrototypeOf(GuardedClientRequest, OriginalClientRequest);
@@ -910,6 +919,188 @@ function patchHttpModule(http, registry) {
     delete http.__patchstackGuarded;
     return true;
   };
+}
+
+const HTTP_REDIRECTS = new Set([301, 302, 303, 307, 308]);
+
+const isAddress = (host) => host.startsWith('[') || /^\d+(?:\.\d+){3}$/.test(host);
+const headerText = (value) => (value === undefined || value === null ? undefined : Array.isArray(value) ? value.map(String).join(', ') : String(value));
+/**
+ * Whether a credential first sent to `owner` may go on to `next` after a redirect:
+ *   - never from https to http;
+ *   - to the same origin, to the same host moved from http to https on default ports, or to a host under
+ *     its own;
+ *   - a cookie also to the same host on another port, where a cookie is sent too.
+ * A cookie never goes to a sibling host: telling one site's hosts from another tenant's on a shared
+ * domain needs the public suffix list. Proxy-Authorization is judged by the proxy connected to.
+ */
+export function credentialMayFollow(name, owner, next) {
+  const from = new URL(owner);
+  const to = new URL(next);
+  const a = from.hostname.toLowerCase();
+  const b = to.hostname.toLowerCase();
+  if (from.protocol === 'https:' && to.protocol === 'http:') return false;
+  if (from.origin === to.origin) return true;
+  if (name === 'cookie' && a === b) return true;
+  if (b === a && from.protocol === 'http:' && to.protocol === 'https:' && from.port === '' && to.port === '') return true;
+  return !isAddress(a) && b.endsWith(`.${a}`);
+}
+
+/**
+ * Redirects that node:http clients follow themselves (node-fetch, follow-redirects and so axios).
+ * While a 3xx answer with a Location, to a request that carried a credential header, is handed to the
+ * client's listeners, the redirect is the one in hand: its Location's origin and the credentials sent.
+ * node-fetch and follow-redirects send the next request from inside the listener; got strips
+ * credentials itself. The first request made there, to that origin, sending one of the credentials again
+ * unchanged, is the redirect followed. Each such credential is taken off where it may not follow, and
+ * once taken off stays off along the chain, as fetch does. Nothing is held once the listeners return, so
+ * a request made anywhere else, or later, is never changed.
+ */
+const REDIRECT_TRACKERS = new WeakMap();
+function redirectTracker(registry) {
+  let tracker = REDIRECT_TRACKERS.get(registry);
+  if (!tracker) REDIRECT_TRACKERS.set(registry, (tracker = createRedirectTracker(registry)));
+  return tracker;
+}
+
+/** The origin a request connects to (a forward proxy's own), whatever its path holds. */
+function connectedOrigin(target) {
+  return target.origin;
+}
+
+/** The URL a request goes to: through a forward proxy, the absolute URL in its path. */
+function requestUrl(target, options) {
+  const path = options && typeof options.path === 'string' ? options.path : '';
+  try {
+    return new URL(/^https?:\/\//i.test(path) ? path : path.startsWith('/') || path === '' ? target.url : `${target.origin}/`);
+  } catch {
+    return null;
+  }
+}
+
+function createRedirectTracker(registry) {
+  // The redirect whose listeners are running, while they run.
+  let current = null;
+  const names = () => {
+    const all = new Set(DEFAULT_REDIRECT_CREDENTIALS);
+    for (const screen of registry.screens) for (const name of screen.sensitiveHeaders ?? []) all.add(name);
+    return all;
+  };
+  const optionsIndex = (args) => {
+    const first = args[0];
+    if (typeof first === 'string' || first instanceof URL) return args.findIndex((a, i) => i > 0 && a && typeof a === 'object' && !(a instanceof URL));
+    return first && typeof first === 'object' ? 0 : -1;
+  };
+
+  return {
+    // The arguments to send: without the credentials a followed redirect may not carry on.
+    prepare(args) {
+      const redirect = current;
+      if (!redirect || redirect.used || registry.screens.size === 0) return { args, carried: null };
+      const index = optionsIndex(args);
+      const options = index < 0 ? undefined : args[index];
+      const target = extractHttpTarget(args);
+      if (!target || options?.socketPath) return { args, carried: null };
+      const next = requestUrl(target, options);
+      if (!next || next.origin !== redirect.origin) return { args, carried: null };
+      const headers = options?.headers && typeof options.headers === 'object' && !Array.isArray(options.headers) ? options.headers : null;
+      // What the request sends, by lowercase name: every key of that name, and `auth` as authorization.
+      const sent = new Map();
+      const add = (name, entry) => {
+        if (!sent.has(name)) sent.set(name, []);
+        sent.get(name).push(entry);
+      };
+      for (const key of headers ? Object.keys(headers) : []) {
+        const text = headerText(headers[key]);
+        if (text !== undefined) add(key.toLowerCase(), { key, text });
+      }
+      if (typeof options?.auth === 'string' && typeof Buffer === 'function') {
+        add('authorization', { auth: true, text: `Basic ${Buffer.from(options.auth).toString('base64')}` });
+      }
+      const carried = [];
+      const dropKeys = new Set();
+      let dropAuth = false;
+      for (const credential of redirect.credentials) {
+        const matches = (sent.get(credential.name) ?? []).filter((e) => e.text === credential.value);
+        if (matches.length === 0) continue;
+        const to = credential.name === 'proxy-authorization' ? connectedOrigin(target) : next.href;
+        const stripped = credential.stripped || !credentialMayFollow(credential.name, credential.owner, to);
+        carried.push(stripped ? { ...credential, stripped: true } : credential);
+        if (!stripped) continue;
+        for (const entry of matches) {
+          if (entry.auth) dropAuth = true;
+          else dropKeys.add(entry.key);
+        }
+      }
+      if (carried.length === 0) return { args, carried: null };
+      // One request follows one redirect.
+      redirect.used = true;
+      if (dropKeys.size === 0 && !dropAuth) return { args, carried };
+      const copy = { ...options };
+      if (dropKeys.size > 0) {
+        copy.headers = {};
+        for (const key of Object.keys(headers)) if (!dropKeys.has(key)) copy.headers[key] = headers[key];
+      }
+      if (dropAuth) delete copy.auth;
+      const out = [...args];
+      out[index] = copy;
+      return { args: out, carried };
+    },
+    // A request that carries a credential, or carried one taken off, holds its 3xx answer while its
+    // listeners run.
+    watch(request, hop, args) {
+      if (registry.screens.size === 0 || !request || typeof request.emit !== 'function' || typeof request.getHeader !== 'function') return;
+      const credentialNames = names();
+      let carries = hop.carried !== null;
+      for (const name of credentialNames) {
+        if (carries) break;
+        if (request.getHeader(name) !== undefined) carries = true;
+      }
+      if (!carries) return;
+      const target = extractHttpTarget(args);
+      const index = optionsIndex(args);
+      const url = target ? requestUrl(target, index < 0 ? undefined : args[index]) : null;
+      if (!url) return;
+      const emit = request.emit;
+      const watched = function (type, ...rest) {
+        const redirect = type === 'response' ? redirectOf(this, rest[0], url.href, connectedOrigin(target), hop, credentialNames) : null;
+        if (!redirect) return emit.call(this, type, ...rest);
+        const outer = current;
+        current = redirect;
+        try {
+          return emit.call(this, type, ...rest);
+        } finally {
+          current = outer;
+        }
+      };
+      try {
+        Object.defineProperty(request, 'emit', { value: watched, writable: true, configurable: true, enumerable: false });
+      } catch {
+        // A request that takes no own property is not watched.
+      }
+    },
+  };
+}
+
+/** The redirect a 3xx answer is: the Location's origin and the credentials sent, or null. */
+function redirectOf(request, response, url, connected, hop, credentialNames) {
+  try {
+    if (!response || !HTTP_REDIRECTS.has(response.statusCode)) return null;
+    const location = response.headers?.location;
+    if (typeof location !== 'string') return null;
+    const next = new URL(location, url);
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') return null;
+    const credentials = [...(hop.carried ?? [])];
+    for (const name of credentialNames) {
+      const value = headerText(request.getHeader(name));
+      // Proxy-Authorization is the proxy's: it belongs to the host connected to, not the URL asked for.
+      const owner = name === 'proxy-authorization' ? connected : url;
+      if (value !== undefined && !credentials.some((c) => c.name === name && c.value === value)) credentials.push({ name, value, owner });
+    }
+    return credentials.length > 0 ? { origin: next.origin, credentials } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -951,7 +1142,7 @@ function targetOf(options) {
   const path = options.path || '/';
   const authority = host.includes(':') ? `[${host}]` : host;
 
-  return { url: `${protocol}//${authority}${port}${path}`, host, method: options.method || 'GET' };
+  return { url: `${protocol}//${authority}${port}${path}`, origin: `${protocol}//${authority}${port}`, host, method: options.method || 'GET' };
 }
 
 // Extract the bare host from a node http(s) options `host`/`hostname`, WITHOUT mangling IPv6.

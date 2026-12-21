@@ -1037,9 +1037,27 @@ the Fetch guard first, the configured names and the Host drop are not applied, a
 once when names are configured. The setting
 also needs `egress: true`; without it the guard warns once and the setting has no effect. The initial request
 and same-origin redirects retain their headers. Once stripped, credentials stay out of
-later hops in that chain. This applies when the Fetch guard follows the redirect. Code
-that selects the next request itself, including SDKs with their own redirect handler,
-must apply its own credential policy at that point.
+later hops in that chain. This applies when the Fetch guard follows the redirect.
+
+Clients built on `node:http` that follow redirects themselves from inside their response listener
+(node-fetch 2, follow-redirects and so axios) are covered too, with the guard on `node:http`; got strips
+credentials itself. While a redirect answer to a request that carried a credential is handed to the
+client's listeners, the first request they make to the Location's origin that sends the credential again
+unchanged is the redirect followed. There:
+- Nothing goes from https to http.
+- `Authorization`, `Proxy-Authorization` and configured headers leave unless the request goes to the
+  same origin, to the same host moved from http to https, or to a host under the first one's. The same
+  host on another port is another origin, as for Fetch.
+- `Cookie` leaves unless the request goes to the same host (on any port) or a host under it. A sibling
+  host may be another tenant of a shared domain, which only the public suffix list tells apart, so a
+  cookie does not go there.
+- `Proxy-Authorization` is the proxy's: it stays while the next request goes through the same proxy.
+- A credential taken off stays off for the rest of the chain, back at its first origin too.
+
+A request through a forward proxy is read by the URL in its path. A request made anywhere else, including
+later from a timer the listener set, is never changed, and nothing is held once the listeners return.
+Headers set with `setHeader` after the request is created are not covered; code that sends them must apply
+its own credential policy.
 
 ## Screen outbound calls
 
