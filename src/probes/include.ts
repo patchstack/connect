@@ -1,0 +1,161 @@
+// Which dependency files get probes: `include` and `exclude`, shared by the build plugins, the load-time
+// hooks and the on-disk CLI.
+//
+// An entry is one of:
+//   - a package name: every script in it (`qs`, `@scope/name`);
+//   - a file pattern: the package name followed by a path inside it, where `*` matches within one path
+//     segment and `**` across segments (`next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js`);
+//   - a profile, `profile:<name>`, standing for a curated list of patterns (`profile:nextjs`);
+//   - `*`, the path's default set: every package for the build plugins and the hooks, the packages with
+//     advisories on edge targets, the application's production dependencies on disk. So
+//     `['*', 'profile:nextjs']` adds the Next.js server to what would be instrumented anyway.
+//
+// Connect itself and its compiler are always left out, and framework internals (FRAMEWORK_PACKAGES) are
+// left out unless an entry names them, by name, pattern or profile, or `include` is the string `'*'`.
+
+/** Always left out: Connect itself and its compiler. */
+export const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
+
+/**
+ * Framework internals, left out unless `include` names them: they are a large share of a server build
+ * (most of the modules of a Next.js build are `next/dist`) and are rarely where an advisory's fix lands.
+ */
+export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-dom-webpack', 'react-server-dom-turbopack', 'scheduler', '@swc/helpers', 'styled-jsx'];
+
+/**
+ * Curated include lists. `nextjs`: the parts of Next.js that `next start` and standalone servers run
+ * from `node_modules` and where its security fixes land: the Node server (`dist/server`, the CommonJS
+ * build) and the bundled request runtimes (`dist/compiled/next-server/*.prod.js`, which also carry the
+ * React server). Not its build tooling, compilers or client code.
+ */
+export const PROBE_PROFILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  nextjs: Object.freeze(['next/dist/server/**', 'next/dist/compiled/next-server/*.prod.js']),
+});
+
+const PROFILE = /^profile:([a-z0-9-]+)$/;
+
+/** Where a package name ends in a pattern or a name: `@scope/name` takes two segments, anything else one. */
+function splitEntry(entry: string): { name: string; path: string | null } {
+  const parts = entry.split('/');
+  const take = entry.startsWith('@') ? 2 : 1;
+  const name = parts.slice(0, take).join('/');
+  const path = parts.length > take ? parts.slice(take).join('/') : null;
+  return { name, path };
+}
+
+function globToRegExp(glob: string): RegExp {
+  let out = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i]!;
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        i++;
+        if (glob[i + 1] === '/') {
+          i++;
+          out += '(?:.*/)?';
+        } else {
+          out += '.*';
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (c === '?') {
+      out += '[^/]';
+    } else {
+      out += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** Why an include (or, with `exclude`, an exclude) entry cannot be used, or null. */
+export function includeEntryProblem(entry: unknown, { exclude = false }: { exclude?: boolean } = {}): string | null {
+  if (typeof entry !== 'string' || entry === '' || entry.length > 512) return 'an entry must be a non-empty string';
+  if (entry === '*') return exclude ? '"*" cannot be excluded' : null;
+  const profile = PROFILE.exec(entry);
+  if (profile) return Object.hasOwn(PROBE_PROFILES, profile[1]!) ? null : `unknown profile "${profile[1]}" (known: ${Object.keys(PROBE_PROFILES).join(', ')})`;
+  const { name, path } = splitEntry(entry);
+  if (!/^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/i.test(name)) return `"${entry.slice(0, 64)}" does not start with a package name`;
+  if (path !== null && (path === '' || path.split('/').some((s) => s === '..' || s === '.'))) return `"${entry.slice(0, 64)}" has an empty or relative path`;
+  return null;
+}
+
+/** Profiles replaced by their patterns. */
+export function expandEntries(entries: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const entry of entries) {
+    const profile = PROFILE.exec(entry);
+    if (profile && Object.hasOwn(PROBE_PROFILES, profile[1]!)) out.push(...PROBE_PROFILES[profile[1]!]!);
+    else out.push(entry);
+  }
+  return out;
+}
+
+/** The package names entries name, by name, pattern or profile (not `*`): what a bundler must bundle. */
+export function includedPackageNames(entries: readonly string[]): string[] {
+  const names = new Set<string>();
+  for (const entry of expandEntries(entries)) {
+    if (entry !== '*' && includeEntryProblem(entry) === null) names.add(splitEntry(entry).name);
+  }
+  return [...names];
+}
+
+interface Matcher {
+  names: Set<string>;
+  patterns: Map<string, RegExp[]>;
+  all: boolean;
+}
+
+function matcher(entries: readonly string[]): Matcher {
+  const m: Matcher = { names: new Set(), patterns: new Map(), all: false };
+  for (const entry of expandEntries(entries)) {
+    if (includeEntryProblem(entry) !== null) continue;
+    if (entry === '*') {
+      m.all = true;
+      continue;
+    }
+    const { name, path } = splitEntry(entry);
+    if (path === null) {
+      m.names.add(name);
+    } else {
+      let list = m.patterns.get(name);
+      if (!list) m.patterns.set(name, (list = []));
+      list.push(globToRegExp(path));
+    }
+  }
+  return m;
+}
+
+const matches = (m: Matcher, name: string, rel: string) =>
+  m.names.has(name) || (m.patterns.get(name)?.some((re) => re.test(rel)) ?? false);
+
+/**
+ * Decide, for a file in package `name` at `rel` inside it, whether it gets probes. `fallback` is the
+ * path's default set, used when `include` is undefined and for a `*` entry in it; a `*` in `fallback`
+ * itself means every package but framework internals.
+ */
+export function fileFilter(
+  include: readonly string[] | '*' | undefined,
+  exclude: readonly string[] = [],
+  fallback: readonly string[] = ['*'],
+): (name: string, rel: string) => boolean {
+  const out = matcher([...ALWAYS_EXCLUDED, ...exclude.filter((entry) => entry !== '*')]);
+  // A single package name given as a string, from JavaScript callers.
+  if (typeof include === 'string' && include !== '*') include = [include];
+  if (include === '*') return (name, rel) => !matches(out, name, rel);
+  const chosen = include === undefined ? fallback : include.flatMap((entry) => (entry === '*' ? fallback : [entry]));
+  const into = matcher(chosen);
+  const frameworks = new Set(FRAMEWORK_PACKAGES);
+  return (name, rel) => {
+    if (matches(out, name, rel)) return false;
+    if (matches(into, name, rel)) return true;
+    return into.all && !frameworks.has(name);
+  };
+}
+
+/** Comma-separated entries from an environment variable, or undefined when it is unset or empty. */
+export function entriesFromEnvironment(value: string | undefined): string[] | undefined {
+  if (value === undefined) return undefined;
+  const list = value.split(',').map((s) => s.trim()).filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}

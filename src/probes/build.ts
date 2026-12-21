@@ -9,6 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/runtime.js';
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
+import { fileFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';
 import { isInstrumented, renderPlan, TRANSFORM_VERSION, type ProbePlan, type RawSourceMap } from './transform.js';
 
@@ -22,11 +23,13 @@ export interface ProbeBuildOptions {
    */
   returnProbes?: boolean | string[];
   /**
-   * Only instrument these packages; `'*'` for every dependency. Default: every dependency, except on edge
-   * targets, where it is the packages with known advisories (`ADVISORY_PACKAGES`).
+   * What to instrument: package names, file patterns inside a package (`next/dist/server/**`), profiles
+   * (`profile:nextjs`) and `'*'` for every package; see `include.ts`. The string `'*'` takes framework
+   * internals too. Default: every dependency but framework internals, except on edge targets, where it is
+   * the packages with known advisories (`ADVISORY_PACKAGES`).
    */
   include?: string[] | '*';
-  /** Package names never to instrument, in addition to Connect itself and its compiler. */
+  /** Package names or file patterns never to instrument, in addition to Connect itself and its compiler. */
   exclude?: string[];
   /**
    * Where probe names and fingerprints travel: in the bundle (`inline`), or only in the probe map
@@ -60,22 +63,7 @@ export const DEPENDENCY = /[\\/]node_modules[\\/]|[\\/]npm[\\/][^\\/]+\.[^\\/]+[
 export const DEPENDENCY_SCRIPT = /\.(?:(?:c|m)?js|jsx|tsx|(?:c|m)?ts)$/;
 const SCRIPT = DEPENDENCY_SCRIPT;
 const DECLARATION = /\.d\.(c|m)?ts$/;
-const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
-/**
- * Framework internals, left out unless `include` names them: they are a large share of a server build
- * (most of the modules of a Next.js build are `next/dist`) and are rarely where an advisory's fix lands.
- */
-export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-dom-webpack', 'react-server-dom-turbopack', 'scheduler', '@swc/helpers', 'styled-jsx'];
-
-/**
- * The packages a run leaves out: Connect and its compiler, `exclude`, and framework internals unless
- * `include` names them or is `'*'`.
- */
-export function excludedPackages(include: readonly string[] | '*' | null | undefined, exclude: readonly string[] = []): Set<string> {
-  const named = Array.isArray(include) ? new Set(include) : null;
-  const frameworks = include === '*' ? [] : FRAMEWORK_PACKAGES.filter((name) => !named?.has(name));
-  return new Set([...ALWAYS_EXCLUDED, ...frameworks, ...exclude]);
-}
+export { FRAMEWORK_PACKAGES } from './include.js';
 
 /** What the probe map holds for one module. */
 export interface ProbeMapModule {
@@ -100,17 +88,25 @@ export interface ProbeMap {
  * cache, the folder after the registry host.
  */
 export function packageNameOf(file: string): string | null {
-  const parts = file.replace(/\\/g, '/').split('/');
+  return packageFileOf(file)?.name ?? null;
+}
+
+/** The package a dependency path belongs to and the file's path inside it, with `/` separators. */
+export function packageFileOf(file: string): { name: string; rel: string } | null {
+  const path = file.replace(/\\/g, '/');
+  const parts = path.split('/');
   const at = parts.lastIndexOf('node_modules');
   if (at === -1) {
-    const match = DENO_NPM_CACHE.exec(parts.join('/'));
+    const match = DENO_NPM_CACHE.exec(path);
     if (!match) return null;
-    return match[1]!;
+    return { name: match[1]!, rel: path.slice(match.index + match[0].length) };
   }
   if (at + 1 >= parts.length) return null;
   const first = parts[at + 1]!;
-  if (first.startsWith('@')) return at + 2 < parts.length ? `${first}/${parts[at + 2]}` : null;
-  return first;
+  if (first.startsWith('@')) {
+    return at + 2 < parts.length ? { name: `${first}/${parts[at + 2]}`, rel: parts.slice(at + 3).join('/') } : null;
+  }
+  return { name: first, rel: parts.slice(at + 2).join('/') };
 }
 
 const buildCaches = new Map<string, PlanCache>();
@@ -129,16 +125,13 @@ export class ProbeBuildSession {
   readonly options: ProbeBuildOptions;
   readonly target: ProbeTarget;
   private readonly modules = new Map<string, ProbeMapModule>();
-  private readonly excluded: Set<string>;
-  private readonly included: Set<string> | null;
+  private readonly selects: (name: string, rel: string) => boolean;
   private readonly searched = new Set<string>();
 
   constructor(options: ProbeBuildOptions = {}, target: ProbeTarget = 'node') {
     this.options = options;
     this.target = target;
-    this.excluded = excludedPackages(options.include, options.exclude);
-    const include = options.include ?? (target === 'edge' ? ADVISORY_PACKAGES : '*');
-    this.included = include === '*' ? null : new Set(include);
+    this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? ADVISORY_PACKAGES : ['*']);
   }
 
   /** Where names travel for this target. */
@@ -155,11 +148,9 @@ export class ProbeBuildSession {
     if (id.startsWith('\u0000')) return null;
     const file = id.split('?')[0]!;
     if (!DEPENDENCY.test(file) || !SCRIPT.test(file) || DECLARATION.test(file)) return null;
-    const name = packageNameOf(file);
-    if (name === null || name.startsWith('.')) return null;
-    if (this.excluded.has(name)) return null;
-    if (this.included && !this.included.has(name)) return null;
-    return file;
+    const found = packageFileOf(file);
+    if (found === null || found.name.startsWith('.')) return null;
+    return this.selects(found.name, found.rel) ? file : null;
   }
 
   /** Plan one file. Null leaves it unchanged: no functions, a parse problem, no package, or probes already in it. */

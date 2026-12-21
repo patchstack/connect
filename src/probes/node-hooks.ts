@@ -9,7 +9,8 @@ import * as nodeModule from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { installProbeRuntime } from '../protect/probes/runtime.js';
-import { excludedPackages, packageNameOf } from './build.js';
+import { packageFileOf } from './build.js';
+import { fileFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
 import { renderPlan, TRANSFORM_VERSION } from './transform.js';
 
@@ -18,9 +19,12 @@ export interface ProbeHookOptions {
   returnProbes?: boolean | string[];
   /** Directory for the plan cache; `false` turns the cache off. Default `node_modules/.cache/patchstack-probes`. */
   cacheDir?: string | false;
-  /** Only instrument these packages. Default: every dependency. */
-  include?: string[];
-  /** Package names never to instrument, in addition to Connect itself and its compiler. */
+  /**
+   * What to instrument: package names, file patterns (`next/dist/server/**`), profiles (`profile:nextjs`),
+   * `'*'`; see `include.ts`. Default: every dependency but framework internals.
+   */
+  include?: string[] | '*';
+  /** Package names or file patterns never to instrument, in addition to Connect itself and its compiler. */
   exclude?: string[];
   /** Also instrument trivial functions (see `ProbeTransformOptions.trivialFunctions`). */
   trivialFunctions?: boolean;
@@ -43,7 +47,7 @@ export interface ProbeHookResult {
   reason?: string;
 }
 
-const excludedFor = new WeakMap<ProbeHookOptions, Set<string>>();
+const filters = new WeakMap<ProbeHookOptions, (name: string, rel: string) => boolean>();
 const CACHE_FILE = `plans-v${TRANSFORM_VERSION}.json`;
 
 let installed: false | 'hooks' | 'compile' = false;
@@ -108,13 +112,11 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null, cacheFi
 
 /** The dependency a file belongs to, when this run instruments it. */
 function wantedName(file: string, options: ProbeHookOptions): string | null {
-  const name = packageNameOf(file);
-  if (name === null || name.startsWith('.')) return null;
-  let excluded = excludedFor.get(options);
-  if (!excluded) excludedFor.set(options, (excluded = excludedPackages(options.include, options.exclude)));
-  if (excluded.has(name)) return null;
-  if (options.include && !options.include.includes(name)) return null;
-  return name;
+  const found = packageFileOf(file);
+  if (found === null || found.name.startsWith('.')) return null;
+  let selects = filters.get(options);
+  if (!selects) filters.set(options, (selects = fileFilter(options.include, options.exclude)));
+  return selects(found.name, found.rel) ? found.name : null;
 }
 
 /** Install the load-time transform. Safe to call more than once; only the first call installs. */

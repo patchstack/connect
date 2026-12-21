@@ -150,7 +150,7 @@ server that catches errors itself and would otherwise answer something else.
 
 | Environment | How |
 |---|---|
-| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. Node 24 and later: `module.registerHooks`. Node 18.19 to 23: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v3.json`, and `plans-v3-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
+| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. What they instrument comes from `PATCHSTACK_PROBES_INCLUDE` and `PATCHSTACK_PROBES_EXCLUDE` (comma-separated entries, as for `include` below), or the `probes` object of `.patchstackrc.json` in the working directory (`{ "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false } }`); the environment wins. `PATCHSTACK_PROBES_RETURN=1` compiles return-value probes in. Node 24 and later: `module.registerHooks`. Node 18.19 to 23: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v3.json`, and `plans-v3-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
 | Vite, SvelteKit, Astro, Remix, TanStack Start | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser). On `vite build` it lists the packages in `include` (by default those with published advisories, `ADVISORY_PACKAGES`) in `ssr.noExternal`, so they are bundled and get probes, unless the config sets `ssr.noExternal` itself or `bundleDependencies: false`; packages in `ssr.external` stay external. Not every dependency: some packages do not survive being bundled. The rest get probes from the load-time hooks or `probes instrument`. If a build that bundled dependencies fails, the plugin says how to turn that off. Works under plain Rollup. |
 | Nuxt, Nitro | `modules: [patchstackProbesNuxt()]` in the Nuxt config, or `modules: [patchstackProbesNitro()]` in the Nitro config. Adds the plugin to Nitro's own Rollup build; presets that run outside Node get the edge target; Node presets bundle their dependencies (`noExternals`) unless `bundleDependencies: false`. |
 | esbuild | `patchstackProbesEsbuild()` in `plugins`. Node and neutral platforms; `client: true` for `platform: 'browser'`, or `target: 'edge'` for a Worker built as a browser bundle. Put it before plugins that load files themselves: it instruments files in the `file` namespace only. |
@@ -158,14 +158,14 @@ server that catches errors itself and would otherwise answer something else.
 | Deno, Supabase Edge Functions | Pre-bundle with esbuild and the plugin (`target: 'edge'`); files in Deno's npm cache (`<DENO_DIR>/npm/<registry>/<name>/<version>/`) count as dependencies, as do files in a `node_modules` folder (`nodeModulesDir`). Deploy the bundle as the function. |
 | webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
 | Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). Sets `bundlePagesRouterDependencies: true` unless the config sets it or `bundleDependencies: false`. Packages in `serverExternalPackages` stay external. |
-| No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed ones. Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
+| No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
 | Any of the above, from the installer | `npx @patchstack/connect protect --probes` adds the plugin, module or wrapper to a Vite, Next.js or Nuxt config it can read, and prints the line to add otherwise. Off unless asked for. |
 
 TypeScript and JSX sources in dependencies (`.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`; never `.d.ts`) are
 instrumented by the build plugins, each parsed as its extension says. The load-time and on-disk paths
 instrument JavaScript only.
 
-Options common to every integration: `include` (package names to instrument, or `'*'`), `exclude`,
+Options common to every integration: `include` (what to instrument, below, or `'*'`), `exclude`,
 `returnProbes` (`true` or a list of packages), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), and for the build plugins `cacheDir` (the plan cache they share with
 the load-time hooks, `plans-v3-build.json`; `false` turns it off). Edge targets instrument only packages
@@ -174,6 +174,25 @@ bytes where both are scarce; `include: '*'` instruments everything. Everywhere, 
 left out unless `include` names them or is `'*'`: `next`, `react`, `react-dom`, `react-server-dom-webpack`,
 `react-server-dom-turbopack`, `scheduler`, `@swc/helpers` and `styled-jsx` (`FRAMEWORK_PACKAGES`). They are
 most of a Next.js server build and rarely where an advisory's fix lands.
+
+An `include` or `exclude` entry is one of:
+
+- a package name (`qs`, `@scope/name`): every script in it;
+- a file pattern, a package name followed by a path inside it, where `*` matches within one path segment
+  and `**` across segments: `next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js`;
+- a profile, `profile:<name>`, for a curated list of patterns (`PROBE_PROFILES`);
+- `*`, the path's default set: every package but framework internals for the build plugins and the
+  hooks, the packages with advisories on edge targets, the production dependencies on disk. So
+  `['*', 'profile:nextjs']` adds to the default rather than replace it.
+
+Naming a framework package, by name, pattern or profile, takes it in. `exclude` wins over `include`. The
+Vite plugin bundles the packages the entries name (a pattern bundles its package).
+
+`profile:nextjs` is `next/dist/server/**` and `next/dist/compiled/next-server/*.prod.js`: the Node server
+`next start` and standalone servers run, and the bundled request runtimes that carry the React server,
+where Next.js's security fixes land; not its build tooling, compilers or client code. On Next.js 16.5,
+`next start` loads about 190 of those files (about 5,700 probes, against about 155,000 for all of
+`next`); on disk the profile covers 445 files (about 23,000 probes).
 
 Return-value probes also let a rule check what a function returns. They rewrite every `return`, so they are
 off by default and can be switched on per package.

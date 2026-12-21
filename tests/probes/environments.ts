@@ -32,7 +32,7 @@ export interface RunOptions {
   baseline?: boolean;
   /** Files to write into the app before it is built, by path relative to the fixture. */
   files?: Record<string, string>;
-  /** Packages to instrument where a target has a default list (edge); `'*'` for all. */
+  /** What to instrument (see src/probes/include.ts), in every environment. Default: each path's default. */
   include?: string[] | '*';
 }
 
@@ -55,7 +55,7 @@ export async function runIn(env: Environment, options: RunOptions): Promise<stri
   try {
     const app = join(dir, 'app');
     const instrumentOnDisk = !options.baseline && (env === 'node-cjs' || env === 'node-esm');
-    if (instrumentOnDisk) instrumentTree(options.fixture, app, { returnProbes: options.returnProbes });
+    if (instrumentOnDisk) instrumentTree(options.fixture, app, { returnProbes: options.returnProbes, include: options.include });
     else cpSync(options.fixture, app, { recursive: true });
     writeFileSync(join(app, 'runtime.mjs'), `export * from ${JSON.stringify(RUNTIME)};\n`);
     for (const [name, text] of Object.entries(options.files ?? {})) writeFileSync(join(app, name), text);
@@ -94,7 +94,11 @@ async function runHook(app: string, entry: string, options: RunOptions): Promise
   const preload = await bundleForNode(join(repoRoot, 'tests', 'probes', 'hook-preload.ts'), 'hook-preload');
   return runNode(['--import', preload, entry], {
     cwd: app,
-    env: { PS_TEST_RETURN_PROBES: options.returnProbes ? '1' : '0', PS_TEST_CACHE_DIR: join(app, '.probe-cache') },
+    env: {
+      PS_TEST_RETURN_PROBES: options.returnProbes ? '1' : '0',
+      PS_TEST_CACHE_DIR: join(app, '.probe-cache'),
+      PS_TEST_INCLUDE: options.include === undefined ? undefined : JSON.stringify(options.include),
+    },
   });
 }
 
@@ -142,7 +146,7 @@ async function runVite(app: string, entry: string, options: RunOptions): Promise
     configFile: false,
     root: app,
     logLevel: 'silent',
-    plugins: options.baseline ? [] : [patchstackProbes({ returnProbes: options.returnProbes })],
+    plugins: options.baseline ? [] : [patchstackProbes({ returnProbes: options.returnProbes, include: options.include })],
     ssr: { noExternal: true, target: 'node' },
     build: { ssr: entry, outDir: out, emptyOutDir: true, sourcemap: true, minify: false },
   });
@@ -162,7 +166,7 @@ async function runWebpack(app: string, entry: string, options: RunOptions): Prom
     entry,
     output: { path: out, filename: 'main.cjs' },
     devtool: 'source-map',
-    plugins: options.baseline ? [] : [new PatchstackProbesWebpackPlugin({ returnProbes: options.returnProbes, loader }) as never],
+    plugins: options.baseline ? [] : [new PatchstackProbesWebpackPlugin({ returnProbes: options.returnProbes, include: options.include, loader }) as never],
   });
   const stats = await new Promise<import('webpack').Stats>((resolve, reject) =>
     compiler.run((error, result) => (error || !result ? reject(error) : resolve(result))),

@@ -5,5 +5,6 @@ const result = installProbeHooks({
   returnProbes: process.env.PS_TEST_RETURN_PROBES === '1',
   cacheDir: process.env.PS_TEST_CACHE_DIR || false,
   loader: process.env.PS_TEST_LOADER || undefined,
+  include: process.env.PS_TEST_INCLUDE ? JSON.parse(process.env.PS_TEST_INCLUDE) : undefined,
 });
 if (!result.installed) throw new Error(`probe hooks not installed: ${result.reason}`);

@@ -38,7 +38,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
-import { excludedPackages, packageNameOf } from './build.js';
+import { packageFileOf } from './build.js';
+import { FRAMEWORK_PACKAGES, fileFilter } from './include.js';
 import { compiler, planProbes, renderPlan } from './transform.js';
 
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
@@ -52,11 +53,13 @@ const HASH = /^[0-9a-f]{64}$/;
 
 export interface DiskProbeOptions {
   /**
-   * Only instrument these packages; `'*'` for every package in `node_modules`. Default: the production
-   * dependencies of the package.json beside `node_modules`, or every package where there is none.
+   * What to instrument: package names, file patterns (`next/dist/server/**`), profiles (`profile:nextjs`);
+   * `'*'` in the list stands for the default set, and the string `'*'` for every package in
+   * `node_modules`, framework internals included. Default: the production dependencies of the
+   * package.json beside `node_modules` (every package where there is none), framework internals left out.
    */
   include?: string[] | '*';
-  /** Package names never to instrument, in addition to Connect itself and its compiler. */
+  /** Package names or file patterns never to instrument, in addition to Connect itself and its compiler. */
   exclude?: string[];
   /** Also compile return-value probes in — for every package, or only the listed ones. */
   returnProbes?: boolean | string[];
@@ -90,14 +93,16 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   const roots = nodeModulesRoots(dir);
   const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [] };
   if (roots.length > 0 && !compiler()) throw new Error('the TypeScript compiler could not be loaded; install the `typescript` package');
-  const excluded = excludedPackages(options.include, options.exclude);
   for (const root of roots) {
-    const included = options.include === '*' ? null : options.include ? new Set(options.include) : productionPackages(root);
+    // The default set: the production dependencies, framework internals left out unless named.
+    const production = productionPackages(root);
+    const selects = fileFilter(options.include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
     const release = options.dryRun ? () => {} : lock(root);
     try {
       for (const file of scripts(root)) {
-        const name = packageNameOf(file);
-        if (name === null || name.startsWith('.') || excluded.has(name) || (included && !included.has(name))) continue;
+        const found = packageFileOf(file);
+        if (found === null || found.name.startsWith('.') || !selects(found.name, found.rel)) continue;
+        const name = found.name;
         let bytes: Buffer;
         try {
           bytes = readFileSync(file);

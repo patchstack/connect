@@ -19,6 +19,8 @@ export {
   type ProbeTarget,
 } from './build.js';
 export { ADVISORY_PACKAGES } from './advisory-packages.js';
+export { FRAMEWORK_PACKAGES, PROBE_PROFILES, includeEntryProblem } from './include.js';
+export { probeSettings, type ProbeSettings } from './settings.js';
 // Stable programmatic interface for tooling that maps an advisory's fix to probe targets: plan a file's
 // probes (with each function's position), list their IDs, find the probes around a line, and fingerprint
 // a function's source the way the transform does.

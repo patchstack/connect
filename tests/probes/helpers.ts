@@ -4,6 +4,8 @@ import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { planProbes, renderPlan, type PreludeMode } from '../../src/probes/transform.js';
+import { packageFileOf } from '../../src/probes/build.js';
+import { fileFilter } from '../../src/probes/include.js';
 
 export const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 export const fixturesRoot = join(repoRoot, 'tests', 'fixtures', 'probes');
@@ -40,13 +42,17 @@ function walk(dir: string, out: string[] = []): string[] {
 export function instrumentTree(
   from: string,
   to: string,
-  options: { returnProbes?: boolean; prelude?: PreludeMode; trivialFunctions?: boolean } = {},
+  options: { returnProbes?: boolean; prelude?: PreludeMode; trivialFunctions?: boolean; include?: string[] | '*' } = {},
 ): { ids: string[]; fingerprints: string[] } {
   cpSync(from, to, { recursive: true });
   const ids: string[] = [];
   const fingerprints: string[] = [];
+  // Only what `include` selects, when given; every file otherwise.
+  const selects = options.include === undefined ? null : fileFilter(options.include);
   for (const file of walk(join(to, 'node_modules')).sort()) {
     if (!/\.(c|m)?js$/.test(file)) continue;
+    const found = selects && packageFileOf(file);
+    if (selects && (!found || !selects(found.name, found.rel))) continue;
     const source = readFileSync(file, 'utf8');
     const plan = planProbes(source, { file, returnProbes: options.returnProbes, trivialFunctions: options.trivialFunctions });
     if (!plan) continue;

@@ -27,6 +27,7 @@ import { dirname, join } from 'node:path';
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
 import { ProbeBuildSession, probesDisabled, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { onDiskOriginal } from './disk.js';
+import { includedPackageNames } from './include.js';
 
 export interface ViteProbeOptions extends ProbeBuildOptions {
   /** Also instrument client builds. Off by default: probe rules run on the server. */
@@ -127,7 +128,9 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
     config(user, env) {
       if (probesDisabled() || options.bundleDependencies === false || env?.command !== 'build') return null;
       if (user?.ssr?.noExternal !== undefined) return null;
-      bundling = Array.isArray(options.include) ? options.include : ADVISORY_PACKAGES;
+      // Package names only: a file pattern or profile bundles its package. `*` keeps the default list.
+      const include = Array.isArray(options.include) ? options.include : ['*'];
+      bundling = [...new Set([...includedPackageNames(include), ...(include.includes('*') ? ADVISORY_PACKAGES : [])])];
       return { ssr: { noExternal: [...bundling] } };
     },
     buildEnd(error) {

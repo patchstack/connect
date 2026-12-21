@@ -203,7 +203,8 @@ Usage:
                                                      node_modules (default: here), for runtimes with no
                                                      build plugin or load-time hooks. Safe to run again.
                                                      --include a,b  --exclude a,b  --return-probes
-                                                     --dry-run
+                                                     --dry-run. Entries: package names, file
+                                                     patterns (next/dist/server/**), profile:nextjs
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
   patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstackrc.json
                                                      with an existing site UUID
@@ -2570,6 +2571,15 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
   };
   const { instrumentOnDisk, restoreOnDisk } = await import('./probes/disk.js');
   if (action === 'instrument') {
+    const { includeEntryProblem } = await import('./probes/include.js');
+    const entries = [...(list('include') ?? []).map((e) => [e, false] as const), ...(list('exclude') ?? []).map((e) => [e, true] as const)];
+    for (const [entry, exclude] of entries) {
+      const problem = includeEntryProblem(entry, { exclude });
+      if (problem) {
+        console.error(`--include / --exclude: ${problem}`);
+        return 1;
+      }
+    }
     let result;
     try {
       result = instrumentOnDisk(dir, {

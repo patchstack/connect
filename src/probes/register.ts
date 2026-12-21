@@ -2,8 +2,13 @@
 //
 // Instruments the application's dependencies as Node loads them, with every probe dormant. Probe rules
 // arrive through the protection created with `probes: true`, or through `activateProbeRules` directly.
-// `PATCHSTACK_PROBES_RETURN=1` also compiles return-value probes in.
+// What it instruments comes from `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or the `probes` object of
+// `.patchstackrc.json` (see settings.ts); `PATCHSTACK_PROBES_RETURN=1` also compiles return-value probes
+// in.
 import { installProbeHooks } from './node-hooks.js';
+import { probeSettings } from './settings.js';
 
-const result = installProbeHooks({ returnProbes: process.env.PATCHSTACK_PROBES_RETURN === '1' });
+const settings = probeSettings();
+for (const problem of settings.problems) console.warn(`[patchstack] dormant probes: ${problem}`);
+const result = installProbeHooks({ include: settings.include, exclude: settings.exclude, returnProbes: settings.returnProbes });
 if (!result.installed) console.warn(`[patchstack] dormant probes are not installed: ${result.reason}`);
