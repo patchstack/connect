@@ -530,7 +530,9 @@ const KEY_OBJECT = (() => {
 // The getters live on the key kinds' own prototypes: take them from a secret key and an Ed25519 public key
 // (from a fixed public value), both cheap to make.
 const KEY_PROTOS = (() => {
-  const crypto = KEY_OBJECT === null ? null : globalThis.process.getBuiltinModule('node:crypto');
+  // `process` taken whole first: edge bundlers warn on `process.getBuiltinModule`. Node only, as KEY_OBJECT says.
+  const node = KEY_OBJECT === null ? null : globalThis.process;
+  const crypto = node === null ? null : node.getBuiltinModule('node:crypto');
   const protos = new Set();
   const chain = (sample) => {
     for (let p = Object.getPrototypeOf(sample); p !== null && p !== Object.prototype; p = Object.getPrototypeOf(p)) protos.add(p);
@@ -878,18 +880,11 @@ function nativeLeaf(check, phase, uses) {
       // names, or holds one of its strings of 8 to 256 characters (a URL built around a query parameter).
       // Names and numbers match whole values only. Lazy: the inputs are read when a check first asks, once
       // per request. A coordinate that could not be read leaves a check that found nothing inconclusive.
-      return (v, budget, ctx) => {
-        if (typeof v !== 'string' && typeof v !== 'number') return false;
-        const text = String(v);
-        if (text.length > CHECK_LIMITS.maxTextLength) return undefined;
-        const context = budget?.context;
-        let inputs;
-        try {
-          inputs = context && typeof context.requestInputs === 'function' ? context.requestInputs(coordinates) : UNRESOLVED;
-        } catch {
-          inputs = UNRESOLVED;
-        }
-        if (inputs === UNRESOLVED || inputs === null || typeof inputs !== 'object') return undefined;
+      // With no `where`, or one that reads only the input, the answer for a value depends on the request's
+      // inputs alone: kept per request (one inputs object each), for the calls that pass the same value.
+      const memoised = where === null || itemOnly;
+      const answers = new WeakMap();
+      const search = (v, text, inputs, budget, ctx) => {
         let unknown = !inputs.complete;
         // Whether a request input that reached the value counts: true, false, or undefined when unknown.
         const counts = (input) => (where === null ? true : where({ ...ctx, item: input }, budget));
@@ -941,6 +936,30 @@ function nativeLeaf(check, phase, uses) {
           }
         }
         return unknown ? undefined : false;
+      };
+      return (v, budget, ctx) => {
+        if (typeof v !== 'string' && typeof v !== 'number') return false;
+        const text = String(v);
+        if (text.length > CHECK_LIMITS.maxTextLength) return undefined;
+        const context = budget?.context;
+        let inputs;
+        try {
+          inputs = context && typeof context.requestInputs === 'function' ? context.requestInputs(coordinates) : UNRESOLVED;
+        } catch {
+          inputs = UNRESOLVED;
+        }
+        if (inputs === UNRESOLVED || inputs === null || typeof inputs !== 'object') return undefined;
+        if (!memoised || text.length > MAX_FROM_REQUEST_TEXT) return search(v, text, inputs, budget, ctx);
+        let known = answers.get(inputs);
+        const key = typeof v === 'number' ? `n${text}` : `s${text}`;
+        if (known?.has(key)) return known.get(key);
+        const answer = search(v, text, inputs, budget, ctx);
+        // Only a definite answer is kept: one cut short by the budget may come out otherwise next time.
+        if (answer !== undefined) {
+          if (!known) answers.set(inputs, (known = new Map()));
+          if (known.size < 256) known.set(key, answer);
+        }
+        return answer;
       };
     }
     case 'brand': {

@@ -1181,7 +1181,9 @@ function patchSocketConnect(net, registry) {
       if (anyRefuses(screens, target.url, target.host, target.method)) {
         const error = refusal(target.host);
         // As a failed connection reports itself: asynchronously, through the socket.
-        process.nextTick(() => this.destroy(error));
+        // Read through `globalThis`: edge bundlers warn on `process.nextTick`, and this runs on Node only.
+        const { nextTick } = globalThis.process;
+        nextTick(() => this.destroy(error));
         return this;
       }
       return Reflect.apply(original, this, args);
@@ -1201,6 +1203,8 @@ function patchSocketConnect(net, registry) {
       const [options] = withScreeningLookup([target.options], target, block, resolving[0].dns.lookup, skip);
       screened = withSocketLookup(args, target.options, options.lookup);
     } catch {
+      // The connection goes ahead with its addresses unscreened: said, as every other skip is.
+      skip('screen-failed', { host: target.host });
       screened = args;
     }
     return Reflect.apply(original, this, screened);

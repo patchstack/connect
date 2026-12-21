@@ -44,7 +44,8 @@ describe('protect --probes', () => {
     expect(text(esm, 'next.config.mjs')).toBe("import { withPatchstackProbes } from '@patchstack/connect/probes';\nconst config = { reactStrictMode: true };\nexport default withPatchstackProbes(config);\n");
     const cjs = app({ 'next.config.js': "/** @type {import('next').NextConfig} */\nmodule.exports = { reactStrictMode: true };\n" });
     wireProbes(cjs, 'nextjs');
-    expect(text(cjs, 'next.config.js')).toBe("/** @type {import('next').NextConfig} */\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');\nmodule.exports = withPatchstackProbes({ reactStrictMode: true });\n");
+    // The @type comment stays on the statement it annotates.
+    expect(text(cjs, 'next.config.js')).toBe("const { withPatchstackProbes } = require('@patchstack/connect/probes');\n/** @type {import('next').NextConfig} */\nmodule.exports = withPatchstackProbes({ reactStrictMode: true });\n");
   });
 
   it('leave a Next.js config function or wrapper call alone, and keep use strict first', () => {
@@ -141,6 +142,15 @@ describe('protect --probes', () => {
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument --include "*,profile:advisories" --best-effort');
     unwireProbes(hooked);
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
+  });
+
+  it('keep a next.config @type comment next to the config it annotates', () => {
+    const config = "/** @type {import('next').NextConfig} */\nconst nextConfig = { reactStrictMode: true };\nexport default nextConfig;\n";
+    const dir = app({ ...guard, 'next.config.mjs': config }, { next: '16.0.0' }, { build: 'next build' });
+    wireProbes(dir, 'nextjs');
+    expect(text(dir, 'next.config.mjs')).toMatch(/^import \{ withPatchstackProbes \} from '@patchstack\/connect\/probes';\n\/\*\* @type \{import\('next'\)\.NextConfig\} \*\/\nconst nextConfig/);
+    unwireProbes(dir);
+    expect(text(dir, 'next.config.mjs')).toBe(config);
   });
 
   it('say in protect --check whether the build adds probes and whether node_modules carries them', () => {

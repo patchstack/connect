@@ -85,6 +85,22 @@ describe('on-disk probes', () => {
     }
   });
 
+  it('say where files were instrumented with other settings, and patch sites for packages not installed', () => {
+    const { dir, remove } = scratchDir('disk-settings');
+    try {
+      app(dir);
+      expect(instrumentOnDisk(dir, { include: ['lib'] })).toMatchObject({ instrumented: 1, settingsChanged: false, patchSitesMissing: [] });
+      expect(instrumentOnDisk(dir, { include: ['lib'] })).toMatchObject({ already: 1, settingsChanged: false });
+      expect(instrumentOnDisk(dir, { include: ['lib'], patchSites: ['lib', 'not-installed'] })).toMatchObject({ already: 1, settingsChanged: true, patchSitesMissing: ['not-installed'] });
+      // Still said on the next run: the file keeps the probes it had.
+      expect(instrumentOnDisk(dir, { include: ['lib'], patchSites: ['lib'] })).toMatchObject({ settingsChanged: true });
+      restoreOnDisk(dir);
+      expect(instrumentOnDisk(dir, { include: ['lib'], patchSites: ['lib'] })).toMatchObject({ instrumented: 1, settingsChanged: false });
+    } finally {
+      remove();
+    }
+  });
+
   it('leave a file a reinstall replaced alone on restore, and journal its new original', () => {
     const { dir, remove } = scratchDir('disk-reinstall');
     try {

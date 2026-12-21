@@ -292,7 +292,6 @@ Usage:
                                                      build or postinstall script; for Next.js also
                                                      instrumentation.ts. --no-probes leaves them
                                                      out; --remove-probes undoes them.
-                                                     (--probes is accepted and changes nothing.)
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -2648,7 +2647,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     const bestEffort = args.flags.has('best-effort');
     const failed = (message: string) => {
       if (bestEffort) {
-        console.warn(`patchstack probes instrument: ${message} (skipped; nothing failed).`);
+        console.warn(`patchstack probes instrument: ${message}; nothing instrumented, and the script goes on (--best-effort).`);
         return 0;
       }
       console.error(message);
@@ -2703,8 +2702,9 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
     const targets = instrumentTargets(dir);
     let code = 0;
+    let totalInstrumented = 0;
     for (const target of targets) {
-      if (target !== dir) console.log(`Workspace: instrumenting the root's node_modules too, in ${target}.`);
+      if (target !== dir) console.log(`Workspace: instrumenting the root's node_modules too, in ${path.resolve(target)}.`);
       let result;
       try {
         result = instrumentOnDisk(target, {
@@ -2722,11 +2722,21 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
         code = Math.max(code, failed(`No node_modules folder in ${target}.`));
         continue;
       }
+      totalInstrumented += args.flags.has('dry-run') ? 0 : result.instrumented;
       const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
       console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+      if (result.settingsChanged) {
+        console.warn('patchstack probes instrument: the files instrumented earlier used other settings and keep the probes they had; run `npx @patchstack/connect probes restore`, then this again, for the new settings to apply to them.');
+      }
+      if (result.patchSitesMissing.length > 0) {
+        console.warn(`patchstack probes instrument: patch sites named for packages not installed here: ${result.patchSitesMissing.slice(0, 5).join(', ')}${result.patchSitesMissing.length > 5 ? ', …' : ''}.`);
+      }
       if (result.failed.length > 0) code = Math.max(code, failed(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`));
     }
-    console.log('Run this after any build step: a bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin.');
+    // Said where it matters: something was instrumented, and the project has a build a bundler may run.
+    if (totalInstrumented > 0 && existsSync(path.join(dir, 'package.json')) && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8'))) {
+      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build.');
+    }
     return code;
   }
   if (action === 'restore') {

@@ -175,7 +175,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       expect(spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: project, encoding: 'utf8' }).status).toBe(1);
       const best = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--best-effort'], { cwd: project, encoding: 'utf8' });
       expect(best.status).toBe(0);
-      expect(best.stderr).toContain('skipped; nothing failed');
+      expect(best.stderr).toContain('nothing instrumented, and the script goes on (--best-effort)');
       // A workspace package without node_modules of its own instruments the root's.
       writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
       mkdirSync(path.join(project, 'apps', 'web'), { recursive: true });

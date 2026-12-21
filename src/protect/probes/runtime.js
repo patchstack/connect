@@ -81,9 +81,15 @@ function readRequestInputs(read, coordinates) {
     if (typeof value !== 'object' || depth >= MAX_INPUT_DEPTH || isProxyValue(value)) return;
     const proto = Object.getPrototypeOf(value);
     if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return;
-    for (const key of Object.keys(value)) {
+    // `for…in` rather than `Object.keys`: no list of every key of a large body is made, and the walk
+    // stops at the bound. Each name read counts towards it, as each value does.
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
       // A field's name is an input too (an operator key such as `$ne` in a parsed body), matched whole.
-      if (!Array.isArray(value) && key.length <= MAX_INPUT_LENGTH) exact.add(key);
+      if (!Array.isArray(value) && key.length <= MAX_INPUT_LENGTH) {
+        exact.add(key);
+        total += key.length;
+      }
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value')) walk(descriptor.value, depth + 1);
       if (full()) return;
@@ -150,6 +156,14 @@ export class ProbeBlockedError extends Error {
   }
 }
 
+/**
+ * Node's `process`, read through `globalThis`: edge bundlers (Next.js middleware) warn on `process.<name>`
+ * for names edge runtimes lack, and every use here is guarded by a check that the name is there.
+ */
+function nodeProcess() {
+  return globalThis.process;
+}
+
 function disabledByEnvironment() {
   return probesSwitchedOffByEnvironment();
 }
@@ -171,8 +185,8 @@ function defaultReport(event) {
 /** `node:async_hooks`, without a static import; null on a runtime without it (edge runtimes). */
 function builtinAsyncHooks() {
   try {
-    return typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function'
-      ? process.getBuiltinModule('node:async_hooks') ?? null
+    return typeof process !== 'undefined' && typeof nodeProcess().getBuiltinModule === 'function'
+      ? nodeProcess().getBuiltinModule('node:async_hooks') ?? null
       : null;
   } catch {
     return null;
@@ -196,7 +210,7 @@ function uncaughtIsFatal() {
   try {
     if (typeof navigator !== 'undefined' && navigator?.userAgent === 'Cloudflare-Workers') return false;
     if (typeof globalThis.EdgeRuntime === 'string') return false;
-    return typeof process !== 'undefined' && typeof process.on === 'function';
+    return typeof process !== 'undefined' && typeof nodeProcess().on === 'function';
   } catch {
     return false;
   }
@@ -205,8 +219,8 @@ function uncaughtIsFatal() {
 /** Node itself, not a runtime that offers Node's modules (Bun, Deno), whose `async_hooks` may only look alike. */
 function isNode() {
   try {
-    return typeof process !== 'undefined' && typeof process.versions?.node === 'string'
-      && process.versions.bun === undefined && typeof globalThis.Deno === 'undefined';
+    return typeof process !== 'undefined' && typeof nodeProcess().versions?.node === 'string'
+      && nodeProcess().versions.bun === undefined && typeof globalThis.Deno === 'undefined';
   } catch {
     return false;
   }
@@ -276,7 +290,7 @@ function answerBlocked(response) {
 /** `--unhandled-rejections`, from the command line or NODE_OPTIONS; Node's default is `throw`. */
 function unhandledRejectionMode() {
   try {
-    const flags = [...(process.execArgv ?? []), ...String(process.env?.NODE_OPTIONS ?? '').split(/\s+/)];
+    const flags = [...(nodeProcess().execArgv ?? []), ...String(process.env?.NODE_OPTIONS ?? '').split(/\s+/)];
     for (let i = flags.length - 1; i >= 0; i--) {
       const m = /^--unhandled-rejections=([a-z-]+)$/.exec(flags[i]);
       if (m) return m[1];
@@ -298,11 +312,11 @@ function asNodeWould(reason) {
   if (mode === 'none') return;
   if (mode === 'warn' || mode === 'warn-with-error-code') {
     try {
-      process.emitWarning(reason instanceof Error ? reason : String(reason), 'UnhandledPromiseRejectionWarning');
+      nodeProcess().emitWarning(reason instanceof Error ? reason : String(reason), 'UnhandledPromiseRejectionWarning');
     } catch {
       // Nothing to warn with.
     }
-    if (mode === 'warn-with-error-code') process.exitCode = 1;
+    if (mode === 'warn-with-error-code') nodeProcess().exitCode = 1;
     return;
   }
   const error = reason instanceof Error
@@ -311,7 +325,7 @@ function asNodeWould(reason) {
       new Error(`This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${String(reason)}".`),
       { code: 'ERR_UNHANDLED_REJECTION' },
     );
-  process.nextTick(() => {
+  nodeProcess().nextTick(() => {
     throw error;
   });
 }
@@ -319,10 +333,10 @@ function asNodeWould(reason) {
 /** Node's file system and path helpers, when this runtime has them, without a static import. */
 function nodeFiles() {
   try {
-    if (typeof process === 'undefined' || typeof process.getBuiltinModule !== 'function') return null;
-    const fs = process.getBuiltinModule('node:fs');
-    const path = process.getBuiltinModule('node:path');
-    const url = process.getBuiltinModule('node:url');
+    if (typeof process === 'undefined' || typeof nodeProcess().getBuiltinModule !== 'function') return null;
+    const fs = nodeProcess().getBuiltinModule('node:fs');
+    const path = nodeProcess().getBuiltinModule('node:path');
+    const url = nodeProcess().getBuiltinModule('node:url');
     return fs && path && url ? { fs, path, url } : null;
   } catch {
     return null;
@@ -857,8 +871,8 @@ export function installProbeRuntime() {
     try {
       if (!state.fatalUncaught) return true;
       // Strict mode raises the rejection as an uncaught exception before any rejection listener runs.
-      if (state.rejectionMode === 'strict') return process.listeners('uncaughtException').every((listener) => listener === onUncaught);
-      return process.listeners('unhandledRejection').every((listener) => listener === onRejection);
+      if (state.rejectionMode === 'strict') return nodeProcess().listeners('uncaughtException').every((listener) => listener === onUncaught);
+      return nodeProcess().listeners('unhandledRejection').every((listener) => listener === onRejection);
     } catch {
       return false;
     }
@@ -900,13 +914,13 @@ export function installProbeRuntime() {
       answerBlocked(blockedResponses.get(reason));
       return;
     }
-    if (process.listenerCount('unhandledRejection') > 1) return;
+    if (nodeProcess().listenerCount('unhandledRejection') > 1) return;
     asNodeWould(reason);
   };
   const stopWatching = () => {
     if (!watching.listening) return;
-    process.removeListener('unhandledRejection', onRejection);
-    process.removeListener('uncaughtException', onUncaught);
+    nodeProcess().removeListener('unhandledRejection', onRejection);
+    nodeProcess().removeListener('uncaughtException', onUncaught);
     watching.listening = false;
   };
   function onUncaught(error) {
@@ -914,10 +928,10 @@ export function installProbeRuntime() {
       contain(error, 'uncaught exception');
       return;
     }
-    if (process.listenerCount('uncaughtException') > 1) return;
+    if (nodeProcess().listenerCount('uncaughtException') > 1) return;
     // Nothing else listens: end the process as Node would have, with this error.
     stopWatching();
-    process.nextTick(() => {
+    nodeProcess().nextTick(() => {
       throw error;
     });
   }
@@ -928,8 +942,8 @@ export function installProbeRuntime() {
       watching.holds++;
       if (!watching.listening) {
         // First, so the block's request is answered before the application's own listeners run.
-        process.prependListener('unhandledRejection', onRejection);
-        process.prependListener('uncaughtException', onUncaught);
+        nodeProcess().prependListener('unhandledRejection', onRejection);
+        nodeProcess().prependListener('uncaughtException', onUncaught);
         watching.listening = true;
       }
       const release = () => {
@@ -1178,13 +1192,12 @@ export function installProbeRuntime() {
    * the rule names is loaded and has no such function; `pending`, anything that a later load can still
    * settle (a rule without a file, whose function may be in a file not loaded yet).
    */
-  const whyInactive = (compiled) => {
+  const whyInactive = (compiled, byPackage) => {
     const t = compiled.target;
     let loaded = false;
     let inRange = false;
     let fileLoaded = false;
-    for (const mod of state.modules.values()) {
-      if (mod.name !== t.package) continue;
+    for (const mod of byPackage.get(t.package) ?? []) {
       loaded = true;
       if (t.versions !== undefined && !(mod.parsedVersion && satisfies(mod.parsedVersion, t.versions))) continue;
       inRange = true;
@@ -1197,11 +1210,23 @@ export function installProbeRuntime() {
 
   function summary(owner, rejected) {
     const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [] };
+    // The loaded modules by package, made once: each inactive rule looks up its own package's.
+    let byPackage = null;
+    const modulesByPackage = () => {
+      if (byPackage !== null) return byPackage;
+      byPackage = new Map();
+      for (const mod of state.modules.values()) {
+        const list = byPackage.get(mod.name);
+        if (list) list.push(mod);
+        else byPackage.set(mod.name, [mod]);
+      }
+      return byPackage;
+    };
     for (const c of state.owners.get(owner)?.rules ?? []) {
       if (c.probes.size > 0) out.active.push({ id: c.id, probes: [...c.probes].map(idOf) });
       else if (c.unsupported) out.unsupported.push(c.rebuild ? { id: c.id, reason: c.unsupported, rebuild: true } : { id: c.id, reason: c.unsupported });
       else if (c.unnamed) out.unsupported.push({ id: c.id, reason: c.unnamed });
-      else out[whyInactive(c)].push(c.id);
+      else out[whyInactive(c, modulesByPackage())].push(c.id);
     }
     return out;
   }

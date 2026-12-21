@@ -238,16 +238,22 @@ function importEdit(ts: Compiler, tree: tsType.SourceFile, name: string, commonj
     // After the directive prologue ('use strict'), which must stay first to apply.
     const directives = tree.statements.filter((s, i) => tree.statements.slice(0, i + 1).every((d) => ts.isExpressionStatement(d) && ts.isStringLiteral(d.expression)));
     const last = directives[directives.length - 1];
-    return last ? { at: last.end, text: `\nconst { ${name} } = require('${MODULE}');` } : { at: firstStatementStart(tree), text: `const { ${name} } = require('${MODULE}');\n` };
+    return last ? { at: last.end, text: `\nconst { ${name} } = require('${MODULE}');` } : { at: firstStatementStart(tree, ts), text: `const { ${name} } = require('${MODULE}');\n` };
   }
   const imports = tree.statements.filter(ts.isImportDeclaration);
   const last = imports[imports.length - 1];
-  return last ? { at: last.end, text: `\nimport { ${name} } from '${MODULE}';` } : { at: firstStatementStart(tree), text: `import { ${name} } from '${MODULE}';\n` };
+  return last ? { at: last.end, text: `\nimport { ${name} } from '${MODULE}';` } : { at: firstStatementStart(tree, ts), text: `import { ${name} } from '${MODULE}';\n` };
 }
 
-function firstStatementStart(tree: tsType.SourceFile): number {
+/**
+ * Where a line goes before the first statement: before a JSDoc comment on it (`/** @type … *\/`), which
+ * annotates that statement and must stay next to it; after any other comment (a file header).
+ */
+function firstStatementStart(tree: tsType.SourceFile, ts?: Compiler): number {
   const first = tree.statements[0];
-  return first ? first.getStart(tree) : 0;
+  if (!first) return 0;
+  const doc = ts?.getLeadingCommentRanges(tree.text, first.pos)?.find((c) => tree.text.startsWith('/**', c.pos));
+  return doc ? doc.pos : first.getStart(tree);
 }
 
 /** `export default X` or `module.exports = X`: the exported expression, and whether the file is CommonJS. */

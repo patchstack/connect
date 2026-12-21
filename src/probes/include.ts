@@ -191,6 +191,9 @@ function matcher(entries: readonly string[]): Matcher {
 const matches = (m: Matcher, name: string, rel: string) =>
   m.names.has(name) || (m.patterns.get(name)?.some((re) => re.test(rel)) ?? false);
 
+/** A package's own tests, examples, benchmarks and docs, which an application does not load. */
+const NOT_LOADED = /^(?:test|tests|__tests__|spec|specs|example|examples|bench|benchmark|benchmarks|coverage|docs?)\//;
+
 /**
  * Decide, for a file in package `name` at `rel` inside it, whether it gets probes. `fallback` is the
  * path's default set, used when `include` is undefined and for a `*` entry in it; a `*` in `fallback`
@@ -204,12 +207,14 @@ export function fileFilter(
   const out = matcher([...ALWAYS_EXCLUDED, ...exclude.filter((entry) => entry !== '*')]);
   // A single package name given as a string, from JavaScript callers.
   if (typeof include === 'string' && include !== '*') include = [include];
-  if (include === '*') return (name, rel) => !matches(out, name, rel);
+  if (include === '*') return (name, rel) => !matches(out, name, rel) && !NOT_LOADED.test(rel);
   const chosen = include === undefined ? fallback : include.flatMap((entry) => (entry === '*' ? fallback : [entry]));
   const into = matcher(chosen);
   const frameworks = new Set(FRAMEWORK_PACKAGES);
   return (name, rel) => {
     if (matches(out, name, rel)) return false;
+    // Only a file pattern that names one gets probes there; a package name does not.
+    if (NOT_LOADED.test(rel)) return into.patterns.get(name)?.some((re) => re.test(rel)) ?? false;
     if (matches(into, name, rel)) return true;
     return into.all && !frameworks.has(name);
   };

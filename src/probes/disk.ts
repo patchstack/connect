@@ -46,6 +46,8 @@ import { compiler, planProbes, renderPlan } from './transform.js';
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
 const JOURNAL_FILE = 'journal.ndjson';
+/** The settings the files in the journal were instrumented with. */
+const SETTINGS_FILE = 'settings.json';
 const LOCK_FILE = 'lock';
 const ORIGINALS = 'originals';
 const SCRIPT = /\.(c|m)?js$/;
@@ -90,6 +92,13 @@ export interface DiskProbeResult {
   unchanged: number;
   /** Files that could not be written (read-only file systems, permissions). */
   failed: string[];
+  /**
+   * Files instrumented earlier with other settings (include, exclude, patch sites, return probes) keep
+   * the probes they had: `probes restore` first, for the new settings to apply to them.
+   */
+  settingsChanged: boolean;
+  /** Packages named for patch sites that no `node_modules` here holds. */
+  patchSitesMissing: string[];
 }
 
 /**
@@ -99,7 +108,15 @@ export interface DiskProbeResult {
  */
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
-  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [] };
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, patchSitesMissing: [] };
+  const settings = JSON.stringify({
+    include: options.include ?? null,
+    exclude: options.exclude ?? [],
+    patchSites: options.patchSites ?? null,
+    returnProbes: options.returnProbes ?? false,
+    trivialFunctions: options.trivialFunctions === true,
+  });
+  const named = new Set(Array.isArray(options.patchSites) ? options.patchSites.filter((e) => /^(?:@[^/]+\/)?[^/*:]+$/.test(e)) : []);
   if (roots.length > 0 && !compiler()) throw new Error('the TypeScript compiler could not be loaded; install the `typescript` package');
   for (const root of roots) {
     // The default set: the production dependencies, framework internals left out unless named.
@@ -110,9 +127,17 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
     const patches = patchSiteFilter(options.patchSites);
     const release = options.dryRun ? () => {} : lock(root);
+    let earlier: string | null = null;
+    try {
+      earlier = readFileSync(join(root, DISK_JOURNAL_DIR, SETTINGS_FILE), 'utf8');
+    } catch {
+      // Nothing instrumented here yet, or by a version that kept no settings.
+    }
+    const alreadyBefore = result.already;
     try {
       for (const file of scripts(root)) {
         const found = packageFileOf(file);
+        if (found !== null) named.delete(found.name);
         if (found === null || found.name.startsWith('.') || !selects(found.name, found.rel)) continue;
         const name = found.name;
         let bytes: Buffer;
@@ -151,10 +176,17 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           result.failed.push(file);
         }
       }
+      if (earlier !== null && earlier !== settings && result.already > alreadyBefore) result.settingsChanged = true;
+      if (!options.dryRun && (earlier === null || (earlier !== settings && !result.settingsChanged)) && existsSync(join(root, DISK_JOURNAL_DIR))) {
+        // What the files here were instrumented with, for a later run to compare with. Kept as it was while
+        // files with the earlier settings remain: `probes restore` clears it.
+        writeFileSync(join(root, DISK_JOURNAL_DIR, SETTINGS_FILE), settings);
+      }
     } finally {
       release();
     }
   }
+  result.patchSitesMissing = [...named];
   return result;
 }
 

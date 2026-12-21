@@ -31,10 +31,18 @@ function pathOf(url) {
   return (at === -1 ? url : url.slice(0, at)).slice(0, 512);
 }
 
+/**
+ * Node's `process`, read through `globalThis`: edge bundlers (Next.js middleware) warn on `process.<name>`
+ * for names edge runtimes lack, and every use here is guarded by a check that the name is there.
+ */
+function nodeProcess() {
+  return globalThis.process;
+}
+
 function builtin(name) {
   try {
-    return typeof process !== 'undefined' && typeof process.getBuiltinModule === 'function'
-      ? process.getBuiltinModule(name) ?? null
+    return typeof process !== 'undefined' && typeof nodeProcess().getBuiltinModule === 'function'
+      ? nodeProcess().getBuiltinModule(name) ?? null
       : null;
   } catch {
     return null;

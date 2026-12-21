@@ -296,3 +296,59 @@ describe('on and off settings', () => {
     }
   });
 });
+
+describe('fromRequest on a hot function', () => {
+  it('searches the request once per value, not once per call', async () => {
+    const { compileCheck } = await import('../../src/protect/probes/checks.js');
+    const compiled: any = compileCheck({ on: 'arg:0', type: 'fromRequest' });
+    let searches = 0;
+    const contained = ['a-long-request-value'];
+    const counted = new Proxy(contained, { get: (t, k, r) => (k === Symbol.iterator ? (searches++, t[Symbol.iterator].bind(t)) : Reflect.get(t, k, r)) });
+    const inputs = { exact: new Set(['a-long-request-value']), contained: counted, complete: true };
+    const context = { requestInputs: () => inputs };
+    const run = (v: string) => compiled.test([v], null, undefined, { left: 100_000, context });
+    for (let i = 0; i < 50; i++) expect(run('https://host.test/a-long-request-value')).toBe(true);
+    for (let i = 0; i < 50; i++) expect(run('an application value')).toBe(false);
+    expect(searches).toBe(2);
+  });
+});
+
+describe('the probes runtime in an edge bundle', () => {
+  it('names no process member an edge bundler warns about (Next.js flags every process.<name> but env)', async () => {
+    const { readdirSync, readFileSync } = await import('node:fs');
+    const dir = new URL('../../src/protect/probes/', import.meta.url);
+    const found: string[] = [];
+    for (const name of readdirSync(dir).filter((n) => n.endsWith('.js'))) {
+      readFileSync(new URL(name, dir), 'utf8').split('\n').forEach((line, i) => {
+        if (/^\s*(\/\/|\*|\/\*)/.test(line)) return;
+        for (const m of line.matchAll(/(?<![.\w$])process\.(\w+)/g)) if (m[1] !== 'env') found.push(`${name}:${i + 1} process.${m[1]}`);
+      });
+    }
+    expect(found).toEqual([]);
+  });
+});
+
+describe('what the transform leaves as it is', () => {
+  it('an asm.js module and the functions in it, and a file that uses a name a probe declares', async () => {
+    const { planProbes } = await import('../../src/probes/transform.js');
+    const options = { file: '/app/node_modules/m/index.js', package: { name: 'm', version: '1.0.0', dir: '/app/node_modules/m' }, trivialFunctions: true };
+    const asm = 'function Mod(stdlib) { "use asm"; function add(a, b) { a = a | 0; b = b | 0; return (a + b) | 0; } return { add: add }; }\nexports.other = function other(x) { return x; };\n';
+    const plan = planProbes(asm, options)!;
+    expect(plan.probes.map((p) => p.name)).toEqual(['exports.other']);
+    expect(planProbes('exports.f = function f(x) { var __psr = x; return __psr; };\n', options)).toBeNull();
+    expect(planProbes('exports.f = function f(x) { var __psrx = x; return __psrx; };\n', options)).not.toBeNull();
+  });
+});
+
+describe('what a package name includes', () => {
+  it('leaves out the package\'s own tests, examples and benchmarks unless a pattern names them', async () => {
+    const { fileFilter } = await import('../../src/probes/include.js');
+    const byName = fileFilter(['qs']);
+    expect(byName('qs', 'lib/parse.js')).toBe(true);
+    expect(byName('qs', 'test/parse.js')).toBe(false);
+    expect(byName('qs', 'examples/a.js')).toBe(false);
+    expect(byName('qs', 'lib/test/helper.js')).toBe(true);
+    expect(fileFilter('*')('qs', 'bench/a.js')).toBe(false);
+    expect(fileFilter(['qs/test/**'])('qs', 'test/parse.js')).toBe(true);
+  });
+});

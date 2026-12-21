@@ -38,7 +38,7 @@ import { probeIdPrefix, packageInfo, type PackageInfo } from './package-info.js'
 import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 7;
+export const TRANSFORM_VERSION = 8;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -250,6 +250,9 @@ export function isInstrumented(source: string): boolean {
  */
 export function planProbes(source: string, options: ProbeTransformOptions): ProbePlan | null {
   if (isInstrumented(source)) return null;
+  // The names a probe declares in the functions it enters (`__psr`, `__psf`, `__psv`): a file that uses one
+  // of its own is left as it is, as a probe's would hide it.
+  if (/(?<![\w$])__ps[rfv](?![\w$])/.test(source)) return null;
   const ts = compiler();
   if (!ts) return null;
   let sf: TS.SourceFile;
@@ -703,7 +706,10 @@ class Planner {
     const arrow = fn.kind === ts.SyntaxKind.ArrowFunction;
     const outer = this.frame;
     const derivedCtor = kind === 'constructor' && this.derived[this.derived.length - 1] === true;
-    const trivial = !this.trivialFunctions && this.isTrivial(fn);
+    // An asm.js module (`"use asm"`) is left as it is, with the functions inside it: any code added there
+    // makes the engine drop its asm.js compilation.
+    const asm = ts.isBlock(body) && body.statements.some((st) => isDirective(ts, st) && ((st as TS.ExpressionStatement).expression as TS.StringLiteral).text === 'use asm');
+    const trivial = asm || (!this.trivialFunctions && this.isTrivial(fn));
     const k = trivial ? -1 : this.probes.length;
     const frame: FnFrame = { k, arrow, derivedCtor, outer, usesArguments: false };
 
@@ -711,7 +717,7 @@ class Planner {
     this.names.push(base);
     if (trivial) {
       this.skipped.push(name);
-      ts.forEachChild(fn, (child) => this.visit(child));
+      if (!asm) ts.forEachChild(fn, (child) => this.visit(child));
     } else {
       const start = this.functionStart(fn);
       this.probes.push({

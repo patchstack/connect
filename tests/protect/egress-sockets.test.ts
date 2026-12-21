@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { connect as netConnect, type AddressInfo } from 'node:net';
+import { connect as netConnect, Socket, type AddressInfo } from 'node:net';
 import { installEgressGuard } from '../../src/protect/egress.js';
 import { createProtection } from '../../src/protect/runtime.js';
 
@@ -48,6 +48,20 @@ describe('egress screening at connect', () => {
     await expect(fetch(`http://rebind.test:${target.port}/`)).rejects.toThrow();
     expect(blocked).toContain('127.0.0.1');
     expect(target.hits()).toBe(0);
+  });
+
+  it('says where it could not hand a connection its screening resolver', async () => {
+    const skips: Array<{ reason: string; detail: { host?: string } }> = [];
+    cleanup.push(await installEgressGuard({ shouldBlock: () => false, onSkip: (s: never) => skips.push(s), sockets: true, lookup: (_h: string, _o: unknown, cb: (e: null, a: string, f: number) => void) => cb(null, '93.184.216.34', 4) }));
+    // Options that cannot be copied (a field only a copy reads): the connection goes on as it came, and
+    // the skip is said.
+    const options = { host: 'unreadable.test', port: 9, get [Symbol('unreadable')](): string { throw new Error('unreadable option'); } };
+    // On a socket of its own: `net.connect` copies its options before the guard runs.
+    const socket = new Socket();
+    socket.on('error', () => {});
+    socket.connect(options as never);
+    socket.destroy();
+    expect(skips).toContainEqual(expect.objectContaining({ reason: 'screen-failed', detail: { host: 'unreadable.test' } }));
   });
 
   it('screens a raw connection only for a guard that asked for every connection', async (ctx) => {
