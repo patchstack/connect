@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { detectHost, HOST_NAMES, parseHost, renderGoLive, stepsReadKeyFile, type Host } from '../src/go-live.js';
+import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile, type Host } from '../src/go-live.js';
 
 describe('detectHost', () => {
   let cwd: string;
@@ -82,6 +82,19 @@ describe('renderGoLive', () => {
       expect(text, host).toMatch(/^Go live on /);
       expect(text, host).not.toMatch(/cat .*patchstackrc\.local\.json|echo .*apiKey/);
     }
+  });
+
+  it('tells the owner how to open the widget on the live site, only when the project has it', () => {
+    for (const host of hosts) {
+      const text = renderGoLive(host, { useColor: false, widget: { url: 'https://example.com/' } }).join('\n');
+      expect(text, host).toContain('open https://example.com/#patchstack to see the Patchstack panel.');
+      expect(text, host).toContain("Visitors don't see it.");
+      expect(renderGoLive(host, { useColor: false }).join('\n'), host).not.toContain('#patchstack');
+    }
+  });
+
+  it("falls back to describing the address when the live address is not known", () => {
+    expect(liveWidgetLines(null)[0]).toBe("On your live site, open your live site's address followed by #patchstack to see the Patchstack panel.");
   });
 
   it('adds the key, commits and deploys, in that order', () => {

@@ -363,6 +363,16 @@ describe('renderNext', () => {
     expect(lines[lines.length - 1]).toBe('Where is your app hosted? Say its name: Vercel, Netlify or Lovable.');
   });
 
+  it('tells a widget project how to open the panel on the live site, after the production deploy', () => {
+    const production = { ...context, environment: 'production' as const };
+    const lines = renderNext({ ...notConnected, connected: true }, production, {
+      ...options,
+      liveWidget: ['On your live site, open https://example.com/#patchstack to see the Patchstack panel.', "Visitors don't see it."],
+    });
+    expect(lines.join('\n')).toContain('open https://example.com/#patchstack');
+    expect(renderNext({ ...notConnected, connected: true }, production, options).join('\n')).not.toContain('#patchstack');
+  });
+
   it('says publish, not protect, for an app with no server', () => {
     const lines = renderNext({ ...notConnected, connected: true }, { ...context, noServer: true }, options);
     expect(lines).toContain('#### 👉 Publish your app');

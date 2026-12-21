@@ -198,6 +198,17 @@ export interface GoLiveOptions {
    * did not write it (`next` only reads), and then the Vercel steps ask the person to add the line.
    */
   vercelIgnore?: { ignored: boolean; reason?: string };
+  /**
+   * Set when the project has the widget. The live build hides the widget's panel from visitors, so the
+   * steps end with how the owner opens it. `url` is the live address when it is known.
+   */
+  widget?: { url: string | null };
+}
+
+/** How the owner opens the widget on the live build, which hides it from visitors. */
+export function liveWidgetLines(url: string | null): string[] {
+  const address = url !== null ? `${url.replace(/\/+$/, '')}/#patchstack` : "your live site's address followed by #patchstack";
+  return [`On your live site, open ${address} to see the Patchstack panel.`, "Visitors don't see it."];
 }
 
 const VERCEL_IGNORE_ENTRY = '.patchstackrc.local.json';
@@ -235,6 +246,7 @@ export function renderGoLive(host: Host | null, options: GoLiveOptions): string[
       `    ${paint('dim', `There is no key to add. ${name} publishes without one, and your app already carries what it needs to get protection rules.`)}`,
       `    ${paint('dim', `Changed your packages since? Run npx @patchstack/connect scan in ${name} first.`)}`,
     );
+    pushWidgetNote(lines, options, paint);
     return lines;
   }
 
@@ -255,7 +267,13 @@ export function renderGoLive(host: Host | null, options: GoLiveOptions): string[
     `    ${guide.deploy}`,
   );
   if (host === 'vercel') lines.push(`    ${vercelIgnoreLine(options, paint)}`);
+  pushWidgetNote(lines, options, paint);
   return lines;
+}
+
+function pushWidgetNote(lines: string[], options: GoLiveOptions, paint: Paint): void {
+  if (options.widget === undefined) return;
+  lines.push('', ...liveWidgetLines(options.widget.url).map((line) => paint('dim', line)));
 }
 
 /** The Vercel CLI uploads the project folder, so the credential file has to be in `.vercelignore`. */
