@@ -1256,8 +1256,13 @@ restores the files. A block throws only inside a request, where the guard answer
 it is reported. Each rule has a CPU budget per request, and a rule that does not block pauses when it uses
 too much. The service can switch every probe rule off at once (`experimental_probes_off`).
 
-On Node 22, while a blocking probe rule is active, each `await` inside a request costs more (the request
-context); with no such rule the context is off. Node 24 shows no difference:
+The cost on Node 22: while at least one probe rule that can block is active, the guard keeps a request
+context (`AsyncLocalStorage`) so that a block is thrown only where the request's handler can answer it with
+403 (`scope: "request"`, the default, and the setting to keep). On Node 22 that context adds about 50 ns to
+every `await` inside a request, roughly three times the cost of a bare `await`; a handler that does real
+work between its awaits sees much less. The cost lasts exactly as long as the rule: when the last blocking
+rule is withdrawn the context switches off and the cost is gone. With no blocking rule there is no cost,
+and Node 24 shows none either way:
 
 <!-- als:start -->
 | Node | no probe rule | a blocking rule active | after it is withdrawn |

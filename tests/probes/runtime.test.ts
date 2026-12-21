@@ -596,7 +596,10 @@ describe('probe checks', () => {
       [{ on: 'arg:0', type: 'maxKeys', value: 10 }, [Object.fromEntries(Array.from({ length: 300_000 }, (_, i) => [i, i]))], true],
       [{ on: 'arg:0', type: 'maxDepth', value: 64 }, [fan], false], // the shared leaf is visited once
       [{ on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] }, ['a.'.repeat(200_000)], undefined],
-      [{ on: 'arg:0', type: 'regex', value: '/x$/' }, ['a'.repeat(1_000_000)], undefined],
+      [{ on: 'arg:0', type: 'regex', value: '/x$/' }, ['a'.repeat(1024 * 1024 + 1)], undefined],
+      // Up to 1 MiB, a regex reads the whole value.
+      [{ on: 'arg:0', type: 'regex', value: '/x$/' }, ['a'.repeat(1_000_000)], false],
+      [{ on: 'arg:0', type: 'regex', value: '/x$/' }, ['a'.repeat(1_000_000) + 'x'], true],
     ];
     for (const [check, args, verdict] of cases) {
       const started = performance.now();
@@ -639,7 +642,7 @@ describe('probe checks', () => {
   });
 
   it('refuses shapes it cannot run safely', () => {
-    expect(checkProblem({ on: 'arg:0', type: 'regex', value: '/(a+)+$/' })).toMatch(/accepted pattern/);
+    expect(checkProblem({ on: 'arg:0', type: 'regex', value: '/(a+)+$/' })).toMatch(/not a linear-time pattern: a repetition inside a repeated group/);
     expect(checkProblem({ on: 'arg:0', match: { type: 'cross_origin' } })).toMatch(/not usable/);
     expect(checkProblem({ on: 'arg:0', match: { type: 'deep_key', key_regex: '/x/' } })).toMatch(/single key/);
     expect(checkProblem({ on: 'argument', type: 'present' })).toMatch(/must name/);

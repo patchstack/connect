@@ -14,8 +14,8 @@ export default {
     probe: { package: 'ini', versions: '< 1.3.6', file: 'ini.js', function: 'decode' },
     check: {
       any: [
-        { on: 'arg:0', type: 'regex', value: '/^\\s*\\[(?:[^\\]\\n]*\\.)?__proto__[.\\]]/m' },
-        { on: 'arg:0', type: 'regex', value: '/^\\s*__proto__\\[\\]/m' },
+        { on: 'arg:0', type: 'regex', value: '/(?:^|[\\r\\n])[^\\S\\r\\n]*\\[(?:[^\\]\\r\\n]*\\.)?__proto__[.\\]]/' },
+        { on: 'arg:0', type: 'regex', value: '/(?:^|[\\r\\n])[^\\S\\r\\n]*__proto__\\[\\]/' },
       ],
     },
   },

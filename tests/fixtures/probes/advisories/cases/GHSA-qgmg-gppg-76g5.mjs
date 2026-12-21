@@ -16,7 +16,7 @@ export default {
     check: {
       all: [
         { on: 'arg:1', type: 'absent' },
-        { on: 'arg:0', type: 'regex', value: '/\\s{64,}\\S/' },
+        { on: 'arg:0', type: 'regex', value: '/(?:^|\\S)\\s{64,}\\S/' },
       ],
     },
   },

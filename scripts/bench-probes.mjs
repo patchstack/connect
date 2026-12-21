@@ -339,8 +339,16 @@ const cases = [
   ['maxKeys over 200k keys', { on: 'arg:0', type: 'maxKeys', value: 100 }, wide],
   ['maxDepth on a 50k-deep chain', { on: 'arg:0', type: 'maxDepth', value: 64 }, deep],
   ['deniedKeys on a 5M-element array', { on: 'arg:0', type: 'deniedKeys', value: ['x'] }, new Array(5_000_000).fill(1)],
-  ['regex /a+b/ on a 64 KB string (read whole)', { on: 'arg:0', type: 'regex', value: '/a+b/' }, 'a'.repeat(65_536)],
-  ['regex on a 10 MB string', { on: 'arg:0', type: 'regex', value: '/a+b/' }, 'a'.repeat(10_000_000)],
+  ...[['64 KB', 65_536], ['1 MiB', 1_048_576]].flatMap(([size, n]) => {
+    const fill = (unit) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+    return [
+      [\`regex /(?:^|\\\\S)\\\\s{64,}\\\\S/ on \${size} of spaces\`, { on: 'arg:0', type: 'regex', value: '/(?:^|\\\\S)\\\\s{64,}\\\\S/' }, fill(' ')],
+      [\`regex /(?:^|[^\\\\/])\\\\/{1024}/ on \${size} of 1023-slash runs\`, { on: 'arg:0', type: 'regex', value: '/(?:^|[^\\\\/])\\\\/{1024}/' }, fill('/'.repeat(1023) + 'x')],
+      [\`regex /-----BEGIN [A-Z ]*(PUBLIC KEY|CERTIFICATE)-----/ on \${size} of one open header\`, { on: 'arg:0', type: 'regex', value: '/-----BEGIN [A-Z ]*(PUBLIC KEY|CERTIFICATE)-----/' }, '-----BEGIN ' + fill('A').slice(11)],
+      [\`regex /:\\\\w+[^\\\\/\\\\w:.(]+:\\\\w+(?![\\\\w(])/ on \${size} of ":a-:a("\`, { on: 'arg:0', type: 'regex', value: '/:\\\\w+[^\\\\/\\\\w:.(]+:\\\\w+(?![\\\\w(])/' }, fill(':a-:a(')],
+    ];
+  }),
+  ['regex on a 10 MB string (past the 1 MiB it reads)', { on: 'arg:0', type: 'regex', value: '/x$/' }, 'a'.repeat(10_000_000)],
 ];
 const out = [];
 for (const [label, check, input] of cases) {
@@ -360,7 +368,7 @@ console.log(JSON.stringify(out));
   console.log('Worst inputs for one check evaluation (median of 5)\n');
   console.log('| input | ms | verdict |');
   console.log('|---|---:|---|');
-  for (const row of rows) console.log(`| ${row.label} | ${row.ms.toFixed(2)} | ${row.verdict} |`);
+  for (const row of rows) console.log(`| ${row.label.replaceAll('|', '\\|')} | ${row.ms.toFixed(2)} | ${row.verdict} |`);
   console.log('');
 }
 

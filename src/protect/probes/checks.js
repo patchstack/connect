@@ -35,7 +35,8 @@
 // Every walk draws on one budget per evaluation. A check the budget, or the size cap on text, does not let
 // it finish is neither a pass nor a violation but `undefined` ("inconclusive"): the combinators carry that
 // through (`not` of inconclusive is inconclusive), the runtime reports it, and it never blocks.
-import { matchValue, safeRegExp } from '../engine/engine.js';
+import { matchValue } from '../engine/engine.js';
+import { probePatternProblem, probeRegExp } from './linear-regex.js';
 import { MATCH_TYPES } from '../rules/contract.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { hostInSet, hostList, normalizeHost } from './site.js';
@@ -56,8 +57,8 @@ export const REQUEST_COORDINATE = /^(?:(?:get|post)\.[^\s]{1,256}|cookie\.[^\s.]
 export const MIN_FROM_REQUEST_LENGTH = 8;
 /** With `where`, the shortest request string looked for inside a longer value. */
 const MIN_FROM_REQUEST_WHERE_LENGTH = 3;
-/** How much of each end of a text longer than a regex reads whole it reads. */
-const REGEX_SLICE = 4096;
+/** The longest text a `regex` check reads: the most request text the runtime reads in all (1 MiB). */
+const MAX_REGEX_TEXT = 1024 * 1024;
 const MAX_FROM_REQUEST_TEXT = 4096;
 const VARIABLE = /^\$(site|request|instance)\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
 /** Most keys a state leaf keeps per request or per `this`. */
@@ -192,7 +193,10 @@ function matchProblem(match) {
   if (typeof match.type !== 'string' || !MATCH_TYPES.includes(match.type) || UNUSABLE_MATCH_TYPES.has(match.type)) {
     return `match type "${String(match.type).slice(0, 32)}" is not usable on a probe`;
   }
-  if ((match.type === 'regex') && safeRegExp(match.value) === null) return 'match regex is not an accepted pattern';
+  if (match.type === 'regex') {
+    const why = probePatternProblem(match.value);
+    if (why !== null) return `match regex ${why}`;
+  }
   if (match.type === 'deep_key' && (typeof match.key !== 'string' || hasOwn(match, 'key_regex') || hasOwn(match, 'match'))) {
     return 'deep_key on a probe takes a single key; use deniedKeys for a list';
   }
@@ -205,7 +209,10 @@ function leafProblem(type, value) {
     return Number.isInteger(value) && value >= 0 ? null : `${type} needs a non-negative integer value`;
   }
   if (VALUELESS_TYPES.has(type)) return value === undefined ? null : `${type} takes no value`;
-  if (type === 'regex') return safeRegExp(value) === null ? 'regex value is not an accepted pattern' : null;
+  if (type === 'regex') {
+    const why = probePatternProblem(value);
+    return why === null ? null : `regex value ${why}`;
+  }
   if (type === 'deniedKeys') {
     if (!Array.isArray(value) || value.length === 0 || value.length > CHECK_LIMITS.maxListItems) return 'deniedKeys needs a non-empty list';
     return value.every((k) => typeof k === 'string' && k !== '' && k.length <= CHECK_LIMITS.maxSegmentLength)
@@ -830,25 +837,20 @@ function isScalar(v) {
   return t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint';
 }
 
-/** Compiled once per rule. `g` and `y` are dropped: one instance serves every call, and either would carry `lastIndex` over. */
+/**
+ * Compiled once per rule. `g` and `y` are dropped: one instance serves every call, and either would carry
+ * `lastIndex` over. The pattern is in the linear-time subset (checked when the rule is read), so it reads
+ * the whole value, up to `MAX_REGEX_TEXT` characters; past that the check cannot say.
+ */
 function regexLeaf(pattern) {
-  const compiled = safeRegExp(pattern);
-  if (compiled === null) return () => false;
+  const compiled = probeRegExp(pattern);
+  if (compiled === null) return () => undefined;
   const regex = new RegExp(compiled.source, compiled.flags.replace(/[gy]/g, ''));
-  // A slice starts or ends inside the text, where `^` or `$` would match falsely: a pattern that names
-  // either (anywhere, to stay on the safe side) is not tested on the slice that cuts it.
-  const head = !compiled.source.includes('$');
-  const tail = !compiled.source.includes('^');
   return (v) => {
     if (!isScalar(v)) return false;
     const text = typeof v === 'string' ? v : String(v);
-    const limit = CHECK_LIMITS.maxTextLength;
-    if (text.length <= limit) return regex.test(text);
-    // Longer text: its first and last `REGEX_SLICE` characters are read, where a value's meaningful part
-    // usually sits, and short enough that a pattern that backtracks on them stays cheap. A match there
-    // decides; otherwise the rest was not read, so the check cannot say.
-    if ((head && regex.test(text.slice(0, REGEX_SLICE))) || (tail && regex.test(text.slice(-REGEX_SLICE)))) return true;
-    return undefined;
+    if (text.length > MAX_REGEX_TEXT) return undefined;
+    return regex.test(text);
   };
 }
 

@@ -14,7 +14,7 @@ export default {
   // backtracks on (the fix rejects no input).
   rule: {
     probe: { package: 'ua-parser-js', versions: '>=0.8.0 <1.0.33 || >=0.7.30 <0.7.33', file: 'src/ua-parser.js', fingerprint: '3e29dd74' },
-    check: { on: 'arg:0', type: 'regex', value: '/\\s{64,}\\S/' },
+    check: { on: 'arg:0', type: 'regex', value: '/(?:^|\\S)\\s{64,}\\S/' },
   },
   run: (input) => {
     const result = new UAParser(input).getResult();

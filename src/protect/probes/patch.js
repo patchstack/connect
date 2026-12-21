@@ -18,7 +18,7 @@
 // `return` (the return value) need return probes and a check on the return value.
 //
 // What a patch never does: evaluate rule text as code (the steps are this file's functions, a pattern is
-// screened like every request-rule regex and a replacement is a literal with `$1`-`$9`); run an
+// in the linear-time subset of `linear-regex.js` and a replacement is a literal with `$1`-`$9`); run an
 // application's getter or setter (it reads and writes own data properties, and a value behind an accessor
 // fails the patch); or change an object the caller owns unless the operation says `in_place: true`. By
 // default it copies on write: the argument it changes is replaced by a shallow copy along the path, given
@@ -32,7 +32,7 @@
 //
 // Nothing here needs a Node built-in: patches run on edge runtimes as they do on Node.
 import { parseCheckTarget, readPath, readProperty, UNREADABLE_VALUE } from './checks.js';
-import { safeRegExp } from '../engine/engine.js';
+import { probePatternProblem, probeRegExp } from './linear-regex.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 
 export const PATCH_OPS = PROBE_CONTRACT.patch_ops;
@@ -111,7 +111,8 @@ function stepProblem(step) {
     if (key !== 'fn' && !STEP_FIELDS[step.fn].includes(key)) return `unknown field "${key.slice(0, 32)}" in rewrite step ${step.fn}`;
   }
   if (step.fn === 'strip' || step.fn === 'replace') {
-    if (globalPattern(step.pattern) === null) return `${step.fn} needs an accepted pattern (/…/flags)`;
+    const why = probePatternProblem(step.pattern);
+    if (why !== null) return `${step.fn} pattern ${why}`;
   }
   if (step.fn === 'replace' && (typeof step.with !== 'string' || step.with.length > 256 || /\$(?![1-9]|\$)/.test(step.with))) {
     return 'replace needs a literal of at most 256 characters, using only $1-$9 and $$';
@@ -232,7 +233,7 @@ export function patchProblem(patch, phase) {
 
 /** A `g` copy of an accepted pattern, for every match; null when the pattern is not accepted. */
 function globalPattern(pattern) {
-  const re = safeRegExp(pattern);
+  const re = probeRegExp(pattern);
   if (re === null) return null;
   return re.global ? re : new RegExp(re.source, `${re.flags}g`);
 }

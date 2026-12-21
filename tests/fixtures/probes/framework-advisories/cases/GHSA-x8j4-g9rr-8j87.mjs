@@ -11,7 +11,7 @@ export default {
     check: {
       all: [
         { on: 'arg:0.path', type: 'regex', value: '/\\*$/' },
-        { on: 'arg:1', type: 'regex', value: '/\\/{1024}/' },
+        { on: 'arg:1', type: 'regex', value: '/(?:^|[^\\/])\\/{1024}/' },
       ],
     },
   },

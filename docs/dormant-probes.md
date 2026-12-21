@@ -216,6 +216,9 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   outside the rule's range. `missing`: the file the rule names is loaded and has no such function.
   `pending`: a rule without a file whose function may be in a file not loaded yet. `rebuild`: the rule
   needs probes the build did not write (patch sites, or return probes), which a rebuild adds.
+  `rejected`: the rule is not valid for this version (the reason goes to `onError`).
+  `nonlinear=…` follows, only when there are any, naming the rejected rules whose pattern is outside the
+  linear-time subset below: the rule needs rewriting, not a newer client.
 
 The coverage and the rule states change from fetch to fetch and do not choose which rules are served; the
 capability does.
@@ -454,7 +457,7 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   `args` (the parameters, or every argument where the function reads `arguments`), `this`, or `return`.
   Types: `maxLength`, `maxDepth`, `maxKeys`, `deniedKeys` (keys anywhere in an object, a path array or a
   dotted path string), `typeof`, `absent`, `present`, `falsy`, `truthy`, `equals`, `regex`, and the
-  types below. Regexes go through the same safety screen as request rules. `regex` and the request-engine matches compare one
+  types below. `regex` and the request-engine matches compare one
   scalar, so an object never matches them and a check never calls an application object's `toString`;
   `deep_key` takes a single `key`.
 - Checks read own data properties, as the request engine does: no application getter, no `toString`,
@@ -470,12 +473,27 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   inconclusive, never "absent" or "falsy". So a rule on a framework's own getters (Express 5's
   `req.query` and `req.path`, Fastify's `request.headers`) never blocks: target the Node request's
   fields, or the function the framework hands the value to. One
-  evaluation has one budget (100,000 steps) across every walk it makes, and a string longer than 65,536 characters is matched only by `regex`, on its first and last 4,096
-  characters (the start only for a pattern with `$` in it, the end only for one with `^`): a match there
-  decides, and no match is inconclusive. A check that runs out of budget
+  evaluation has one budget (100,000 steps) across every walk it makes, and a string longer than 65,536
+  characters is matched only by `regex`, which reads the whole value up to 1 MiB (1,048,576 characters);
+  past that it is inconclusive. A check that runs out of budget
   or meets a value it cannot read is **inconclusive**: it is reported (`inconclusive: true`) and does not
   block, unless the rule says `inconclusive: "block"` (below). `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
+- Patterns (`regex`, a `regex` match, and the `strip` and `replace` steps of a patch) must run in time
+  proportional to the text they read, which is what lets a check read a whole value. A rule with any other
+  pattern is rejected, with the reason, at delivery and by `probes lint`; it never runs in a reduced form.
+  Refused: a backreference; a lookaround that holds a repetition or is itself repeated; a repetition inside
+  a repeated group (`(a+)+`), a repeated group that can match nothing, and a repeated alternation whose
+  branches can start with the same character (`(a|ab)+`); and a repetition that can read what comes after
+  it (`^\d+\w+$`), unless what follows is at most 64 fixed characters (`^\s*\[`). A search tries the
+  pattern from every position, so a repetition the search could start inside of must have something in
+  front of it that it cannot read: `/a+b/` is refused, `/(?:^|[^a])a+b/` and `/^a+b/` are accepted, and a
+  fixed count needs the same (`\/[^\/]{256}`, not `[^\/]{256}`). Under `m`, a `^` counts only for a
+  repetition that cannot read a line terminator. A repetition that ends the pattern and needs at most 64
+  characters (`\s{16,}`) is free. A pattern the screen refuses can usually be written so it passes:
+  unroll a repeated group (`(?:ab?){3}` as
+  `ab?ab?ab?`), put the boundary in front of a run (`(?:^|\S)\s{64,}\S` for `\s{64,}\S`), or split the
+  check into an `all` of two simpler patterns.
 - Comparing two values. `equals`, `notEquals`, `lessThan`, `lessThanOrEqual`, `greaterThan`,
   `greaterThanOrEqual`, `startsWith`, `within` (a path that is the other value or under it, with either
   separator: `/srv/out-other` is not within `/srv/out`; a path with `.` or `..` segments is not resolved
@@ -555,7 +573,9 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   a pipe around a plain request value.
 - `class`: the generic class a rule belongs to (below), carried on its probe events (`ruleClass`) and in
   `probeStatus().rules`.
-- `scope`: `request` (default) or `caller`. With `request`, a block throws only where the request's
+- `scope`: `request` (default, and recommended) or `caller`. On Node 22, a blocking rule with either scope
+  turns on the request context, which costs about 50 ns per `await` in a request while the rule is active
+  and nothing once it is withdrawn (see Performance). With `request`, a block throws only where the request's
   handler receives the error, as above, and is reported everywhere else. `caller` says the target's callers
   are known to catch what it throws (a parser that runs inside a library callback that catches, such as
   socket.io's packet decoder), so inside a request a block throws wherever the call is, not only where
@@ -835,8 +855,15 @@ Worst inputs for one check evaluation (median of 5)
 | maxKeys over 200k keys | 17.15 | true |
 | maxDepth on a 50k-deep chain | 0.02 | true |
 | deniedKeys on a 5M-element array | 4.46 | inconclusive |
-| regex /a+b/ on a 64 KB string (read whole) | 1625.97 | false |
-| regex on a 10 MB string | 12.68 | inconclusive |
+| regex /(?:^\|\S)\s{64,}\S/ on 64 KB of spaces | 0.21 | false |
+| regex /(?:^\|[^\/])\/{1024}/ on 64 KB of 1023-slash runs | 0.15 | false |
+| regex /-----BEGIN [A-Z ]*(PUBLIC KEY\|CERTIFICATE)-----/ on 64 KB of one open header | 0.06 | false |
+| regex /:\w+[^\/\w:.(]+:\w+(?![\w(])/ on 64 KB of ":a-:a(" | 0.14 | false |
+| regex /(?:^\|\S)\s{64,}\S/ on 1 MiB of spaces | 2.66 | false |
+| regex /(?:^\|[^\/])\/{1024}/ on 1 MiB of 1023-slash runs | 2.38 | false |
+| regex /-----BEGIN [A-Z ]*(PUBLIC KEY\|CERTIFICATE)-----/ on 1 MiB of one open header | 0.95 | false |
+| regex /:\w+[^\/\w:.(]+:\w+(?![\w(])/ on 1 MiB of ":a-:a(" | 2.10 | false |
+| regex on a 10 MB string (past the 1 MiB it reads) | 0.00 | inconclusive |
 
 Server bundle (express, yaml, ws, semver, qs), esbuild, minified
 
@@ -890,15 +917,16 @@ second here); after that the plan cache brings start-up within about 10%. webpac
 the transform; rebuilds read instrumented modules from its cache like any other.
 
 A check's cost is bounded by its step budget, and what it cannot finish is inconclusive: no walking input
-takes one check past about 30 ms. A regex is the exception: it runs on up to 65,536 characters whole, so a
-pattern that backtracks quadratically (`/a+b/` on a run of `a`) can take over a second on the longest text
-it reads whole; longer text is read 4,096 characters from each end. Rules with such patterns should not be
-delivered. A rule that does not block also has CPU caps per request and per second (see Probe rules).
+takes one check past about 30 ms. A regex reads the whole value, up to 1 MiB, and only patterns that run in
+time proportional to their input are accepted (see Probe rules), so the worst text for each pattern in the
+table above takes a few milliseconds at 1 MiB. Text longer than 1 MiB is inconclusive. A rule that does not block also has CPU caps per request and per second (see Probe rules).
 
 The request context costs nothing while no rule needs it: the runtime switches it off. On Node 22, while a
-rule that can block is active, it makes every `await` in a request dearer: about three times in a loop of
-nothing but awaits, much less in a handler that does real work between them. Withdrawing the rule gives
-the cost back. Node 24 shows no difference. The egress guard keeps no context before Node 24.
+rule that can block is active, it adds about 50 ns to every `await` in a request: about three times the cost
+in a loop of nothing but awaits (46 ms against 15 ms for 300 requests of 2,000 awaits), much less in a
+handler that does real work between them. That is the price of `scope: "request"`, which keeps a block
+where the request's handler answers it, and it is paid only while the rule is active: withdrawing the rule
+gives the cost back. Node 24 shows no difference. The egress guard keeps no context before Node 24.
 
 Size: under Node the names go to the probe map and a bundle grows about 7-8% gzip for the bundles above,
 with patch sites in the packages with advisories and the framework (Express through its profile) and
@@ -928,19 +956,19 @@ and switching the rule off restores the dormant behaviour.
 | GHSA-3jfq-g458-7qm9 | tar@6.1.0 | Path traversal (arbitrary file write) | `lib/unpack.js` `Unpack.[CHECKPATH]` | `{all: [{on: "this.preservePaths", type: "falsy"}, {on: "arg:0.path", type: "regex", value: "/^(?:[A-Za-z]:)?[\\\\/](?:[\\\\/]\|[A-Za-z]:[\\\\/])/"}]}` |
 | GHSA-4jqc-8m5r-9rpr | set-value@4.0.0 | Prototype pollution | `index.js` `validateKey` | `{on: "arg:0", type: "deniedKeys", value: ["__proto__", "constructor", "prototype"]}` |
 | GHSA-5955-9wpr-37jh | tar@6.1.0 | Path traversal (arbitrary file write) | `lib/unpack.js` `Unpack.[CHECKPATH]` | `{all: [{on: "this.preservePaths", type: "falsy"}, {on: "arg:0.path", type: "regex", value: "/^[A-Za-z]:\\.\\.(?:[\\\\/]\|$)/"}]}` |
-| GHSA-5v2h-r2cx-5xgj | marked@4.0.9 | Regular expression denial of service | `` `Lexer.inlineTokens` | `{all: [{on: "this.tokens.links", type: "maxKeys", value: 0}, {on: "arg:0", type: "regex", value: "/(?:\\\\[\\[\\]][^\\\\]?){8,}/"}]}` |
+| GHSA-5v2h-r2cx-5xgj | marked@4.0.9 | Regular expression denial of service | `` `Lexer.inlineTokens` | `{all: [{on: "this.tokens.links", type: "maxKeys", value: 0}, {on: "arg:0", type: "regex", value: "/\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?\\\\[\\[\\]][^\\\\]?/"}]}` |
 | GHSA-765h-qjxv-5f44 | handlebars@4.7.6 | Template injection | `dist/cjs/handlebars/compiler/javascript-compiler.js` `JavaScriptCompiler.depthedLookup` | `{on: "arg:0", type: "regex", value: "/[\"\\\\\\r\\n\\u2028\\u2029]/"}` |
 | GHSA-7wpw-2hjm-89gp | merge@2.1.0 | Prototype pollution | `lib/src/index.js` `_recursiveMerge` | `{on: "arg:1", type: "deniedKeys", value: ["__proto__", "constructor", "prototype"]}` |
 | GHSA-8hc4-vh64-cxmj | axios@1.7.3 | Server-side request forgery | `` `buildFullPath` | `{on: "arg:1", type: "regex", value: "/^\\/\\//"}` |
 | GHSA-9c47-m6qq-7p4h | json5@2.2.1 | Prototype pollution | `lib/parse.js` `module.exports` | `{on: "arg:0", type: "regex", value: "/(?:^\|[^\\w$])__proto__['\"]?\\s*:/"}` |
 | GHSA-9m6j-fcg5-2442 | url-parse@1.4.7 | Improper input validation (URL host confusion) | `index.js` `extractProtocol` | `{on: "arg:0", type: "regex", value: "/^(?:[a-z][a-z0-9.+-]*:)?\\/*\\\\/i"}` |
 | GHSA-9p95-fxvg-qgq2 | simple-git@3.14.1 | Command injection | `` `GitExecutorChain.gitResponse` | `{all: [{on: "arg:2.*", type: "equals", value: "-c"}, {on: "arg:2.*", type: "regex", value: "/^\\s*protocol\\.[a-z.]*allow/i"}]}` |
-| GHSA-9wv6-86v2-598j | path-to-regexp@0.1.9 | Regular expression denial of service | `index.js` `pathtoRegexp` | `{on: "arg:0", type: "regex", value: "/:\\w+(?:\\([^)]*\\))?[^\\/\\w:.(]+:\\w+(?![\\w(])/"}` |
+| GHSA-9wv6-86v2-598j | path-to-regexp@0.1.9 | Regular expression denial of service | `index.js` `pathtoRegexp` | `{any: [{on: "arg:0", type: "regex", value: "/:\\w+[^\\/\\w:.(]+:\\w+(?![\\w(])/"}, {all: [{on: "arg:0", type: "regex", value: "/:\\w+\\(/"}, {on: "arg:0", type: "regex", value: "/(?:^\|[\\/\\w:.(])[^\\/\\w:.()]*\\)[^\\/\\w:.(]+:\\w+(?![\\w(])/"}]}]}` |
 | GHSA-c2qf-rxjj-qqgw | semver@7.5.1 | Regular expression denial of service | `classes/range.js` `Range.parseRange` | `{on: "arg:0", type: "regex", value: "/\\s{16,}/"}` |
 | GHSA-f2jv-r9rf-7988 | handlebars@4.7.6 | Prototype access | `dist/cjs/handlebars/runtime.js` `template.container.strict` | `{on: "arg:1", match: {type: "in_array", value: ["constructor", "__proto__", "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"]}}` |
 | GHSA-f8q6-p94x-37v3 | minimatch@3.0.4 | Regular expression denial of service | `minimatch.js` `Minimatch` | `{on: "arg:0", type: "maxLength", value: 65536}` |
 | GHSA-ff7x-qrg7-qggm | dot-prop@5.1.0 | Prototype pollution | `index.js` `getPathSegments` | `{on: "arg:0", type: "regex", value: "/(?:^\|[^\\\\]\\.\|^\\.)(?:__proto__\|prototype\|constructor)(?:\\.\|$)/"}` |
-| GHSA-fhg7-m89q-25r3 | ua-parser-js@1.0.32 | Regular expression denial of service | `src/ua-parser.js` `fingerprint 3e29dd74` | `{on: "arg:0", type: "regex", value: "/\\s{64,}\\S/"}` |
+| GHSA-fhg7-m89q-25r3 | ua-parser-js@1.0.32 | Regular expression denial of service | `src/ua-parser.js` `fingerprint 3e29dd74` | `{on: "arg:0", type: "regex", value: "/(?:^\|\\S)\\s{64,}\\S/"}` |
 | GHSA-g4rg-993r-mgx7 | shell-quote@1.7.2 | Command injection | `index.js` `exports.quote` | `{on: "arg:0.*", type: "regex", value: "/[\\[\\\\\\]^_`]:/"}` |
 | GHSA-h9rv-jmmf-4pgx | serialize-javascript@2.1.0 | Cross-site scripting | `index.js` `module.exports.replacer` | `{on: "arg:1.source", type: "regex", value: "/[<>\\u2028\\u2029]/"}` |
 | GHSA-hjrf-2m68-5959 | jsonwebtoken@8.5.1 | Algorithm confusion | `verify.js` `module.exports` | `{all: [{on: "arg:0", type: "regex", value: "/^[^.]*(ImFsZyI6IkhT\|bGciOiJIU\|YWxnIjoiSF)/"}, {any: [{on: "arg:1", type: "regex", value: "/-----BEGIN [A-Z ]*(PUBLIC KEY\|CERTIFICATE)-----/"}, {all: [{not: {on: "arg:1", type: "typeof", value: "function"}}, {on: "arg:2.algorithms.*", type: "regex", value: "/^(RS\|PS\|ES)/"}]}]}]}` |
@@ -954,8 +982,8 @@ and switching the rule off restores the dormant behaviour.
 | GHSA-pch5-whg9-qr2r | netmask@2.0.0 | Improper input validation (IP address parsing) | `lib/netmask.js` `ip2long` | `{on: "arg:0", type: "regex", value: "/(?:^\|\\.)0[0-7]*[89]/"}` |
 | GHSA-phwq-j96m-2c2q | ejs@3.1.6 | Template injection | `lib/ejs.js` `Template.compile` | `{any: [{on: "this.opts.outputFunctionName", type: "regex", value: "/^[0-9]\|[^0-9a-zA-Z_$]/"}, {on: "this.opts.localsName", type: "regex", value: "/^[0-9]\|[^0-9a-zA-Z_$]/"}, {on: "this.opts.destructuredLocals.*", type: "regex", value: "/^[0-9]\|[^0-9a-zA-Z_$]/"}]}` |
 | GHSA-pxg6-pf52-xh8x | cookie@0.6.0 | Header attribute injection | `index.js` `serialize` | `{any: [{not: {on: "arg:0", type: "regex", value: "/^[!#$%&'*+\\-.^_`\|~0-9A-Za-z]+$/"}}, {all: [{on: "arg:2.domain", type: "truthy"}, {not: {on: "arg:2.domain", type: "regex", value: "/^[.a-z0-9-]+$/i"}}]}, {all: [{on: "arg:2.path", type: "truthy"}, {not: {on: "arg:2.path", type: "regex", value: "/^[\\u0020-\\u003A\\u003D-\\u007E]*$/"}}]}]}` |
-| GHSA-qgmg-gppg-76g5 | validator@13.6.0 | Regular expression denial of service | `` `rtrim` | `{all: [{on: "arg:1", type: "absent"}, {on: "arg:0", type: "regex", value: "/\\s{64,}\\S/"}]}` |
-| GHSA-qqgx-2p2h-9c37 | ini@1.3.5 | Prototype pollution | `ini.js` `decode` | `{any: [{on: "arg:0", type: "regex", value: "/^\\s*\\[(?:[^\\]\\n]*\\.)?__proto__[.\\]]/m"}, {on: "arg:0", type: "regex", value: "/^\\s*__proto__\\[\\]/m"}]}` |
+| GHSA-qgmg-gppg-76g5 | validator@13.6.0 | Regular expression denial of service | `` `rtrim` | `{all: [{on: "arg:1", type: "absent"}, {on: "arg:0", type: "regex", value: "/(?:^\|\\S)\\s{64,}\\S/"}]}` |
+| GHSA-qqgx-2p2h-9c37 | ini@1.3.5 | Prototype pollution | `ini.js` `decode` | `{any: [{on: "arg:0", type: "regex", value: "/(?:^\|[\\r\\n])[^\\S\\r\\n]*\\[(?:[^\\]\\r\\n]*\\.)?__proto__[.\\]]/"}, {on: "arg:0", type: "regex", value: "/(?:^\|[\\r\\n])[^\\S\\r\\n]*__proto__\\[\\]/"}]}` |
 | GHSA-qwph-4952-7xr6 | jsonwebtoken@8.5.1 | Signature verification skipped | `verify.js` `module.exports` | `{all: [{on: "arg:0", type: "regex", value: "/^[^.]*\\.[^.]*\\.$/"}, {not: {on: "arg:2.algorithms.*", type: "equals", value: "none"}}]}` |
 | GHSA-rp65-9cf3-cjxr | nth-check@2.0.0 | Regular expression denial of service | `lib/parse.js` `parse` | `{on: "arg:0", type: "regex", value: "/\\S\\s{32,}\\S/"}` |
 | GHSA-vh95-rmgr-6w4m | minimist@1.2.0 | Prototype pollution | `index.js` `module.exports.setArg` | `{on: "arg:0", type: "regex", value: "/(?:^\|\\.)__proto__(?:\\.\|$)\|(?:^\|\\.)(?<!constructor\\.)constructor\\.prototype(?:\\.\|$)/"}` |

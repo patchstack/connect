@@ -327,6 +327,11 @@ describe('patch rules', () => {
     linked.apply([patchRule([{ op: 'return', value: 1 }])], 'block');
     expect(linked.activationState()).toBe('active=;uninstrumented=;unaffected=;missing=;pending=;rebuild=P1;unsupported=;rejected=');
     linked.detach();
+    // A rule refused for its pattern is named apart too: it needs rewriting, not a newer client.
+    const refused = linkProbes(true);
+    refused.apply([{ id: 'R1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'regex', value: '/a+b/' }, mode: 'block' }], 'block');
+    expect(refused.activationState()).toBe('active=;uninstrumented=;unaffected=;missing=;pending=;rebuild=;unsupported=;rejected=R1;nonlinear=R1');
+    refused.detach();
     // A patch on the return value needs return probes, not a patch site: it applies here.
     const onReturn = activateProbeRules([{ id: 'P2', probe: { package: 'lib', function: 'exports.g' }, check: { on: 'return', type: 'present' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'return', value: 7 }] }]);
     expect(onReturn.unsupported).toEqual([]);
@@ -353,7 +358,7 @@ describe('patch rules', () => {
     expect(problem([{ op: 'eval', at: 'arg:0' }])).toContain('is not one of');
     expect(problem([{ op: 'set', at: 'arg:0.__proto__.x', value: 1 }])).toContain('never touches');
     expect(problem([{ op: 'return' }, { op: 'set', at: 'arg:0', value: 1 }])).toContain('must be the last');
-    expect(problem([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'replace', pattern: '/(a+)+$/', with: '' }] }])).toContain('accepted pattern');
+    expect(problem([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'replace', pattern: '/(a+)+$/', with: '' }] }])).toContain('replace pattern is not a linear-time pattern');
     expect(problem([{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'replace', pattern: '/a/', with: '$&' }] }])).toContain('$1-$9');
     expect(problem([{ op: 'set', at: 'return', value: 1 }])).toContain('check on the return value');
     expect(problem([{ op: 'set', at: 'arg:0', value: 1 }], { check: { on: 'return', type: 'present' } })).toContain('return value only');

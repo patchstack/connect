@@ -13,7 +13,7 @@ export default {
     check: {
       all: [
         { on: 'this.regexp.source', type: 'regex', value: '/\\(\\[\\^\\\\?\\/\\]\\+\\?\\)\\)(?:[^\\\\(]|\\\\[^\\/])/' },
-        { on: 'arg:0', type: 'regex', value: '/[^\\/]{256}/' },
+        { on: 'arg:0', type: 'regex', value: '/(?:^|\\/)[^\\/]{256}/' },
       ],
     },
   },

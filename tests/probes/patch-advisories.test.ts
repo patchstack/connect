@@ -175,7 +175,7 @@ const cases: Case[] = [
     vulnerable: `exports.matchPath = function matchPath(pattern, pathname) { if (/\\/{1024,}/.test(pathname)) return 'backtracked'; return pathname.replace(/\\/+$/, '') === pattern; };`,
     fixed: `exports.matchPath = function matchPath(pattern, pathname) { pathname = pathname.replace(/\\/\\/+/g, '/'); return pathname.replace(/\\/+$/, '') === pattern; };`,
     rule: {
-      check: { on: 'arg:1', type: 'regex', value: '/\\/{1024}/' },
+      check: { on: 'arg:1', type: 'regex', value: '/(?:^|[^\\/])\\/{1024}/' },
       patch: [{ op: 'rewrite', at: 'arg:1', steps: [{ fn: 'collapse', char: '/' }] }],
     },
     call: (m, p) => m.matchPath('/a', p),

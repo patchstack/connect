@@ -150,7 +150,7 @@ describe('rules that cost too much, and blocks outside a request', () => {
 
   it('blocks where a check cannot finish only for a rule that says inconclusive: block', () => {
     const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
-    const huge = 'a'.repeat(70_000);
+    const huge = 'a'.repeat(1024 * 1024 + 1);
     activateProbeRules([{ id: 'r', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'regex', value: '/b/' } }]);
     expect(blocks(() => runInProbeRequest({}, () => lib.f(huge)))).toBe(false);
     expect(events.some((e) => e.inconclusive === true)).toBe(true);
@@ -251,7 +251,7 @@ describe('checks the request can leave inconclusive', () => {
     configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: false });
   });
 
-  it('finds a match at the end of text longer than the regex reads', () => {
+  it('finds a match at the end of text far longer than 64 KB', () => {
     const { name, exports: lib } = load(`exports.f = function f(x) { return x; };`);
     activateProbeRules([{ id: 'r', probe: { package: name, function: 'exports.f' }, mode: 'block', check: { on: 'arg:0', type: 'regex', value: '/MARK$/' } }]);
     expect(blocks(() => runInProbeRequest({}, () => lib.f(`${'a'.repeat(200_000)}MARK`)))).toBe(true);
@@ -375,30 +375,42 @@ describe('fromRequest on a hot function', () => {
   });
 });
 
-describe('a regex on text longer than it reads whole', () => {
-  it('never takes a slice edge for the start or end of the text', async () => {
+describe('regex checks read the whole value, with patterns that run in time proportional to it', () => {
+  it('finds a payload in the middle of a long value', async () => {
     const { compileCheck } = await import('../../src/protect/probes/checks.js');
-    const { CHECK_LIMITS } = await import('../../src/protect/probes/checks.js');
-    // Each end is read 4,096 characters deep, of a text longer than the limit.
-    const limit = 4096;
-    const pad = CHECK_LIMITS.maxTextLength;
-    const run = (pattern: string, text: string) => (compileCheck({ on: 'arg:0', type: 'regex', value: pattern }) as any).test([text], null, undefined, { left: 100_000 });
-    // `javascript:` sits exactly where the tail slice starts, and `end` where the head slice ends.
-    const startsInside = 'a'.repeat(pad) + 'javascript:' + 'b'.repeat(limit - 'javascript:'.length);
-    expect(run('/^javascript:/i', startsInside)).not.toBe(true);
-    const endsInside = 'c'.repeat(limit - 3) + 'end' + 'd'.repeat(pad);
-    expect(run('/end$/', endsInside)).not.toBe(true);
-    // An unanchored pattern still reads both ends.
-    expect(run('/javascript:/i', startsInside)).toBe(true);
+    const check: any = compileCheck({ on: 'arg:0', type: 'regex', value: '/__proto__/' });
+    const middle = 'a'.repeat(450_000) + '__proto__' + 'b'.repeat(450_000);
+    expect(check.test([middle], null, undefined, { left: 100_000 })).toBe(true);
+    expect(check.test(['a'.repeat(900_000)], null, undefined, { left: 100_000 })).toBe(false);
   });
 
-  it('keeps a pattern that backtracks cheap on text longer than the limit', async () => {
+  it('refuses a rule whose pattern can take time out of proportion to its input, and says why', async () => {
+    const { validateProbeRules } = await import('../../src/protect/probes/rules.js');
+    const rule = (value: string) => ({ id: value, probe: { package: 'p', function: 'f' }, check: { on: 'arg:0', type: 'regex', value } });
+    const { accepted, rejected } = validateProbeRules([rule('/a+b/'), rule('/\\s{64,}\\S/'), rule('/(a|ab)+c/'), rule('/(?=a+)x/'), rule('/(a)\\1/'), rule('/(?:^|\\S)\\s{64,}\\S/')]);
+    expect(accepted.map((r: any) => r.id)).toEqual(['/(?:^|\\S)\\s{64,}\\S/']);
+    expect(rejected.map((r: any) => r.reason)).toEqual([
+      expect.stringMatching(/regex value is not a linear-time pattern: a repetition the search could start inside of/),
+      expect.stringMatching(/start inside of/),
+      expect.stringMatching(/repeated alternation whose branches can start with the same character/),
+      expect.stringMatching(/a lookaround that repeats/),
+      expect.stringMatching(/a backreference/),
+    ]);
+  });
+
+  it('runs an accepted pattern on 1 MiB of text made to make it backtrack in milliseconds', async () => {
     const { compileCheck } = await import('../../src/protect/probes/checks.js');
-    const check: any = compileCheck({ on: 'arg:0', type: 'regex', value: '/a+b/' });
-    const started = performance.now();
-    expect(check.test(['a'.repeat(1_000_000)], null, undefined, { left: 100_000 })).toBeUndefined();
-    // Two 64 KB slices took over a second; two 4 KB ones take milliseconds.
-    expect(performance.now() - started).toBeLessThan(300);
+    const cases: Array<[string, string]> = [
+      ['/(?:^|[^\\/])\\/{1024}/', ('/'.repeat(1023) + 'x').repeat(1024)],
+      ['/(?:^|\\S)\\s{64,}\\S/', ' '.repeat(1024 * 1024)],
+      ['/-----BEGIN [A-Z ]*(PUBLIC KEY|CERTIFICATE)-----/', '-----BEGIN ' + 'A'.repeat(1024 * 1024 - 11)],
+    ];
+    for (const [value, text] of cases) {
+      const check: any = compileCheck({ on: 'arg:0', type: 'regex', value });
+      const started = performance.now();
+      expect(check.test([text], null, undefined, { left: 100_000 })).toBe(false);
+      expect(performance.now() - started).toBeLessThan(250);
+    }
   });
 });
 

@@ -364,6 +364,10 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
         rebuild: unsupported.filter((e) => typeof e !== 'string' && e.rebuild),
       };
       const parts = ['active', 'uninstrumented', 'unaffected', 'missing', 'pending', 'rebuild', 'unsupported', 'rejected'].map((k) => `${k}=${ids(split[k])}`);
+      // Rules refused for a pattern outside the linear-time subset, named apart (also among `rejected`):
+      // the rule needs rewriting, not a newer client. Only when there are any.
+      const nonlinear = (now.rejected ?? []).filter((e) => typeof e === 'object' && /linear-time pattern/.test(String(e.reason)));
+      if (nonlinear.length > 0) parts.push(`nonlinear=${ids(nonlinear)}`);
       let text = parts.join(';');
       if (text.length > MAX_STATE_CHARS) text = `${text.slice(0, MAX_STATE_CHARS).replace(/[,;=][^,;=]*$/, '')};truncated=1`;
       return text;

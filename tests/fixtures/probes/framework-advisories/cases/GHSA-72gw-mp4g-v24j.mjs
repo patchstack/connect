@@ -8,7 +8,7 @@ export default {
   package: 'append-field',
   rule: {
     probe: { package: 'append-field', versions: '< 2.0.0', function: 'appendField' },
-    check: { on: 'arg:1', type: 'regex', value: '/^[^\\[]*(?:\\[[^\\]]*\\]){11}/' },
+    check: { on: 'arg:1', type: 'regex', value: '/^[^\\[]*\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]\\[[^\\]]*\\]/' },
   },
   start: () => {
     const upload = multer();

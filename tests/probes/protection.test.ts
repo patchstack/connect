@@ -873,7 +873,8 @@ describe('the switch that turns every probe rule off, and what a guard says', ()
       const lib = loadLib();
       const rule = { ...probeRule, check: { on: 'arg:0', type: 'regex', value: '/^zzz/' } };
       const protection: any = await createProtection({ rules: { firewall: [], experimental_probes: [rule] }, mode: 'block' });
-      const long = 'a'.repeat(200_000);
+      // Longer than the most a regex reads (1 MiB): the check cannot say.
+      const long = 'a'.repeat(1024 * 1024 + 1);
       expect((await inRequest(protection, () => lib.parse(long).length)).status).toBe(200);
       expect((await inRequest(protection, () => lib.parse(long).length)).status).toBe(200);
       expect(warn.mock.calls.flat().filter((l) => /P1 could not finish checking/.test(String(l)))).toHaveLength(1);
