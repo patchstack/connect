@@ -7,95 +7,21 @@
 // afterwards is discarded.
 //
 // The seam wraps the `request` and `upgrade` events of Node's HTTP and HTTPS servers, the only hook
-// point every Next.js version and both server entry points share. It must be installed before the
-// server receives requests, and the load-time hooks before Next.js loads its server modules, so both go
-// in a preload: `node --import @patchstack/connect/probes/next`, or `NODE_OPTIONS` for `next start`.
+// point every Next.js version and both server entry points share. It patches the servers' prototype
+// `emit`, which a server created earlier also uses, so it can be installed from `instrumentation.ts`
+// (`@patchstack/connect/probes/next-server`), after Next.js has opened its server, as well as from a
+// preload (`@patchstack/connect/probes/next`).
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { PROBE_BLOCKED_CODE, runInProbeRequest } from '../protect/probes/runtime.js';
+import { refuseResponse as refuseRequest, refuseUpgrade } from '../protect/probes/refuse.js';
 
-const MESSAGE = 'This request has been blocked by Patchstack.';
-const BODY = JSON.stringify({ error: MESSAGE, message: MESSAGE });
+export { refuseRequest, refuseUpgrade };
 
-interface Answerable {
-  headersSent?: boolean;
-  writableEnded?: boolean;
-  statusCode?: number;
-  setHeader?(name: string, value: string | number): unknown;
-  end(chunk?: unknown): unknown;
-  destroy?(): unknown;
-  [key: string]: unknown;
-}
-
-const answered = new WeakSet<object>();
 const seen = new WeakSet<object>();
 let installed = false;
 
-/** Answer a blocked request with 403 and discard what the server writes to it afterwards. */
-export function refuseRequest(response: Answerable): void {
-  if (answered.has(response)) return;
-  answered.add(response);
-  try {
-    if (response.headersSent) {
-      // The status has gone out; the only way to stop the rest is to cut the response off.
-      response.destroy?.();
-      return;
-    }
-    if (!response.writableEnded) {
-      // Nothing the server set before the block goes out with the 403: no cookies, and no caching
-      // headers that would let a cache serve the 403 to other clients.
-      const names = typeof response.getHeaderNames === 'function' ? (response.getHeaderNames as () => string[])() : [];
-      for (const name of names) (response.removeHeader as (name: string) => void)?.(name);
-      response.statusCode = 403;
-      response.setHeader?.('cache-control', 'no-store');
-      response.setHeader?.('content-type', 'application/json');
-      response.setHeader?.('content-length', Buffer.byteLength(BODY));
-      response.end(BODY);
-    }
-    const self = function (this: unknown) {
-      return this;
-    };
-    for (const name of ['writeHead', 'setHeader', 'removeHeader', 'appendHeader', 'flushHeaders', 'writeContinue', 'writeEarlyHints']) {
-      if (typeof response[name] === 'function') response[name] = self;
-    }
-    // Callbacks still run, so code that waits for a write or the end goes on.
-    const done = (args: unknown[]) => {
-      const callback = args.find((arg) => typeof arg === 'function') as (() => void) | undefined;
-      if (callback) queueMicrotask(callback);
-    };
-    response.write = (...args: unknown[]) => {
-      done(args);
-      return true;
-    };
-    response.end = function (this: unknown, ...args: unknown[]) {
-      done(args);
-      return this;
-    };
-  } catch {
-    // A response that cannot be written to is left as it is.
-  }
-}
-
-/** Answer a blocked upgrade on its socket with 403, and close it. */
-export function refuseUpgrade(socket: Answerable): void {
-  if (answered.has(socket)) return;
-  answered.add(socket);
-  try {
-    if (typeof socket.on === 'function') (socket.on as (event: string, fn: () => void) => void)('error', () => {});
-    if (!socket.writableEnded) {
-      socket.end(
-        `HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(BODY)}\r\n\r\n${BODY}`,
-      );
-    }
-    socket.write = (...args: unknown[]) => {
-      const callback = args.find((arg) => typeof arg === 'function') as (() => void) | undefined;
-      if (callback) queueMicrotask(callback);
-      return true;
-    };
-  } catch {
-    // A socket that cannot be written to is left as it is.
-  }
-}
+type Answerable = object;
 
 function pathOf(url: unknown): string | null {
   if (typeof url !== 'string') return null;

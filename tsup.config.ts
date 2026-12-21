@@ -111,6 +111,17 @@ export default defineConfig([
     external: ['typescript'],
   },
   {
+    // `@patchstack/connect/probes/next-server`: the Next.js server's request seam alone, to install from
+    // `instrumentation.ts` where no preload can be set.
+    entry: { 'probes-next-server': 'src/probes/next-server.ts' },
+    format: ['esm'],
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node20',
+  },
+  {
     // The off-thread loader the load-time path registers before Node 24, for ES modules.
     entry: { 'probes-loader': 'src/probes/loader.ts' },
     format: ['esm'],

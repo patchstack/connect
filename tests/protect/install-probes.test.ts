@@ -3,12 +3,13 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProtect } from '../../src/protect/install/index.js';
-import { wireProbes } from '../../src/protect/install/probes.js';
+import { unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
+import { existsSync } from 'node:fs';
 
 // `protect --probes`: dormant probes added to the app's build config, only when asked for.
-function app(files: Record<string, string>, deps: Record<string, string> = {}): string {
+function app(files: Record<string, string>, deps: Record<string, string> = {}, scripts?: Record<string, string>): string {
   const dir = mkdtempSync(path.join(tmpdir(), 'ps-probes-install-'));
-  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: deps }));
+  writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: deps, ...(scripts ? { scripts } : {}) }, null, 2) + '\n');
   for (const [name, text] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
     writeFileSync(path.join(dir, name), text);
@@ -47,11 +48,11 @@ describe('protect --probes', () => {
     const fn = "module.exports = (phase, { defaultConfig }) => ({ ...defaultConfig, reactStrictMode: true });\n";
     const dir = app({ 'next.config.js': fn });
     const result = wireProbes(dir, 'nextjs');
-    expect(result.changed).toEqual([]);
+    expect(result.changed).not.toContain('next.config.js');
     expect(result.hint).toContain('withPatchstackProbes');
     expect(text(dir, 'next.config.js')).toBe(fn);
     const call = app({ 'next.config.mjs': "import withX from 'x';\nexport default withX({});\n" });
-    expect(wireProbes(call, 'nextjs').changed).toEqual([]);
+    expect(wireProbes(call, 'nextjs').changed).not.toContain('next.config.mjs');
     const strict = app({ 'next.config.js': "'use strict';\nmodule.exports = { reactStrictMode: true };\n" });
     wireProbes(strict, 'nextjs');
     expect(text(strict, 'next.config.js')).toBe("'use strict';\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');\nmodule.exports = withPatchstackProbes({ reactStrictMode: true });\n");
@@ -70,7 +71,7 @@ describe('protect --probes', () => {
     expect(result.changed).toEqual([]);
     expect(result.hint).toContain('patchstackProbes()');
     expect(text(dir, 'vite.config.ts')).toBe(source);
-    expect(wireProbes(dir, 'express').hint).toContain('probes instrument');
+    expect(wireProbes(dir, 'astro').hint).toContain('probes instrument');
   });
 
   it('change no build config unless asked', () => {
@@ -83,5 +84,101 @@ describe('protect --probes', () => {
     const result = runProtect(asked, { probes: true });
     expect(text(asked, 'next.config.mjs')).toContain('withPatchstackProbes(config)');
     expect('changed' in result && result.changed).toContain('next.config.mjs');
+  });
+
+  it("add probes instrument to a server's build script, or to postinstall, once, and take it out again", () => {
+    const built = app({}, { express: '5' }, { build: 'tsc -p .', start: 'node dist/server.js' });
+    const before = text(built, 'package.json');
+    expect(wireProbes(built, 'express')).toEqual({ changed: ['package.json'], hint: null });
+    expect(JSON.parse(text(built, 'package.json')).scripts).toEqual({ build: 'patchstack-connect probes instrument && tsc -p .', start: 'node dist/server.js' });
+    expect(wireProbes(built, 'express').changed).toEqual([]);
+    expect(unwireProbes(built).changed).toEqual(['package.json']);
+    expect(text(built, 'package.json')).toBe(before);
+
+    const plain = app({}, { fastify: '5' }, { start: 'node server.js' });
+    wireProbes(plain, 'fastify');
+    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe('patchstack-connect probes instrument');
+    const hooked = app({}, { koa: '2' }, { postinstall: 'prisma generate' });
+    wireProbes(hooked, 'generic');
+    expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument');
+    unwireProbes(hooked);
+    expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
+  });
+
+  it('leave scripts it cannot extend alone, and say what to run', () => {
+    const odd = app({}, {}, { build: '' });
+    const result = wireProbes(odd, 'nestjs');
+    expect(result.changed).toEqual([]);
+    expect(result.hint).toContain('patchstack-connect probes instrument');
+  });
+
+  const guard = { 'patchstack.next.ts': 'export async function getPatchstackProtection() { return null; }\n' };
+
+  it('give Next.js the wrapper, the instrument step with its profile, and the instrumentation hook', () => {
+    const dir = app({ ...guard, 'next.config.mjs': 'export default { reactStrictMode: true };\n' }, { next: '16.0.0' }, { build: 'next build', start: 'next start' });
+    const result = wireProbes(dir, 'nextjs');
+    expect(result).toEqual({ changed: ['next.config.mjs', 'package.json', 'instrumentation.ts'], hint: null });
+    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "*,profile:nextjs" && next build');
+    const hook = text(dir, 'instrumentation.ts');
+    expect(hook).toContain('export async function register() {');
+    expect(hook).toContain('process.env.NEXT_RUNTIME === "nodejs"');
+    expect(hook).toContain('(await import("@patchstack/connect/probes/next-server")).installNextServerSeam();');
+    expect(hook).toContain('void (await import("./patchstack.next")).getPatchstackProtection();');
+    expect(wireProbes(dir, 'nextjs').changed).toEqual([]);
+    expect(unwireProbes(dir).changed).toEqual(['package.json', 'instrumentation.ts', 'next.config.mjs']);
+    expect(existsSync(path.join(dir, 'instrumentation.ts'))).toBe(false);
+    expect(text(dir, 'next.config.mjs')).toBe('export default { reactStrictMode: true };\n');
+    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('next build');
+  });
+
+  it('merge the hook into an existing register(), and take it out again', () => {
+    const own = "import { setup } from './telemetry';\n\nexport async function register() {\n  await setup();\n}\n";
+    const dir = app({ ...guard, 'instrumentation.ts': own, 'next.config.mjs': 'export default {};\n' }, { next: '16.0.0' });
+    wireProbes(dir, 'nextjs');
+    const merged = text(dir, 'instrumentation.ts');
+    expect(merged.startsWith("import { setup } from './telemetry';\n\nexport async function register() {\n  // Patchstack dormant probes")).toBe(true);
+    expect(merged.endsWith('  // End of Patchstack dormant probes.\n  await setup();\n}\n')).toBe(true);
+    unwireProbes(dir);
+    expect(text(dir, 'instrumentation.ts')).toBe(own);
+
+    const sync = app({ ...guard, 'src/instrumentation.js': 'export function register() {\n  init();\n}\n' }, { next: '16.0.0' });
+    expect(wireProbes(sync, 'nextjs').hint).toContain('is not beside patchstack.next.ts');
+    const syncHere = app({ ...guard, 'instrumentation.js': 'export function register() {\n  init();\n}\n' }, { next: '16.0.0' });
+    wireProbes(syncHere, 'nextjs');
+    expect(text(syncHere, 'instrumentation.js')).toMatch(/^export async function register\(\) \{\n  \/\/ Patchstack/);
+
+    const arrow = 'export const register = async () => {};\n';
+    const other = app({ ...guard, 'instrumentation.ts': arrow }, { next: '16.0.0' });
+    expect(wireProbes(other, 'nextjs').hint).toContain('installNextServerSeam()');
+    expect(text(other, 'instrumentation.ts')).toBe(arrow);
+    const none = app({ ...guard, 'instrumentation.ts': 'export const config = 1;\n' }, { next: '16.0.0' });
+    wireProbes(none, 'nextjs');
+    expect(text(none, 'instrumentation.ts')).toMatch(/^export const config = 1;\n\nexport async function register\(\) \{\n/);
+  });
+
+  it('keep CRLF line endings in package.json, refuse a CommonJS hook file, and warn before Next.js 15', () => {
+    const crlf = app({}, { express: '5' });
+    writeFileSync(path.join(crlf, 'package.json'), '{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "tsc"\r\n  }\r\n}\r\n');
+    wireProbes(crlf, 'express');
+    expect(text(crlf, 'package.json')).toBe('{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "patchstack-connect probes instrument && tsc"\r\n  }\r\n}\r\n');
+
+    const cjs = "module.exports = { other: 1 };\n";
+    const dir = app({ ...guard, 'instrumentation.js': cjs, 'next.config.mjs': 'export default {};\n' }, { next: '16.0.0' });
+    expect(wireProbes(dir, 'nextjs').hint).toContain('instrumentation.js is CommonJS');
+    expect(text(dir, 'instrumentation.js')).toBe(cjs);
+
+    const old = app({ ...guard, 'next.config.mjs': 'export default {};\n' }, { next: '14.2.0' });
+    expect(wireProbes(old, 'nextjs').hint).toContain('instrumentationHook');
+  });
+
+  it('take out a reindented hook, and say what it could not take out', () => {
+    const dir = app({ ...guard, 'next.config.mjs': 'export default {};\n' }, { next: '16.0.0' }, { build: 'next build' });
+    wireProbes(dir, 'nextjs');
+    writeFileSync(path.join(dir, 'instrumentation.ts'), text(dir, 'instrumentation.ts').replace(/^  /gm, '\t'));
+    writeFileSync(path.join(dir, 'next.config.mjs'), "import { withPatchstackProbes } from '@patchstack/connect/probes';\nimport withX from 'x';\nexport default withX(withPatchstackProbes({}));\n");
+    const result = unwireProbes(dir);
+    expect(result.changed).toEqual(['package.json', 'instrumentation.ts']);
+    expect(existsSync(path.join(dir, 'instrumentation.ts'))).toBe(false);
+    expect(result.hint).toContain('next.config.mjs');
   });
 });

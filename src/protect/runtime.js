@@ -47,8 +47,9 @@ import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
-import { linkProbes, probeCapability } from './probes/link.js';
-import { PROBE_BLOCKED_CODE } from './probes/runtime.js';
+import { linkedProbeOwners, linkProbes, probeCapability } from './probes/link.js';
+import { instrumentedCodePresent, PROBE_BLOCKED_CODE } from './probes/runtime.js';
+import { refuseResponse } from './probes/refuse.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -195,6 +196,11 @@ export async function createProtection(options = {}) {
   options = { ...options, ...(localBuildId ? {buildId:localBuildId} : {}),
     ...(options.rules && !Array.isArray(options.rules) ? {rules:{...options.rules,_patchstack:{...options.rules._patchstack}}} : {}),
   };
+  // Probe rules apply by default where instrumented code has already loaded: instrumenting dependencies (a
+  // build plugin, the load-time hooks, `probes instrument`) is the opt-in. `probes: false` keeps them off,
+  // and a protection created while another one in the process applies probe rules leaves them to it.
+  const autoProbes = options.probes === undefined && instrumentedCodePresent() && linkedProbeOwners() === 0;
+  if (autoProbes) options = { ...options, probes: true };
   const onError = options.onError;
   // Every list option is read here, once. Their readers run more than once — the egress guard and the
   // request-phase check both want `allowHosts`, and the rules are rebuilt on every refresh — and a
@@ -230,7 +236,7 @@ export async function createProtection(options = {}) {
   //
   // `fetch(handler)` awaits the handler (`awaited`). On the Node and Express path the caller may not:
   // there a block that comes back out of `next` is answered with the 403 here rather than thrown on.
-  const probeRequest = (method, url, fn, response) => {
+  const probeRequest = (method, url, fn, response, awaited = false) => {
     if (!probes) return fn();
     let path = null;
     try {
@@ -245,9 +251,12 @@ export async function createProtection(options = {}) {
       answerProbeBlock(response);
       return undefined;
     };
+    // The 403 goes out when the probe blocks, before Express or the app can answer the error with a page
+    // of its own. A block in a promise continuation throws only where the router awaits the handler
+    // (`awaited`: Express 5), so its rejection reaches the router rather than the process.
     let result;
     try {
-      result = probes.run({ ...described, response }, fn);
+      result = probes.run({ ...described, response, awaited, onBlock: () => refuseResponse(response) }, fn);
     } catch (err) {
       return answered(err);
     }
@@ -588,7 +597,7 @@ export async function createProtection(options = {}) {
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
-  probes = options.probes ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
+  probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), asyncHooks: nodeAsyncHooks }) : null;
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -2183,7 +2192,7 @@ export async function createProtection(options = {}) {
         } catch (err) {
           notify(onError, err, 'onError');
           if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-          return probeRequest(req.method, req.originalUrl || req.url, next, res);
+          return probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req));
         }
         decide(
           'request',
@@ -2197,7 +2206,7 @@ export async function createProtection(options = {}) {
           },
           () => {
             if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-            probeRequest(req.method, req.originalUrl || req.url, next, res);
+            probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req));
           },
           () => nodeRequestMeta(req, client),
         );
@@ -3527,6 +3536,20 @@ function leakResponse() {
 const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
 
 /** A probe block that came back out of a Node or Express handler: the usual 403, unless already answered. */
+/**
+ * Whether the Express app handling `req` awaits its route handlers: Express 5's router passes a rejected
+ * handler promise to `next(err)`; Express 4's ignores it. Express 4 keeps an `app.router` getter that
+ * throws, Express 5 returns the router there.
+ */
+function routerAwaitsHandlers(req) {
+  try {
+    const router = req?.app?.router;
+    return Boolean(router) && typeof router.handle === 'function';
+  } catch {
+    return false;
+  }
+}
+
 function answerProbeBlock(res) {
   try {
     if (res.headersSent || res.writableEnded) return;

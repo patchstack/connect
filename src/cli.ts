@@ -271,7 +271,10 @@ Usage:
                                                      --demo seeds a broad sample rule set (for
                                                      demonstrations, not production).
                                                      --probes also adds dormant probes to the
-                                                     app's build (experimental, off by default).
+                                                     app's build (experimental, off by default):
+                                                     a build plugin, or 'probes instrument' in the
+                                                     build or postinstall script; for Next.js also
+                                                     instrumentation.ts. --remove-probes undoes it.
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -1410,6 +1413,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     for (const line of formatRuntimeCheck(runtimeReport)) console.log(line);
 
     return runtimeExitCode(runtimeReport);
+  }
+  if (args.flags.get('remove-probes') === true) {
+    const { unwireProbes } = await import('./protect/install/probes.js');
+    const result = unwireProbes(process.cwd());
+    if (result.changed.length === 0 && !result.hint) console.log('No dormant probe wiring found.');
+    console.log('Files `probes instrument` changed in node_modules go back with `npx @patchstack/connect probes restore`, or a reinstall.');
+    return 0;
   }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;

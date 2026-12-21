@@ -98,7 +98,12 @@ const protection = await createProtection({ token, probes: true });
 ```
 
 With `probes: true`, probe rules delivered in the rule bundle's `experimental_probes` field are applied with
-the rest of the rules. Without it, that field is not read at all: not validated and not reported.
+the rest of the rules. Left unset, they are applied once instrumented code has loaded when the protection
+is created: instrumenting dependencies (a build plugin, the load-time hooks, `probes instrument`) is the
+opt-in, so a guard needs no change to apply probe rules. Where nothing is instrumented, and with
+`probes: false`, the field is not read at all: not validated and not reported. One protection per process
+applies probe rules: a protection created while another one applies them, with `probes` unset, leaves
+them to it, so no rule runs twice.
 
 A blocking rule throws only while the protection handles a request (`express()`, `node()` or
 `fetch(handler)`), and only where the error reaches code that answers it; everywhere else the call is
@@ -106,17 +111,22 @@ reported with `outsideRequest: true` and continues. A block must never stop the 
 
 - While the handler runs synchronously, a throw always reaches it. `express()` and `node()` answer a
   block that comes back out of the next handler, thrown or as a rejected promise, with 403 themselves;
-  `fetch(handler)` answers it like any other block.
+  `fetch(handler)` answers it like any other block. `express()` and `node()` answer 403 the moment a
+  probe blocks, without the headers set before it, and discard what the app writes afterwards, so an app
+  or framework that catches the error (Express 5 passes it to its error handler) cannot answer it with a
+  page of its own.
 - After that, in Node, a throw is allowed only in the request's own continuation: the resource the
-  request began in, or (for `fetch(handler)`, the Next.js server seam and other requests started with `awaited`,
-  whose caller awaits the handler) a promise continuation. A throw there rejects that promise, never stops the process. A timer or
+  request began in, or a promise continuation where the caller awaits the handler: `fetch(handler)`,
+  `express()` under Express 5 (whose router passes a rejected handler to its error handling) and the
+  Next.js server seam. Not `node()`, nor `express()` under Express 4, which ignores a handler's promise. A throw there rejects that promise, never stops the process. A timer or
   stream callback the request started, an event listener, code still running after the response went
   out, and a promise nobody awaits get a report instead.
 - A block that still ends up as an unhandled rejection (an Express 4 async route, whose promise Express
   never looks at) is answered with 403 on its request. Other unhandled rejections in the same moment are
   left to the application's own `unhandledRejection` listeners or, without any, handled the way Node's
   `--unhandled-rejections` mode says. `--unhandled-rejections=strict` raises before any listener runs, so
-  under it such a block stops the process: do not combine it with blocking probe rules.
+  under it such a block stops the process: do not combine it with blocking probe rules. Nor with an
+  `unhandledRejection` listener of the app's own that exits the process: Node calls it as well.
 - Where `async_hooks.executionAsyncResource` gives the same object everywhere (Bun, Deno) or does not
   exist, the request's continuation cannot be told apart: a throw is allowed only while the handler runs
   synchronously, and later calls are reported. On Cloudflare Workers and Vercel Edge, where an uncaught
@@ -149,8 +159,39 @@ server that catches errors itself and would otherwise answer something else.
 ### Next.js servers (`next start`, standalone `server.js`)
 
 `next start` and a standalone build's `server.js` run Next.js's own server from `node_modules`, which a
-build plugin never sees. The Next.js preload instruments it as it loads and connects each request to the
-probe runtime:
+build plugin never sees. Two things make probes work there: Next.js's server files must carry probes,
+and each request must run as a probe request whose block is answered 403. Without NODE_OPTIONS or a
+preload, which many hosts do not let an app set:
+
+- `npx @patchstack/connect probes instrument --include "*,profile:nextjs"` before `next build` writes
+  probes into Next.js's server and request runtimes (`profile:nextjs`, see below) and into the app's
+  production dependencies. `output: 'standalone'` copies the instrumented files into
+  `.next/standalone/node_modules` as they are. The Next.js config wrapper puts the originals back in
+  browser bundles.
+- `instrumentation.ts` installs the request seam from `register()`:
+
+  ```ts
+  export async function register() {
+    if (process.env.NEXT_RUNTIME === "nodejs" && process.env.NEXT_PHASE !== "phase-production-build") {
+      (await import("@patchstack/connect/probes/next-server")).installNextServerSeam();
+      void (await import("./patchstack.next")).getPatchstackProtection();
+    }
+  }
+  ```
+
+  The second line creates the guard in the server's own process, where Next.js's instrumented files
+  run, so probe rules apply to them; it is not awaited, so the server does not wait for its first rules
+  fetch. `protect --probes` writes all three for a Next.js app (see the installer row below).
+
+The seam runs every `request` and `upgrade` event of Node's HTTP and HTTPS servers as a probe request with
+awaited semantics. Next.js catches what its handlers throw and would answer a block with its own 500
+page, or close an upgrade socket; the seam answers 403 the moment a probe blocks instead, and discards
+what Next.js writes to that response afterwards. It wraps the servers' prototype `emit`, which servers
+created before it also use: Next.js has already opened its server when `register()` runs. It covers
+every request the Node server handles: pages and server components, App Router routes, Pages API
+routes, server actions and requests that end inside Next.js itself.
+
+Where a preload can be set, it does both at once, instrumenting as files load instead of on disk:
 
 ```sh
 NODE_OPTIONS="--import @patchstack/connect/probes/next" next start
@@ -158,15 +199,9 @@ node --import @patchstack/connect/probes/next .next/standalone/server.js
 ```
 
 It installs the load-time hooks with `include: ['*', 'profile:nextjs']` (the default set plus Next.js's
-Node server and request runtimes, see below) and a request seam: every `request` and `upgrade` event
-of Node's HTTP and HTTPS servers runs as a probe request with awaited semantics. Next.js catches what its
-handlers throw and would answer a block with its own 500 page, or close an upgrade socket; the seam answers
-403 the moment a probe blocks instead, and discards what Next.js writes to that response afterwards.
-The seam wraps the servers' `emit`: it is the one place every Next.js version and both server entry
-points pass through, and it does not depend on Next.js internals. A preload is the only place it can go
-before Next.js loads its server modules and opens its server: `instrumentation.ts` runs after both.
-`@patchstack/connect/probes/register` and `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`
-install the same seam when their include list covers the Next.js server.
+Node server and request runtimes) and the seam. `@patchstack/connect/probes/register` and
+`PATCHSTACK_PROBES=1` with `@patchstack/connect/register` install the same seam when their include list
+covers the Next.js server.
 
 ### Instrumentation
 
@@ -181,7 +216,7 @@ install the same seam when their include list covers the Next.js server.
 | webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
 | Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). Sets `bundlePagesRouterDependencies: true` unless the config sets it or `bundleDependencies: false`. Packages in `serverExternalPackages` stay external. |
 | No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
-| Any of the above, from the installer | `npx @patchstack/connect protect --probes` adds the plugin, module or wrapper to a Vite, Next.js or Nuxt config it can read, and prints the line to add otherwise. Off unless asked for. |
+| Any of the above, from the installer | `npx @patchstack/connect protect --probes` picks what needs no NODE_OPTIONS: the plugin or module for a Vite or Nuxt config it can read; for Next.js the config wrapper, `probes instrument --include "*,profile:nextjs"` before `next build` in the build script, and the `instrumentation.ts` hook (created, or merged into an existing `register()` function); for Express, Fastify, NestJS and other servers without a bundler (Hono, Koa), `probes instrument` in the build script, or in `postinstall` where there is none. Running it again changes nothing; `protect --remove-probes` takes out what it added. Where a file has a shape it cannot edit, it prints the line to add. Off unless asked for. |
 
 TypeScript and JSX sources in dependencies (`.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`; never `.d.ts`) are
 instrumented by the build plugins, each parsed as its extension says. The load-time and on-disk paths
@@ -269,6 +304,13 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   its dependencies.
 
 ## Limits
+
+- The Next.js seam is tested under `next start` and the standalone `server.js`. Hosted function runtimes
+  (Vercel, Netlify) are not: where their launcher does not dispatch through Node's HTTP server, a probe in
+  a server component or page only reports, outside the routes the guard wraps itself. The traced output
+  those hosts deploy carries the instrumented files, as the standalone output does.
+- `probes instrument` from `postinstall` does not run where installs skip scripts (`npm ci
+  --ignore-scripts`); put it in the build script there.
 
 - Code that is not bundled, loaded through the hooks or instrumented on disk gets no probes: packages a
   config keeps external (`ssr.external`, `serverExternalPackages`), or packages loaded before the hooks are

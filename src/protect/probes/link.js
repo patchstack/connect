@@ -5,6 +5,7 @@
 import { notify } from '../notify.js';
 import { installProbeRuntime, probeStatus } from './runtime.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
+import { currentRegistry } from './stub.js';
 
 /** Sent on rule fetches while probes are installed and enabled: the probe rule format this guard reads. */
 export const PROBE_CAPABILITY = PROBE_CONTRACT.version;
@@ -22,6 +23,25 @@ export function probeCapability() {
 }
 
 let owners = 0;
+
+/**
+ * How many protections have linked to the probe runtime in this global scope and not stopped, counted on
+ * the shared registry: bundlers can load this module more than once (Next.js instrumentation and route
+ * bundles each carry a copy), and every copy must see the same count.
+ */
+export function linkedProbeOwners() {
+  const count = currentRegistry()?.linkedOwners;
+  return typeof count === 'number' && count > 0 ? count : 0;
+}
+
+function countLink(ps, delta) {
+  if (!ps) return;
+  try {
+    Object.defineProperty(ps, 'linkedOwners', { value: linkedProbeOwners() + delta, writable: true, configurable: true, enumerable: false });
+  } catch {
+    // A registry that takes no new property: protections then cannot see each other's links.
+  }
+}
 // Every linked protection, by owner: an event goes to the protection whose rule raised it, an error to all.
 const links = new Map();
 
@@ -63,6 +83,7 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
     });
   };
 
+  countLink(ps, 1);
   links.set(owner, {
     report(event) {
       try {
@@ -124,7 +145,7 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
     },
     detach() {
       if (ps) ps.activate([], { owner });
-      links.delete(owner);
+      if (links.delete(owner)) countLink(ps, -1);
       last = { active: [], pending: [], rejected: [], unsupported: [] };
     },
   };

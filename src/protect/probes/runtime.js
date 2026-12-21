@@ -13,7 +13,7 @@
 // read a build's probe map from disk to learn the names of its probes. Loading this module twice (a
 // bundled copy and a Node copy, or the ESM and CommonJS builds) installs the runtime once; every copy then
 // works on the same registry and the same rules.
-import { ensureRegistry, FLAG_PREFIX } from './stub.js';
+import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
 import { CHECK_LIMITS, compileCheck } from './checks.js';
 import { PROBE_RULE_LIMITS, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
@@ -932,6 +932,20 @@ export function deactivateProbeRules(options) {
 }
 
 /** Counts, active rules and hit statistics. */
+/**
+ * Whether instrumented code has loaded in this global scope: a build plugin, the load-time hooks or files
+ * instrumented on disk registered at least one module. Reads the registry without creating it.
+ */
+export function instrumentedCodePresent() {
+  try {
+    if (disabledByEnvironment()) return false;
+    const p = currentRegistry();
+    return Boolean(p && Array.isArray(p.m) && p.m.some((entry) => Array.isArray(entry) && entry[3] !== -1));
+  } catch {
+    return false;
+  }
+}
+
 export function probeStatus() {
   return installProbeRuntime()?.status() ?? null;
 }

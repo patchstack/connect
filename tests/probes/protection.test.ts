@@ -41,10 +41,31 @@ describe('probe rules delivered with the rule bundle', () => {
     configureProbes({ report: () => {} });
   });
 
-  it('are ignored unless probes are switched on', async () => {
+  it('are ignored with probes switched off, and where no instrumented code has loaded', async () => {
+    const before = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+    expect(before.probeStatus()).toBeNull();
+    await before.stop();
     const lib = loadLib();
-    const protection = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
-    expect(await (await inRequest(protection, () => lib.parse('too long'))).text()).toBe('too long');
+    const off = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block', probes: false });
+    expect(await (await inRequest(off, () => lib.parse('too long'))).text()).toBe('too long');
+    await off.stop();
+  });
+
+  it('apply by default where instrumented code has loaded, once per process', async () => {
+    const lib = loadLib();
+    const first = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+    expect((await inRequest(first, () => lib.parse('too long'))).status).toBe(403);
+    // A second guard in the same process leaves probe rules to the first, so none runs twice.
+    const second = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+    expect(second.probeStatus()).toBeNull();
+    await second.stop();
+    // Also from another copy of the runtime, as a second bundle in the same process carries one.
+    const copy = await import('../../src/protect/runtime.js?copy' as string);
+    expect(copy.createProtection).not.toBe(createProtection);
+    const third = await copy.createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+    expect(third.probeStatus()).toBeNull();
+    await third.stop();
+    await first.stop();
   });
 
   it('are not read at all without probes: no validation and no rejections', () => {
@@ -281,7 +302,7 @@ describe('probe rules delivered with the rule bundle', () => {
       await protection.stop();
 
       calls.length = 0;
-      const without = await createProtection(options);
+      const without = await createProtection({ ...(options as object), probes: false } as never);
       expect(calls[0]).not.toHaveProperty('X-Patchstack-Probes');
       expect(calls[0]).not.toHaveProperty('X-Patchstack-Probe-Rules');
       await without.stop();
