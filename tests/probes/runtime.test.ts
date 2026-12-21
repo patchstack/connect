@@ -172,7 +172,7 @@ describe('probe runtime', () => {
   it('says a return check is unsupported where return probes were not compiled in', () => {
     load('exports.render = function render(s) { return s; };');
     const result = activateProbeRules([rule({ probe: { package: 'lib', function: 'exports.render' }, check: { on: 'return', type: 'maxLength', value: 1 } })]);
-    expect(result.unsupported).toEqual([{ id: 'R1', reason: expect.stringContaining('return probes') }]);
+    expect(result.unsupported).toEqual([{ id: 'R1', reason: expect.stringContaining('return probes'), rebuild: true }]);
   });
 
   it('reports and rejects malformed rules instead of throwing', () => {

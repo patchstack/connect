@@ -284,7 +284,7 @@ describe('Vite plugin', () => {
     // Rolldown reprints the code, so look for the stub's first statement rather than its exact text, and
     // check it comes before the first probe.
     const stub = serverCode.search(/\(function\s*\(g\)\s*\{\s*var o = Object\.prototype\.hasOwnProperty/);
-    const probe = serverCode.search(/__psf = typeof \$ps_?[0-9a-z]{9,} == "function" && \$ps_?[0-9a-z]{9,}/);
+    const probe = serverCode.search(/typeof \$ps_?[0-9a-z]{9,} == "function"/);
     expect(stub).toBeGreaterThanOrEqual(0);
     expect(probe).toBeGreaterThan(stub);
     const clientCode = readdirSync(join(dir, 'client')).filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, 'client', f), 'utf8')).join('');
@@ -629,7 +629,7 @@ describe('Turbopack production builds for Node', () => {
       const cjs = run(cjsFile, readFileSync(cjsFile, 'utf8'));
       expect(cjs).toContain(`;require(${JSON.stringify(TURBOPACK_STUB)});`);
       expect(cjs).not.toContain(STUB_SOURCE);
-      const key = /__patchstack_probes\.r\("(_?[0-9a-z]{10})",\d+,"edgecases@1\.0\.0:index\.js:",2\)/.exec(cjs)![1]!;
+      const key = /__patchstack_probes\.r\("(_?[0-9a-z]{10})",\d+,"edgecases@1\.0\.0:index\.js:",\d\)/.exec(cjs)![1]!;
       expect(JSON.parse(readFileSync(join(records, `${key}.json`), 'utf8')).names.length).toBeGreaterThan(0);
       const esm = run(join(dir, 'node_modules', 'm', 'index.mjs'), 'export function parse(a) { return a.split(","); }\n');
       // Not an instrumented package path: unchanged. The ESM form is covered through the session.
@@ -741,8 +741,9 @@ describe('TypeScript and JSX dependencies', () => {
       const tsx = 'export function View(props: { name: string }) { return <b>{props.name.trim()}</b>; }\n';
       expect(session.wants(join(pkg, 'index.d.ts'))).toBeNull();
       const out = session.transform(ts, join(pkg, 'index.ts'))!;
-      // The `this` parameter only types `this`; the probe passes the real parameters.
-      expect(out.code).toContain('__psf.p(new.target?"-1":"R1",this,x))');
+      // The `this` parameter only types `this`; the probe passes the real parameters. A package outside the
+      // patch set gets a block-only site, which calls the hook itself.
+      expect(out.code).toMatch(/\$ps[0-9a-z]{11}\(this,x\)/);
       expect(session.transform(tsx, join(pkg, 'view.tsx'))).not.toBeNull();
       // Instrumented TypeScript still compiles, and behaves the same.
       const esbuild = await import('esbuild');
@@ -754,7 +755,7 @@ describe('TypeScript and JSX dependencies', () => {
       writeFileSync(join(dir, 'entry.ts'), "import { cast } from 'tsdep'; console.log(cast.call({} as never, '2'));");
       await esbuild.build({ entryPoints: [join(dir, 'entry.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir, 'out.cjs'), absWorkingDir: dir, logLevel: 'silent', plugins: [patchstackProbesEsbuild()] });
       const bundled = readFileSync(join(dir, 'out.cjs'), 'utf8');
-      expect(bundled).toMatch(/\$ps_[0-9a-z]{11}/);
+      expect(bundled).toMatch(/\$ps_?[0-9a-z]{11}/);
       expect(runNode([join(dir, 'out.cjs')], { cwd: dir }).trim()).toBe('4');
     } finally {
       remove();
@@ -832,7 +833,7 @@ describe("Deno's npm cache", () => {
       writeFileSync(join(dir, 'entry.mjs'), `import { parse } from ${JSON.stringify(join(pkg, 'index.js'))}; console.log(parse('a&b').length);`);
       const esbuild = await import('esbuild');
       await esbuild.build({ entryPoints: [join(dir, 'entry.mjs')], bundle: true, platform: 'node', format: 'esm', outfile: join(dir, 'out.mjs'), logLevel: 'silent', plugins: [patchstackProbesEsbuild({ include: ['lib'] })] });
-      expect(readFileSync(join(dir, 'out.mjs'), 'utf8')).toMatch(/\$ps_[0-9a-z]{11}/);
+      expect(readFileSync(join(dir, 'out.mjs'), 'utf8')).toMatch(/\$ps_?[0-9a-z]{11}/);
       expect(runNode([join(dir, 'out.mjs')], { cwd: dir }).trim()).toBe('2');
     } finally {
       remove();

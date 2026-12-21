@@ -215,6 +215,30 @@ export function fileFilter(
   };
 }
 
+/**
+ * Which instrumented files get patch sites, by default: the packages with published advisories and the
+ * frameworks' profiles. A profile only matches a framework that is installed, so this is the detected
+ * framework's set. Every other instrumented file gets block-only sites, which are smaller.
+ */
+export const DEFAULT_PATCH_SITES: readonly string[] = Object.freeze([
+  'profile:advisories',
+  ...Object.keys(PROBE_PROFILES).filter((name) => name !== 'advisories' && name !== 'next-externals').map((name) => `profile:${name}`),
+  ...EDGE_FRAMEWORK_PROFILES.filter((entry) => !entry.startsWith('profile:')),
+]);
+
+/**
+ * Decide, for an instrumented file in package `name` at `rel`, whether its probes are patch sites: every
+ * file (`true` or a `*` entry), none (`false`), the files the entries name, or by default
+ * `DEFAULT_PATCH_SITES`.
+ */
+export function patchSiteFilter(patchSites: boolean | string | readonly string[] | undefined): (name: string, rel: string) => boolean {
+  if (patchSites === true) return () => true;
+  if (patchSites === false) return () => false;
+  // A single entry given as a string, from JavaScript callers.
+  const into = matcher(typeof patchSites === 'string' ? [patchSites] : (patchSites ?? DEFAULT_PATCH_SITES));
+  return (name, rel) => into.all || matches(into, name, rel);
+}
+
 /** Comma-separated entries from an environment variable, or undefined when it is unset or empty. */
 export function entriesFromEnvironment(value: string | undefined): string[] | undefined {
   if (value === undefined) return undefined;

@@ -66,6 +66,12 @@ export interface ProbeTransformOptions {
    * itself, and the inserted check would make it too large for the engine to inline into its callers.
    */
   trivialFunctions?: boolean;
+  /**
+   * Give the probes patch sites, which take new parameter values and early returns from a patch rule.
+   * Default true. False writes block-only sites: smaller, read by any runtime, and able to block and
+   * report but not patch (a patch rule aimed at one is reported as needing a rebuild).
+   */
+  patchSites?: boolean;
   /** Override the package lookup (tests, or a bundler that already knows the package). */
   package?: PackageInfo;
 }
@@ -134,6 +140,8 @@ export interface ProbePlan {
   returnProbes: boolean;
   /** Trivial functions got probes too. */
   trivialFunctions: boolean;
+  /** The probes are patch sites; otherwise block-only sites. */
+  patchSites: boolean;
   /** The file has ES module syntax (`import`, `export`, `import.meta`). */
   esm: boolean;
   /** Where the module prelude goes: after the file's directive prologue. */
@@ -200,16 +208,17 @@ export function compiler(): typeof TS | null {
 }
 
 /** The key of a file with this prefix and source, under these options. */
-export function fileKey(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false): string {
+export function fileKey(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false, patchSites = true): string {
   const hex = createHash('sha256')
-    .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}\u0000${prefix}\u0000`)
+    .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}:${patchSites ? 1 : 0}\u0000${prefix}\u0000`)
     .update(source)
     .digest('hex');
   // 52 bits, exact in a double, folded into ten base-36 characters (about 51.7 bits). The leading `_` says
   // the file's probes are patch sites, which call the runtime's `p` with no fallback: a runtime from before
   // them only accepts keys of base-36 characters, so it leaves such a file dormant rather than give its
-  // probes a hook they cannot call. No earlier key or flag contains a `_`, so none can collide.
-  return PATCH_KEY_MARK + (parseInt(hex.slice(0, 13), 16) % 36 ** KEY_LENGTH).toString(36).padStart(KEY_LENGTH, '0');
+  // probes a hook they cannot call. No earlier key or flag contains a `_`, so none can collide. A file with
+  // block-only sites calls the hook as every runtime does, and takes no mark.
+  return (patchSites ? PATCH_KEY_MARK : '') + (parseInt(hex.slice(0, 13), 16) % 36 ** KEY_LENGTH).toString(36).padStart(KEY_LENGTH, '0');
 }
 
 /** The global a probe reads. */
@@ -266,9 +275,10 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
   return {
     transform: TRANSFORM_VERSION,
     prefix,
-    key: fileKey(prefix, source, returnProbes, options.trivialFunctions === true),
+    key: fileKey(prefix, source, returnProbes, options.trivialFunctions === true, options.patchSites !== false),
     returnProbes,
     trivialFunctions: options.trivialFunctions === true,
+    patchSites: options.patchSites !== false,
     esm: (sf as TS.SourceFile & { externalModuleIndicator?: unknown }).externalModuleIndicator !== undefined,
     preludeAt: preludePosition(ts, sf),
     probes: planner.probes,
@@ -283,7 +293,7 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
 
 const IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;
 const PARAMETER = /^(?:\.\.\.)?[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$|^void 0$/u;
-const KEY = new RegExp(`^${PATCH_KEY_MARK}[0-9a-z]{${KEY_LENGTH}}$`);
+const KEY = new RegExp(`^${PATCH_KEY_MARK}?[0-9a-z]{${KEY_LENGTH}}$`);
 const FINGERPRINT = new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`);
 
 /**
@@ -294,7 +304,7 @@ const FINGERPRINT = new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`);
 export function checkPlan(
   plan: unknown,
   source: string,
-  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean },
+  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean; patchSites?: boolean },
 ): string | null {
   if (!plan || typeof plan !== 'object') return 'not a plan';
   const p = plan as ProbePlan;
@@ -303,7 +313,9 @@ export function checkPlan(
   if (p.returnProbes !== expected.returnProbes) return 'return probes differ';
   if (typeof p.trivialFunctions !== 'boolean') return 'trivial functions flag missing';
   if (expected.trivialFunctions !== undefined && p.trivialFunctions !== expected.trivialFunctions) return 'trivial functions differ';
-  if (p.key !== fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions) || !KEY.test(p.key)) return 'key differs';
+  if (typeof p.patchSites !== 'boolean') return 'patch sites flag missing';
+  if (p.patchSites !== (expected.patchSites ?? true)) return 'patch sites differ';
+  if (p.key !== fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions, p.patchSites) || !KEY.test(p.key)) return 'key differs';
   if (typeof p.esm !== 'boolean') return 'esm flag missing';
   const inRange = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= source.length;
   if (!inRange(p.preludeAt)) return 'prelude position out of range';
@@ -423,6 +435,12 @@ function entryText(plan: ProbePlan, k: number, site: ProbeSite): string {
   const flag = flagName(plan.key, k);
   const self = site.noThis ? 'void 0' : 'this';
   const lead = site.lead ? ';' : '';
+  if (!plan.patchSites) {
+    // A block-only site: the hook checks and may throw, and answers nothing. Every runtime calls it so.
+    const plain = site.args === null ? `.a(${self},arguments)` : `(${[self, ...site.args].join(',')})`;
+    if (!plan.returnProbes) return `${lead}if(typeof ${flag}=="function")${flag}${plain};`;
+    return `${lead}var __psv,__psf=typeof ${flag}=="function"&&${flag};if(__psf)__psf${plain};`;
+  }
   const described = siteDescriptor(site);
   const descriptor = site.constructible && site.canReturn ? `new.target?${JSON.stringify(`-${described.slice(1)}`)}:${JSON.stringify(described)}` : JSON.stringify(described);
   // Only a runtime that knows patch sites registers this file (see `fileKey`), so `p` is always there.
@@ -460,9 +478,12 @@ function assignmentText(params: string[]): string {
   return parts.length === 0 ? '' : `__psr=__psr.a;${parts.join(';')}`;
 }
 
-/** A module's registration flags: 1, return probes are compiled in; 2, its probes are patch sites. */
+/**
+ * A module's registration flags: 1, return probes are compiled in; 2, its probes are patch sites; 4, its
+ * probes are block-only by choice (the build left its package out of the patch set), not by age.
+ */
 export function registrationFlags(plan: ProbePlan): number {
-  return plan.returnProbes ? 3 : 2;
+  return (plan.returnProbes ? 1 : 0) | (plan.patchSites ? 2 : 4);
 }
 
 /**

@@ -39,7 +39,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
-import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter } from './include.js';
+import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
 import { compiler, planProbes, renderPlan } from './transform.js';
 
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
@@ -65,6 +65,13 @@ export interface DiskProbeOptions {
   returnProbes?: boolean | string[];
   /** Also instrument trivial functions. */
   trivialFunctions?: boolean;
+  /**
+   * Which instrumented files get patch sites (probes that take a patch rule's new parameter values and
+   * early returns): every file (`true`), none (`false`), or the package names, file patterns and profiles
+   * listed. Default `DEFAULT_PATCH_SITES` (in `include.ts`): the packages with advisories and the frameworks' profiles. The
+   * rest get block-only sites, which are smaller and run block and report rules.
+   */
+  patchSites?: boolean | string[];
   /** Report what would change without writing anything. */
   dryRun?: boolean;
 }
@@ -100,6 +107,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
       ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
       : options.include;
     const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
+    const patches = patchSiteFilter(options.patchSites);
     const release = options.dryRun ? () => {} : lock(root);
     try {
       for (const file of scripts(root)) {
@@ -120,7 +128,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         const returnProbes = Array.isArray(options.returnProbes) ? options.returnProbes.includes(name) : options.returnProbes === true;
         let plan;
         try {
-          plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true });
+          plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true, patchSites: patches(found.name, found.rel) });
         } catch {
           plan = null;
         }

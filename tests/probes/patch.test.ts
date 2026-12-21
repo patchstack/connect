@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { runInThisContext } from 'node:vm';
 import { renderPlan, planProbes, transformProbes, siteDescriptor } from '../../src/probes/transform.js';
 import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus, ProbeBlockedError } from '../../src/protect/probes/runtime.js';
-import { probeCoverage } from '../../src/protect/probes/link.js';
+import { linkProbes, probeCoverage } from '../../src/protect/probes/link.js';
 import { probeRuleProblem } from '../../src/protect/probes/rules.js';
 import { summarise } from '../../src/protect/probes/patch.js';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -288,7 +288,7 @@ describe('patch rules', () => {
     const module = { exports: {} as any };
     runInThisContext(`(function (module, exports) {${code}\n})`)(module, module.exports);
     const result = activateProbeRules([patchRule([{ op: 'return', value: 1 }])]);
-    expect(result.unsupported).toEqual([{ id: 'P1', reason: expect.stringContaining('predates patch rules') }]);
+    expect(result.unsupported).toEqual([{ id: 'P1', reason: expect.stringContaining('predates patch rules'), rebuild: true }]);
     // Its probes still run block rules, and the coverage says how many such modules there are.
     configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: true });
     activateProbeRules([{ id: 'B1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, action: 'block', mode: 'block' }]);
@@ -296,6 +296,41 @@ describe('patch rules', () => {
     expect(module.exports.f('y')).toBe('y');
     expect(events).toEqual([expect.objectContaining({ ruleId: 'B1', blocked: true })]);
     expect(probeCoverage()).toMatch(/;legacy=1;/);
+  });
+
+  it('run block and report rules on block-only sites, and say a patch rule there needs a rebuild', () => {
+    const source = 'exports.f = function f(s) { return s; };\nexports.g = function g(s) { return arguments.length; };';
+    const pkg = { name: 'lib', version: '1.0.0', dir: '/app/node_modules/lib' };
+    const out = transformProbes(source, { file: '/app/node_modules/lib/index.js', package: pkg, prelude: 'inline', trivialFunctions: true, patchSites: false, returnProbes: true })!;
+    expect(out.plan.key).toMatch(/^[0-9a-z]{10}$/);
+    expect(out.code).toContain(`.r("${out.plan.key}",2,"lib@1.0.0:index.js:",5,`);
+    expect(out.code).not.toContain('__psf.p(');
+    expect(out.code).toContain('__psf.a(this,arguments)');
+    const module = { exports: {} as any };
+    runInThisContext(`(function (module, exports) {${out.code}\n})`)(module, module.exports);
+    configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: true });
+    const result = activateProbeRules([
+      patchRule([{ op: 'return', value: 1 }]),
+      { id: 'B1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'maxLength', value: 3 }, action: 'block', mode: 'block' },
+      { id: 'B2', probe: { package: 'lib', function: 'exports.g' }, check: { on: 'return', type: 'present' }, action: 'block', mode: 'monitor' },
+    ]);
+    expect(result.unsupported).toEqual([{ id: 'P1', reason: expect.stringContaining('block-only'), rebuild: true }]);
+    expect(result.active.map((r: any) => r.id ?? r).sort()).toEqual(['B1', 'B2']);
+    expect(() => module.exports.f('too long')).toThrow(ProbeBlockedError);
+    expect(module.exports.f('ok')).toBe('ok');
+    expect(module.exports.g('a', 'b')).toBe(2);
+    expect(events.map((e: any) => e.ruleId)).toEqual(['B1', 'B2']);
+    expect(probeCoverage()).toMatch(/;blockonly=1;/);
+    expect(probeCoverage()).not.toMatch(/legacy=/);
+    // The rule state a guard sends lists the patch rule as needing a rebuild.
+    const linked = linkProbes(true);
+    linked.apply([patchRule([{ op: 'return', value: 1 }])], 'block');
+    expect(linked.activationState()).toBe('active=;uninstrumented=;unaffected=;missing=;pending=;rebuild=P1;unsupported=;rejected=');
+    linked.detach();
+    // A patch on the return value needs return probes, not a patch site: it applies here.
+    const onReturn = activateProbeRules([{ id: 'P2', probe: { package: 'lib', function: 'exports.g' }, check: { on: 'return', type: 'present' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'return', value: 7 }] }]);
+    expect(onReturn.unsupported).toEqual([]);
+    expect(module.exports.g('a')).toBe(7);
   });
 
   it('leave a module built for patch sites dormant under a runtime that predates them', () => {

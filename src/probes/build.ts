@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/runtime.js';
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
-import { EDGE_FRAMEWORK_PROFILES, fileFilter } from './include.js';
+import { EDGE_FRAMEWORK_PROFILES, fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';
 import { isInstrumented, renderPlan, TRANSFORM_VERSION, type ProbePlan, type RawSourceMap } from './transform.js';
 
@@ -44,6 +44,13 @@ export interface ProbeBuildOptions {
   sourceMap?: boolean;
   /** Also instrument trivial functions (see `ProbeTransformOptions.trivialFunctions`). */
   trivialFunctions?: boolean;
+  /**
+   * Which instrumented files get patch sites (probes that take a patch rule's new parameter values and
+   * early returns): every file (`true`), none (`false`), or the package names, file patterns and profiles
+   * listed. Default `DEFAULT_PATCH_SITES`: the packages with advisories and the frameworks' profiles. The
+   * rest get block-only sites, which are smaller and run block and report rules.
+   */
+  patchSites?: boolean | string[];
   /**
    * Directory for the plan cache, so a rebuild parses only dependency files that changed; `false` turns
    * it off. Default `node_modules/.cache/patchstack-probes`.
@@ -127,12 +134,14 @@ export class ProbeBuildSession {
   readonly target: ProbeTarget;
   private readonly modules = new Map<string, ProbeMapModule>();
   private readonly selects: (name: string, rel: string) => boolean;
+  private readonly patches: (name: string, rel: string) => boolean;
   private readonly searched = new Set<string>();
 
   constructor(options: ProbeBuildOptions = {}, target: ProbeTarget = 'node') {
     this.options = options;
     this.target = target;
     this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? [...ADVISORY_PACKAGES, ...EDGE_FRAMEWORK_PROFILES] : ['*']);
+    this.patches = patchSiteFilter(options.patchSites);
   }
 
   /** Where names travel for this target. */
@@ -156,12 +165,14 @@ export class ProbeBuildSession {
 
   /** Plan one file. Null leaves it unchanged: no functions, a parse problem, no package, or probes already in it. */
   plan(code: string, file: string): ProbePlan | null {
-    const name = packageNameOf(file);
+    const found = packageFileOf(file);
+    const name = found?.name ?? null;
     const returnProbes = this.options.returnProbes;
     try {
       const { plan } = cachedPlan(buildCache(this.options.cacheDir), file, code, {
         returnProbes: Array.isArray(returnProbes) ? name !== null && returnProbes.includes(name) : returnProbes === true,
         trivialFunctions: this.options.trivialFunctions === true,
+        patchSites: found !== null && this.patches(found.name, found.rel),
       });
       // A file outside any package with a name and version would be attributed to no package a rule can name.
       return plan && !plan.prefix.startsWith('(unknown)@') ? plan : null;

@@ -24,10 +24,10 @@ const probes = process.env.PATCHSTACK_PROBES === '1';
 if (probes) {
   const { installProbeHooks } = await import('./probes/node-hooks.js');
   const { probeSettings } = await import('./probes/settings.js');
-  // PATCHSTACK_PROBES_INCLUDE / _EXCLUDE / _RETURN, or the `probes` object of .patchstackrc.json.
+  // PATCHSTACK_PROBES_INCLUDE / _EXCLUDE / _RETURN / _PATCH_SITES, or the `probes` object of .patchstackrc.json.
   const settings = probeSettings();
   for (const problem of settings.problems) console.warn(`[patchstack] dormant probes: ${problem}`);
-  const hooks = installProbeHooks({ include: settings.include, exclude: settings.exclude, returnProbes: settings.returnProbes });
+  const hooks = installProbeHooks({ include: settings.include, exclude: settings.exclude, returnProbes: settings.returnProbes, patchSites: settings.patchSites });
   if (!hooks.installed) console.warn(`[patchstack] dormant probes are not installed: ${hooks.reason}`);
   // Every request and upgrade runs as a probe request, whatever framework serves it.
   else (await import('./probes/next-server.js')).installNodeServerSeam();

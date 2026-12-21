@@ -54,6 +54,10 @@ describe('edge-case correctness under dormant probes', () => {
       const active = parse(await runIn(env, { ...base, files: { ...files, 'rules.mjs': rules(false) } }));
       const withReturn = parse(await runIn(env, { ...base, returnProbes: true, files: { ...files, 'rules.mjs': rules(true) } }));
       const patched = parse(await runIn(env, { ...base, files: { ...files, 'rules.mjs': rules(false, true) } }));
+      // Block-only sites, the default outside the patch set: the same behaviour, and a patch rule takes no effect.
+      const blockOnly = parse(await runIn(env, { ...base, patchSites: false, files: { ...files, 'rules.mjs': rules(false, true) } }));
+      expect(blockOnly.rest).toEqual(baseline.rest);
+      expect([blockOnly.active, blockOnly.patched]).toEqual([true, false]);
       expect(dormant.rest).toEqual(baseline.rest);
       expect(active.rest).toEqual(baseline.rest);
       expect(withReturn.rest).toEqual(baseline.rest);

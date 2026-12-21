@@ -469,7 +469,7 @@ describe('probe rules delivered with the rule bundle', () => {
       expect(calls[0]!['X-Patchstack-Probe-Coverage']).toMatch(/^modules=1;packages=1;digest=[0-9a-f]{8}$/);
       await protection.refresh!();
       // Each rule that is not active says why: here, no instrumented code of its package has loaded.
-      expect(calls.at(-1)!['X-Patchstack-Probe-Rules']).toBe('active=P1;uninstrumented=P2;unaffected=;missing=;pending=;unsupported=;rejected=');
+      expect(calls.at(-1)!['X-Patchstack-Probe-Rules']).toBe('active=P1;uninstrumented=P2;unaffected=;missing=;pending=;rebuild=;unsupported=;rejected=');
       await protection.stop();
 
       calls.length = 0;

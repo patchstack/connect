@@ -72,7 +72,8 @@ function digest(text) {
  * list=a@1.0.0,b@2.1.0`, the list cut to a bound (`truncated=1`) while the digest covers all of it; with
  * none, `modules=0;reason=…`. `list: false` leaves the names out (a guard that opted out of reporting);
  * the counts and the digest still let the service tell one build from another. `legacy=N` counts modules
- * an earlier version instrumented, whose probes take no patch rules. Null while probes are switched off.
+ * an earlier version instrumented, and `blockonly=N` modules the build left out of its patch set: the
+ * probes of either take no patch rules until a rebuild. Null while probes are switched off.
  * Per-fetch state, never a capability. Installs nothing where no instrumented code has loaded.
  */
 export function probeCoverage({ list: withList = true } = {}) {
@@ -88,7 +89,7 @@ export function probeCoverage({ list: withList = true } = {}) {
   if (!found) return 'modules=0;reason=no-runtime';
   if (found.modules === 0) return 'modules=0;reason=no-instrumented-code';
   const all = found.packages.join(',');
-  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}`;
+  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''}`;
   if (!withList) return head;
   const entries = found.packages.map((p) => encodeURIComponent(p).replace(/%40/g, '@'));
   const room = MAX_STATE_CHARS - head.length - ';list='.length - ';truncated=1'.length;
@@ -343,7 +344,15 @@ export function linkProbes(config, { onError, record, now = Date.now, asyncHooks
         now = last;
       }
       const ids = (list) => (list ?? []).map((e) => encodeURIComponent(typeof e === 'string' ? e : e.id)).join(',');
-      const parts = ['active', 'uninstrumented', 'unaffected', 'missing', 'pending', 'unsupported', 'rejected'].map((k) => `${k}=${ids(now[k])}`);
+      // A rule that needs probes the build did not write (patch sites, return probes) is listed apart, as
+      // needing a rebuild, from one this version cannot run at all.
+      const unsupported = now.unsupported ?? [];
+      const split = {
+        ...now,
+        unsupported: unsupported.filter((e) => typeof e === 'string' || !e.rebuild),
+        rebuild: unsupported.filter((e) => typeof e !== 'string' && e.rebuild),
+      };
+      const parts = ['active', 'uninstrumented', 'unaffected', 'missing', 'pending', 'rebuild', 'unsupported', 'rejected'].map((k) => `${k}=${ids(split[k])}`);
       let text = parts.join(';');
       if (text.length > MAX_STATE_CHARS) text = `${text.slice(0, MAX_STATE_CHARS).replace(/[,;=][^,;=]*$/, '')};truncated=1`;
       return text;

@@ -1,11 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EDGE_FRAMEWORK_PROFILES, PROBE_PROFILES, entriesFromEnvironment, expandEntries, fileFilter, includeEntryProblem, includedPackageNames } from '../../src/probes/include.js';
+import { DEFAULT_PATCH_SITES, EDGE_FRAMEWORK_PROFILES, PROBE_PROFILES, entriesFromEnvironment, patchSiteFilter, expandEntries, fileFilter, includeEntryProblem, includedPackageNames } from '../../src/probes/include.js';
 import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
 import { packageFileOf, ProbeBuildSession } from '../../src/probes/build.js';
-import { probeSettings } from '../../src/probes/settings.js';
+import { patchSitesSetting, probeSettings } from '../../src/probes/settings.js';
+import { repoRoot } from './helpers.js';
 
 describe('include and exclude', () => {
   it('leaves framework internals out unless named, and Connect always', () => {
@@ -145,5 +146,94 @@ describe('preload settings', () => {
 
   it('treat an empty environment list as unset', () => {
     expect(entriesFromEnvironment(' , ')).toBeUndefined();
+  });
+});
+
+describe('patch sites', () => {
+  it('give patch sites by default to the packages with advisories and the frameworks, and block-only sites elsewhere', () => {
+    const patches = patchSiteFilter(undefined);
+    expect(patches('qs', 'lib/parse.js')).toBe(true);
+    expect(patches('express', 'lib/router/index.js')).toBe(true);
+    expect(patches('next', 'dist/server/base-server.js')).toBe(true);
+    expect(patches('next', 'dist/client/index.js')).toBe(false);
+    expect(patches('@clerk/shared', 'dist/index.js')).toBe(true);
+    expect(patches('left-pad', 'index.js')).toBe(false);
+    expect(DEFAULT_PATCH_SITES).toContain('profile:advisories');
+    expect(DEFAULT_PATCH_SITES).not.toContain('profile:next-externals');
+    expect(patchSiteFilter(true)('left-pad', 'index.js')).toBe(true);
+    expect(patchSiteFilter(false)('qs', 'lib/parse.js')).toBe(false);
+    expect(patchSiteFilter(['left-pad'])('left-pad', 'index.js')).toBe(true);
+    expect(patchSiteFilter(['left-pad'])('qs', 'lib/parse.js')).toBe(false);
+    expect(patchSiteFilter(['*'])('anything', 'x.js')).toBe(true);
+  });
+
+  it('read the patch set from the environment or the config file', () => {
+    const problems: string[] = [];
+    expect(patchSitesSetting('*', problems)).toBe(true);
+    expect(patchSitesSetting('1', problems)).toBe(true);
+    expect(patchSitesSetting('0', problems)).toBe(false);
+    expect(patchSitesSetting('qs, profile:nextjs', problems)).toEqual(['qs', 'profile:nextjs']);
+    expect(patchSitesSetting(['qs', '*'], problems)).toBe(true);
+    expect(patchSitesSetting(false, problems)).toBe(false);
+    expect(problems).toEqual([]);
+    for (const on of ['true', 'TRUE', 'yes', 'on']) expect(patchSitesSetting(on, problems)).toBe(true);
+    for (const off of ['false', 'no', 'off', 'none']) expect(patchSitesSetting(off, problems)).toBe(false);
+    expect(problems).toEqual([]);
+    expect(patchSitesSetting('qs,profile:nope', problems)).toEqual(['qs']);
+    expect(problems).toEqual([expect.stringMatching(/^patchSites: unknown profile/)]);
+    // Nothing usable: the default set, said, rather than no patch sites anywhere.
+    problems.length = 0;
+    expect(patchSitesSetting('profile:nope', problems)).toBeUndefined();
+    expect(problems).toEqual([expect.stringMatching(/unknown profile/), expect.stringMatching(/default set applies/)]);
+    // A single entry as a string, from JavaScript.
+    expect(patchSiteFilter('qs' as never)('qs', 'lib/parse.js')).toBe(true);
+    expect(patchSiteFilter('qs' as never)('q', 'index.js')).toBe(false);
+    const d = mkdtempSync(join(tmpdir(), 'ps-patch-sites-'));
+    try {
+      writeFileSync(join(d, '.patchstackrc.json'), JSON.stringify({ probes: { patchSites: ['my-parser'] } }));
+      expect(probeSettings({}, d)).toMatchObject({ patchSites: ['my-parser'] });
+      expect(probeSettings({ PATCHSTACK_PROBES_PATCH_SITES: '*' }, d)).toMatchObject({ patchSites: true });
+      expect(probeSettings({}, tmpdir())).not.toHaveProperty('patchSites');
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('hand every preload the patch set its settings give', () => {
+    // Each preload builds the hooks' options from `probeSettings`: none may leave a setting behind.
+    for (const file of ['src/register.ts', 'src/probes/register.ts', 'src/probes/next.ts']) {
+      const calls = readFileSync(join(repoRoot, file), 'utf8').match(/installProbeHooks\(\{[^}]*\}\)/g) ?? [];
+      expect(calls.length, file).toBeGreaterThan(0);
+      for (const call of calls) {
+        for (const key of ['exclude', 'returnProbes', 'patchSites']) expect(call, `${file}: ${key}`).toContain(`${key}: settings.${key}`);
+      }
+    }
+  });
+
+  it('let a build session give patch sites only where the patch set says', () => {
+    const d = mkdtempSync(join(tmpdir(), 'ps-patch-session-'));
+    try {
+      const source = 'exports.f = function f(s) { return s; };';
+      const file = (name: string, rel: string) => {
+        const dir = join(d, 'node_modules', name);
+        mkdirSync(join(dir, rel, '..'), { recursive: true });
+        writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+        return join(dir, rel);
+      };
+      const qs = file('qs', 'lib/parse.js');
+      const pad = file('left-pad', 'index.js');
+      const session = new ProbeBuildSession({ trivialFunctions: true, cacheDir: false });
+      const patched = session.transform(source, qs, 'inline', false)!;
+      const blockOnly = session.transform(source, pad, 'inline', false)!;
+      expect(patched.code).toMatch(/\$ps_[0-9a-z]{11}/);
+      expect(patched.code).toContain('__psf.p(');
+      expect(blockOnly.code).not.toMatch(/\$ps_/);
+      expect(blockOnly.code).not.toContain('__psf');
+      expect(blockOnly.code).toMatch(/if\(typeof (\$ps[0-9a-z]{11})=="function"\)\1\(this,s\);/);
+      const everywhere = new ProbeBuildSession({ trivialFunctions: true, cacheDir: false, patchSites: true }).transform(source, pad, 'inline', false)!;
+      expect(everywhere.code).toContain('__psf.p(');
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 });

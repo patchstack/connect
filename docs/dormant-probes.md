@@ -198,14 +198,16 @@ An authenticated rules fetch carries these probe headers unless probes are off (
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
   `modules=N;packages=K;digest=…;list=express@4.21.2,qs@6.13.0,…` (the list cut at 2 KB, the digest
   over all of it), or `modules=0;reason=no-instrumented-code` (`reason=setup` from `setup`, which runs
-  no app code). `legacy=N` counts modules instrumented by an earlier version, whose probes take no patch
-  rules. A guard created with `reportDetections: false` sends the counts and the digest without the list.
+  no app code). `legacy=N` counts modules instrumented by an earlier version, and `blockonly=N` modules
+  the build left out of its patch set (see Patch rules): the probes of either take no patch rules until
+  a rebuild. A guard created with `reportDetections: false` sends the counts and the digest without the list.
 - `X-Patchstack-Probe-Rules`, once the guard runs probe rules (not on its first fetch), where each
-  delivered probe rule stands, read at the fetch so modules loaded since count: `active=…;uninstrumented=…;unaffected=…;missing=…;pending=…;unsupported=…;rejected=…`.
+  delivered probe rule stands, read at the fetch so modules loaded since count: `active=…;uninstrumented=…;unaffected=…;missing=…;pending=…;rebuild=…;unsupported=…;rejected=…`.
   `uninstrumented`: no instrumented code of the rule's package has loaded (it was not instrumented, so a
   rebuild with probes is needed, or it has not loaded yet). `unaffected`: the package is loaded at a version
   outside the rule's range. `missing`: the file the rule names is loaded and has no such function.
-  `pending`: a rule without a file whose function may be in a file not loaded yet.
+  `pending`: a rule without a file whose function may be in a file not loaded yet. `rebuild`: the rule
+  needs probes the build did not write (patch sites, or return probes), which a rebuild adds.
 
 The coverage and the rule states change from fetch to fetch and do not choose which rules are served; the
 capability does.
@@ -503,7 +505,27 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
 ### Patch rules
 
 Many fixes do not reject input: they normalise it, drop a key, or fall back to a safe value. A patch
-rule does the same to the call its check matches:
+rule does the same to the call its check matches. It needs a patch site: a probe that can take new
+parameter values and an early return. Those cost more bytes than a probe that only checks, so a build
+writes them where patches are likely, and block-only sites (`if(typeof $ps…=="function")$ps…(this,a,b)`,
+as before patch rules) everywhere else:
+
+- `patchSites` (in each build plugin's options, `installProbeHooks` and `instrumentOnDisk`),
+  `--patch-sites` on `probes instrument`, `PATCHSTACK_PROBES_PATCH_SITES` or `probes.patchSites` in
+  `.patchstackrc.json`: `true` (or `*`) for every instrumented file, `false` (or `0`) for none, or a list
+  of package names, file patterns and profiles, as for `include`.
+- Default (`DEFAULT_PATCH_SITES`): `profile:advisories` and every framework profile. A profile only
+  matches a framework that is installed, so this is the packages with published advisories plus the
+  detected framework.
+- A block-only site runs block and report rules, entry and return checks alike, and a patch on the return
+  value where return probes are compiled in. A patch at function entry (new parameter values, an early
+  return) aimed at one is not applied and is listed under `rebuild` in the rule state; the coverage header
+  counts such modules (`blockonly=N`), so the service can ask for a rebuild with the package in the patch
+  set. On disk, `probes instrument` leaves files that already carry probes alone: `probes restore` first.
+- A rule whose package has files of both kinds (two builds of it loaded, say) is `active` where it has a
+  patch site and silently unpatched where it has not.
+
+A patch rule:
 
 ```json
 {
@@ -625,48 +647,48 @@ Optimised (default flags)
 
 | workload | baseline | dormant | one probe on elsewhere | probe on in the hot path |
 |---|---:|---:|---:|---:|
-| qs.parse | 1554.6 <sub>min 1504.4, IQR 29.1</sub> | 1592.6 (+2.4%) <sub>min 1545.8, IQR 53.3</sub> | 1579.7 (+1.6%) <sub>min 1546.6, IQR 49.1</sub> | 1604.5 (+3.2%) <sub>min 1562.7, IQR 57.3</sub> |
-| semver.satisfies | 607.2 <sub>min 564.4, IQR 23.5</sub> | 606.1 (-0.2%) <sub>min 564.6, IQR 23.0</sub> | 586.0 (-3.5%) <sub>min 562.6, IQR 32.0</sub> | 623.3 (+2.6%) <sub>min 585.4, IQR 38.6</sub> |
-| yaml.parse | 29430.9 <sub>min 28609.9, IQR 1406.9</sub> | 29534.4 (+0.4%) <sub>min 28732.7, IQR 1089.1</sub> | 29534.7 (+0.4%) <sub>min 29020.2, IQR 807.6</sub> | 29803.9 (+1.3%) <sub>min 29191.7, IQR 882.9</sub> |
-| small sloppy function | 0.5 <sub>min 0.5, IQR 0.1</sub> | 0.5 (+0.0%) <sub>min 0.5, IQR 0.1</sub> | 0.5 (+6.9%) <sub>min 0.5, IQR 0.2</sub> | 17.9 (+3451.8%) <sub>min 17.0, IQR 3.4</sub> |
-| helper chain | 1.1 <sub>min 1.1, IQR 0.1</sub> | 1.1 (-1.8%) <sub>min 1.1, IQR 0.1</sub> | 1.2 (+6.4%) <sub>min 1.1, IQR 0.1</sub> | 17.8 (+1450.2%) <sub>min 17.1, IQR 1.7</sub> |
-| tiny function (probe kept) | 0.5 <sub>min 0.5, IQR 0.4</sub> | 0.5 (+1.5%) <sub>min 0.5, IQR 0.4</sub> | 0.5 (+1.5%) <sub>min 0.5, IQR 0.4</sub> | 18.1 (+3279.8%) <sub>min 17.0, IQR 2.7</sub> |
+| qs.parse | 1559.8 <sub>min 1498.3, IQR 42.1</sub> | 1585.2 (+1.6%) <sub>min 1532.7, IQR 36.7</sub> | 1560.3 (+0.0%) <sub>min 1513.0, IQR 30.0</sub> | 1614.9 (+3.5%) <sub>min 1546.7, IQR 53.1</sub> |
+| semver.satisfies | 596.9 <sub>min 567.9, IQR 22.3</sub> | 609.8 (+2.2%) <sub>min 568.7, IQR 30.6</sub> | 592.7 (-0.7%) <sub>min 568.2, IQR 34.5</sub> | 626.1 (+4.9%) <sub>min 597.4, IQR 23.7</sub> |
+| yaml.parse | 29465.1 <sub>min 28454.0, IQR 1218.6</sub> | 29744.6 (+0.9%) <sub>min 28910.8, IQR 1089.5</sub> | 29870.8 (+1.4%) <sub>min 28873.2, IQR 1342.5</sub> | 29766.8 (+1.0%) <sub>min 28915.7, IQR 1664.6</sub> |
+| small sloppy function | 0.5 <sub>min 0.5, IQR 0.1</sub> | 0.5 (-2.2%) <sub>min 0.5, IQR 0.1</sub> | 0.5 (+2.9%) <sub>min 0.5, IQR 0.1</sub> | 16.8 (+3118.8%) <sub>min 15.4, IQR 3.4</sub> |
+| helper chain | 1.2 <sub>min 1.1, IQR 0.1</sub> | 1.1 (-3.6%) <sub>min 1.1, IQR 0.1</sub> | 1.2 (+0.9%) <sub>min 1.1, IQR 0.1</sub> | 16.4 (+1286.1%) <sub>min 15.3, IQR 2.4</sub> |
+| tiny function (probe kept) | 0.6 <sub>min 0.5, IQR 0.4</sub> | 0.7 (+15.8%) <sub>min 0.5, IQR 0.4</sub> | 0.8 (+16.7%) <sub>min 0.5, IQR 0.4</sub> | 17.2 (+2552.3%) <sub>min 15.4, IQR 3.0</sub> |
 
 Interpreter and baseline compiler only (--max-opt=0)
 
 | workload | baseline | dormant | one probe on elsewhere | probe on in the hot path |
 |---|---:|---:|---:|---:|
-| qs.parse | 6570.2 <sub>min 6366.5, IQR 7466.0</sub> | 7355.3 (+11.9%) <sub>min 6859.0, IQR 6296.0</sub> | 7026.7 (+6.9%) <sub>min 6781.4, IQR 5074.7</sub> | 7701.7 (+17.2%) <sub>min 7221.1, IQR 7263.7</sub> |
-| semver.satisfies | 2444.0 <sub>min 2368.5, IQR 308.9</sub> | 2572.5 (+5.3%) <sub>min 2511.4, IQR 184.0</sub> | 2643.0 (+8.1%) <sub>min 2525.9, IQR 232.5</sub> | 2897.6 (+18.6%) <sub>min 2842.9, IQR 94.3</sub> |
-| small sloppy function | 47.7 <sub>min 47.0, IQR 3.0</sub> | 49.7 (+4.2%) <sub>min 48.4, IQR 4.5</sub> | 49.8 (+4.6%) <sub>min 49.0, IQR 5.3</sub> | 277.8 (+482.8%) <sub>min 270.3, IQR 25.8</sub> |
-| helper chain | 71.3 <sub>min 70.2, IQR 117.4</sub> | 73.6 (+3.2%) <sub>min 73.2, IQR 58.2</sub> | 74.4 (+4.3%) <sub>min 73.3, IQR 105.9</sub> | 304.8 (+327.3%) <sub>min 303.6, IQR 189.6</sub> |
-| tiny function (probe kept) | 35.6 <sub>min 35.1, IQR 39.3</sub> | 36.9 (+3.8%) <sub>min 35.6, IQR 31.7</sub> | 37.1 (+4.3%) <sub>min 36.8, IQR 49.9</sub> | 260.3 (+631.5%) <sub>min 257.8, IQR 287.9</sub> |
+| qs.parse | 7061.8 <sub>min 6451.4, IQR 2079.8</sub> | 7405.1 (+4.9%) <sub>min 6878.3, IQR 571.6</sub> | 7005.1 (-0.8%) <sub>min 6808.7, IQR 616.3</sub> | 7752.7 (+9.8%) <sub>min 7209.8, IQR 336.7</sub> |
+| semver.satisfies | 2562.3 <sub>min 2364.4, IQR 178.2</sub> | 2697.8 (+5.3%) <sub>min 2563.9, IQR 199.5</sub> | 2782.7 (+8.6%) <sub>min 2462.4, IQR 321.5</sub> | 3249.6 (+26.8%) <sub>min 2843.0, IQR 344.0</sub> |
+| small sloppy function | 50.4 <sub>min 48.2, IQR 2.2</sub> | 49.7 (-1.4%) <sub>min 48.2, IQR 3.7</sub> | 50.7 (+0.6%) <sub>min 49.0, IQR 2.0</sub> | 281.8 (+459.0%) <sub>min 266.7, IQR 12.3</sub> |
+| helper chain | 74.8 <sub>min 70.7, IQR 4.7</sub> | 77.3 (+3.4%) <sub>min 73.1, IQR 4.8</sub> | 77.6 (+3.8%) <sub>min 72.9, IQR 5.4</sub> | 307.0 (+310.6%) <sub>min 291.1, IQR 10.1</sub> |
+| tiny function (probe kept) | 37.1 <sub>min 34.8, IQR 3.1</sub> | 37.3 (+0.5%) <sub>min 35.9, IQR 3.3</sub> | 38.4 (+3.5%) <sub>min 35.7, IQR 2.8</sub> | 265.3 (+615.5%) <sub>min 251.9, IQR 18.9</sub> |
 
 Load-time hooks: require express, yaml, ws, semver, qs and webpack (median)
 
 | run | load ms | heap after load (MB) |
 |---|---:|---:|
 | no hooks | 45 | 8.3 |
-| hooks, cold plan cache | 258 (+469.4%) | 31.6 (+282.5%) |
-| hooks, warm plan cache | 51 (+12.2%) | 12.7 (+54.1%) |
+| hooks, cold plan cache | 247 (+451.1%) | 31.5 (+281.1%) |
+| hooks, warm plan cache | 49 (+8.6%) | 12.6 (+52.5%) |
 
 webpack 5, express + yaml + semver + qs, persistent cache
 
 | build | cold ms | rebuild after an app change, ms (median) |
 |---|---:|---:|
-| no probes | 154 | 68 |
-| probes | 331 (+114.7%) | 75 (+10.8%) |
+| no probes | 154 | 63 |
+| probes | 237 (+53.7%) | 69 (+9.0%) |
 
 Worst inputs for one check evaluation (median of 5)
 
 | input | ms | verdict |
 |---|---:|---|
-| deniedKeys, 1k x the same 5k-key object | 8.50 | inconclusive |
-| deep_key match, 1k x the same 5k-key object | 8.06 | inconclusive |
-| deniedKeys over 200k keys | 27.71 | inconclusive |
-| maxKeys over 200k keys | 16.69 | true |
+| deniedKeys, 1k x the same 5k-key object | 8.40 | inconclusive |
+| deep_key match, 1k x the same 5k-key object | 7.67 | inconclusive |
+| deniedKeys over 200k keys | 28.22 | inconclusive |
+| maxKeys over 200k keys | 17.63 | true |
 | maxDepth on a 50k-deep chain | 0.02 | true |
-| deniedKeys on a 5M-element array | 4.41 | inconclusive |
+| deniedKeys on a 5M-element array | 4.39 | inconclusive |
 | regex on a 10 MB string | 0.00 | inconclusive |
 
 Server bundle (express, yaml, ws, semver, qs), esbuild, minified
@@ -674,32 +696,35 @@ Server bundle (express, yaml, ws, semver, qs), esbuild, minified
 | build | probes | raw bytes | gzip bytes | probe map, gzip |
 |---|---:|---:|---:|---:|
 | no probes | 0 | 1009084 | 331921 | - |
-| Node: names in the probe map | 1573 | 1278306 (+26.7%) | 365784 (+10.2%) | 22597 |
-| Node: + return probes | 1573 | 1319104 (+30.7%) | 372830 (+12.3%) | 22643 |
-| edge: names inline, every package | 1573 | 1324240 (+31.2%) | 385581 (+16.2%) | 22597 |
-| edge: default (packages with advisories) | 420 | 1095802 (+8.6%) | 348403 (+5.0%) | 6481 |
+| Node: names in the probe map | 1573 | 1189771 (+17.9%) | 358705 (+8.1%) | 22683 |
+| Node: + return probes | 1573 | 1241266 (+23.0%) | 366479 (+10.4%) | 22637 |
+| edge: names inline, every package | 1573 | 1235703 (+22.5%) | 378236 (+14.0%) | 22683 |
+| edge: default (packages with advisories) | 420 | 1089909 (+8.0%) | 347607 (+4.7%) | 6484 |
 
 React SSR bundle (react, react-dom/server), esbuild, minified
 
 | build | probes | raw bytes | gzip bytes | probe map, gzip |
 |---|---:|---:|---:|---:|
 | no probes | 0 | 602887 | 182015 | - |
-| Node: names in the probe map | 1291 | 812311 (+34.7%) | 208054 (+14.3%) | 12200 |
-| Node: + return probes | 1291 | 840393 (+39.4%) | 213252 (+17.2%) | 11738 |
-| edge: names inline, every package | 1291 | 864739 (+43.4%) | 226552 (+24.5%) | 12200 |
+| Node: names in the probe map | 1291 | 684782 (+13.6%) | 195128 (+7.2%) | 12052 |
+| Node: + return probes | 1291 | 726962 (+20.6%) | 202052 (+11.0%) | 12098 |
+| edge: names inline, every package | 1291 | 737210 (+22.3%) | 213206 (+17.1%) | 12052 |
 | edge: default (packages with advisories) | 0 | 602888 (+0.0%) | 182013 (-0.0%) | - |
 
 With every probe dormant, real workloads run within about 2% of the uninstrumented build, inside
 run-to-run noise. A probe that is on costs nothing outside its own function; in its own function it adds
 about 15 ns per call with a simple check, which only shows against a function that does almost nothing
 itself. Functions V8 inlines (the helper chain) keep inlining, since the one-line helpers carry no probe.
-Without the optimising compilers, dormant probes cost 3-12% (1-3% before probe sites took patch answers; the site is now about 100 bytes of bytecode, against 31). The load-time hooks load TypeScript and plan
+Without the optimising compilers, dormant probes cost up to about 5% (the timed functions have patch
+sites, 84 bytes of bytecode; a block-only site is 31). The load-time hooks load TypeScript and plan
 every file on the first start (about a quarter of a second here); after that the plan cache brings start-up
 within about 15%. webpack's first build pays for the transform; rebuilds read instrumented modules from its
 cache like any other. No input takes one check past about 35 ms, and what a check cannot finish within its
-budget is inconclusive. Size: under Node the names go to the probe map and a bundle grows about 10-14% gzip
-for the bundles above (6-7% before probe sites took patch answers); an edge
-bundle instruments only packages with advisories by default.
+budget is inconclusive. Size: under Node the names go to the probe map and a bundle grows about 7-8% gzip
+for the bundles above, with patch sites in the packages with advisories and the framework (Express through
+its profile) and block-only sites elsewhere (10-14% with patch sites everywhere); an edge bundle instruments
+only packages with advisories by default. `probes instrument` on every production dependency of the Express
+app adds 7.8 MB of JavaScript to `node_modules` (11.9 MB with patch sites everywhere).
 <!-- bench:end -->
 
 ## Coverage against published advisories

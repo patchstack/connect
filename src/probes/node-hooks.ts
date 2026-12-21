@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { isMainThread } from 'node:worker_threads';
 import { installProbeRuntime } from '../protect/probes/runtime.js';
 import { packageFileOf } from './build.js';
-import { fileFilter } from './include.js';
+import { fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
 import { registrationFlags, renderPlan, TRANSFORM_VERSION } from './transform.js';
 
@@ -28,6 +28,13 @@ export interface ProbeHookOptions {
   exclude?: string[];
   /** Also instrument trivial functions (see `ProbeTransformOptions.trivialFunctions`). */
   trivialFunctions?: boolean;
+  /**
+   * Which instrumented files get patch sites (probes that take a patch rule's new parameter values and
+   * early returns): every file (`true`), none (`false`), or the package names, file patterns and profiles
+   * listed. Default `DEFAULT_PATCH_SITES` (in `include.ts`): the packages with advisories and the frameworks' profiles. The
+   * rest get block-only sites, which are smaller and run block and report rules.
+   */
+  patchSites?: boolean | string[];
   /**
    * Install on Node versions before 24. Node 22's module hooks fail one mixed CommonJS/ESM loading
    * pattern (an ES module requiring CommonJS that in turn requires an ES module), so the default is to
@@ -89,9 +96,15 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null, cacheFi
   const cache = openPlanCache(cacheDir, cacheFile);
   const returnFor = (name: string) =>
     Array.isArray(options.returnProbes) ? options.returnProbes.includes(name) : options.returnProbes === true;
+  const patches = patchSiteFilter(options.patchSites);
   let compilerMissing = false;
   return (file, source, name) => {
-    const { plan, missing } = cachedPlan(cache, file, source, { returnProbes: returnFor(name), trivialFunctions: options.trivialFunctions === true });
+    const located = packageFileOf(file);
+    const { plan, missing } = cachedPlan(cache, file, source, {
+      returnProbes: returnFor(name),
+      trivialFunctions: options.trivialFunctions === true,
+      patchSites: located !== null && patches(located.name, located.rel),
+    });
     if (missing && !compilerMissing) {
       console.warn('[patchstack] dormant probes: the TypeScript compiler could not be loaded; files are left as they are');
       compilerMissing = true;
@@ -199,11 +212,11 @@ function installCompilePath(options: ProbeHookOptions, ps: Registry): void {
     return original.call(this, code, filename, ...rest);
   };
   try {
-    const { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps } = options;
+    const { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } = options;
     const loader = options.loader ?? new URL('./probes-loader.js', import.meta.url).href;
     (nodeModule as unknown as { register: (specifier: string, options: { parentURL: string; data: unknown }) => void }).register(loader, {
       parentURL: import.meta.url,
-      data: { options: { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps } },
+      data: { options: { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } },
     });
   } catch {
     // No off-thread loader: CommonJS still gets probes; ES modules load as they are.

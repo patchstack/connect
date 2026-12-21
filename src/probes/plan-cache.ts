@@ -82,22 +82,23 @@ export function cachedPlan(
   cache: PlanCache,
   file: string,
   source: string,
-  options: { returnProbes: boolean; trivialFunctions: boolean },
+  options: { returnProbes: boolean; trivialFunctions: boolean; patchSites?: boolean },
 ): { plan: ProbePlan | null; missing?: true } {
   const pkg = packageInfo(file);
   if (pkg.name === '(unknown)') return { plan: null };
   const prefix = probeIdPrefix(pkg, file);
   const { returnProbes, trivialFunctions } = options;
+  const patchSites = options.patchSites !== false;
   const hash = createHash('sha256')
-    .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}\u0000${prefix}\u0000`)
+    .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}:${patchSites ? 1 : 0}\u0000${prefix}\u0000`)
     .update(source)
     .digest('hex');
   let plan = cache.get(hash);
   // A cached plan only places checks; it is used only if it fits this very file.
-  if (plan && checkPlan(plan, source, { prefix, returnProbes, trivialFunctions }) !== null) plan = undefined;
+  if (plan && checkPlan(plan, source, { prefix, returnProbes, trivialFunctions, patchSites }) !== null) plan = undefined;
   if (plan === undefined) {
     if (!compiler()) return { plan: null, missing: true };
-    plan = planProbes(source, { file, returnProbes, trivialFunctions });
+    plan = planProbes(source, { file, returnProbes, trivialFunctions, patchSites });
     cache.set(hash, plan);
   }
   return { plan };

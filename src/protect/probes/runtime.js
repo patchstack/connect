@@ -339,6 +339,8 @@ export function installProbeRuntime() {
       returnProbes: (flags & 1) === 1,
       // Its probes take new parameter values and early returns (a build since patch rules).
       patchSites: key.charAt(0) === '_' || (flags & 2) === 2,
+      // Its probes block and report only because the build left the package out of its patch set.
+      blockOnly: (flags & 4) === 4,
       name: at > 0 ? pkg.slice(0, at) : pkg,
       version: at > 0 ? pkg.slice(at + 1) : '',
       parsedVersion: null,
@@ -547,6 +549,8 @@ export function installProbeRuntime() {
       patch: rule.action === 'patch' ? compilePatch(rule.patch) : null,
       probes: new Set(),
       unsupported: null,
+      // The rule needs probes this build did not write (patch sites, return probes): a rebuild fixes it.
+      rebuild: false,
       unnamed: null,
     };
   };
@@ -559,10 +563,14 @@ export function installProbeRuntime() {
     if (t.versions !== undefined && !(mod.parsedVersion && satisfies(mod.parsedVersion, t.versions))) return [];
     if (compiled.phase === 'return' && !mod.returnProbes) {
       compiled.unsupported = 'the build that instrumented this package did not compile return probes in';
+      compiled.rebuild = true;
       return [];
     }
     if (compiled.patch !== null && compiled.phase === 'entry' && !mod.patchSites) {
-      compiled.unsupported = 'the build that instrumented this package predates patch rules: instrument it again with this version';
+      compiled.unsupported = mod.blockOnly
+        ? 'the build gave this package block-only probes: add it to the probes\' patchSites and rebuild (on disk: probes restore, then probes instrument)'
+        : 'the build that instrumented this package predates patch rules: instrument it again with this version (on disk: probes restore first)';
+      compiled.rebuild = true;
       return [];
     }
     if (!namesOf(mod)) {
@@ -603,6 +611,7 @@ export function installProbeRuntime() {
     for (const compiled of state.rules) {
       compiled.probes.clear();
       compiled.unsupported = null;
+      compiled.rebuild = false;
       compiled.unnamed = null;
       resolve(compiled, state.byPackage.get(compiled.target.package) ?? []);
     }
@@ -953,7 +962,7 @@ export function installProbeRuntime() {
     const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [] };
     for (const c of state.owners.get(owner)?.rules ?? []) {
       if (c.probes.size > 0) out.active.push({ id: c.id, probes: [...c.probes].map(idOf) });
-      else if (c.unsupported) out.unsupported.push({ id: c.id, reason: c.unsupported });
+      else if (c.unsupported) out.unsupported.push(c.rebuild ? { id: c.id, reason: c.unsupported, rebuild: true } : { id: c.id, reason: c.unsupported });
       else if (c.unnamed) out.unsupported.push({ id: c.id, reason: c.unnamed });
       else out[whyInactive(c)].push(c.id);
     }
@@ -1045,11 +1054,13 @@ export function installProbeRuntime() {
     syncModules();
     const packages = new Set();
     let legacy = 0;
+    let blockOnly = 0;
     for (const mod of state.modules.values()) {
       packages.add(mod.version ? `${mod.name}@${mod.version}` : mod.name);
-      if (!mod.patchSites) legacy++;
+      if (mod.blockOnly) blockOnly++;
+      else if (!mod.patchSites) legacy++;
     }
-    return { modules: state.modules.size, packages: [...packages].sort(), legacy };
+    return { modules: state.modules.size, packages: [...packages].sort(), legacy, blockOnly };
   });
   define('deactivate', function deactivate(options = {}) {
     return ps.activate([], options);

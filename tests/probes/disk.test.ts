@@ -96,6 +96,12 @@ describe('on-disk probes', () => {
       writeFileSync(join(dir, 'package.json'), JSON.stringify({ dependencies: { 'runtime-lib': '1', react: '1' }, devDependencies: { 'build-tool': '1' } }));
       expect(instrumentOnDisk(dir)).toMatchObject({ instrumented: 2, failed: [] });
       for (const file of [runtime, nested]) expect(readFileSync(file, 'utf8')).toContain('__patchstack_probes');
+      // Neither package is in the default patch set: block-only sites, unless the patch set names them.
+      for (const file of [runtime, nested]) expect(readFileSync(file, 'utf8')).not.toContain('__psf.p(');
+      restoreOnDisk(dir);
+      instrumentOnDisk(dir, { patchSites: ['runtime-lib'] });
+      expect(readFileSync(runtime, 'utf8')).toMatch(/__psf\.[pq]\(/);
+      expect(readFileSync(nested, 'utf8')).not.toMatch(/__psf\.[pq]\(/);
       // Build tools, and framework internals unless named in `include`, are left as they are.
       for (const file of [tool, helper, framework]) expect(readFileSync(file, 'utf8')).toBe(LIB);
       expect(instrumentOnDisk(dir, { include: ['react'] }).instrumented).toBe(1);

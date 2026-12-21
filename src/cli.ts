@@ -205,6 +205,9 @@ Usage:
                                                      node_modules (default: here), for runtimes with no
                                                      build plugin or load-time hooks. Safe to run again.
                                                      --include a,b  --exclude a,b  --return-probes
+                                                     --patch-sites a,b|*|0 (default: packages with
+                                                     advisories and the framework profiles; the rest
+                                                     block and report only)
                                                      --dry-run. Entries: package names, file
                                                      patterns (next/dist/server/**), profiles:
                                                      profile:advisories, nextjs, express, fastify,
@@ -407,7 +410,7 @@ Examples:
   npx @patchstack/connect demo-guide node-serialize
 `;
 
-const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url', 'include', 'exclude']);
+const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url', 'include', 'exclude', 'patch-sites']);
 
 /** Set from `--verbose`. The default output is a plain status report; this adds the technical lines. */
 let verbose = false;
@@ -2647,6 +2650,19 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     const include = args.flags.has('all') ? undefined : usable('include', false);
     const exclude = usable('exclude', true);
     if (include === null || exclude === null) return 1;
+    // Which files get patch sites: the flag, else the project's settings, else the default set.
+    const { patchSitesSetting, probeSettings } = await import('./probes/settings.js');
+    const patchProblems: string[] = [];
+    const patchFlag = getStringFlag(args.flags, 'patch-sites');
+    let patchSites;
+    if (patchFlag !== undefined) {
+      patchSites = patchSitesSetting(patchFlag, patchProblems);
+    } else {
+      const settings = probeSettings(process.env, dir);
+      patchSites = settings.patchSites;
+      for (const problem of settings.problems) if (problem.startsWith('patchSites')) patchProblems.push(problem);
+    }
+    for (const problem of patchProblems) console.warn(`patchstack probes instrument: patch sites: ${problem.replace(/^patchSites: /, '')}.`);
     if (include !== undefined && include.length === 0) return failed('--include: no usable entry');
     // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
     const targets = instrumentTargets(dir);
@@ -2659,6 +2675,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
           include: args.flags.has('all') ? '*' : include,
           exclude,
           returnProbes: args.flags.has('return-probes'),
+          ...(patchSites !== undefined ? { patchSites } : {}),
           dryRun: args.flags.has('dry-run'),
         });
       } catch (error) {

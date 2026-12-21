@@ -656,7 +656,8 @@ export interface ProbeActivation {
   /** The file the rule names is loaded and has no such function. */
   missing: string[];
   rejected: Array<{ id: string; reason: string }>;
-  unsupported: Array<{ id: string; reason: string }>;
+  /** `rebuild`: the rule needs probes this build did not write (patch sites, return probes); a rebuild adds them. */
+  unsupported: Array<{ id: string; reason: string; rebuild?: true }>;
 }
 
 export interface ProbeStatus {

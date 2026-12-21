@@ -42,7 +42,7 @@ function walk(dir: string, out: string[] = []): string[] {
 export function instrumentTree(
   from: string,
   to: string,
-  options: { returnProbes?: boolean; prelude?: PreludeMode; trivialFunctions?: boolean; include?: string[] | '*' } = {},
+  options: { returnProbes?: boolean; prelude?: PreludeMode; trivialFunctions?: boolean; include?: string[] | '*'; patchSites?: boolean } = {},
 ): { ids: string[]; fingerprints: string[] } {
   cpSync(from, to, { recursive: true });
   const ids: string[] = [];
@@ -54,7 +54,7 @@ export function instrumentTree(
     const found = selects && packageFileOf(file);
     if (selects && (!found || !selects(found.name, found.rel))) continue;
     const source = readFileSync(file, 'utf8');
-    const plan = planProbes(source, { file, returnProbes: options.returnProbes, trivialFunctions: options.trivialFunctions });
+    const plan = planProbes(source, { file, returnProbes: options.returnProbes, trivialFunctions: options.trivialFunctions, patchSites: options.patchSites });
     if (!plan) continue;
     const out = renderPlan(source, plan, { prelude: options.prelude ?? 'inline' });
     writeFileSync(file, out.code);
