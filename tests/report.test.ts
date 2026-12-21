@@ -240,7 +240,7 @@ describe('renderSummary', () => {
     const unchecked = summary({ vulnerable: 0, outdated: 2, total: 68, checkComplete: false, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
     const lines = renderSummary(report({ checked: 68, findings: unchecked }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });
 
-    expect(lines).toContain('### 🛡️ Checked 68 packages: could not check for vulnerabilities yet');
+    expect(lines).toContain('### 🛡️ Found 68 packages: could not check them for vulnerabilities yet');
     expect(lines).toContain('Patchstack will check them again shortly.');
     expect(lines).toContain('Vulnerabilities not checked yet · 2 packages outdated');
     expect(lines.join('\n')).not.toMatch(/no known vulnerabilities/i);

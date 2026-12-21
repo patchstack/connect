@@ -325,7 +325,8 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
     const worst = (['high', 'medium', 'low'] as const).find((level) => findings.severity[level] > 0);
     headline = `${checked ?? 'Patchstack'}: ${vulnerabilities} ${vulnerabilities === 1 ? 'vulnerability' : 'vulnerabilities'} in ${findings.vulnerable} ${findings.vulnerable === 1 ? 'package' : 'packages'}${worst !== undefined ? ` (highest severity: ${worst})` : ''}`;
   } else if (counted && !findings.checkComplete) {
-    headline = `${checked ?? 'Patchstack'}: could not check for vulnerabilities yet`;
+    const found = report.checked !== undefined ? `Found ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : null;
+    headline = found !== null ? `${found}: could not check them for vulnerabilities yet` : 'Patchstack could not check for vulnerabilities yet';
   } else if (counted) {
     headline = `${checked ?? 'Patchstack'}: no known vulnerabilities`;
   } else {
