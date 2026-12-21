@@ -338,8 +338,8 @@ export interface CreateProtectionOptions {
   /**
    * Re-fetch and hot-swap the live rules every N ms, so a rule published after boot applies without a
    * restart. Only meaningful with a live source (`siteUuid`/`token`), where it defaults to 300000 (5 minutes);
-   * set 0 to turn refreshing off. The default interval asks only with a credential, and does not re-post the
-   * dependency manifest (see `reportManifest`).
+   * set 0 to turn refreshing off. The default interval asks only with a credential, adds no 30-second background
+   * check on requests, and does not re-post the dependency manifest (see `reportManifest`).
    */
   refreshMs?: number;
   /** Refresh stale rules on incoming requests, including after a host resumes a frozen instance.
@@ -450,8 +450,8 @@ export interface CreateProtectionOptions {
   /** Called for each delivered rule that failed validation and is not enforced. Without it, rejections
    *  are written to the console. `accepted: false` means the whole live update was refused for it.
    *  `unsupported: true` means the rule uses vocabulary newer than this package (a match type, source,
-   *  phase, action, mutation or scope key it does not know): that rule alone is left out, and the rest of
-   *  the update applies. */
+   *  phase, action, mutation or scope key it does not know): that rule alone is left out (a rule with the same
+   *  id the guard already ran keeps its previous version), and the rest of the update applies. */
   onRuleRejected?: (rejection: { id: string | number; reason: string; accepted?: boolean; unsupported?: boolean }) => void;
   /** Called each time the guard passes something through without inspecting it (an oversized or
    *  encoded body, a live stream, a binary body, an outbound call it could not resolve). `detail` carries

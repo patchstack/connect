@@ -90,7 +90,9 @@ export function writeBundledRules(
     next._patchstack !== null && typeof next._patchstack === 'object' ? (next._patchstack as Record<string, unknown>) : {};
   if (rulesReader !== null) next._patchstack = { ...namespace(), rules_reader: rulesReader };
   const priorStamp = Date.parse(String(namespace().fetched_at ?? ''));
-  const stamp = typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : null;
+  const given = typeof fetchedAt === 'number' && Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : null;
+  // Never older than the stamp already in the file: a cache entry older than the last run is not news.
+  const stamp = given !== null && Number.isFinite(priorStamp) && priorStamp > given ? priorStamp : given;
   if (stamp !== null) next._patchstack = { ...namespace(), fetched_at: new Date(stamp).toISOString() };
 
   const text = `${JSON.stringify(next, null, 2)}\n`;

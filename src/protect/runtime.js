@@ -2283,6 +2283,10 @@ export async function createProtection(options = {}) {
 
   let recovery = null;
   const requestInterval = options.requestRefreshMs ?? refreshMs ?? 0;
+  // The 30-second background re-check is for guards whose interval was chosen for them by a template or the
+  // caller. A guard on the default interval refreshes every 5 minutes: on a request only once its rules are
+  // that old, which is what keeps a host that freezes between requests current.
+  const backgroundMs = refreshDefaulted && options.requestRefreshMs === undefined ? 0 : BACKGROUND_CHECK_MS;
   // A request-triggered refresh is the ONLY one a freeze-between-requests host runs — its background timer
   // never fires — and on such a host the fetch cannot continue after the response, so it has to finish
   // in-request. The old 250ms budget aborted a cold fetch mid-handshake, so the refresh never completed and
@@ -2344,7 +2348,7 @@ export async function createProtection(options = {}) {
 
   requestRefresher = requestRefresh(() => runRefreshTick(true), {
     intervalMs: live && (options.token || rulesAuth) && Number.isFinite(requestInterval) && requestInterval > 0 ? Math.max(1000, requestInterval) : 0,
-    backgroundMs: BACKGROUND_CHECK_MS,
+    backgroundMs,
     timeoutMs: requestBudget,
   });
 

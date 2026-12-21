@@ -16,6 +16,9 @@ const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
+// After a freshly exchanged token is refused too, how long before a refused token is retried with a new one.
+const REFUSED_RETRY_MS = 600_000;
+const freshTokenRefused = new Map();
 
 // Per-site rules client for Patchstack for JavaScript apps. The site UUID addresses the site in the path; it is
 // not a credential — the endpoint requires a verified token bound to that same site, so a fetch without
@@ -94,13 +97,24 @@ export class PulseRuleClient {
       // A cached token can stop being valid before it expires: the credential may have been rotated or
       // revoked. The server's 401 is authoritative over the local expiry, so the token is dropped and a
       // fresh one asked for once, within what is left of the budget.
-      if (first.response.status === 401 && first.authenticated && remaining() > 0) {
-        clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
-
-        return await this.#settle(await this.#request(remaining), now);
-      }
+      // A fresh token refused as well means the credential itself is refused; asking again on every check
+      // would cost an exchange and a second request each time, so the retry waits out REFUSED_RETRY_MS.
       if (first.response.status === 401 && first.authenticated) {
         clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
+        const key = `${this.#baseUrl}\n${this.#pulseAuth}`;
+        const refusedAt = freshTokenRefused.get(key);
+        if (remaining() > 0 && (refusedAt === undefined || monotonicNow() - refusedAt >= REFUSED_RETRY_MS)) {
+          const second = await this.#request(remaining);
+          if (second.response.status === 401 && second.authenticated) {
+            clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
+            if (freshTokenRefused.size >= 64) freshTokenRefused.clear();
+            freshTokenRefused.set(key, monotonicNow());
+          } else {
+            freshTokenRefused.delete(key);
+          }
+
+          return await this.#settle(second, now);
+        }
       }
 
       return await this.#settle(first, now);
@@ -121,7 +135,9 @@ export class PulseRuleClient {
     // back to cached or bundled rules. Attempting it anyway is deliberate — protection must never
     // hinge on the token path, and the runtime warns at boot when no credential resolves.
     const auth = await withinBudget(
-      pulseAuthHeader({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl, timeoutMs: Math.max(1, remaining()) }, fetchRules),
+      // The exchange keeps its own full timeout: it is shared with concurrent callers, and one caller with
+      // little time left stops waiting for it here rather than cutting it short for all of them.
+      pulseAuthHeader({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl, timeoutMs: this.#timeoutMs }, fetchRules),
       remaining(),
     );
     const headers = { Accept: 'application/json', ...auth, ...ruleRequestHeaders() };
@@ -156,17 +172,21 @@ export class PulseRuleClient {
     // answers "unchanged since the bundle you hold", and a bundle served for other capabilities or another
     // contract is not the one this request would be given.
     const variant = ruleVariant(headers);
-    if (this.#etag && (this.#etagVariant === undefined || this.#etagVariant === variant)) {
-      headers['If-None-Match'] = this.#etag;
-    }
+    const conditional = Boolean(this.#etag) && (this.#etagVariant === undefined || this.#etagVariant === variant);
+    if (conditional) headers['If-None-Match'] = this.#etag;
     const budget = remaining();
     if (budget <= 0) throw Object.assign(new Error('Request timed out'), { name: 'TimeoutError' });
     const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(budget) });
 
-    return { response, variant, authenticated: typeof auth.Authorization === 'string' };
+    return { response, variant, conditional, authenticated: typeof auth.Authorization === 'string' };
   }
 
-  async #settle({ response, variant }, now) {
+  async #settle({ response, variant, conditional }, now) {
+    // A 304 only answers a conditional request. One that arrives unasked for (a misbehaving proxy) would
+    // otherwise confirm a cached ruleset this request never named.
+    if (response.status === 304 && !conditional) {
+      return { success: false, error: 'API returned 304 to an unconditional request', firewall: [], whitelists: [], whitelist_keys: {} };
+    }
     if (response.status === 304) {
       this.#touch(now); // revalidated — reset the clock (fresh jitter)
       // The bundle body is unchanged, while the request-specific build verdict remains fresh response

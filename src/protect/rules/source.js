@@ -26,9 +26,13 @@ import { notify } from '../notify.js';
 // would hold every older guard on its previous rules until the package is upgraded. It alone is dropped and
 // reported; the rest of the update applies and is cached.
 //
+// Where the guard already runs a rule with the same id, that previous version stays in force: a rule moved to
+// newer vocabulary must not lose the protection the older form gave. An update whose rules are ALL unsupported
+// and replaced by nothing is refused as a whole, since accepting it would leave the guard with no rules.
+//
 // Returns `{ refused, unsupported, accepted }`: `refused` non-empty means the whole update is refused;
-// otherwise `accepted` is the response with the unsupported rules left out.
-function liveUpdateVerdict(res, options) {
+// otherwise `accepted` is the response with the unsupported rules left out or kept at their previous version.
+function liveUpdateVerdict(res, options, priorFirewall = []) {
   if (options.acceptPartialBundle) return { refused: [], unsupported: [], accepted: res };
   const { bundle, rejected } = validateBundle(
     {
@@ -41,7 +45,28 @@ function liveUpdateVerdict(res, options) {
   if (rejected.length === 0) return { refused: [], unsupported: [], accepted: res };
   if (!rejected.every(isUnsupportedVocabulary)) return { refused: rejected, unsupported: [], accepted: null };
 
-  return { refused: [], unsupported: rejected, accepted: { ...res, firewall: bundle.firewall } };
+  const previous = new Map();
+  for (const rule of Array.isArray(priorFirewall) ? priorFirewall : []) {
+    const id = ruleId(rule);
+    if (id !== null && !previous.has(id)) previous.set(id, rule);
+  }
+  const kept = rejected.map((r) => previous.get(r.id)).filter((rule) => rule !== undefined);
+  const firewall = [...bundle.firewall, ...kept];
+  if (firewall.length === 0 && Array.isArray(res.firewall) && res.firewall.length > 0) {
+    return { refused: rejected, unsupported: [], accepted: null };
+  }
+
+  return { refused: [], unsupported: rejected, accepted: { ...res, firewall } };
+}
+
+function ruleId(rule) {
+  const id = rule?.id ?? rule?.rule_id;
+  if (id === undefined || id === null) return null;
+  try {
+    return String(id).slice(0, 128);
+  } catch {
+    return null;
+  }
 }
 
 function reportRejections(rejected, options, label) {
@@ -66,7 +91,8 @@ function reportUnsupported(unsupported, options) {
   const sample = unsupported.slice(0, 3).map((r) => `${r.id} (${r.reason})`).join('; ');
   const message =
     `${unsupported.length} delivered rule(s) failed validation because they use rule features this version of ` +
-    `@patchstack/connect does not support, and are NOT enforced; the rest of the update was applied. Update ` +
+    `@patchstack/connect does not support, and are NOT enforced (a rule this guard already ran keeps its previous ` +
+    `version); the rest of the update was applied. Update ` +
     `@patchstack/connect to enforce them: ${sample}${unsupported.length > 3 ? ', …' : ''}`;
   if (typeof options.onError === 'function') notify(options.onError, new Error(message), 'onError');
   else if (typeof report !== 'function') warnOnce(message);
@@ -304,7 +330,7 @@ export async function resolveRules(options, store, ctx = {}) {
     }
     if (res.success && !res.notModified) {
       const confirmed = confirmedBy(res, identity.id);
-      const verdict = liveUpdateVerdict(res, options);
+      const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
       if (verdict.refused.length > 0) {
         reportRejections(verdict.refused, options, 'rule update rejected');
         store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: identity.id });
@@ -376,7 +402,7 @@ export async function resolveRules(options, store, ctx = {}) {
       return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', undefined, now);
     }
     if (res.success && !res.notModified) {
-      const verdict = liveUpdateVerdict(res, options);
+      const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
       if (verdict.refused.length > 0) {
         reportRejections(verdict.refused, options, 'rule update rejected');
         store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: null });

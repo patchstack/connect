@@ -106,6 +106,7 @@ describe('what a rules request says about the guard', () => {
       }
       if (!text.includes('X-Patchstack-Connect-Version')) continue; // built before the header existed
       expect(text, artifact).not.toContain('__PATCHSTACK_CONNECT_VERSION__');
+      expect(text, artifact).toContain(JSON.stringify(PACKAGE_VERSION));
     }
   });
 

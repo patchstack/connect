@@ -54,9 +54,8 @@ export class PatchstackRuleClient {
         ...ruleRequestHeaders(),
       };
       const variant = ruleVariant(headers);
-      if (this.#etag && (this.#etagVariant === undefined || this.#etagVariant === variant)) {
-        headers['If-None-Match'] = this.#etag;
-      }
+      const conditional = Boolean(this.#etag) && (this.#etagVariant === undefined || this.#etagVariant === variant);
+      if (conditional) headers['If-None-Match'] = this.#etag;
 
       const response = await fetch(url, {
         method: 'POST',
@@ -65,6 +64,10 @@ export class PatchstackRuleClient {
         signal: AbortSignal.timeout(this.#timeoutMs)
       });
 
+      // A 304 only answers a conditional request; an unasked-for one confirms nothing.
+      if (response.status === 304 && !conditional) {
+        return { success: false, error: 'API returned 304 to an unconditional request', firewall: [], whitelists: [], whitelist_keys: {} };
+      }
       if (response.status === 304) {
         this.#touch(now); // revalidated — reset the clock (fresh jitter)
         return this.#cache ?? {
