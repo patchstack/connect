@@ -143,6 +143,10 @@ describe('on-disk probes', () => {
       instrumentOnDisk(dir, { include: ['runtime-lib', 'nested-lib'] });
       for (const file of [runtime, nested]) expect(readFileSync(file, 'utf8')).not.toMatch(/__psf\.[pq]\(/);
       restoreOnDisk(dir);
+      // So does Next.js, whose middleware is bundled for the edge from these files, even with `*`.
+      instrumentOnDisk(dir, { include: ['*', 'profile:nextjs'] });
+      for (const file of [runtime, nested]) expect(readFileSync(file, 'utf8')).not.toMatch(/__psf\.[pq]\(/);
+      restoreOnDisk(dir);
       instrumentOnDisk(dir, { patchSites: ['runtime-lib'] });
       expect(readFileSync(runtime, 'utf8')).toMatch(/__psf\.[pq]\(/);
       expect(readFileSync(nested, 'utf8')).not.toMatch(/__psf\.[pq]\(/);

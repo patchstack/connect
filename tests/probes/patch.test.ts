@@ -330,7 +330,7 @@ describe('patch rules', () => {
     // A rule refused for its pattern is named apart too: it needs rewriting, not a newer client.
     const refused = linkProbes(true);
     refused.apply([{ id: 'R1', probe: { package: 'lib', function: 'exports.f' }, check: { on: 'arg:0', type: 'regex', value: '/a+b/' }, mode: 'block' }], 'block');
-    expect(refused.activationState()).toBe('active=;uninstrumented=;unaffected=;missing=;pending=;rebuild=;unsupported=;rejected=R1;nonlinear=R1');
+    expect(refused.activationState()).toBe('active=;uninstrumented=;unaffected=;missing=;pending=;rebuild=;unsupported=;nonlinear=R1;rejected=R1');
     refused.detach();
     // A patch on the return value needs return probes, not a patch site: it applies here.
     const onReturn = activateProbeRules([{ id: 'P2', probe: { package: 'lib', function: 'exports.g' }, check: { on: 'return', type: 'present' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'return', value: 7 }] }]);

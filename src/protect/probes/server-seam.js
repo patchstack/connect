@@ -59,10 +59,10 @@ function builtin(name) {
 function seamState() {
   const g = globalThis;
   if (!Object.prototype.hasOwnProperty.call(g, MARK)) {
-    Object.defineProperty(g, MARK, { value: { frames: new WeakMap(), seen: new WeakSet(), wrapped: new WeakSet(), bound: new WeakSet() }, configurable: true });
+    Object.defineProperty(g, MARK, { value: { frames: new WeakMap(), seen: new WeakSet(), wrapped: new WeakSet(), bodies: new WeakMap() }, configurable: true });
   }
   // A seam an earlier copy of this module set up may lack what later copies keep.
-  if (!(g[MARK].bound instanceof WeakSet)) g[MARK].bound = new WeakSet();
+  if (!(g[MARK].bodies instanceof WeakMap)) g[MARK].bodies = new WeakMap();
   return g[MARK];
 }
 
@@ -135,36 +135,52 @@ function resumed(frame, emitter, inherited, type, args) {
 
 /**
  * Bind a stream the request is piped into to the request: each of its events runs inside it. The stream
- * gets its own `emit`, calling the one it had; a stream that is not an emitter, is frozen, or is bound
- * already is left as it is.
+ * gets its own `emit`, calling the one it had. A stream another request pipes into while it is bound (one
+ * shared by requests) is unbound for good, as are the process's own streams: an event there belongs to no
+ * single request. A stream that is not an emitter, is frozen, or has an `emit` of its own is left alone.
  */
 function bindBodyStream(dest, frame, seam) {
-  if (!dest || typeof dest !== 'object' || seam.bound.has(dest)) return;
+  if (!dest || typeof dest !== 'object') return;
+  if (seam.bodies.has(dest)) {
+    if (seam.bodies.get(dest) !== frame) seam.bodies.set(dest, null);
+    return;
+  }
+  const proc = globalThis.process;
+  if (proc && (dest === proc.stdout || dest === proc.stderr)) return;
   const inherited = dest.emit;
   if (typeof inherited !== 'function' || !Object.isExtensible(dest) || Object.prototype.hasOwnProperty.call(dest, 'emit')) return;
-  seam.bound.add(dest);
   const emit = function (type, ...args) {
-    return resumed(frame, this, inherited, type, args);
+    const current = seam.bodies.get(this);
+    if (!current || current.open !== true) {
+      // Shared, or its request is over: run as it is, and hold nothing of the request.
+      if (current) seam.bodies.set(this, null);
+      return inherited.call(this, type, ...args);
+    }
+    return resumed(current, this, inherited, type, args);
   };
   Object.defineProperty(emit, MARK, { value: true });
   try {
     Object.defineProperty(dest, 'emit', { value: emit, writable: true, configurable: true, enumerable: false });
+    seam.bodies.set(dest, frame);
   } catch {
     // A stream that takes no own property keeps its events outside the request.
   }
 }
 
 function wrapIncoming(proto, seam) {
-  if (!proto || seam.wrapped.has(proto)) return;
+  if (!proto) return;
   const inherited = proto.emit;
-  if (typeof inherited !== 'function' || inherited[MARK]) return;
-  const emit = function (type, ...args) {
-    const frame = BODY_EVENTS.has(type) ? seam.frames.get(this) : undefined;
-    if (frame === undefined) return inherited.call(this, type, ...args);
-    return resumed(frame, this, inherited, type, args);
-  };
-  Object.defineProperty(emit, MARK, { value: true });
-  Object.defineProperty(proto, 'emit', { value: emit, writable: true, configurable: true });
+  if (!seam.wrapped.has(proto) && typeof inherited === 'function' && !inherited[MARK]) {
+    const emit = function (type, ...args) {
+      const frame = BODY_EVENTS.has(type) ? seam.frames.get(this) : undefined;
+      if (frame === undefined) return inherited.call(this, type, ...args);
+      return resumed(frame, this, inherited, type, args);
+    };
+    Object.defineProperty(emit, MARK, { value: true });
+    Object.defineProperty(proto, 'emit', { value: emit, writable: true, configurable: true });
+    seam.wrapped.add(proto);
+  }
+  // Apart from `emit`: a seam an earlier copy of this module installed wrapped `emit` and not `pipe`.
   const pipe = proto.pipe;
   if (typeof pipe === 'function' && !pipe[MARK]) {
     const bound = function (dest, ...rest) {
@@ -175,7 +191,6 @@ function wrapIncoming(proto, seam) {
     Object.defineProperty(bound, MARK, { value: true });
     Object.defineProperty(proto, 'pipe', { value: bound, writable: true, configurable: true });
   }
-  seam.wrapped.add(proto);
 }
 
 /**

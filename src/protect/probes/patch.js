@@ -364,6 +364,8 @@ function rewriteStep(text, step) {
     case 'strip':
     case 'replace': {
       const re = globalPattern(step.pattern);
+      // Validated when the rule was read; a pattern refused here fails the patch rather than run as text.
+      if (re === null) return fail('the pattern is not accepted');
       let count = 0;
       const out = text.replace(re, (...m) => {
         if (++count > PATCH_LIMITS.maxReplaceMatches) fail(`more than ${PATCH_LIMITS.maxReplaceMatches} matches`);

@@ -219,7 +219,7 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   `pending`: a rule without a file whose function may be in a file not loaded yet. `rebuild`: the rule
   needs probes the build did not write (patch sites, or return probes), which a rebuild adds.
   `rejected`: the rule is not valid for this version (the reason goes to `onError`).
-  `nonlinear=…` follows, only when there are any, naming the rejected rules whose pattern is outside the
+  `nonlinear=…` comes before `rejected`, only when there are any, naming the rejected rules whose pattern is outside the
   linear-time subset below: the rule needs rewriting, not a newer client.
 
 The coverage and the rule states change from fetch to fetch and do not choose which rules are served; the
@@ -381,7 +381,7 @@ instrument JavaScript only.
 
 Options common to every integration: `include` (what to instrument, below, or `'*'`), `exclude`,
 `returnProbes` (`true` or a list of packages; node-forge and nodemailer, `RETURN_PROBE_PACKAGES`, get them
-whatever it says, as their fixes can only be checked on what a helper returns), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
+unless it is `false`, as their fixes can only be checked on what a helper returns), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), and for the build plugins `cacheDir` (the plan cache they share with
 the load-time hooks, `plans-v<N>-build.json`; `false` turns it off). Edge targets instrument by default only
 packages with published advisories (`ADVISORY_PACKAGES`) and the profiles of the frameworks that deploy
@@ -509,9 +509,11 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   block, unless the rule says `inconclusive: "block"` (below). `all`, `any` and `not` follow three-valued logic, so a definite answer from one branch still
   decides where it can.
 - `inherited` (no value) holds where the last key of `on` is not an own property of the object before
-  it, but is found as data (not a function) on that object's prototype chain: what a polluted
-  `Object.prototype` gives a read like `config.proxy`. An absent key, an own one, a class's methods and
-  getters do not hold; a proxy on the way leaves it inconclusive. `{any: [{on: "arg:0.proxy", type:
+  it, but is found as data (not a function, not `undefined`) on `Object.prototype` (the end of the
+  object's prototype chain), `Array.prototype` or `Function.prototype`: what a polluted prototype gives a
+  read like `config.proxy`. An absent key, an own one, defaults inherited from another object
+  (`Object.create(defaults)`), and a class's methods and getters do not hold; a proxy on the way leaves
+  it inconclusive. `{any: [{on: "arg:0.proxy", type:
   "inherited"}, {on: "arg:0.baseURL", type: "inherited"}]}` on the function that reads a client's options
   blocks a request whose options a polluted prototype filled in.
 - Patterns (`regex`, a `regex` match, and the `strip` and `replace` steps of a patch) must run in time
@@ -547,9 +549,12 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   JWT audience, a depth limit); `$request.host` the current request's host; `$request.<key>` and
   `$instance.<key>` what a state leaf kept; `$env.<NAME>` one of the proxy variables HTTP clients follow
   (`NO_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, each also in lower case), read from the process's environment
-  when the rule is applied, never from a request, absent where it is not set, and read by `hostIn` as
-  proxy-from-env reads a NO_PROXY list (`example.com` that host, `.example.com` the hosts under it, `*`
-  every host); `$now` the time, in milliseconds, when the check runs (`{on: "arg:0.exp", type: "lessThan",
+  when the rule is applied, never from a request, and absent where it is not set. `hostIn` reads
+  `$env.NO_PROXY` (or `no_proxy`) as proxy-from-env, which axios uses, reads it: entries split on commas
+  and spaces, case ignored; `*` every host; an entry with `:<port>` only for that port (a URL without one
+  has its scheme's); an entry starting with `.` or `*` every host whose name ends with the rest
+  (`*example.com` also matches `badexample.com`, as the clients do); any other that host exactly. Rules
+  read whichever spelling the client reads first. `HTTP_PROXY` and `HTTPS_PROXY` are one URL; `$now` the time, in milliseconds, when the check runs (`{on: "arg:0.exp", type: "lessThan",
   ref: "$now", factor: 0.001}` for a token whose `exp`, in seconds, has passed). The site's hostnames are never taken from the request being
   checked. They are merged from the hostnames delivered with the rules (`experimental_site: { hosts,
   values }` in the bundle), the platform's environment as the process starts (Vercel `VERCEL_URL`,
@@ -721,7 +726,8 @@ gets patch sites:
   of package names, file patterns and profiles, as for `include`.
 - Default on a Node server, where file size costs nothing: every instrumented file. That is the load-time
   hooks, and `probes instrument` when it instruments every dependency (`*`, or no `--include`, as the
-  installer writes it for a server without a bundler). Measured on Node 22 and 24 with the load-time hooks
+  installer writes it for a server without a bundler), except for Next.js (`profile:nextjs`), whose
+  middleware is bundled for the edge from those files. Measured on Node 22 and 24 with the load-time hooks
   and a warm plan cache, requiring express, yaml, ws, semver, qs and webpack takes about 4 ms more than
   with the two tiers (53 ms against 49 on Node 24, 57 against 53 on Node 22; 40 and 44 without probes);
   dormant work (yaml parsing, Express requests over HTTP) stays within about 1% of the two tiers.

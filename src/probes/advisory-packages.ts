@@ -95,6 +95,8 @@ export const RETURN_PROBE_PACKAGES: readonly string[] = Object.freeze(['node-for
 /** Whether a package's functions get return probes: those above always, the rest as `returnProbes` says. */
 export function returnProbesFor(name: string | null, returnProbes: boolean | readonly string[] | undefined): boolean {
   if (name === null) return returnProbes === true;
+  // An explicit `false` turns them off everywhere, the defaults included.
+  if (returnProbes === false) return false;
   if (RETURN_PROBE_PACKAGES.includes(name)) return true;
   return Array.isArray(returnProbes) ? returnProbes.includes(name) : returnProbes === true;
 }

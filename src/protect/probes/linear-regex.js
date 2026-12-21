@@ -26,6 +26,11 @@ const WORD = [[0x30, 0x39], [0x41, 0x5a], [0x5f, 0x5f], [0x61, 0x7a]];
 /** The most a repetition the pattern ends with may have to read before it matches or fails. */
 const TERMINAL_READ_LIMIT = 64;
 const MAX_NODES = 2000;
+/**
+ * The most choices outside repetitions that can both go on from the same character, as a power of two:
+ * each may be tried both ways, and the tries multiply, so their number bounds the work per position.
+ */
+const AMBIGUITY_LIMIT = 4;
 
 // ---- character sets: sorted, merged [from, to] ranges ----
 
@@ -94,6 +99,8 @@ function parse(source, flags) {
   const dotAll = flags.includes('s');
   let i = 0;
   let nodes = 0;
+  // Set when a `\p` escape was read as every character.
+  let approximated = false;
   const count = () => {
     if (++nodes > MAX_NODES) throw new Unsupported('the pattern is too long to judge');
   };
@@ -149,6 +156,13 @@ function parse(source, flags) {
         }
         const code = hex(4);
         if (code === null) throw new Unsupported('a \\u escape without four hex digits');
+        // Under `u`, an escaped surrogate pair is one character, as the platform reads it.
+        if (unicode && code >= 0xd800 && code <= 0xdbff && source.startsWith('\\u', i) && /^[dD][c-fC-F][0-9a-fA-F]{2}$/.test(source.slice(i + 2, i + 6))) {
+          const low = parseInt(source.slice(i + 2, i + 6), 16);
+          i += 6;
+          const pair = (code - 0xd800) * 0x400 + (low - 0xdc00) + 0x10000;
+          return [[pair, pair]];
+        }
         return [[code, code]];
       }
       case 'p':
@@ -157,16 +171,18 @@ function parse(source, flags) {
         const end = source.indexOf('}', i);
         if (source[i] !== '{' || end < 0) throw new Unsupported('a \\p escape without a property');
         i = end + 1;
-        // Any character may have the property: judged as every character.
+        // Any character may have the property: judged as every character, which is safe only where a
+        // larger set is (never negated).
+        approximated = true;
         return [[0, max]];
       }
       case 'k':
-        if (unicode || /\(\?<[A-Za-z_$]/.test(source)) throw new Unsupported('a backreference');
-        return [[0x6b, 0x6b]];
+        // A named backreference wherever the pattern has named groups; refused either way.
+        throw new Unsupported('a backreference');
       default:
         if (/[1-9]/.test(c)) throw new Unsupported('a backreference');
         if (unicode && /[A-Za-z]/.test(c)) throw new Unsupported(`an unknown escape \\${c}`);
-        return [[c.codePointAt(0), c.codePointAt(0)]];
+        return [[c.charCodeAt(0), c.charCodeAt(0)]];
     }
   };
 
@@ -177,6 +193,7 @@ function parse(source, flags) {
       negate = true;
       i++;
     }
+    approximated = false;
     const ranges = [];
     while (i < source.length && source[i] !== ']') {
       let from;
@@ -184,8 +201,8 @@ function parse(source, flags) {
         i++;
         from = escape(true);
       } else {
-        const cp = source.codePointAt(i);
-        i += cp > 0xffff && unicode ? 2 : 1;
+        const cp = unicode ? source.codePointAt(i) : source.charCodeAt(i);
+        i += cp > 0xffff ? 2 : 1;
         from = [[cp, cp]];
       }
       if (source[i] === '-' && source[i + 1] !== ']' && i + 1 < source.length) {
@@ -195,8 +212,8 @@ function parse(source, flags) {
           i++;
           to = escape(true);
         } else {
-          const cp = source.codePointAt(i);
-          i += cp > 0xffff && unicode ? 2 : 1;
+          const cp = unicode ? source.codePointAt(i) : source.charCodeAt(i);
+          i += cp > 0xffff ? 2 : 1;
           to = [[cp, cp]];
         }
         if (from.length !== 1 || to.length !== 1 || from[0][0] !== from[0][1] || to[0][0] !== to[0][1]) {
@@ -213,6 +230,7 @@ function parse(source, flags) {
     if (source[i] !== ']') throw new Unsupported('an unclosed character class');
     i++;
     const all = normalise(ranges);
+    if (negate && approximated) throw new Unsupported('a \\p property in a negated character class');
     return set(negate ? complement(all, max) : all);
   };
 
@@ -284,8 +302,9 @@ function parse(source, flags) {
     if (c === '*' || c === '+' || c === '?') throw new Unsupported('a repetition of nothing');
     if (c === '{' && /^\{\d+(?:,\d*)?\}/.test(source.slice(i))) throw new Unsupported('a repetition of nothing');
     if (unicode && (c === '{' || c === '}' || c === ']')) throw new Unsupported(`a lone ${c}`);
-    const cp = source.codePointAt(i);
-    i += cp > 0xffff && unicode ? 2 : 1;
+    // Without `u` the platform reads code units, so a character past U+FFFF is two.
+    const cp = unicode ? source.codePointAt(i) : source.charCodeAt(i);
+    i += cp > 0xffff ? 2 : 1;
     return set([[cp, cp]]);
   };
 
@@ -389,6 +408,15 @@ export function linearRegexProblem(source, flags = '') {
   }
   const { root, multiline } = parsed;
   const problems = [];
+  // log2 of the choices outside repetitions that can go on from the same character.
+  let ambiguity = 0;
+  const choice = (starts) => {
+    let overlapping = 0;
+    for (let x = 0; x < starts.length; x++) {
+      if (starts.some((other, y) => y !== x && intersects(starts[x], other))) overlapping++;
+    }
+    if (overlapping > 1) ambiguity += Math.ceil(Math.log2(overlapping));
+  };
 
   // Each node with its path: the sequences that hold it, outermost first, with its index in each.
   const visit = (node, path) => {
@@ -397,12 +425,20 @@ export function linearRegexProblem(source, flags = '') {
       return;
     }
     if (node.kind === 'group') {
+      // Alternatives that can go on from the same character are each tried: a branch that can match
+      // nothing goes on with what follows the group.
+      if (node.branches.length > 1) {
+        const after = normalise(followOf(path));
+        choice(node.branches.map((b) => normalise([...firstOfSequence(b, 0), ...(b.every(nullable) ? after : [])])));
+      }
       node.branches.forEach((branch, b) => branch.forEach((child, k) => visit(child, [...path, { group: node, branch: b, index: k }])));
       return;
     }
     if (node.kind !== 'quant') return;
     const body = node.body;
     if (node.max <= 1) {
+      // An optional part is a choice between it and what follows.
+      if (node.min === 0) choice([normalise(firstSet(body)), normalise(followOf(path))]);
       visit(body, path.concat({ group: { kind: 'group', branches: [[body]] }, branch: 0, index: 0 }));
       return;
     }
@@ -446,7 +482,8 @@ export function linearRegexProblem(source, flags = '') {
       ? 'a repetition that reads a line terminator, in a pattern anchored at line starts'
       : 'a repetition the search could start inside of: put a character it cannot match, or ^, before it');
   };
-  root.branches.forEach((branch, b) => branch.forEach((child, k) => visit(child, [{ group: root, branch: b, index: k }])));
+  visit(root, []);
+  if (problems.length === 0 && ambiguity > AMBIGUITY_LIMIT) problems.push('too many alternatives or optional parts that can go on from the same character');
   return problems[0] ?? null;
 }
 

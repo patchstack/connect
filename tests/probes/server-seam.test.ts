@@ -29,6 +29,8 @@ const rule = (scope?: 'caller') => ({
 
 let lib: any;
 let server: http.Server;
+let shared: Writable;
+let sharedSeen: () => void;
 let port: number;
 
 function send(method: string, path: string, body?: string): Promise<{ status: number; body: string }> {
@@ -64,6 +66,17 @@ describe('Node server seam', () => {
     resetProbeGlobals();
     configureProbes({ report: () => {} });
     lib = load('exports.parse = function parse(s) { return String(s); };');
+    // It hands each chunk on in a tick of its own, as a parser that buffers does.
+    shared = new Writable({
+      write(chunk, _encoding, done) {
+        done();
+        process.nextTick(() => shared.emit('chunk', String(chunk)));
+      },
+    });
+    shared.on('chunk', (chunk: string) => {
+      sharedSeen?.();
+      lib.parse(chunk);
+    });
     server = http.createServer((req, res) => {
       const input = new URL(req.url!, 'http://x').searchParams.get('q') ?? '';
       if (req.url!.startsWith('/route')) {
@@ -80,6 +93,12 @@ describe('Node server seam', () => {
         const sink = new Writable({ write(chunk, _encoding, done) { body += chunk; done(); } });
         sink.on(event, () => res.end(`parsed ${lib.parse(body)}`));
         req.pipe(sink);
+        return;
+      }
+      if (req.url!.startsWith('/shared')) {
+        // One stream for every request (a logger, a shared parser): bound to none of them.
+        req.pipe(shared, { end: false });
+        req.on('end', () => setTimeout(() => res.end('done'), 20));
         return;
       }
       if (req.url!.startsWith('/deferred')) {
@@ -144,6 +163,29 @@ describe('Node server seam', () => {
       expect(await send('POST', path, 'fine'), path).toEqual({ status: 200, body: 'parsed fine' });
     }
     expect(probeStatus()!.stats.blocked).toBe(3);
+  });
+
+  it('binds a stream that several requests pipe into to none of them: a block answers the request that sent it', async () => {
+    // Request 1 pipes into the shared stream and stays open.
+    const seen = new Promise<void>((resolve) => (sharedSeen = resolve));
+    let first!: http.ClientRequest;
+    const firstDone = new Promise<{ status: number; body: string }>((resolve, reject) => {
+      first = http.request({ port, path: '/shared', method: 'POST', agent: false }, (res) => {
+        let text = '';
+        res.on('data', (c) => (text += c));
+        res.on('end', () => resolve({ status: res.statusCode!, body: text }));
+      });
+      first.on('error', reject);
+      first.write('ok');
+    });
+    await seen;
+    sharedSeen = () => {};
+    // Request 2 sends what the rule would block through the same stream. The event is no single
+    // request's: it is reported, and never answered on request 1, which is still open.
+    expect((await send('POST', '/shared', 'x'.repeat(64 * 1024))).status).toBe(200);
+    first.end('ok');
+    expect(await firstDone).toEqual({ status: 200, body: 'done' });
+    expect(probeStatus()!.stats.blocked).toBe(0);
   });
 
   it('passes every other server event on with its own arguments, and other errors unchanged', async () => {

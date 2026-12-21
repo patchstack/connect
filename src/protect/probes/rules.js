@@ -257,7 +257,8 @@ export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } =
     const type = Array.isArray(leaf.value) ? leaf.value[0] : leaf.value;
     warnings.push(`typeof on ${String(leaf.on).slice(0, 64)} holds where the value is NOT a ${String(type).slice(0, 16)}: for "is a ${String(type).slice(0, 16)}", put it under not`);
   }
-  const inherited = [...new Set(leaves.flatMap(readNames).filter((name) => USUALLY_INHERITED.has(name)))];
+  // An `inherited` leaf reads the prototype on purpose.
+  const inherited = [...new Set(leaves.filter((l) => l.type !== 'inherited').flatMap(readNames).filter((name) => USUALLY_INHERITED.has(name)))];
   if (inherited.length > 0) {
     warnings.push(`the check reads ${inherited.slice(0, 4).join(', ')}, usually inherited rather than own: checks read own data properties only, so it reads as absent on most objects; read an own field, or the call that receives the value`);
   }

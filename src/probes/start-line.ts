@@ -5,7 +5,7 @@
 // server, so signals, exit codes and stdin reach the server as they did, and no NODE_OPTIONS carries the
 // preload into the processes the server starts itself.
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 export type StartLine = { line: string; script: string } | { problem: string };
 
@@ -37,7 +37,25 @@ export function serverStartLine(dir: string, bin: string, args: readonly string[
   } catch {
     return { problem: `${bin} could not be read` };
   }
-  const isNode = /\.[cm]?js$/.test(script) || /^#!.*\bnode\b/.test(head);
+  let isNode = /\.[cm]?js$/.test(script) || /^#!.*\bnode\b/.test(head);
+  if (!isNode) {
+    // pnpm (and cmd-shim) write a shell script that runs Node on the package's script.
+    let text = '';
+    try {
+      text = readFileSync(script, 'utf8').slice(0, 4096);
+    } catch {
+      // Read above; nothing more to learn.
+    }
+    const shim = /exec\s+node\s+"\$basedir\/([^"]+)"\s+"\$@"/.exec(text);
+    if (shim?.[1]) {
+      try {
+        script = realpathSync(join(dirname(link), shim[1]));
+        isNode = true;
+      } catch {
+        return { problem: `${bin} runs a script that could not be found` };
+      }
+    }
+  }
   if (!isNode) return { problem: `${bin} is not a Node script, so it cannot take the preload` };
   let base = dir;
   try {

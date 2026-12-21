@@ -232,6 +232,7 @@ describe('probes lint', () => {
     expect(warnings({ on: 'arg:0.nodeType', type: 'equals', value: 1 })).toMatch(/reads nodeType, usually inherited rather than own/);
     expect(warnings({ on: 'arg:0', type: 'equals', ref: 'this.documentElement.tagName' })).toMatch(/documentElement, tagName/);
     expect(warnings({ on: 'arg:0.type', type: 'equals', value: 1 })).toBe('');
+    expect(warnings({ on: 'arg:0.nodeType', type: 'inherited' })).toBe('');
   });
 });
 

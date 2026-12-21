@@ -395,15 +395,24 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0.proxy', type: 'inherited', value: true })).toMatch(/takes no value/);
     expect(t('arg:0.proxy', [{}])).toBe(false);
     expect(t('arg:0.proxy', [{ proxy: { host: 'p.test' } }])).toBe(false);
-    const polluted = Object.create({ proxy: { host: 'p.test' }, baseURL: 'http://p.test' });
-    expect(t('arg:0.proxy', [polluted])).toBe(true);
-    expect(t('arg:0.config.baseURL', [{ config: polluted }])).toBe(true);
     try {
       (Object.prototype as any).proxy = { host: 'p.test' };
+      (Object.prototype as any).baseURL = 'http://p.test';
+      (Array.prototype as any).shell = '/bin/sh';
       expect(t('arg:0.proxy', [{}])).toBe(true);
+      expect(t('arg:0.config.baseURL', [{ config: {} }])).toBe(true);
+      expect(t('arg:0.shell', [[]])).toBe(true);
+      expect(t('arg:0.proxy', [Object.create({ other: 1 })])).toBe(true);
     } finally {
       delete (Object.prototype as any).proxy;
+      delete (Object.prototype as any).baseURL;
+      delete (Array.prototype as any).shell;
     }
+    // Defaults an object inherits from another object, and a prototype field left undefined, are not pollution.
+    expect(t('arg:0.proxy', [Object.create({ proxy: { host: 'p.test' } })])).toBe(false);
+    class Options {}
+    (Options.prototype as any).shell = undefined;
+    expect(t('arg:0.shell', [new Options()])).toBe(false);
     // A class's methods and getters are inherited by design; a proxy is not looked into.
     class Client { get proxy() { return null; } request() {} }
     expect(t('arg:0.proxy', [new Client()])).toBe(false);
@@ -420,12 +429,23 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$env.PATH' })).toMatch(/\$env reads only NO_PROXY/);
     expect(checkProblem({ on: 'arg:0', type: 'equals', ref: '$env.HTTPS_PROXY' })).toBeNull();
     const saved = process.env.NO_PROXY;
-    process.env.NO_PROXY = 'internal.test, .corp.test,localhost:8080';
+    process.env.NO_PROXY = 'internal.test, .corp.test,localhost:8080,.internal,.svc,*example.com';
     try {
-      // Read as proxy-from-env reads it: a plain entry is that host, a leading dot the hosts under it.
+      // Read as proxy-from-env reads it: a plain entry is that host, a leading `.` or `*` a name suffix,
+      // a port that port only.
       const unproxied = (host: string) => t({ on: 'arg:0', type: 'hostIn', ref: '$env.NO_PROXY' }, [host]);
-      expect([unproxied('internal.test'), unproxied('a.internal.test'), unproxied('a.corp.test'), unproxied('corp.test'), unproxied('localhost'), unproxied('other.test')])
-        .toEqual([true, false, true, false, true, false]);
+      const cases: Array<[string, boolean]> = [
+        ['internal.test', true], ['a.internal.test', false], ['a.corp.test', true], ['corp.test', false],
+        ['localhost:8080', true], ['http://localhost:8080/x', true], ['http://localhost/x', false],
+        ['metadata.google.internal', true], ['kube.default.svc', true], ['badexample.com', true], ['other.test', false],
+      ];
+      for (const [host, expected] of cases) expect(unproxied(host), host).toBe(expected);
+      // HTTP_PROXY is one URL, not a list.
+      const savedProxy = process.env.HTTP_PROXY;
+      process.env.HTTP_PROXY = 'http://proxy.test:3128';
+      expect(t({ on: 'arg:0', type: 'hostIn', ref: '$env.HTTP_PROXY' }, ['proxy.test'])).toBe(true);
+      if (savedProxy === undefined) delete process.env.HTTP_PROXY;
+      else process.env.HTTP_PROXY = savedProxy;
       process.env.NO_PROXY = '*';
       expect(t({ on: 'arg:0', type: 'hostIn', ref: '$env.NO_PROXY' }, ['any.test'])).toBe(true);
       delete process.env.NO_PROXY;

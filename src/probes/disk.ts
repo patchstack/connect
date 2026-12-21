@@ -113,7 +113,10 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
   // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
   // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
-  const patchSites = options.patchSites ?? (options.include === undefined || options.include.includes('*') ? true : undefined);
+  // Next.js bundles middleware for the edge from these files, so its runs keep the two tiers.
+  const include = options.include;
+  const nextjs = Array.isArray(include) && include.some((e) => e === 'profile:nextjs' || e === 'profile:next-externals');
+  const patchSites = options.patchSites ?? (include === undefined || (include.includes('*') && !nextjs) ? true : undefined);
   const settings = JSON.stringify({
     include: options.include ?? null,
     exclude: options.exclude ?? [],

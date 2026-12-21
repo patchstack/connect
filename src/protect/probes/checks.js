@@ -374,6 +374,48 @@ function rootOf({ source, index }, ctx) {
 }
 
 /**
+ * Whether a host, origin or URL is one a NO_PROXY value sends straight, read as proxy-from-env (axios and
+ * others) reads it: entries split on commas and spaces, case ignored; `*` every host; an entry with
+ * `:<port>` only for that port; one starting with `.` or `*` for the hosts whose name ends with the rest;
+ * any other for that host exactly. Undefined where the variable is not set.
+ */
+function noProxyMatcher(text) {
+  if (typeof text !== 'string') return () => undefined;
+  const entries = [];
+  for (const raw of text.toLowerCase().split(/[\s,]+/, 1024)) {
+    if (raw === '') continue;
+    if (raw === '*') return (v) => hostAndPort(v) !== null;
+    const m = /^(.+):(\d+)$/.exec(raw);
+    const host = m ? m[1] : raw;
+    entries.push({ port: m ? Number(m[2]) : 0, suffix: /^[.*]/.test(host) ? host.replace(/^\*/, '') : null, host });
+    if (entries.length >= CHECK_LIMITS.maxListItems * 4) break;
+  }
+  return (v) => {
+    const at = hostAndPort(v);
+    if (at === null) return undefined;
+    return entries.some((e) => (!e.port || e.port === at.port) && (e.suffix !== null ? at.host.endsWith(e.suffix) : at.host === e.host));
+  };
+}
+
+/** A host's name (lowercase, no brackets) and port (the scheme's default for a URL, else 0), or null. */
+function hostAndPort(v) {
+  if (typeof v !== 'string' || v.length > 2048) return null;
+  try {
+    if (v.includes('://')) {
+      const url = new URL(v);
+      const port = url.port !== '' ? Number(url.port) : url.protocol === 'https:' || url.protocol === 'wss:' ? 443 : url.protocol === 'http:' || url.protocol === 'ws:' ? 80 : 0;
+      return { host: url.hostname.toLowerCase().replace(/^\[|\]$/g, ''), port };
+    }
+  } catch {
+    return null;
+  }
+  const bracketed = /^\[([0-9a-f:.]+)\](?::(\d+))?$/i.exec(v);
+  if (bracketed) return { host: bracketed[1].toLowerCase(), port: bracketed[2] ? Number(bracketed[2]) : 0 };
+  const m = /^([^\s/?#@:]+)(?::(\d+))?$/.exec(v);
+  return m ? { host: m[1].toLowerCase().replace(/\.$/, ''), port: m[2] ? Number(m[2]) : 0 } : null;
+}
+
+/**
  * A compiled ref: `(ctx, budget) => value`, `UNREADABLE` or `UNRESOLVED`. `fromSite` marks a `$site.…`
  * value, which comes from the guard's configuration, not from application code.
  */
@@ -383,7 +425,7 @@ function compileRef(ref, phase, uses) {
   if (parsed.variable === 'env') {
     // Read once, as the rule is compiled: the process's own configuration, never anything a request sets.
     const value = environmentValue(parsed.name);
-    return Object.assign(() => value, { fromEnv: true });
+    return Object.assign(() => value, { fromEnv: true, envName: parsed.name });
   }
   if (parsed.variable !== undefined) {
     const { variable: kind, name } = parsed;
@@ -521,11 +563,15 @@ function read(value, key, budget) {
   }
 }
 
+// Built-in prototypes a polluted key may sit on besides the end of a chain (`Object.prototype`).
+const BUILTIN_PROTOTYPES = new Set([Array.prototype, Function.prototype]);
+
 /**
- * Whether `value` lacks `key` as an own property but finds it as a data property, other than a function,
- * on its prototype chain: what a polluted `Object.prototype` (or any prototype given data) supplies to a
- * read like `config.proxy`. A class's methods (functions) and getters (accessors) do not count. Undefined
- * where a proxy stands on the way or the budget runs out.
+ * Whether `value` lacks `key` as an own property but finds it as data (not a function, not `undefined`)
+ * on `Object.prototype` (the end of its prototype chain, in any realm) or on `Array.prototype` or
+ * `Function.prototype`: what a polluted prototype supplies to a read like `config.proxy`. Defaults an
+ * object inherits from another object (`Object.create(defaults)`), a class's methods and its getters do
+ * not count. Undefined where a proxy stands on the way or the budget runs out.
  */
 function inheritedData(value, key, budget) {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
@@ -537,8 +583,12 @@ function inheritedData(value, key, budget) {
       if (!spend(budget)) return undefined;
       if (isProxyValue(proto)) return undefined;
       const descriptor = Object.getOwnPropertyDescriptor(proto, key);
-      if (descriptor !== undefined) return hasOwn(descriptor, 'value') && typeof descriptor.value !== 'function';
-      proto = Object.getPrototypeOf(proto);
+      const next = Object.getPrototypeOf(proto);
+      if (descriptor !== undefined) {
+        const data = hasOwn(descriptor, 'value') && typeof descriptor.value !== 'function' && descriptor.value !== undefined;
+        return data && (next === null || BUILTIN_PROTOTYPES.has(proto));
+      }
+      proto = next;
     }
   } catch {
     return undefined;
@@ -1121,7 +1171,10 @@ function operandLeaf(check, phase, uses) {
   const factor = typeof check.factor === 'number' ? check.factor : 1;
   const operand = hasOwn(check, 'ref') ? compileRef(check.ref, phase, uses) : () => value;
   const fromSite = operand.fromSite === true;
-  const fromEnv = operand.fromEnv === true;
+  // A NO_PROXY list, fixed when the rule compiled: matched as the HTTP clients that read it match it.
+  const noProxy = type === 'hostIn' && operand.fromEnv === true && /^no_proxy$/i.test(String(operand.envName))
+    ? noProxyMatcher(operand())
+    : null;
   const listed = type === 'in' && !hasOwn(check, 'ref') ? new Set(value) : null;
   const hosts = type === 'hostIn' && !hasOwn(check, 'ref') ? hostList(value) : null;
   return (v, budget, ctx) => {
@@ -1169,22 +1222,7 @@ function operandLeaf(check, phase, uses) {
         // The site's hostnames are normalised already; a list read from the call is normalised here.
         let set = hosts;
         if (set === null && fromSite && Array.isArray(o)) set = o;
-        if (set === null && fromEnv && typeof o === 'string') {
-          // A NO_PROXY list, read as proxy-from-env (axios, and others) reads it: entries split on commas
-          // and spaces, ports ignored; `example.com` is that host only, `.example.com` and `*.example.com`
-          // the hosts under it, `*` every host.
-          const entries = o.split(/[\s,]+/, CHECK_LIMITS.maxListItems).filter(Boolean);
-          if (entries.includes('*')) return typeof v === 'string' && normalizeHost(v) !== null;
-          const names = [];
-          for (const entry of entries) {
-            const under = /^\*?\./.test(entry);
-            const host = normalizeHost(entry.replace(/^\*?\./, ''));
-            if (host === null || host.startsWith('*.')) continue;
-            const name = under ? normalizeHost(`*.${host}`) : host;
-            if (name !== null) names.push(name);
-          }
-          set = names;
-        }
+        if (noProxy !== null) return typeof v === 'string' ? noProxy(v) : false;
         if (set === null && typeof o === 'string') {
           // One host, origin or URL read from the call (the host a redirect starts from): that hostname
           // exactly, never a `*.` pattern, and nothing to compare with when it is not a hostname.
