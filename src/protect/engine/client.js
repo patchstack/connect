@@ -1,5 +1,6 @@
 import { safeBaseUrl } from '../safe-origin.js';
 import { readBoundedJson } from './response-json.js';
+import { ruleRequestHeaders, ruleVariant } from './rule-request.js';
 
 const DEFAULT_BASE_URL = 'https://api.patchstack.com';
 const DEFAULT_CACHE_TTL = 300_000;
@@ -18,15 +19,18 @@ export class PatchstackRuleClient {
   #cacheTime = null;
   #ttlEffective = 0;
   #etag;
+  #etagVariant;
   #timeoutMs;
 
-  constructor({ token, baseUrl, cacheTtl, etag, timeoutMs } = {}) {
+  constructor({ token, baseUrl, cacheTtl, etag, etagVariant, timeoutMs } = {}) {
     // Bounded so app STARTUP can't hang on a slow API (see the boot budget in rules/source.js).
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
     this.#token = token ?? process.env.PATCHSTACK_WAF_TOKEN;
     this.#baseUrl = safeBaseUrl(baseUrl ?? process.env.PATCHSTACK_WAF_API_URL, DEFAULT_BASE_URL, 'rule endpoint');
     this.#cacheTtl = Number.isFinite(cacheTtl) && cacheTtl > 0 ? cacheTtl : DEFAULT_CACHE_TTL;
     this.#etag = etag ?? null;
+    // As in PulseRuleClient: the etag is sent only for the rule variant it was served for.
+    this.#etagVariant = etagVariant;
 
     if (!this.#token) {
       throw new Error('Patchstack WAF token is required. Pass { token } or set PATCHSTACK_WAF_TOKEN env var.');
@@ -46,9 +50,13 @@ export class PatchstackRuleClient {
       const headers = {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${this.#token}`,
-        'LicenseID': '1' // Hard-coded, is never actually used but needed by the API
+        'LicenseID': '1', // Hard-coded, is never actually used but needed by the API
+        ...ruleRequestHeaders(),
       };
-      if (this.#etag) headers['If-None-Match'] = this.#etag;
+      const variant = ruleVariant(headers);
+      if (this.#etag && (this.#etagVariant === undefined || this.#etagVariant === variant)) {
+        headers['If-None-Match'] = this.#etag;
+      }
 
       const response = await fetch(url, {
         method: 'POST',
@@ -59,7 +67,10 @@ export class PatchstackRuleClient {
 
       if (response.status === 304) {
         this.#touch(now); // revalidated — reset the clock (fresh jitter)
-        return this.#cache ?? { success: true, notModified: true, etag: this.#etag, firewall: [], whitelists: [], whitelist_keys: {} };
+        return this.#cache ?? {
+          success: true, notModified: true, etag: response.headers?.get?.('etag') ?? this.#etag, variant,
+          firewall: [], whitelists: [], whitelist_keys: {},
+        };
       }
 
       if (!response.ok) {
@@ -84,6 +95,7 @@ export class PatchstackRuleClient {
         success: true,
         notModified: false,
         etag: response.headers?.get?.('etag') ?? null,
+        variant,
         firewall: data.firewall,
         whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
         whitelist_keys: data.whitelist_keys ?? {}
@@ -91,6 +103,7 @@ export class PatchstackRuleClient {
 
       this.#cache = result;
       this.#etag = result.etag;
+      this.#etagVariant = variant;
       this.#touch(now);
 
       return result;

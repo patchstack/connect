@@ -10,7 +10,8 @@ import { createProtection } from '../../src/protect/runtime.js';
 // A live update is therefore accepted atomically: all-or-nothing, keep last-known-good, don't cache.
 
 const GOOD = { id: 'good-1', rule_v2: [{ parameter: 'raw', match: { type: 'contains', value: '__proto__' } }] };
-const BAD = { id: 'bad-1', phase: 'sideways', rule_v2: [{ parameter: 'raw', match: { type: 'contains', value: 'x' } }] };
+// Malformed rather than newer than the guard: an empty condition list can never match.
+const BAD = { id: 'bad-1', rule_v2: [] };
 const bundle = (firewall: any[]) => JSON.stringify({ firewall, whitelists: [], whitelist_keys: {} });
 
 afterEach(() => vi.restoreAllMocks());
