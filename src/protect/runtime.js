@@ -48,7 +48,7 @@ import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
 import { linkedProbeOwners, linkProbes, probeCapability } from './probes/link.js';
-import { instrumentedCodePresent, PROBE_BLOCKED_CODE } from './probes/runtime.js';
+import { instrumentedCodePresent, PROBE_BLOCKED_CODE, probeStatus as currentProbeStatus } from './probes/runtime.js';
 import { refuseResponse } from './probes/refuse.js';
 import { installNodeServerSeam } from './probes/server-seam.js';
 
@@ -712,7 +712,10 @@ export async function createProtection(options = {}) {
       rule,
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
-    probes?.apply(delivered.experimental_probes, mode);
+    if (probes) {
+      probes.apply(delivered.experimental_probes, mode);
+      announceProbes();
+    }
   };
 
   applyBundle(bundle);
@@ -3579,6 +3582,33 @@ function leakResponse() {
 // Client-facing block text — deliberately generic: no WAF narrative, no rule title. The reason
 // detail stays in the server-side log via onDetect.
 const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
+
+const PROBES_ANNOUNCED = Symbol.for('@patchstack/connect.probesAnnounced');
+
+/**
+ * One line in the app's log, once per process, the first time probe rules are active on instrumented code
+ * that has loaded: that they are is otherwise visible nowhere in the app. Nothing before a probe rule is
+ * active, nothing where no instrumented code has loaded, and nothing during a Next.js build.
+ */
+function announceProbes() {
+  const g = globalThis;
+  if (g[PROBES_ANNOUNCED]) return;
+  if (typeof process !== 'undefined' && process.env?.NEXT_PHASE === 'phase-production-build') return;
+  let status;
+  try {
+    status = currentProbeStatus();
+  } catch {
+    return;
+  }
+  const modules = status?.modules ?? 0;
+  if (modules === 0 || !(status?.rules?.length > 0)) return;
+  try {
+    Object.defineProperty(g, PROBES_ANNOUNCED, { value: true, configurable: true });
+  } catch {
+    // A global scope that takes no new property says it each time a guard is created: still rare.
+  }
+  console.info(`[patchstack] probe rules active (${modules} instrumented module${modules === 1 ? '' : 's'})`);
+}
 
 /** The answer to a request a probe rule blocked, with no detail. */
 function probeBlockedResponse() {

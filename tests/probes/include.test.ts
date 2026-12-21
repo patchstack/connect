@@ -34,7 +34,7 @@ describe('include and exclude', () => {
   });
 
   it('ship a valid profile per framework, and take the edge frameworks into the edge default set', () => {
-    expect(Object.keys(PROBE_PROFILES).sort()).toEqual(['astro', 'express', 'fastify', 'hono', 'nextjs', 'nitro', 'react-router', 'realtime', 'sveltekit']);
+    expect(Object.keys(PROBE_PROFILES).sort()).toEqual(['advisories', 'astro', 'express', 'fastify', 'hono', 'nextjs', 'nitro', 'react-router', 'realtime', 'sveltekit']);
     for (const [name, entries] of Object.entries(PROBE_PROFILES)) {
       for (const entry of entries) expect(includeEntryProblem(entry), `${name}: ${entry}`).toBeNull();
     }

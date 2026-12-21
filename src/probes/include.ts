@@ -14,6 +14,8 @@
 // Connect itself and its compiler are always left out, and framework internals (FRAMEWORK_PACKAGES) are
 // left out unless an entry names them, by name, pattern or profile, or `include` is the string `'*'`.
 
+import { ADVISORY_PACKAGES } from './advisory-packages.js';
+
 /** Always left out: Connect itself and its compiler. */
 export const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
 
@@ -40,8 +42,10 @@ export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-d
  *   - `react-router`: React Router 7 (whose `dist` chunks carry hashed names) and the Remix and React
  *     Router server adapters.
  *   - `realtime`: WebSocket and socket.io servers and multipart parsers.
+ *   - `advisories`: the packages with published advisories (`ADVISORY_PACKAGES`), the installer's base set.
  */
 export const PROBE_PROFILES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  advisories: ADVISORY_PACKAGES,
   nextjs: Object.freeze(['next/dist/server/**', 'next/dist/compiled/next-server/*.prod.js']),
   express: Object.freeze(['express/lib/**', 'express/index.js', 'router', 'qs', 'body-parser', 'path-to-regexp', 'send', 'serve-static', 'cookie', 'multer', 'append-field', 'busboy', 'dicer']),
   fastify: Object.freeze(['fastify/fastify.js', 'fastify/lib/**', 'find-my-way', 'fast-querystring', 'secure-json-parse', '@fastify/static', '@fastify/multipart', '@fastify/busboy', '@fastify/express', '@fastify/reply-from', '@fastify/formbody', '@fastify/cookie']),

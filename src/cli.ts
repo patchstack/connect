@@ -181,6 +181,8 @@ Usage:
                                                      manage the widget, install + verify runtime
                                                      protection, upload the attack-surface map, pull
                                                      live rules, and wire dependency/build scans.
+                                                     Adds dormant probes as protect does
+                                                     (--no-probes leaves them out).
                                                      Never runs the project build
   patchstack-connect map    [--dir <p>] [--out <f>] [--upload]
                                                      Map the app's attack surface: entry points, the
@@ -205,8 +207,11 @@ Usage:
                                                      --include a,b  --exclude a,b  --return-probes
                                                      --dry-run. Entries: package names, file
                                                      patterns (next/dist/server/**), profiles:
-                                                     profile:nextjs, express, fastify, hono, nitro,
-                                                     astro, sveltekit, react-router, realtime
+                                                     profile:advisories, nextjs, express, fastify,
+                                                     hono, nitro, astro, sveltekit, react-router,
+                                                     realtime. --best-effort: warn and exit 0
+                                                     where it cannot instrument (what the installer
+                                                     writes, so it never fails a build or install)
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
   patchstack-connect probes lint <rules.json>        Check probe rules: what the runtime would reject,
                                                      and targets that break with the next release
@@ -275,11 +280,13 @@ Usage:
                                                      generic guard + prints a wiring plan.
                                                      --demo seeds a broad sample rule set (for
                                                      demonstrations, not production).
-                                                     --probes also adds dormant probes to the
-                                                     app's build (experimental, off by default):
-                                                     a build plugin, or 'probes instrument' in the
+                                                     It also adds dormant probes to the app's
+                                                     build, with nothing to set at start-up: a
+                                                     build plugin, or 'probes instrument' in the
                                                      build or postinstall script; for Next.js also
-                                                     instrumentation.ts. --remove-probes undoes it.
+                                                     instrumentation.ts. --no-probes leaves them
+                                                     out; --remove-probes undoes them.
+                                                     (--probes is accepted and changes nothing.)
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -1428,7 +1435,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;
-  const probes = args.flags.get('probes') === true;
+  // On by default; `--probes` is still accepted and changes nothing.
+  const probes = args.flags.get('no-probes') !== true;
   try {
     runProtect(process.cwd(), { demo, probes });
   } catch (err) {
@@ -1750,7 +1758,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     return scanCode;
   }
 
-  const noServer = reportProtection(setupProtection(process.cwd()), report);
+  const noServer = reportProtection(setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true }), report);
 
   const wired = wireBuildScripts(process.cwd(), before.packageManager);
   report.done.push(buildStepsLine(wired));
@@ -2575,6 +2583,28 @@ async function main(): Promise<number> {
 }
 
 /**
+ * Where `probes instrument` works for `dir`: its own node_modules, and, in a workspace, the root's, where
+ * the package manager hoists most dependencies. Only an ancestor that declares workspaces counts, never
+ * any folder above that happens to hold a node_modules.
+ */
+function instrumentTargets(dir: string): string[] {
+  const start = path.resolve(dir);
+  const own = existsSync(path.join(start, 'node_modules')) ? [dir] : [];
+  for (let up = path.dirname(start), i = 0; up !== path.dirname(up) && i < 8; up = path.dirname(up), i++) {
+    let workspace = existsSync(path.join(up, 'pnpm-workspace.yaml'));
+    try {
+      workspace ||= (JSON.parse(readFileSync(path.join(up, 'package.json'), 'utf8')) as { workspaces?: unknown }).workspaces !== undefined;
+    } catch {
+      // No package.json there, or not one this reads.
+    }
+    if (!workspace) continue;
+    const targets = existsSync(path.join(up, 'node_modules')) ? [...own, up] : own;
+    return targets.length > 0 ? targets : [dir];
+  }
+  return own.length > 0 ? own : [dir];
+}
+
+/**
  * `probes instrument|restore [dir]`: dormant probes on disk. Local only: it reads and writes the
  * dependency folder and sends nothing. `probes lint <file>` checks a probe rule file.
  */
@@ -2586,6 +2616,16 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
   };
   const { instrumentOnDisk, restoreOnDisk } = await import('./probes/disk.js');
   if (action === 'instrument') {
+    // From a build or install script the installer wrote: a problem is said, and never fails the script.
+    const bestEffort = args.flags.has('best-effort');
+    const failed = (message: string) => {
+      if (bestEffort) {
+        console.warn(`patchstack probes instrument: ${message} (skipped; nothing failed).`);
+        return 0;
+      }
+      console.error(message);
+      return 1;
+    };
     const { includeEntryProblem } = await import('./probes/include.js');
     const entries = [...(list('include') ?? []).map((e) => [e, false] as const), ...(list('exclude') ?? []).map((e) => [e, true] as const)];
     for (const [entry, exclude] of entries) {
@@ -2595,27 +2635,33 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
         return 1;
       }
     }
-    let result;
-    try {
-      result = instrumentOnDisk(dir, {
-        include: args.flags.has('all') ? '*' : list('include'),
-        exclude: list('exclude'),
-        returnProbes: args.flags.has('return-probes'),
-        dryRun: args.flags.has('dry-run'),
-      });
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      return 1;
+    // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
+    const targets = instrumentTargets(dir);
+    let code = 0;
+    for (const target of targets) {
+      if (target !== dir) console.log(`Workspace: instrumenting the root's node_modules too, in ${target}.`);
+      let result;
+      try {
+        result = instrumentOnDisk(target, {
+          include: args.flags.has('all') ? '*' : list('include'),
+          exclude: list('exclude'),
+          returnProbes: args.flags.has('return-probes'),
+          dryRun: args.flags.has('dry-run'),
+        });
+      } catch (error) {
+        code = Math.max(code, failed(error instanceof Error ? error.message : String(error)));
+        continue;
+      }
+      if (result.roots.length === 0) {
+        code = Math.max(code, failed(`No node_modules folder in ${target}.`));
+        continue;
+      }
+      const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
+      console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+      if (result.failed.length > 0) code = Math.max(code, failed(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`));
     }
-    if (result.roots.length === 0) {
-      console.error(`No node_modules folder in ${dir}.`);
-      return 1;
-    }
-    const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
-    console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
     console.log('Run this after any build step: a bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin.');
-    if (result.failed.length > 0) console.error(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`);
-    return result.failed.length > 0 ? 1 : 0;
+    return code;
   }
   if (action === 'restore') {
     let result;
@@ -2653,7 +2699,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${warnings} warnings.`);
     return rejected.length > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] | restore [dir] | lint <rules.json>');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json>');
   return 1;
 }
 

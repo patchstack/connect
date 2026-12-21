@@ -1,24 +1,29 @@
-// `patchstack-connect protect --probes`: also add dormant probes to the app's build. Opt-in and experimental.
+// `patchstack-connect protect` also adds dormant probes to the app's build, unless `--no-probes`.
 //
-// Each app gets what reaches it without NODE_OPTIONS or a preload, which many hosts do not let an app set:
+// Each app gets what reaches it without NODE_OPTIONS or a preload, which many hosts do not let an app set,
+// and never the load-time hooks, which cost start-up time and memory:
 //   - Vite, SvelteKit, React Router, TanStack Start, Nuxt: the build plugin or module.
 //   - Next.js: the config wrapper (its server and edge builds), `probes instrument` with the Next.js
 //     profile in the build script (Next.js's own server, which runs from node_modules), and
 //     `instrumentation.ts`, which installs the request seam for Next.js's server and creates the guard in
 //     the server's process so probe rules apply there.
-//   - Servers without a bundler (Express, Fastify, NestJS, Hono, Koa, or any other with a guard):
-//     `probes instrument` in the build script, or in `postinstall` where there is no build script.
+//   - Servers without a bundler (Express, Fastify, NestJS, Hono, Koa, or any other with a guard), Astro,
+//     React Router and SvelteKit: `probes instrument` in the build script, or in `postinstall` where there
+//     is no build script.
+// What `probes instrument` covers is the packages with published advisories and the framework's profile,
+// plus the realtime profile where the app serves WebSockets or socket.io (`probeInclude`).
 //
 // Only a file whose shape is plain enough to read is edited, by inserting text at positions taken from
 // its syntax tree; the rest of the file is kept byte for byte. What is already there is left alone, so
 // running it again changes nothing, and `protect --remove-probes` takes out what this added. Anything
 // else gets the line to add by hand.
 import { existsSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
-import { log, read } from './util.js';
+import { hasDependency, log, read } from './util.js';
+import { workspacePackageDirs } from './workspaces.js';
 
 const MODULE = '@patchstack/connect/probes';
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs', 'cjs', 'cts'];
@@ -42,14 +47,44 @@ const STACKS: Record<string, Kind> = {
 };
 
 const INSTRUMENT = 'patchstack-connect probes instrument';
-const NEXT_INCLUDE = '*,profile:nextjs';
+/** What earlier versions wrote, recognised so `--remove-probes` still takes it out. */
+const EARLIER_INCLUDES = ['*,profile:nextjs', '*,profile:react-router', '*,profile:sveltekit'];
 /**
- * Stacks whose server code the Vite plugin does not reach, so the build script also instruments on disk
- * before the build: React Router's runtime stays external to the server build and loads from
- * `node_modules`, and SvelteKit's adapter-node bundles `@sveltejs/kit/node` (which turns each Node request
- * into a `Request`) into `build/handler.js` with its own bundler, after Vite.
+ * The framework profile each stack's server code needs on disk. Next.js runs its own server from
+ * `node_modules`; React Router's runtime stays external to the server build; SvelteKit's adapter-node
+ * bundles `@sveltejs/kit/node` (which turns each Node request into a `Request`) into `build/handler.js`
+ * with its own bundler, after Vite; Astro's Node adapter keeps dependencies external; the servers without
+ * a bundler run everything from `node_modules`. Vite stacks not listed get what their build bundles from
+ * the plugin.
  */
-const DISK_INCLUDE: Readonly<Record<string, string>> = { 'react-router': '*,profile:react-router', sveltekit: '*,profile:sveltekit' };
+const STACK_PROFILE: Readonly<Record<string, string | null>> = {
+  nextjs: 'nextjs',
+  'react-router': 'react-router',
+  sveltekit: 'sveltekit',
+  astro: 'astro',
+  express: 'express',
+  fastify: 'fastify',
+  nestjs: 'express',
+  generic: null,
+};
+/** Packages that mean the app serves WebSockets or socket.io: `profile:realtime` is added for them. */
+const REALTIME = ['ws', 'socket.io', 'engine.io', '@fastify/websocket', 'express-ws'];
+
+/**
+ * The on-disk include for the app at `cwd` wired by `stack`: the packages with published advisories, the
+ * stack's framework profile, and the realtime profile where the app has a WebSocket or socket.io server.
+ * Null where the stack needs nothing on disk.
+ */
+export function probeInclude(cwd: string, stack: string): string | null {
+  let profile = STACK_PROFILE[stack];
+  if (stack === 'nestjs' && hasDependency(cwd, '@nestjs/platform-fastify')) profile = 'fastify';
+  if (stack === 'generic') {
+    profile = hasDependency(cwd, 'hono') ? 'hono' : hasDependency(cwd, 'fastify') ? 'fastify' : hasDependency(cwd, 'express') ? 'express' : hasDependency(cwd, 'h3') ? 'nitro' : null;
+  }
+  const realtime = REALTIME.some((name) => hasDependency(cwd, name));
+  if (profile === undefined && !realtime) return null;
+  return ['profile:advisories', ...(profile ? [`profile:${profile}`] : []), ...(realtime ? ['profile:realtime'] : [])].join(',');
+}
 
 const RUNTIME_HINT =
   'dormant probes for a server without a build step: run `npx @patchstack/connect probes instrument` after each install ' +
@@ -61,32 +96,25 @@ const MANUAL: Record<Kind, string> = {
   nuxt: `add \`patchstackProbesNuxt()\` from '${MODULE}' to the Nuxt config's modules`,
 };
 
-/** Stacks whose server runs its dependencies from node_modules, with no bundler to add a plugin to. */
-const SERVERS = new Set(['express', 'fastify', 'nestjs', 'generic']);
-
 /** Add dormant probes to the build of the app at `cwd`, which the adapter `stack` wired. */
 export function wireProbes(cwd: string, stack: string): ProbeWiring {
   const kind = STACKS[stack];
-  if (kind === undefined) {
-    if (!SERVERS.has(stack)) {
-      log(RUNTIME_HINT);
-      return { changed: [], hint: RUNTIME_HINT };
-    }
-    return wireInstrumentScript(cwd, null);
+  const include = probeInclude(cwd, stack);
+  if (kind === undefined && include === null) {
+    log(RUNTIME_HINT);
+    return { changed: [], hint: RUNTIME_HINT };
   }
-  if (kind === 'next') {
-    const config = wireConfig(cwd, kind);
-    const script = wireInstrumentScript(cwd, NEXT_INCLUDE);
-    const hook = wireNextInstrumentation(cwd);
-    const hints = [config.hint, script.hint, hook.hint].filter((h): h is string => h !== null);
-    return { changed: [...config.changed, ...script.changed, ...hook.changed], hint: hints.length > 0 ? hints.join('\n') : null };
-  }
-  const config = wireConfig(cwd, kind);
-  const disk = DISK_INCLUDE[stack];
-  if (disk === undefined) return config;
-  const script = wireInstrumentScript(cwd, disk);
-  const hints = [config.hint, script.hint].filter((h): h is string => h !== null);
-  return { changed: [...config.changed, ...script.changed], hint: hints.length > 0 ? hints.join('\n') : null };
+  const config = kind !== undefined ? wireConfig(cwd, kind) : null;
+  // Before the build only where a Connect build plugin is in the config, which puts the originals back in
+  // browser bundles; anywhere else after it, so no bundler of the app's reads an instrumented file.
+  const plugin = config !== null && config.hint === null;
+  const parts = [
+    ...(config ? [config] : []),
+    ...(include !== null ? [wireInstrumentScript(cwd, include, { beforeBuild: plugin })] : []),
+    ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
+  ];
+  const hints = parts.map((p) => p.hint).filter((h): h is string => h !== null);
+  return { changed: parts.flatMap((p) => p.changed), hint: hints.length > 0 ? hints.join('\n') : null };
 }
 
 function wireConfig(cwd: string, kind: Kind): ProbeWiring {
@@ -207,7 +235,8 @@ function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt'
 
 // --- `probes instrument` in the app's scripts ------------------------------------------------------------
 
-const instrumentCommand = (include: string | null) => (include ? `${INSTRUMENT} --include "${include}"` : INSTRUMENT);
+const instrumentCommand = (include: string | null, bestEffort = true) =>
+  `${INSTRUMENT}${include ? ` --include "${include}"` : ''}${bestEffort ? ' --best-effort' : ''}`;
 const NAMES_INSTRUMENT = /\bpatchstack-connect probes instrument\b|@patchstack\/connect probes instrument\b/;
 
 interface PackageJson {
@@ -239,11 +268,13 @@ function writePackageJson(cwd: string, pkg: PackageJson): void {
 }
 
 /**
- * `probes instrument` before the build (so a bundler that bundles dependencies without the plugin bundles
- * them with probes), or after install where there is no build script. Either way it runs where the
- * deployment's node_modules is made, and nothing needs to be set when the app starts.
+ * `probes instrument` in the build script: before the build where a Connect build plugin puts the
+ * originals back in browser bundles (so what the server build bundles carries probes), after it anywhere
+ * else; or after install where there is no build script. Either way it runs where the deployment's
+ * node_modules is made, and nothing needs to be set when the app starts. The command never fails the
+ * build or the install (`--best-effort`).
  */
-export function wireInstrumentScript(cwd: string, include: string | null): ProbeWiring {
+export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean } = {}): ProbeWiring {
   const command = instrumentCommand(include);
   const manual = (why: string): ProbeWiring => {
     const hint = `dormant probes: ${why}; run \`${command}\` after each install, before the app starts`;
@@ -253,11 +284,16 @@ export function wireInstrumentScript(cwd: string, include: string | null): Probe
   const pkg = readPackageJson(cwd);
   if (!pkg) return manual('no package.json this can read');
   const scripts = (pkg.data.scripts ?? {}) as Record<string, unknown>;
-  if (Object.values(scripts).some((v) => typeof v === 'string' && NAMES_INSTRUMENT.test(v))) return { changed: [], hint: null };
+  const existing = Object.values(scripts).find((v): v is string => typeof v === 'string' && NAMES_INSTRUMENT.test(v));
+  if (existing !== undefined) {
+    // Kept as it is, whatever it instruments: say what the installer would choose now, where it differs.
+    if (include !== null && !existing.includes(include)) log(`dormant probes: a \`probes instrument\` step is already in package.json and is kept; the installer would now use \`--include "${include}"\``);
+    return { changed: [], hint: null };
+  }
   const build = scripts.build;
   const postinstall = scripts.postinstall;
   if (typeof build === 'string' && build.trim() !== '') {
-    scripts.build = `${command} && ${build}`;
+    scripts.build = options.beforeBuild === true ? `${command} && ${build}` : `${build} && ${command}`;
   } else if (build === undefined) {
     if (postinstall !== undefined && (typeof postinstall !== 'string' || postinstall.trim() === '')) return manual('the postinstall script is not a command this can extend');
     scripts.postinstall = typeof postinstall === 'string' ? `${postinstall} && ${command}` : command;
@@ -270,6 +306,9 @@ export function wireInstrumentScript(cwd: string, include: string | null): Probe
   return { changed: ['package.json'], hint: null };
 }
 
+/** A part of a script chain that this, or an earlier version, wrote. */
+const WRITTEN_STEP = /^patchstack-connect probes instrument(?: --include "(?:profile:advisories(?:,profile:[a-z-]+)*|\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?$/;
+
 function unwireInstrumentScript(cwd: string): string[] {
   const pkg = readPackageJson(cwd);
   const scripts = pkg?.data.scripts as Record<string, unknown> | undefined;
@@ -278,18 +317,13 @@ function unwireInstrumentScript(cwd: string): string[] {
   for (const name of ['build', 'postinstall']) {
     const value = scripts[name];
     if (typeof value !== 'string') continue;
-    for (const include of [NEXT_INCLUDE, ...Object.values(DISK_INCLUDE), null]) {
-      const command = instrumentCommand(include);
-      let next: string | null = null;
-      if (value === command) next = '';
-      else if (value.startsWith(`${command} && `)) next = value.slice(command.length + 4);
-      else if (value.endsWith(` && ${command}`)) next = value.slice(0, -(command.length + 4));
-      if (next === null) continue;
-      if (next === '') delete scripts[name];
-      else scripts[name] = next;
-      changed = true;
-      break;
-    }
+    // Wherever it now stands in the chain: setup puts its own steps around it. The command has no `&&`.
+    const parts = value.split(' && ');
+    const kept = parts.filter((part) => !WRITTEN_STEP.test(part.trim()));
+    if (kept.length === parts.length) continue;
+    if (kept.length === 0) delete scripts[name];
+    else scripts[name] = kept.join(' && ');
+    changed = true;
   }
   if (!changed) return [];
   writePackageJson(cwd, pkg);
@@ -298,7 +332,9 @@ function unwireInstrumentScript(cwd: string): string[] {
 
 // --- Next.js `instrumentation.ts` ------------------------------------------------------------------------
 
-const HOOK_START = '  // Patchstack dormant probes (added by patchstack-connect protect --probes).';
+const HOOK_START = '  // Patchstack dormant probes (added by patchstack-connect protect).';
+/** The start marker earlier versions wrote, still recognised. */
+const EARLIER_HOOK_START = '  // Patchstack dormant probes (added by patchstack-connect protect --probes).';
 const HOOK_END = '  // End of Patchstack dormant probes.';
 
 /**
@@ -342,7 +378,7 @@ export function wireNextInstrumentation(cwd: string): ProbeWiring {
     return { changed: [file], hint: instrumentationHookHint(cwd) };
   }
   const source = read(join(cwd, file));
-  if (source.includes(HOOK_START) || /\binstall(?:Next|Node)ServerSeam\b/.test(source)) return { changed: [], hint: null };
+  if (source.includes(HOOK_START) || source.includes(EARLIER_HOOK_START) || /\binstall(?:Next|Node)ServerSeam\b/.test(source)) return { changed: [], hint: null };
   const ts = sourceCompiler(cwd);
   if (!ts) return manual('no TypeScript parser to read instrumentation with');
   const tree = parsedSource(ts, file, source);
@@ -401,7 +437,7 @@ function unwireNextInstrumentation(cwd: string): string[] {
     if (!existsSync(join(cwd, file))) continue;
     const source = read(join(cwd, file));
     // The marker lines, however a formatter indented them: from the start of the first to the end of the last.
-    const startLine = new RegExp(`^[ \\t]*${escape(HOOK_START.trim())}[ \\t]*\\r?$`, 'm').exec(source);
+    const startLine = new RegExp(`^[ \\t]*(?:${escape(HOOK_START.trim())}|${escape(EARLIER_HOOK_START.trim())})[ \\t]*\\r?$`, 'm').exec(source);
     if (!startLine) continue;
     const endLine = new RegExp(`^[ \\t]*${escape(HOOK_END.trim())}[ \\t]*\\r?\\n?`, 'm').exec(source.slice(startLine.index));
     if (!endLine) continue;
@@ -417,9 +453,22 @@ function unwireNextInstrumentation(cwd: string): string[] {
   return changed;
 }
 
-/** Take out what `protect --probes` added: the instrument script, the Next.js hook, and the Next.js wrapper. */
+/**
+ * Take out what `protect` added for probes: the instrument step, the Next.js hook and wrapper, and the
+ * Vite plugin or Nuxt module, in the app at `cwd` and in each workspace package under it.
+ */
 export function unwireProbes(cwd: string): ProbeWiring {
-  const changed = [...unwireInstrumentScript(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd)];
+  const results = [cwd, ...workspacePackageDirs(cwd)].map((dir) => {
+    const one = unwireOne(dir);
+    const rel = relative(cwd, dir).split(sep).join('/');
+    return { changed: one.changed.map((file) => (rel ? `${rel}/${file}` : file)), hint: one.hint };
+  });
+  const hints = results.map((r) => r.hint).filter((h): h is string => h !== null);
+  return { changed: results.flatMap((r) => r.changed), hint: hints.length > 0 ? hints.join('\n') : null };
+}
+
+function unwireOne(cwd: string): ProbeWiring {
+  const changed = [...unwireInstrumentScript(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireArrayConfig(cwd)];
   // Whatever is still there after that is in a shape this did not write: say where, never "nothing found".
   const configs = ['vite.config', 'nuxt.config', 'next.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
   const remaining = [...configs, ...HOOKS, 'package.json'].filter((name) => {
@@ -458,4 +507,66 @@ function unwrapNextConfig(cwd: string): string[] {
   if (out.includes('withPatchstackProbes')) return [];
   writeProjectFileSync(cwd, file, out);
   return [file];
+}
+
+/**
+ * The Vite plugin or Nuxt module `arrayEdits` added: the call, with no arguments, as an element of the
+ * `plugins` or `modules` array of the exported config (the whole property where it is the only element),
+ * and its import. Found in the syntax tree, never by text, so nothing else in the file can change; any
+ * other shape is left, with a hint.
+ */
+function unwireArrayConfig(cwd: string): string[] {
+  const ts = sourceCompiler(cwd);
+  if (!ts) return [];
+  const changed: string[] = [];
+  for (const [base, name, kind] of [['vite.config', 'patchstackProbes', 'vite'], ['nuxt.config', 'patchstackProbesNuxt', 'nuxt']] as const) {
+    const file = EXTENSIONS.map((ext) => `${base}.${ext}`).find((f) => existsSync(join(cwd, f)));
+    if (!file) continue;
+    const source = read(join(cwd, file));
+    if (!source.includes(name)) continue;
+    const tree = parsedSource(ts, file, source);
+    const found = tree && exported(ts, tree);
+    if (!tree || !found) continue;
+    let node = unwrap(ts, found.node);
+    if (ts.isCallExpression(node) && node.arguments.length === 1) node = unwrap(ts, node.arguments[0]!);
+    if (!ts.isObjectLiteralExpression(node)) continue;
+    const key = kind === 'vite' ? 'plugins' : 'modules';
+    const prop = node.properties.find((p): p is tsType.PropertyAssignment => ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key);
+    const array = prop && unwrap(ts, prop.initializer);
+    if (!prop || !array || !ts.isArrayLiteralExpression(array)) continue;
+    const elements = array.elements;
+    const index = elements.findIndex((e) => ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === name && e.arguments.length === 0);
+    if (index === -1) continue;
+    const element = elements[index]!;
+    let from: number;
+    let to: number;
+    if (elements.length === 1) {
+      // The property this added to an object without one, ` plugins: [patchstackProbes()],`, goes whole;
+      // an array the config already had is left empty.
+      const after = source.slice(prop.end, prop.end + 1) === ',' ? prop.end + 1 : prop.end;
+      const added = source.slice(prop.getFullStart(), after) === ` ${key}: [${name}()],`;
+      [from, to] = added ? [prop.getFullStart(), after] : [element.getStart(tree), element.end];
+    } else if (index > 0) {
+      [from, to] = [elements[index - 1]!.end, element.end];
+    } else {
+      [from, to] = [element.getStart(tree), elements[1]!.getStart(tree)];
+    }
+    let out = source.slice(0, from) + source.slice(to);
+    for (const line of [
+      `\nimport { ${name} } from '${MODULE}';`,
+      `\nconst { ${name} } = require('${MODULE}');`,
+      `import { ${name} } from '${MODULE}';\n`,
+      `const { ${name} } = require('${MODULE}');\n`,
+    ]) {
+      if (out.includes(line)) {
+        out = out.replace(line, '');
+        break;
+      }
+    }
+    // Only a file that still parses and no longer names the plugin is written.
+    if (out.includes(name) || !parsedSource(ts, file, out)) continue;
+    writeProjectFileSync(cwd, file, out);
+    changed.push(file);
+  }
+  return changed;
 }

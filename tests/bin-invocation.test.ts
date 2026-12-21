@@ -102,6 +102,45 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     expect(result.stderr).toMatch(/--runtime-url|--dev-sync/);
   });
 
+  it('protect adds dormant probes by default, and leaves them out with --no-probes', () => {
+    for (const [flags, expected] of [[[], true], [['--probes'], true], [['--no-probes'], false]] as const) {
+      const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-probes-'));
+      try {
+        writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5.0.0' }, scripts: { build: 'tsc' } }));
+        writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n");
+        spawnSync(process.execPath, [bin, 'protect', ...flags], { cwd: project, encoding: 'utf8' });
+        const build = JSON.parse(readFileSync(path.join(project, 'package.json'), 'utf8')).scripts.build;
+        expect(build.includes('probes instrument --include "profile:advisories,profile:express"'), flags.join(' ') || 'no flag').toBe(expected);
+      } finally {
+        rmSync(project, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('probes instrument --best-effort never fails the script it runs in, and finds a workspace root\'s node_modules', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-best-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app' }));
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: project, encoding: 'utf8' }).status).toBe(1);
+      const best = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--best-effort'], { cwd: project, encoding: 'utf8' });
+      expect(best.status).toBe(0);
+      expect(best.stderr).toContain('skipped; nothing failed');
+      // A workspace package without node_modules of its own instruments the root's.
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      mkdirSync(path.join(project, 'apps', 'web'), { recursive: true });
+      writeFileSync(path.join(project, 'apps', 'web', 'package.json'), JSON.stringify({ name: 'web', dependencies: { qs: '6.10.2' } }));
+      mkdirSync(path.join(project, 'node_modules', 'qs'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'package.json'), JSON.stringify({ name: 'qs', version: '6.10.2' }));
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      const hoisted = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs', '--best-effort'], { cwd: path.join(project, 'apps', 'web'), encoding: 'utf8' });
+      expect(hoisted.status).toBe(0);
+      expect(hoisted.stdout).toContain("instrumenting the root's node_modules too");
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toContain('__patchstack_probes');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('runs a real command through a symlinked path', () => {
     // `--help` could conceivably be handled before whatever gates the rest, so exercise a command that
     // does work and emits a document.

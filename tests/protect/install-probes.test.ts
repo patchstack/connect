@@ -71,20 +71,35 @@ describe('protect --probes', () => {
     expect(result.changed).toEqual([]);
     expect(result.hint).toContain('patchstackProbes()');
     expect(text(dir, 'vite.config.ts')).toBe(source);
-    expect(wireProbes(dir, 'astro').hint).toContain('probes instrument');
+    // A stack with nothing to add to and no framework profile says what to run.
+    expect(wireProbes(dir, 'unknown-stack').hint).toContain('probes instrument');
   });
 
   it('also instrument on disk before the build where the Vite plugin does not reach the server code', () => {
     for (const stack of ['react-router', 'sveltekit']) {
       const dir = app({ 'vite.config.mjs': 'export default {};\n' }, {}, { build: 'vite build' });
       expect(wireProbes(dir, stack).changed, stack).toEqual(['vite.config.mjs', 'package.json']);
-      expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe(`patchstack-connect probes instrument --include "*,profile:${stack}" && vite build`);
+      expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe(`patchstack-connect probes instrument --include "profile:advisories,profile:${stack}" --best-effort && vite build`);
       unwireProbes(dir);
       expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('vite build');
     }
   });
 
-  it('change no build config unless asked', () => {
+  it('add probes to an install made without them, leaving the guard files as they were', () => {
+    const files = { 'next.config.mjs': 'const config = {};\nexport default config;\n', 'app/page.tsx': 'export default function Page() { return null; }\n' };
+    const dir = app(files, { next: '16.0.0' }, { build: 'next build' });
+    const first = runProtect(dir, { probes: false });
+    const guardFiles = ('changed' in first ? first.changed : []).filter((f) => f !== 'package.json');
+    const before = Object.fromEntries(guardFiles.map((f) => [f, text(dir, f)]));
+    const again = runProtect(dir, { probes: true });
+    expect('changed' in again && again.changed).toEqual(expect.arrayContaining(['next.config.mjs', 'package.json', 'instrumentation.ts']));
+    for (const [file, content] of Object.entries(before)) if (file !== 'instrumentation.ts') expect(text(dir, file), file).toBe(content);
+    // And once more changes nothing.
+    const third = runProtect(dir, { probes: true });
+    expect('changed' in third && third.changed.filter((f) => !guardFiles.includes(f))).toEqual([]);
+  });
+
+  it('change no build config when told not to', () => {
     const config = 'const config = {};\nexport default config;\n';
     const files = { 'next.config.mjs': config, 'app/page.tsx': 'export default function Page() { return null; }\n' };
     const plain = app(files, { next: '16.0.0' });
@@ -100,19 +115,89 @@ describe('protect --probes', () => {
     const built = app({}, { express: '5' }, { build: 'tsc -p .', start: 'node dist/server.js' });
     const before = text(built, 'package.json');
     expect(wireProbes(built, 'express')).toEqual({ changed: ['package.json'], hint: null });
-    expect(JSON.parse(text(built, 'package.json')).scripts).toEqual({ build: 'patchstack-connect probes instrument && tsc -p .', start: 'node dist/server.js' });
+    expect(JSON.parse(text(built, 'package.json')).scripts).toEqual({ build: 'tsc -p . && patchstack-connect probes instrument --include "profile:advisories,profile:express" --best-effort', start: 'node dist/server.js' });
     expect(wireProbes(built, 'express').changed).toEqual([]);
     expect(unwireProbes(built).changed).toEqual(['package.json']);
     expect(text(built, 'package.json')).toBe(before);
 
     const plain = app({}, { fastify: '5' }, { start: 'node server.js' });
     wireProbes(plain, 'fastify');
-    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe('patchstack-connect probes instrument');
+    expect(JSON.parse(text(plain, 'package.json')).scripts.postinstall).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:fastify" --best-effort');
     const hooked = app({}, { koa: '2' }, { postinstall: 'prisma generate' });
     wireProbes(hooked, 'generic');
-    expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument');
+    expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate && patchstack-connect probes instrument --include "profile:advisories" --best-effort');
     unwireProbes(hooked);
     expect(JSON.parse(text(hooked, 'package.json')).scripts.postinstall).toBe('prisma generate');
+  });
+
+  it('take the framework profile the stack needs, and the realtime profile where the app serves WebSockets', () => {
+    const include = (stack: string, deps: Record<string, string>) => {
+      const dir = app({}, deps, { build: 'tsc' });
+      wireProbes(dir, stack);
+      return /--include "([^"]*)"/.exec(JSON.parse(text(dir, 'package.json')).scripts.build)?.[1];
+    };
+    expect(include('astro', { astro: '5' })).toBe('profile:advisories,profile:astro');
+    expect(include('nestjs', { '@nestjs/core': '11' })).toBe('profile:advisories,profile:express');
+    expect(include('nestjs', { '@nestjs/core': '11', '@nestjs/platform-fastify': '11' })).toBe('profile:advisories,profile:fastify');
+    expect(include('generic', { hono: '4' })).toBe('profile:advisories,profile:hono');
+    expect(include('express', { express: '5', 'socket.io': '4' })).toBe('profile:advisories,profile:express,profile:realtime');
+    // A Vite stack with no framework profile gets the instrument step only for a realtime server.
+    const vite = app({ 'vite.config.ts': 'export default {};\n' }, { ws: '8' }, { build: 'vite build' });
+    expect(wireProbes(vite, 'tanstack-start').changed).toEqual(['vite.config.ts', 'package.json']);
+    expect(JSON.parse(text(vite, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:realtime" --best-effort && vite build');
+  });
+
+  it('take the step out wherever setup put it in the chain, and the Vite plugin and Nuxt module with it', async () => {
+    const { wireBuildScripts } = await import('../../src/setup.js');
+    for (const manager of ['npm', 'pnpm'] as const) {
+      const dir = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\n\nexport default defineConfig({\n  plugins: [react()],\n});\n" }, {}, { build: 'vite build' });
+      const config = text(dir, 'vite.config.ts');
+      wireProbes(dir, 'react-router');
+      wireBuildScripts(dir, manager);
+      const wired = JSON.parse(text(dir, 'package.json')).scripts;
+      unwireProbes(dir);
+      const after = JSON.parse(text(dir, 'package.json')).scripts;
+      expect(JSON.stringify(after), manager).not.toContain('probes instrument');
+      // Only the step is gone: setup's own steps stay where setup put them.
+      expect(after.build, manager).toBe(wired.build.split(' && ').filter((p: string) => !p.includes('probes instrument')).join(' && '));
+      expect(text(dir, 'vite.config.ts'), manager).toBe(config);
+      // npm: a build that is the bundler alone keeps its lifecycle hooks, not a chain of setup's steps.
+      if (manager === 'npm') expect(wired.build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:react-router" --best-effort && vite build');
+    }
+    const nuxt = app({ 'nuxt.config.ts': 'export default defineNuxtConfig({});\n' });
+    const before = text(nuxt, 'nuxt.config.ts');
+    wireProbes(nuxt, 'nuxt');
+    expect(text(nuxt, 'nuxt.config.ts')).toContain('patchstackProbesNuxt()');
+    expect(unwireProbes(nuxt).changed).toEqual(['nuxt.config.ts']);
+    expect(text(nuxt, 'nuxt.config.ts')).toBe(before);
+  });
+
+  it('take the plugin out of a config a formatter rewrote, and leave any other use of it alone', () => {
+    const formatted = "import { defineConfig } from 'vite';\nimport { patchstackProbes } from '@patchstack/connect/probes';\n\nexport default defineConfig({\n  plugins: [\n    patchstackProbes(),\n    react(),\n  ],\n});\n";
+    const dir = app({ 'vite.config.ts': formatted });
+    unwireProbes(dir);
+    expect(text(dir, 'vite.config.ts')).toBe("import { defineConfig } from 'vite';\n\nexport default defineConfig({\n  plugins: [\n    react(),\n  ],\n});\n");
+    const own = "import { patchstackProbes } from '@patchstack/connect/probes';\nconst p = patchstackProbes();\nexport default { plugins: [p] };\n";
+    const other = app({ 'vite.config.ts': own });
+    expect(unwireProbes(other).hint).toContain('vite.config.ts');
+    expect(text(other, 'vite.config.ts')).toBe(own);
+  });
+
+  it('take probes out of every workspace app from the root', () => {
+    const root = app({ 'apps/web/package.json': JSON.stringify({ name: 'web', dependencies: { express: '5' }, scripts: { build: 'tsc' } }) });
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+    wireProbes(path.join(root, 'apps', 'web'), 'express');
+    expect(text(root, 'apps/web/package.json')).toContain('probes instrument');
+    expect(unwireProbes(root).changed).toEqual(['apps/web/package.json']);
+    expect(text(root, 'apps/web/package.json')).not.toContain('probes instrument');
+  });
+
+  it('take out what earlier versions wrote', () => {
+    for (const command of ['patchstack-connect probes instrument', 'patchstack-connect probes instrument --include "*,profile:nextjs" --best-effort']) {
+      const dir = app({}, {}, { build: `${command} && next build` });
+      unwireProbes(dir);
+      expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('next build');
+    }
   });
 
   it('leave scripts it cannot extend alone, and say what to run', () => {
@@ -128,7 +213,7 @@ describe('protect --probes', () => {
     const dir = app({ ...guard, 'next.config.mjs': 'export default { reactStrictMode: true };\n' }, { next: '16.0.0' }, { build: 'next build', start: 'next start' });
     const result = wireProbes(dir, 'nextjs');
     expect(result).toEqual({ changed: ['next.config.mjs', 'package.json', 'instrumentation.ts'], hint: null });
-    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "*,profile:nextjs" && next build');
+    expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('patchstack-connect probes instrument --include "profile:advisories,profile:nextjs" --best-effort && next build');
     const hook = text(dir, 'instrumentation.ts');
     expect(hook).toContain('export async function register() {');
     expect(hook).toContain('process.env.NEXT_RUNTIME === "nodejs"');
@@ -170,7 +255,7 @@ describe('protect --probes', () => {
     const crlf = app({}, { express: '5' });
     writeFileSync(path.join(crlf, 'package.json'), '{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "tsc"\r\n  }\r\n}\r\n');
     wireProbes(crlf, 'express');
-    expect(text(crlf, 'package.json')).toBe('{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "patchstack-connect probes instrument && tsc"\r\n  }\r\n}\r\n');
+    expect(text(crlf, 'package.json')).toBe('{\r\n  "name": "app",\r\n  "scripts": {\r\n    "build": "tsc && patchstack-connect probes instrument --include \\"profile:advisories,profile:express\\" --best-effort"\r\n  }\r\n}\r\n');
 
     const cjs = "module.exports = { other: 1 };\n";
     const dir = app({ ...guard, 'instrumentation.js': cjs, 'next.config.mjs': 'export default {};\n' }, { next: '16.0.0' });

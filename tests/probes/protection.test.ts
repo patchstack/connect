@@ -51,6 +51,26 @@ describe('probe rules delivered with the rule bundle', () => {
     await off.stop();
   });
 
+  it('say once in the log that probe rules are active, and nothing where nothing is instrumented', async () => {
+    const announced = Symbol.for('@patchstack/connect.probesAnnounced');
+    delete (globalThis as any)[announced];
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    try {
+      const none = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+      await none.stop();
+      expect(info).not.toHaveBeenCalled();
+      loadLib();
+      const first = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+      await first.stop();
+      const again = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
+      await again.stop();
+      expect(info.mock.calls).toEqual([['[patchstack] probe rules active (1 instrumented module)']]);
+    } finally {
+      info.mockRestore();
+      delete (globalThis as any)[announced];
+    }
+  });
+
   it('apply by default where instrumented code has loaded, once per process', async () => {
     const lib = loadLib();
     const first = await createProtection({ rules: { firewall: [], experimental_probes: [probeRule] }, mode: 'block' });
