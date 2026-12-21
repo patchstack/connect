@@ -374,6 +374,19 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(compileCheck({ on: 'arg:0', type: 'in', ref: 'arg:1' }).test(['x', Array.from({ length: 100_000 }, () => 'y')], undefined, undefined, { left: 1_000_000 })).toBeUndefined();
   });
 
+  it('compare a host with one host, origin or URL read from the call: a redirect that leaves its host', () => {
+    // follow-redirects, got and undici: a redirect to another host must not carry the credentials on.
+    const t = (args: unknown[]) => compileCheck({ not: { on: 'arg:0.host', type: 'hostIn', ref: 'arg:1' } }).test(args, undefined, undefined, { left: 1000 });
+    expect(t([{ host: 'other.test' }, 'https://api.test/login'])).toBe(true);
+    expect(t([{ host: 'API.test:443' }, 'https://api.test/login'])).toBe(false);
+    expect(t([{ host: 'api.test' }, 'api.test:8080'])).toBe(false);
+    // A sub-domain is another host: one host read from the call is never a pattern.
+    expect(t([{ host: 'a.api.test' }, 'api.test'])).toBe(true);
+    expect(t([{ host: 'a.api.test' }, '*.api.test'])).toBeUndefined();
+    // Not a hostname: nothing to compare with.
+    expect(t([{ host: 'api.test' }, 'not a host/'])).toBeUndefined();
+  });
+
   it('leave a comparison undecided where its operand is absent, not a scalar, or a path not yet resolved', () => {
     const t = (check: unknown, args: unknown[]) => compileCheck(check).test(args, undefined, undefined, { left: 1000 });
     expect(t({ on: 'arg:0', type: 'notEquals', ref: 'arg:1.missing' }, ['a', {}])).toBeUndefined();

@@ -160,6 +160,38 @@ function leavesOf(check, out = [], depth = 0) {
 
 const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'count']);
 
+/** `typeof` leaves that hold where they are not negated: a single type there reads as "is", and means "is not". */
+function plainTypeofLeaves(check, out = [], depth = 0, negated = false) {
+  if (!check || typeof check !== 'object' || depth > 16) return out;
+  for (const key of ['all', 'any']) if (Array.isArray(check[key])) for (const c of check[key]) plainTypeofLeaves(c, out, depth + 1, negated);
+  if (check.not) plainTypeofLeaves(check.not, out, depth + 1, !negated);
+  if (check.on !== undefined) {
+    const one = typeof check.value === 'string' || (Array.isArray(check.value) && check.value.length === 1);
+    if (check.type === 'typeof' && !negated && one) out.push(check);
+    if (check.where) plainTypeofLeaves(check.where, out, depth + 1, false);
+  }
+  return out;
+}
+
+// Names that objects usually inherit (a prototype field or getter: DOM nodes, errors, typed arrays) rather
+// than own. A check reads own data properties only, so one of these reads as absent on most objects.
+const USUALLY_INHERITED = new Set([
+  'nodeType', 'nodeName', 'nodeValue', 'tagName', 'localName', 'namespaceURI', 'ownerDocument',
+  'parentNode', 'childNodes', 'firstChild', 'lastChild', 'nextSibling', 'previousSibling', 'documentElement',
+  'attributes', 'textContent', 'innerHTML', 'outerHTML', 'byteLength', 'byteOffset', 'hasOwnProperty',
+  'toString', 'valueOf', '__proto__',
+]);
+
+/** The path segments a check reads, from its `on` and `ref` (the leading `arg:N`, `this` or `return` left out). */
+function readNames(leaf) {
+  const names = [];
+  for (const path of [leaf.on, leaf.ref]) {
+    if (typeof path !== 'string' || path.startsWith('$')) continue;
+    names.push(...path.split('.').slice(1));
+  }
+  return names;
+}
+
 /** Leaves whose cost does not grow with the value they read. */
 const FIXED_COST_TYPES = new Set([
   'typeof', 'absent', 'present', 'falsy', 'truthy', 'maxLength', 'brand',
@@ -203,6 +235,14 @@ export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } =
   }
   if (leaves.some((l) => WALKING_TYPES.has(l.type) || (typeof l.on === 'string' && l.on.split('.').includes('*')) || (l.type === 'fromRequest' && l.value === undefined))) {
     warnings.push('the check walks the value (keys, depth, every element or every request input): on a function called often with large values it costs CPU on each call; a monitor rule pauses past 100 ms a second');
+  }
+  for (const leaf of plainTypeofLeaves(rule?.check)) {
+    const type = Array.isArray(leaf.value) ? leaf.value[0] : leaf.value;
+    warnings.push(`typeof on ${String(leaf.on).slice(0, 64)} holds where the value is NOT a ${String(type).slice(0, 16)}: for "is a ${String(type).slice(0, 16)}", put it under not`);
+  }
+  const inherited = [...new Set(leaves.flatMap(readNames).filter((name) => USUALLY_INHERITED.has(name)))];
+  if (inherited.length > 0) {
+    warnings.push(`the check reads ${inherited.slice(0, 4).join(', ')}, usually inherited rather than own: checks read own data properties only, so it reads as absent on most objects; read an own field, or the call that receives the value`);
   }
   if (rule?.outsideRequest === 'block') warnings.push('outsideRequest: block throws at startup, in timers and in jobs too: only for a target whose callers there catch');
   if (patch) {

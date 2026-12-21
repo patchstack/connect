@@ -48,7 +48,8 @@ export interface ViteProbeOptions extends ProbeBuildOptions {
  * parts by name at run time, which a bundle cannot follow. On a Node server `probes instrument` gives them
  * probes where they are installed; naming one in `include` bundles it anyway.
  */
-const KEEP_EXTERNAL = new Set(['mongoose', 'sequelize', '@mikro-orm/core', '@payloadcms/drizzle', 'protobufjs', 'jspdf', 'next-auth', '@adonisjs/bodyparser']);
+// sharp loads a native addon beside its own files and mysql2 loads optional parts by name: neither bundles.
+const KEEP_EXTERNAL = new Set(['mongoose', 'sequelize', '@mikro-orm/core', '@payloadcms/drizzle', 'protobufjs', 'jspdf', 'next-auth', '@adonisjs/bodyparser', 'sharp', 'mysql2']);
 
 interface UserConfigLike {
   ssr?: { noExternal?: unknown };

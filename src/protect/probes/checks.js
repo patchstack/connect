@@ -1104,6 +1104,13 @@ function operandLeaf(check, phase, uses) {
         // The site's hostnames are normalised already; a list read from the call is normalised here.
         let set = hosts;
         if (set === null && fromSite && Array.isArray(o)) set = o;
+        if (set === null && typeof o === 'string') {
+          // One host, origin or URL read from the call (the host a redirect starts from): that hostname
+          // exactly, never a `*.` pattern, and nothing to compare with when it is not a hostname.
+          const one = normalizeHost(o);
+          if (one === null || one.startsWith('*.')) return undefined;
+          set = [one];
+        }
         if (set === null) {
           const items = [];
           const done = anyInList(o, budget, (item) => {

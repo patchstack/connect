@@ -41,6 +41,8 @@ describe('include and exclude', () => {
     expect(PROBE_PROFILES.express).toContain('proxy-addr');
     expect(PROBE_PROFILES.fastify).toEqual(expect.arrayContaining(['fast-jwt', 'get-jwks']));
     expect(ADVISORY_PACKAGES).toEqual(expect.arrayContaining(['liquidjs', 'jsonata', 'mongoose', 'sequelize', '@mikro-orm/core', 'protobufjs', 'sanitize-html', '@auth/core', 'next-auth']));
+    // Packages from the well-known advisories whose fixes a probe rule can express.
+    expect(ADVISORY_PACKAGES).toEqual(expect.arrayContaining(['express-fileupload', 'async', 'json-schema', 'underscore', 'jws', 'cross-spawn', 'braces', 'mysql2', 'systeminformation', 'follow-redirects', 'node-fetch', 'nodemailer', 'crypto-js', 'node-forge', 'sharp']));
     for (const [name, entries] of Object.entries(PROBE_PROFILES)) {
       for (const entry of entries) expect(includeEntryProblem(entry), `${name}: ${entry}`).toBeNull();
     }

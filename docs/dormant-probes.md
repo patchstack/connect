@@ -251,7 +251,13 @@ server that catches errors itself and would otherwise answer something else.
 
 `installNodeServerSeam()` runs every `request` and `upgrade` event of Node's HTTP and HTTPS servers as a
 probe request whose handler awaits what it starts, and the request stream's `data` and `end` events
-inside that same request (`readable` too). Requests with `Expect: 100-continue` (`checkContinue`,
+inside that same request (`readable` too). A stream the request is piped into (busboy, under multer and
+express-fileupload) is bound to the request too: its events, including the `finish` and `close` it emits
+in a tick of its own after the body ends, run inside the request, so a `scope: "request"` rule on code that
+runs in those listeners (express-fileupload's `processNested`) blocks with 403 rather than reporting
+`outsideRequest`. A parser that reads the request with its own `data` and `end` listeners (formidable) is
+covered for what it does in them; what it does later, in a file write's callback, is outside the request
+and needs `scope: "caller"`. Requests with `Expect: 100-continue` (`checkContinue`,
 `checkExpectation`) and `CONNECT` requests are not covered. It is installed:
 
 - by `createProtection` on Node whenever probe rules apply (`probes: { serverSeam: false }` leaves it
@@ -352,7 +358,8 @@ instrumented by the build plugins, each parsed as its extension says. The load-t
 instrument JavaScript only.
 
 Options common to every integration: `include` (what to instrument, below, or `'*'`), `exclude`,
-`returnProbes` (`true` or a list of packages), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
+`returnProbes` (`true` or a list of packages; node-forge and nodemailer, `RETURN_PROBE_PACKAGES`, get them
+whatever it says, as their fixes can only be checked on what a helper returns), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), and for the build plugins `cacheDir` (the plan cache they share with
 the load-time hooks, `plans-v<N>-build.json`; `false` turns it off). Edge targets instrument by default only
 packages with published advisories (`ADVISORY_PACKAGES`) and the profiles of the frameworks that deploy
@@ -498,7 +505,9 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   `greaterThanOrEqual`, `startsWith`, `within` (a path that is the other value or under it, with either
   separator: `/srv/out-other` is not within `/srv/out`; a path with `.` or `..` segments is not resolved
   yet, so it is inconclusive: target the call that receives the resolved path), `in` (one of a list), `hostIn` (a hostname, a
-  `Host` value or a URL's host in a list of hostnames and `*.` patterns) take their second value from
+  `Host` value or a URL's host in a list of hostnames and `*.` patterns, or, through a ref, equal to one
+  host, origin or URL read from the call: `{not: {on: "arg:0.host", type: "hostIn", ref: "this._currentUrl"}}`
+  says a redirect leaves the host it started from) take their second value from
   `value` or `ref`; `ownKeyOf` takes it from `ref` (an own key of that object or `Map`, never an inherited
   one). A ref is read like `on`, one value, no `*` (`{on: "arg:0.num", type: "greaterThanOrEqual", ref:
   "arg:1.length"}`), or names a variable. A numeric comparison with a ref takes a `factor` (the bound is
@@ -610,8 +619,11 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   delivered as they are: a patch without `probe.versions`, a patch or a `caller` block whose check holds
   for nearly every call, two patch rules on one target, `hostIn` against `$request.host`, and patches
   that change an object the caller holds (`in_place`) or return a fixed value; `--allow-risky` turns the
-  last two into warnings for a rule reviewed for them. Warnings: a check that walks large values, and
-  `outsideRequest: "block"`.
+  last two into warnings for a rule reviewed for them. Warnings: a check that walks large values,
+  `outsideRequest: "block"`, a `typeof` with one type that is not under `not` (it holds where the value is
+  *not* that type, which reads the other way round), and a path through a name objects usually inherit
+  rather than own (`nodeType`, `tagName`, `documentElement`, `byteLength` and the like), which a check,
+  reading own properties only, sees as absent.
 - `action`: `block` (default), `log` or `configuration`. `mode`: `monitor` (default) or `block`. A rule
   blocks only when its action is `block`, its mode is `block`, protection runs in block mode, and the call
   happens inside a request. A `configuration` rule targets a function that receives the application's own

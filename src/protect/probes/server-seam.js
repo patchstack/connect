@@ -13,6 +13,12 @@
 // (body-parser, busboy and multer) that a probe blocks also answers 403; a throw nothing in the listener
 // catches is caught here, and that listener stops for this request.
 //
+// A body parser that the request is piped into (busboy, and through it multer and express-fileupload)
+// emits its own events later, in callbacks it schedules itself (`finish` and `close` after the request's
+// `end`). The seam binds such a stream to the request when the request is piped into it: its events run
+// inside the request, as the request's own body events do, and a block in one of its listeners answers
+// 403 and stops that listener for this request.
+//
 // It patches the servers' prototype `emit`, which a server created earlier also uses: it may be installed
 // at any time, from a preload, from `instrumentation.ts`, or from application code. No static Node
 // imports: this module is part of the protect runtime graph, which also runs on edge runtimes, and it is
@@ -53,8 +59,10 @@ function builtin(name) {
 function seamState() {
   const g = globalThis;
   if (!Object.prototype.hasOwnProperty.call(g, MARK)) {
-    Object.defineProperty(g, MARK, { value: { frames: new WeakMap(), seen: new WeakSet(), wrapped: new WeakSet() }, configurable: true });
+    Object.defineProperty(g, MARK, { value: { frames: new WeakMap(), seen: new WeakSet(), wrapped: new WeakSet(), bound: new WeakSet() }, configurable: true });
   }
+  // A seam an earlier copy of this module set up may lack what later copies keep.
+  if (!(g[MARK].bound instanceof WeakSet)) g[MARK].bound = new WeakSet();
   return g[MARK];
 }
 
@@ -112,6 +120,40 @@ function wrapServer(proto, seam) {
   seam.wrapped.add(proto);
 }
 
+/** Run one event of a stream that belongs to a request's body inside that request. */
+function resumed(frame, emitter, inherited, type, args) {
+  const ps = installProbeRuntime();
+  if (!ps || typeof ps.resumeRequest !== 'function') return inherited.call(emitter, type, ...args);
+  try {
+    return ps.resumeRequest(frame, () => inherited.call(emitter, type, ...args));
+  } catch (error) {
+    // The block has answered the request; the listener it stopped stops here, not the process.
+    if (!isBlock(error)) throw error;
+    return true;
+  }
+}
+
+/**
+ * Bind a stream the request is piped into to the request: each of its events runs inside it. The stream
+ * gets its own `emit`, calling the one it had; a stream that is not an emitter, is frozen, or is bound
+ * already is left as it is.
+ */
+function bindBodyStream(dest, frame, seam) {
+  if (!dest || typeof dest !== 'object' || seam.bound.has(dest)) return;
+  const inherited = dest.emit;
+  if (typeof inherited !== 'function' || !Object.isExtensible(dest) || Object.prototype.hasOwnProperty.call(dest, 'emit')) return;
+  seam.bound.add(dest);
+  const emit = function (type, ...args) {
+    return resumed(frame, this, inherited, type, args);
+  };
+  Object.defineProperty(emit, MARK, { value: true });
+  try {
+    Object.defineProperty(dest, 'emit', { value: emit, writable: true, configurable: true, enumerable: false });
+  } catch {
+    // A stream that takes no own property keeps its events outside the request.
+  }
+}
+
 function wrapIncoming(proto, seam) {
   if (!proto || seam.wrapped.has(proto)) return;
   const inherited = proto.emit;
@@ -119,18 +161,20 @@ function wrapIncoming(proto, seam) {
   const emit = function (type, ...args) {
     const frame = BODY_EVENTS.has(type) ? seam.frames.get(this) : undefined;
     if (frame === undefined) return inherited.call(this, type, ...args);
-    const ps = installProbeRuntime();
-    if (!ps || typeof ps.resumeRequest !== 'function') return inherited.call(this, type, ...args);
-    try {
-      return ps.resumeRequest(frame, () => inherited.call(this, type, ...args));
-    } catch (error) {
-      // The block has answered the request; the listener it stopped stops here, not the process.
-      if (!isBlock(error)) throw error;
-      return true;
-    }
+    return resumed(frame, this, inherited, type, args);
   };
   Object.defineProperty(emit, MARK, { value: true });
   Object.defineProperty(proto, 'emit', { value: emit, writable: true, configurable: true });
+  const pipe = proto.pipe;
+  if (typeof pipe === 'function' && !pipe[MARK]) {
+    const bound = function (dest, ...rest) {
+      const frame = seam.frames.get(this);
+      if (frame !== undefined) bindBodyStream(dest, frame, seam);
+      return pipe.call(this, dest, ...rest);
+    };
+    Object.defineProperty(bound, MARK, { value: true });
+    Object.defineProperty(proto, 'pipe', { value: bound, writable: true, configurable: true });
+  }
   seam.wrapped.add(proto);
 }
 

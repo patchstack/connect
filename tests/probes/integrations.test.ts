@@ -1,6 +1,8 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ProbeBuildSession, prologueEnd } from '../../src/probes/build.js';
@@ -73,6 +75,23 @@ describe('build sessions', () => {
     const file = join(fixture, 'node_modules', 'edgecases', 'index.js');
     expect(session.plan(readFileSync(file, 'utf8'), file)!.returnProbes).toBe(false);
     expect(new ProbeBuildSession({ returnProbes: ['edgecases'] }).plan(readFileSync(file, 'utf8'), file)!.returnProbes).toBe(true);
+  });
+
+  it('compile return probes in for node-forge and nodemailer whatever returnProbes says', () => {
+    const code = 'exports.parse = function parse(s) { return { s }; };';
+    const root = mkdtempSync(join(tmpdir(), 'ps-return-'));
+    const pkg = (name: string) => {
+      mkdirSync(join(root, 'node_modules', name, 'lib'), { recursive: true });
+      writeFileSync(join(root, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+      return join(root, 'node_modules', name, 'lib', 'index.js');
+    };
+    const other = pkg('other');
+    for (const name of ['node-forge', 'nodemailer']) {
+      const file = pkg(name);
+      expect(new ProbeBuildSession({ include: '*' }, 'node').plan(code, file)!.returnProbes, name).toBe(true);
+      expect(new ProbeBuildSession({ include: '*', returnProbes: ['other'] }, 'node').plan(code, file)!.returnProbes, name).toBe(true);
+    }
+    expect(new ProbeBuildSession({ include: '*' }, 'node').plan(code, other)!.returnProbes).toBe(false);
   });
 
   it('describe every module by key in the probe map, and keep names out of the code for Node targets', () => {
@@ -251,7 +270,7 @@ describe('Vite plugin', () => {
     // Asked to bundle, it bundles the packages with advisories, less those that load parts of themselves by name.
     const defaults = patchstackProbes({ bundleDependencies: true }).config({}, { command: 'build' })!.ssr.noExternal as string[];
     expect(defaults).toEqual(expect.arrayContaining(['qs', 'liquidjs', 'jsonata', 'handlebars']));
-    expect(ADVISORY_PACKAGES.filter((n) => !defaults.includes(n)).sort()).toEqual(['@adonisjs/bodyparser', '@mikro-orm/core', '@payloadcms/drizzle', 'jspdf', 'mongoose', 'next-auth', 'protobufjs', 'sequelize']);
+    expect(ADVISORY_PACKAGES.filter((n) => !defaults.includes(n)).sort()).toEqual(['@adonisjs/bodyparser', '@mikro-orm/core', '@payloadcms/drizzle', 'jspdf', 'mongoose', 'mysql2', 'next-auth', 'protobufjs', 'sequelize', 'sharp']);
     expect((patchstackProbes({ include: ['*', 'mongoose'], bundleDependencies: true }).config({}, { command: 'build' })!.ssr.noExternal as string[])).toContain('mongoose');
     const external = await build('external', patchstackProbes({ bundleDependencies: false }));
     expect(external).not.toContain('edgecases@1.0.0');

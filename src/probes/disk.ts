@@ -42,6 +42,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
 import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
 import { compiler, planProbes, renderPlan } from './transform.js';
+import { returnProbesFor } from './advisory-packages.js';
 
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
@@ -151,7 +152,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           continue;
         }
         const source = utf8(bytes);
-        const returnProbes = Array.isArray(options.returnProbes) ? options.returnProbes.includes(name) : options.returnProbes === true;
+        const returnProbes = returnProbesFor(name, options.returnProbes);
         let plan;
         try {
           plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true, patchSites: patches(found.name, found.rel) });

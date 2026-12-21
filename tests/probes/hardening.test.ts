@@ -198,6 +198,21 @@ describe('probes lint', () => {
     expect(probeRuleLintProblems({ ...rule, check: { on: 'arg:0', type: 'deniedKeys', value: ['__proto__'] } }).warnings.join()).toMatch(/walks the value/);
     expect(probeRuleLintProblems({ ...rule, check: { on: 'arg:0', type: 'maxLength', value: 5 } })).toEqual({ errors: [], warnings: [] });
   });
+
+  it('warns on a typeof that reads as "is" and on names objects usually inherit', async () => {
+    const { probeRuleLintProblems } = await import('../../src/protect/probes/rules.js');
+    const rule = { id: 'b', probe: { package: 'lib', function: 'f' }, mode: 'block' };
+    const warnings = (check: unknown) => probeRuleLintProblems({ ...rule, check }).warnings.join(' | ');
+    // typeof holds where the type is not one of those listed.
+    expect(warnings({ on: 'arg:1', type: 'typeof', value: 'string' })).toMatch(/holds where the value is NOT a string: for "is a string", put it under not/);
+    expect(warnings({ all: [{ on: 'arg:0', type: 'present' }, { on: 'arg:1', type: 'typeof', value: ['function'] }] })).toMatch(/NOT a function/);
+    expect(warnings({ not: { on: 'arg:1', type: 'typeof', value: 'string' } })).toBe('');
+    expect(warnings({ on: 'arg:0.constructor', type: 'typeof', value: ['object', 'string', 'number'] })).toBe('');
+    // Checks read own properties only: a DOM node's nodeType is on its prototype.
+    expect(warnings({ on: 'arg:0.nodeType', type: 'equals', value: 1 })).toMatch(/reads nodeType, usually inherited rather than own/);
+    expect(warnings({ on: 'arg:0', type: 'equals', ref: 'this.documentElement.tagName' })).toMatch(/documentElement, tagName/);
+    expect(warnings({ on: 'arg:0.type', type: 'equals', value: 1 })).toBe('');
+  });
 });
 
 describe('probe rules from the bundled snapshot and refused updates', () => {

@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
 import { runInThisContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { transformProbes } from '../../src/probes/transform.js';
@@ -71,6 +72,37 @@ describe('Node server seam', () => {
         res.end('routed');
         return;
       }
+      if (req.url!.startsWith('/piped')) {
+        // A parser the request is piped into (busboy, under multer and express-fileupload): its
+        // listeners run in `finish` or `close`, which the stream emits in a tick of its own.
+        let body = '';
+        const event = req.url!.includes('close') ? 'close' : 'finish';
+        const sink = new Writable({ write(chunk, _encoding, done) { body += chunk; done(); } });
+        sink.on(event, () => res.end(`parsed ${lib.parse(body)}`));
+        req.pipe(sink);
+        return;
+      }
+      if (req.url!.startsWith('/deferred')) {
+        // busboy 0.x: its own `emit` defers `finish` until the parts are read, then emits it in a tick.
+        const boy: any = new Writable({ write(chunk, _encoding, done) { boy.body += chunk; done(); } });
+        boy.body = '';
+        boy.done = false;
+        const writableEmit = Writable.prototype.emit;
+        boy.emit = undefined;
+        delete boy.emit;
+        Object.setPrototypeOf(boy, Object.create(Writable.prototype, {
+          emit: { value(this: any, type: string, ...args: unknown[]) {
+            if (type === 'finish' && !this.done) {
+              process.nextTick(() => { this.done = true; this.emit('finish'); });
+              return false;
+            }
+            return writableEmit.call(this, type, ...args);
+          } },
+        }));
+        boy.on('finish', () => res.end(`parsed ${lib.parse(boy.body)}`));
+        req.pipe(boy);
+        return;
+      }
       // A body parser: the body is parsed in the stream's `end` listener, which nothing catches.
       let body = '';
       req.setEncoding('utf8');
@@ -103,6 +135,15 @@ describe('Node server seam', () => {
     expect(blocked.status).toBe(403);
     expect(await send('POST', '/body', 'fine')).toEqual({ status: 200, body: 'parsed fine' });
     expect(probeStatus()!.stats.blocked).toBe(1);
+  });
+
+  it('runs the events of a stream the request is piped into inside the request: finish, close, and a deferred finish', async () => {
+    for (const path of ['/piped', '/piped-close', '/deferred']) {
+      expect(await send('POST', path, 'ok'), path).toEqual({ status: 200, body: 'parsed ok' });
+      expect((await send('POST', path, 'x'.repeat(64 * 1024))).status, path).toBe(403);
+      expect(await send('POST', path, 'fine'), path).toEqual({ status: 200, body: 'parsed fine' });
+    }
+    expect(probeStatus()!.stats.blocked).toBe(3);
   });
 
   it('passes every other server event on with its own arguments, and other errors unchanged', async () => {

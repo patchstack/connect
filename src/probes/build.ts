@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/runtime.js';
-import { ADVISORY_PACKAGES } from './advisory-packages.js';
+import { ADVISORY_PACKAGES, returnProbesFor } from './advisory-packages.js';
 import { EDGE_FRAMEWORK_PROFILES, fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';
 import { isInstrumented, renderPlan, TRANSFORM_VERSION, type ProbePlan, type RawSourceMap } from './transform.js';
@@ -171,7 +171,7 @@ export class ProbeBuildSession {
     const returnProbes = this.options.returnProbes;
     try {
       const { plan } = cachedPlan(buildCache(this.options.cacheDir), file, code, {
-        returnProbes: Array.isArray(returnProbes) ? name !== null && returnProbes.includes(name) : returnProbes === true,
+        returnProbes: returnProbesFor(name, returnProbes),
         trivialFunctions: this.options.trivialFunctions === true,
         patchSites: found !== null && this.patches(found.name, found.rel),
       });

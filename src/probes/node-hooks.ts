@@ -13,6 +13,7 @@ import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { packageFileOf } from './build.js';
 import { fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
+import { returnProbesFor } from './advisory-packages.js';
 import { registrationFlags, renderPlan, TRANSFORM_VERSION } from './transform.js';
 
 export interface ProbeHookOptions {
@@ -95,8 +96,7 @@ type Registry = NonNullable<ReturnType<typeof installProbeRuntime>>;
 function createTransform(options: ProbeHookOptions, ps: Registry | null, cacheFile: string): Transform {
   const cacheDir = options.cacheDir === false ? null : (options.cacheDir ?? defaultCacheDir());
   const cache = openPlanCache(cacheDir, cacheFile);
-  const returnFor = (name: string) =>
-    Array.isArray(options.returnProbes) ? options.returnProbes.includes(name) : options.returnProbes === true;
+  const returnFor = (name: string) => returnProbesFor(name, options.returnProbes);
   const patches = patchSiteFilter(options.patchSites);
   let compilerMissing = false;
   return (file, source, name) => {
