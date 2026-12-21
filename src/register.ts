@@ -23,12 +23,13 @@ if (configuredRulesUrl !== undefined && (!pulseRulesUrl || /[?#]/.test(pulseRule
 const probes = process.env.PATCHSTACK_PROBES === '1';
 if (probes) {
   const { installProbeHooks } = await import('./probes/node-hooks.js');
-  const { probeSettings } = await import('./probes/settings.js');
+  const { instrumentsNextServer, probeSettings } = await import('./probes/settings.js');
   // PATCHSTACK_PROBES_INCLUDE / _EXCLUDE / _RETURN, or the `probes` object of .patchstackrc.json.
   const settings = probeSettings();
   for (const problem of settings.problems) console.warn(`[patchstack] dormant probes: ${problem}`);
   const hooks = installProbeHooks({ include: settings.include, exclude: settings.exclude, returnProbes: settings.returnProbes });
   if (!hooks.installed) console.warn(`[patchstack] dormant probes are not installed: ${hooks.reason}`);
+  else if (instrumentsNextServer(settings)) (await import('./probes/next-server.js')).installNextServerSeam();
 }
 
 const deploymentFile = process.env.PATCHSTACK_DEPLOYMENT_FILE;

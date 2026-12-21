@@ -146,11 +146,33 @@ a block may reject `fn`'s promise in its own promise chain; pass `awaited: false
 caller does not. `onBlock(error)` in `request` is called before a block is thrown inside the request, for a
 server that catches errors itself and would otherwise answer something else.
 
+### Next.js servers (`next start`, standalone `server.js`)
+
+`next start` and a standalone build's `server.js` run Next.js's own server from `node_modules`, which a
+build plugin never sees. The Next.js preload instruments it as it loads and connects each request to the
+probe runtime:
+
+```sh
+NODE_OPTIONS="--import @patchstack/connect/probes/next" next start
+node --import @patchstack/connect/probes/next .next/standalone/server.js
+```
+
+It installs the load-time hooks with `include: ['*', 'profile:nextjs']` (the default set plus Next.js's
+Node server and request runtimes, see below) and a request seam: every `request` and `upgrade` event
+of Node's HTTP and HTTPS servers runs as a probe request with awaited semantics. Next.js catches what its
+handlers throw and would answer a block with its own 500 page, or close an upgrade socket; the seam answers
+403 the moment a probe blocks instead, and discards what Next.js writes to that response afterwards.
+The seam wraps the servers' `emit`: it is the one place every Next.js version and both server entry
+points pass through, and it does not depend on Next.js internals. A preload is the only place it can go
+before Next.js loads its server modules and opens its server: `instrumentation.ts` runs after both.
+`@patchstack/connect/probes/register` and `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`
+install the same seam when their include list covers the Next.js server.
+
 ### Instrumentation
 
 | Environment | How |
 |---|---|
-| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. What they instrument comes from `PATCHSTACK_PROBES_INCLUDE` and `PATCHSTACK_PROBES_EXCLUDE` (comma-separated entries, as for `include` below), or the `probes` object of `.patchstackrc.json` in the working directory (`{ "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false } }`); the environment wins. `PATCHSTACK_PROBES_RETURN=1` compiles return-value probes in. Node 24 and later: `module.registerHooks`. Node 18.19 to 23: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v3.json`, and `plans-v3-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
+| Node, no build step | `node --import @patchstack/connect/probes/register app.js`, or `PATCHSTACK_PROBES=1` with `@patchstack/connect/register`. What they instrument comes from `PATCHSTACK_PROBES_INCLUDE` and `PATCHSTACK_PROBES_EXCLUDE` (comma-separated entries, as for `include` below), or the `probes` object of `.patchstackrc.json` in the working directory (`{ "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false } }`); the environment wins. `PATCHSTACK_PROBES_RETURN=1` compiles return-value probes in. For Next.js, see the Next.js preload above. Node 24 and later: `module.registerHooks`. Node 18.19 to 23: CommonJS files (and ES modules loaded with `require()`) as Node's own loader compiles them, ES modules through an off-thread `module.register` loader. Plans (where the probes go, never code) are cached in `node_modules/.cache/patchstack-probes/` (`plans-v3.json`, and `plans-v3-esm.json` for the loader thread, written shortly after its last new plan); a cached plan is used only if it fits the file, and TypeScript is loaded only for files the cache does not have. |
 | Vite, SvelteKit, Astro, Remix, TanStack Start | `patchstackProbes()` from `@patchstack/connect/probes` in `plugins`. Server and edge environments only (`client: true` to include the browser). On `vite build` it lists the packages in `include` (by default those with published advisories, `ADVISORY_PACKAGES`) in `ssr.noExternal`, so they are bundled and get probes, unless the config sets `ssr.noExternal` itself or `bundleDependencies: false`; packages in `ssr.external` stay external. Not every dependency: some packages do not survive being bundled. The rest get probes from the load-time hooks or `probes instrument`. If a build that bundled dependencies fails, the plugin says how to turn that off. Works under plain Rollup. |
 | Nuxt, Nitro | `modules: [patchstackProbesNuxt()]` in the Nuxt config, or `modules: [patchstackProbesNitro()]` in the Nitro config. Adds the plugin to Nitro's own Rollup build; presets that run outside Node get the edge target; Node presets bundle their dependencies (`noExternals`) unless `bundleDependencies: false`. |
 | esbuild | `patchstackProbesEsbuild()` in `plugins`. Node and neutral platforms; `client: true` for `platform: 'browser'`, or `target: 'edge'` for a Worker built as a browser bundle. Put it before plugins that load files themselves: it instruments files in the `file` namespace only. |
@@ -437,3 +459,26 @@ Studied and not covered:
 
 Also studied, expressible, and left out to keep the suite to 40 cases: GHSA-6rw7-vpxm-498p (qs), GHSA-6w63-h3fj-q4vw (fast-xml-parser), GHSA-72xf-g2v4-qvf3 (tough-cookie), GHSA-776f-qx25-q3cc (xml2js), GHSA-78xj-cgh5-2h22 (ip), GHSA-cqmj-92xf-r6r9 (socket.io-parser), GHSA-jr5f-v2jv-69x6 (axios), GHSA-pppg-cpfq-h7wr (jsonpath-plus), GHSA-qwcr-r2fm-qrc7 (body-parser), GHSA-wc69-rhjr-hc9g (moment).
 <!-- coverage:end -->
+
+### Next.js advisories
+
+`tests/fixtures/probes/nextjs-advisories` holds reduced stand-ins for the `next` files where eight Next.js
+security fixes land, at the published file paths and function names, and `tests/probes/nextjs-advisories.test.ts`
+runs them, instrumented with `profile:nextjs`, in every Node environment the npm cases use (Next.js's Node
+server does not run on edge runtimes). The rules check the input each fix rejects:
+
+| Advisory | Fixture | Probe target | Check |
+|---|---|---|---|
+| GHSA-9qr9-h5gf-34mp | next@15.5.6 | `dist/compiled/next-server/app-page.runtime.prod.js` `getOutlinedModel` (`scope: caller`) | a reference path with a `__proto__`, `constructor` or `prototype` segment |
+| GHSA-c4j6-fc7j-m34r | next@15.5.6 | `dist/server/lib/router-utils/proxy-request.js` `proxyRequest` | an upgrade (`arg:3` present) whose request URL is absolute |
+| GHSA-8887-pcm3-cj28 | next@15.5.6 | `dist/server/image-optimizer.js` `detectContentType` | TIFF magic bytes |
+| GHSA-2xp9-vwfh-vxw4 | next@15.5.6 | `dist/server/image-optimizer.js` `detectContentType` | AVIF brand at bytes 4 to 11 |
+| GHSA-p293-qw3h-jr36 | next@15.5.6 | `dist/server/lib/incremental-cache/file-system-cache.js` `FileSystemCache.getFilePath` | a `..` segment or a backslash in the cache key |
+| GHSA-492v-c6pp-mqqv | next@15.5.6 | `dist/server/web/utils.js` `normalizeNextQueryParam` | a query key with the `nxtP` or `nxtI` prefix |
+| GHSA-f82v-jwr5-mffw | next@15.2.2 | `dist/server/lib/server-ipc/utils.js` `filterInternalHeaders` | an incoming `x-middleware-subrequest` header |
+| GHSA-7gfc-8cq8-jh5f | next@14.2.14 | `dist/server/base-server.js` `Server.attachRequestMeta` | `__nextLocale` keys in the query (apps without i18n) |
+
+In the published packages, some of these functions share their name with an export getter defined
+before them in the same file, so a rule names the second (`filterInternalHeaders#2`), or uses the
+function's fingerprint. `tests/probes/next-integration.test.ts` runs `next start` with the Next.js preload
+on a real build when `PS_TEST_NEXT_APP` names one, and checks that a block inside Next.js is answered 403.

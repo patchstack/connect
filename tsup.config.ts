@@ -100,6 +100,17 @@ export default defineConfig([
     external: ['typescript'],
   },
   {
+    // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
+    // the Next.js server's request seam.
+    entry: { 'probes-next': 'src/probes/next.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node20',
+    external: ['typescript'],
+  },
+  {
     // The off-thread loader the load-time path registers before Node 24, for ES modules.
     entry: { 'probes-loader': 'src/probes/loader.ts' },
     format: ['esm'],

@@ -59,6 +59,9 @@
     "./probes/register": {
       "import": "./dist/probes-register.js"
     },
+    "./probes/next": {
+      "import": "./dist/probes-next.js"
+    },
     "./protect": {
       "workerd": "./dist/protect.edge.js",
       "worker": "./dist/protect.edge.js",
