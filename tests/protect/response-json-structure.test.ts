@@ -157,8 +157,8 @@ describe('the cost of checking a JSON document', () => {
     // Compared with the same rules over the same bytes made invalid by one leading character, so the
     // verdict is about what the structure check adds.
     expect(json / await read('x' + large)).toBeLessThan(6);
-    // Four times the document: a linear check reads about four times as much, a rescan from every
-    // token about sixteen.
+    // Four times the document: a check that reads each character a fixed number of times reads about
+    // four times as much, a rescan from every token about sixteen.
     expect(json / await read(small)).toBeLessThan(5);
   });
 
