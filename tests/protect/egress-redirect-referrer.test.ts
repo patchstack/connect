@@ -131,7 +131,7 @@ describe('egress redirect following sends the referrer Fetch sends', () => {
     await guard();
     const guarded = await referers(() => fetch(`${a}/r?rp=no-referrer`, unsafeInit()));
     expect(guarded).toEqual([full(), undefined]);
-    // Node 24 sends none too; Node 20 and 22 send the referrer's origin, which the guard does not.
+    // Node 24 sends none too; Node 22 sends the referrer's origin, which the guard does not.
     expect(native[0]).toBe(full());
     expect([undefined, `${a}/`]).toContain(native[1]);
     // On a same-origin redirect as well.
@@ -150,7 +150,7 @@ describe('egress redirect following sends the referrer Fetch sends', () => {
   it('never sends more than native when a later redirect widens the policy', async () => {
     // Node's fetch sends less than the standard under these policies; a later unsafe-url redirect
     // must not bring back what an earlier hop left out. Node 24 sends the full referrer to the same
-    // origin under no-referrer-when-downgrade, where Node 20 and 22 and the guard send its origin.
+    // origin under no-referrer-when-downgrade, where Node 22 and the guard send its origin.
     const policies: ReferrerPolicy[] = [
       'same-origin',
       'origin-when-cross-origin',
@@ -181,7 +181,7 @@ describe('egress redirect following sends the referrer Fetch sends', () => {
     const native = await referers(() => nativeFetch(a + path, unsafeInit()));
     await guard();
     const guarded = await referers(() => fetch(a + path, unsafeInit()));
-    // Node 24 reads it as no-referrer; Node 20 and 22 then send the origin. The standard ignores it.
+    // Node 24 reads it as no-referrer; Node 22 then sends the origin. The standard ignores it.
     expect(guarded).toEqual([full(), undefined]);
     expect([undefined, `${a}/`]).toContain(native[1]);
   });
@@ -204,7 +204,7 @@ describe('egress redirect following sends the referrer Fetch sends', () => {
     const nativeNone = await referers(() => nativeFetch(request()));
     const nativeNo = await referers(() => nativeFetch(request('no-referrer')));
     await guard();
-    // Node 20 and 22 keep the Request's referrer; Node 24 copies a Request without it and sends none.
+    // Node 22 keeps the Request's referrer; Node 24 copies a Request without it and sends none.
     expect(await referers(() => fetch(request()))).toEqual(nativeNone);
     const guardedNo = await referers(() => fetch(request('no-referrer')));
     expect(guardedNo[0]).toBe(nativeNo[0]);

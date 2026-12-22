@@ -1,3 +1,5 @@
+import { monotonicNow } from '../engine/rule-request.js';
+
 /**
  * The request header that asks the guard to fetch its rules now, during that request. Patchstack sends it
  * to the live app after the site's rules change, so the change applies without waiting for the interval.
@@ -18,8 +20,11 @@ export const SYNC_HEADER = 'x-patchstack-sync';
  *
  * `check()` returns null when nothing is due, or `{promise, wait}`: `wait` says whether this request
  * should hold for `promise`.
+ *
+ * Deadlines are kept on a monotonic clock, so a wall-clock step back neither postpones a refresh by the size
+ * of the step nor, stepped forward, makes every request wait.
  */
-export function requestRefresh(tick, {intervalMs, backgroundMs = 0, timeoutMs, forceGapMs = 15_000, now = Date.now} = {}) {
+export function requestRefresh(tick, {intervalMs, backgroundMs = 0, timeoutMs, forceGapMs = 15_000, now = monotonicNow} = {}) {
   let due = now() + intervalMs;
   let backgroundDue = now() + backgroundMs;
   let lastForced = -Infinity;

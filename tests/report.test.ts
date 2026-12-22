@@ -240,7 +240,7 @@ describe('renderSummary', () => {
     const unchecked = summary({ vulnerable: 0, outdated: 2, total: 68, checkComplete: false, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
     const lines = renderSummary(report({ checked: 68, findings: unchecked }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });
 
-    expect(lines).toContain('### 🛡️ Checked 68 packages: could not check for vulnerabilities yet');
+    expect(lines).toContain('### 🛡️ Found 68 packages: could not check them for vulnerabilities yet');
     expect(lines).toContain('Patchstack will check them again shortly.');
     expect(lines).toContain('Vulnerabilities not checked yet · 2 packages outdated');
     expect(lines.join('\n')).not.toMatch(/no known vulnerabilities/i);
@@ -361,6 +361,16 @@ describe('renderNext', () => {
   it('asks where the app is hosted when the project does not say', () => {
     const lines = renderNext({ ...notConnected, connected: true }, context, { ...options, goLive: null });
     expect(lines[lines.length - 1]).toBe('Where is your app hosted? Say its name: Vercel, Netlify or Lovable.');
+  });
+
+  it('tells a widget project how to open the panel on the live site, after the production deploy', () => {
+    const production = { ...context, environment: 'production' as const };
+    const lines = renderNext({ ...notConnected, connected: true }, production, {
+      ...options,
+      liveWidget: ['On your live site, open https://example.com/#patchstack to see the Patchstack panel.', "Visitors don't see it."],
+    });
+    expect(lines.join('\n')).toContain('open https://example.com/#patchstack');
+    expect(renderNext({ ...notConnected, connected: true }, production, options).join('\n')).not.toContain('#patchstack');
   });
 
   it('says publish, not protect, for an app with no server', () => {

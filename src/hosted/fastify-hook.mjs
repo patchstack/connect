@@ -3,8 +3,8 @@ import { pathToFileURL } from 'node:url';
 import { patchstackFastify } from '../protect/templates/fastify-plugin.js';
 
 export function installFastifyHook(protection) {
-  if (typeof nodeModule.registerHooks !== 'function' || !process.features.require_module) {
-    throw new Error('The Patchstack Fastify preload needs Node module hooks and require(esm).');
+  if (typeof nodeModule.registerHooks !== 'function') {
+    throw new Error('The Patchstack Fastify preload needs Node 22.15 or later (module.registerHooks).');
   }
   const entry = process.argv[1];
   if (!entry) throw new Error('The Patchstack Fastify preload needs an application entry file.');

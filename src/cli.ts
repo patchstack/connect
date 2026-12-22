@@ -57,7 +57,7 @@ import {
   hasWidgetChoice,
 } from './config.js';
 import { painter, renderBox, renderFindings, renderLogo } from './art.js';
-import { detectHost, HOST_NAMES, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
+import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
 import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
 import {
   buildInjectionSnippet,
@@ -1689,12 +1689,12 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     }
     if (heldBuilds !== null || !installed.ok || before.installed === null) {
       const lockfileNote = before.packageManager === 'pnpm' ? lockfileRestoreMessage(restoreLockfileAfterFailedAdd(cwd, beforeAdd)) : null;
-      if (lockfileNote !== null) console.error(lockfileNote);
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)
           : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`,
       );
+      if (lockfileNote !== null) console.error(lockfileNote);
       if (quiet) console.log(SETUP_NOT_FINISHED);
       return 1;
     }
@@ -1925,9 +1925,11 @@ async function runNext(args: ParsedArgs): Promise<number> {
   const link = config.endpointTrusted !== false ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
   const context = { ...guideNextStepContext(state), noServer: !state.protectionApplicable };
   const host = detectHost(cwd);
+  const widget = state.widgetInstalled ? { url: await liveSiteUrl(cwd) } : undefined;
   const lines = renderNext(guideProgress(state, { connected }), context, {
     link,
-    goLive: host !== null ? renderGoLive(host, { useColor: false }) : null,
+    goLive: host !== null ? renderGoLive(host, { useColor: false, widget }) : null,
+    liveWidget: widget !== undefined ? liveWidgetLines(widget.url) : undefined,
     hosts: Object.values(HOST_NAMES).filter((name) => name !== HOST_NAMES['cloudflare-workers']),
   });
   if (!process.stdout.isTTY) console.log(NEXT_INTRO);
@@ -2051,6 +2053,15 @@ async function runWidget(args: ParsedArgs): Promise<number> {
   return 0;
 }
 
+/** The site's public address when the project or its build environment states one; null otherwise. */
+async function liveSiteUrl(cwd: string): Promise<string | null> {
+  try {
+    return (await resolveConfig({ cwd, detectSiteIdentity: true })).siteUrl ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * How to add the key to this project's host and deploy. Sends nothing; on Vercel it adds the credential file
  * to `.vercelignore`, because the Vercel CLI uploads whatever that file does not exclude.
@@ -2072,7 +2083,8 @@ async function runGoLive(args: ParsedArgs): Promise<number> {
     return 1;
   }
   const vercelIgnore = host === 'vercel' ? await ensureVercelIgnored(process.cwd()) : undefined;
-  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore })) console.log(line);
+  const widget = (await collectGuideState(process.cwd())).widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
+  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget })) console.log(line);
   return 0;
 }
 

@@ -325,7 +325,8 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
     const worst = (['high', 'medium', 'low'] as const).find((level) => findings.severity[level] > 0);
     headline = `${checked ?? 'Patchstack'}: ${vulnerabilities} ${vulnerabilities === 1 ? 'vulnerability' : 'vulnerabilities'} in ${findings.vulnerable} ${findings.vulnerable === 1 ? 'package' : 'packages'}${worst !== undefined ? ` (highest severity: ${worst})` : ''}`;
   } else if (counted && !findings.checkComplete) {
-    headline = `${checked ?? 'Patchstack'}: could not check for vulnerabilities yet`;
+    const found = report.checked !== undefined ? `Found ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : null;
+    headline = found !== null ? `${found}: could not check them for vulnerabilities yet` : 'Patchstack could not check for vulnerabilities yet';
   } else if (counted) {
     headline = `${checked ?? 'Patchstack'}: no known vulnerabilities`;
   } else {
@@ -429,6 +430,8 @@ export interface NextOptions {
   link: string | null;
   /** The go-live steps for the project's host, as `go-live` prints them without colour; null when the host is not known. */
   goLive: string[] | null;
+  /** How the owner opens the widget on the live site, for a project that has it; see `liveWidgetLines`. */
+  liveWidget?: string[];
   /** The hosts `go-live --host` knows, by name, to ask which one when the host is not known. */
   hosts: string[];
 }
@@ -462,7 +465,9 @@ export function renderNext(progress: Progress, context: NextStepContext, options
     return lines;
   }
   lines.push(...nextStepLines(next, context), '');
-  if (next === 'deployed') return [...lines, '_Your Patchstack dashboard shows your live app once it reports in._'];
+  if (next === 'deployed') {
+    return [...lines, ...(options.liveWidget ?? []).flatMap((line) => [line, '']), '_Your Patchstack dashboard shows your live app once it reports in._'];
+  }
   return [...lines, `When that's done, say **${NEXT_REPLY}**.`];
 }
 

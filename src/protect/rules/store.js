@@ -1,4 +1,5 @@
-// Rule cache as a TIERED store of a `{ bundle, etag, buildId, matchedBuildId, source }` envelope:
+// Rule cache as a TIERED store of a `{ bundle, etag, variant, fetchedAt, buildId, matchedBuildId, source }`
+// envelope:
 //   1. memory     — always present; last-known-good within the process. Survives refreshes and is
 //                   the fallback when the disk isn't writable (read-only FS, sandbox).
 //   2. durable    — filesystem (default, via `cacheDir`) OR a pluggable adapter (`ruleCache`, e.g.
@@ -81,11 +82,21 @@ async function sha256Hex(text) {
   }
 }
 
+// A revalidation that changed nothing still moves `fetchedAt`, and that is kept in memory at once. The durable
+// copy is rewritten for it at most this often, so an unchanged ruleset checked every 30 seconds does not cost
+// a file write and an fsync each time, while a restart still finds an age no more than this far behind.
+export const REVALIDATION_PERSIST_MS = 3_600_000;
+
 export function makeStore(options = {}) {
   let mem = null;
   const durable = durableTier(options);
   let identity;
   const identityOf = () => (identity ??= sourceIdentity(options));
+  // When the durable copy was last written, by `fetchedAt`. Null until this store wrote or read one.
+  let persistedFetchedAt = null;
+  // The ETag of the last update this guard refused, and the request it answered. In memory only: it saves
+  // re-downloading the same refused bundle on every check, and a restart asking once more costs one download.
+  let refused = null;
 
   return {
     async read() {
@@ -95,14 +106,36 @@ export function makeStore(options = {}) {
       const env = await durable.read();
       if (!env || env.source !== source) return null;
       mem = env;
+      persistedFetchedAt = env.fetchedAt;
 
       return env;
     },
-    async write(env) {
+    /**
+     * @param {object} env
+     * @param {{ revalidated?: boolean }} [how] `revalidated`: the source answered that `env` is unchanged
+     *   apart from `fetchedAt`, so the durable copy may wait (see REVALIDATION_PERSIST_MS).
+     */
+    async write(env, { revalidated = false } = {}) {
       if (!env) return;
       const stamped = { ...env, source: await identityOf() };
       mem = stamped;
+      if (
+        revalidated
+        && persistedFetchedAt !== null
+        && typeof stamped.fetchedAt === 'number'
+        && stamped.fetchedAt - persistedFetchedAt < REVALIDATION_PERSIST_MS
+      ) {
+        return;
+      }
+      persistedFetchedAt = typeof stamped.fetchedAt === 'number' ? stamped.fetchedAt : null;
       await durable.write(stamped);
+    },
+    /** The update last refused: `{ etag, variant, buildId }`, or null. */
+    refused() {
+      return refused;
+    },
+    noteRefused(marker) {
+      refused = marker && typeof marker.etag === 'string' && marker.etag !== '' ? { ...marker } : null;
     },
   };
 }
@@ -217,7 +250,7 @@ function randomSuffix() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-// Accept the current { bundle, etag, buildId, matchedBuildId } envelope, the older { bundle, etag }
+// Accept the current { bundle, etag, variant, fetchedAt, buildId, matchedBuildId } envelope, the older { bundle, etag }
 // one, and a legacy bare bundle (pre-envelope cache files).
 //
 // Two identity fields, and the difference between them is the whole point.
@@ -239,6 +272,12 @@ export function toEnvelope(value) {
     return {
       bundle: value.bundle,
       etag: value.etag ?? null,
+      // Which rules the etag was served for (see `ruleVariant`). Null for an envelope written before this
+      // was recorded, which then matches no request: it is fetched in full once rather than revalidated.
+      variant: typeof value.variant === 'string' ? value.variant : null,
+      // When the rules service last delivered or confirmed this bundle, in epoch milliseconds. Null when
+      // unknown, as for every envelope written before this was recorded.
+      fetchedAt: epochMs(value.fetchedAt),
       buildId,
       // A confirmation belongs to the presentation stored beside it. A crossed or partially written
       // envelope confirms nothing, even when one of its fields happens to name the current map.
@@ -248,7 +287,11 @@ export function toEnvelope(value) {
   }
   if (Array.isArray(value.firewall) || Array.isArray(value.whitelists)) {
     // legacy cache file: no source identity, so it matches no configured source
-    return { bundle: value, etag: null, buildId: null, matchedBuildId: null, source: null };
+    return { bundle: value, etag: null, variant: null, fetchedAt: null, buildId: null, matchedBuildId: null, source: null };
   }
   return null;
+}
+
+function epochMs(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
 }

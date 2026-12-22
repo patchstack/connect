@@ -171,7 +171,7 @@ describe('egress redirect following keeps integrity on the final response', () =
   });
 
   it('ignores the options of a token', async () => {
-    // Node 20 and 22 reject a token with options; Node 24 and the SRI specification ignore them.
+    // Node 22 rejects a token with options; Node 24 and the SRI specification ignore them.
     await guard();
     const response = await fetch(`${base}/redirect`, { integrity: `${sri('sha256')}?option` });
     expect(await response.text()).toBe(BODY);
@@ -268,7 +268,7 @@ describe('egress redirect following keeps the options of a caller Request', () =
     try {
       const origin = `http://127.0.0.1:${(echo.address() as { port: number }).port}`;
       const request = () => new Request(`${origin}/start`, { referrer: `${origin}/from` });
-      // Node 20 and 22 send it on both hops; Node 24 copies a Request without it and sends none.
+      // Node 22 sends it on both hops; Node 24 copies a Request without it and sends none.
       expect(await (await nativeFetch(request())).text()).toBe('ok');
       const native = referers.splice(0);
       expect(native).toHaveLength(2);

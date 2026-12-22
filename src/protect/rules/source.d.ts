@@ -8,4 +8,7 @@ export function resolveRules(
   firewall: Array<Record<string, unknown>>;
   synchronization?: { buildId: string | null; matched: boolean; mapRules: 'ready' | 'pending' | 'unknown'; etag: string | null };
   source: { ok: boolean; origin: 'api' | 'cache' | 'bundled' | 'empty'; reason?: string };
+  /** When the rules service last delivered or confirmed the rules in force (epoch ms), or null when unknown. */
+  fetchedAt: number | null;
 }>;
+export function bundledFetchedAt(rules: unknown): number | null;

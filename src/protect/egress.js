@@ -1,7 +1,7 @@
 // Egress guard MECHANISM only. Wraps the app's outbound calls so they can be screened; the
 // block DECISION is delegated to a caller-supplied `shouldBlock` predicate (which the runtime
 // builds from egress-phase rules — see defaults.js). No policy is hardcoded here.
-// WinterCG-first: always wraps the global `fetch` (Node 18+, Workers, Bun, Deno). On Node it
+// WinterCG-first: always wraps the global `fetch` (Node, Workers, Bun, Deno). On Node it
 // ALSO patches `node:http`/`node:https` so outbound calls made via those modules (axios, got,
 // the raw http client, …) — which never touch `fetch` — are screened too.
 
@@ -244,7 +244,7 @@ export function requestReferrer(referrer, policy, destination) {
     case 'strict-origin':
       return downgrade ? null : origin;
     // The standard sends the full referrer to the same origin under these three. Node's fetch never
-    // finds a referrer same-origin under the first two, and Node 20 and 22 send the third's origin only.
+    // finds a referrer same-origin under the first two, and Node 22 sends the third's origin only.
     case 'same-origin':
       return null;
     case 'origin-when-cross-origin':
@@ -270,7 +270,7 @@ const initIsEmpty = (init) =>
   init === null || init === undefined || REQUEST_INIT_MEMBERS.every((key) => init[key] === undefined);
 
 // Whether this runtime's Request keeps the referrer of a Request it copies. Node 24's does not, so its
-// fetch sends no Referer for a caller's Request; Node 20 and 22 keep it.
+// fetch sends no Referer for a caller's Request; Node 22 keeps it.
 let copyKeepsReferrer;
 function requestCopyKeepsReferrer() {
   if (copyKeepsReferrer === undefined) {

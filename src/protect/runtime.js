@@ -46,6 +46,7 @@ import { createFirewallLogReporter, resolveApiBase, telemetryEnabled } from './f
 import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
+import { monotonicNow } from './engine/rule-request.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -146,6 +147,18 @@ const DETECTION_STALE_MS = 10_000;
  * without any request waiting for it. An unchanged answer is a bodiless 304.
  */
 const BACKGROUND_CHECK_MS = 30_000;
+
+/**
+ * The rule refresh interval a guard with a live source uses when `refreshMs` is not set. Without one, a guard
+ * wired by hand would fetch its rules once at boot and never again. `refreshMs: 0` turns refreshing off.
+ */
+const DEFAULT_LIVE_REFRESH_MS = 300_000;
+
+/**
+ * Rules older than this are reported as stale: the rules service has not delivered or confirmed them for
+ * that long, so a rule published since may be missing.
+ */
+const RULE_AGE_WARNING_MS = 24 * 3_600_000;
 
 /**
  * A Vite plugin that screens the dev server (`vite`) and the preview server (`vite preview`). See
@@ -263,6 +276,10 @@ export async function createProtection(options = {}) {
   // check is slow, and the guard can always boot from last-known-good / the bundled fallback. Refreshes
   // keep the full budget. Override with { bootTimeoutMs }.
   const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : 5_000;
+  // One deadline for everything boot waits on: the credential exchange, the rules request, and the second
+  // attempt with the bundled reader when the key is refused. Each resolution gets what is left of it.
+  const bootDeadline = monotonicNow() + bootTimeoutMs;
+  const bootBudget = () => Math.max(1, Math.ceil(bootDeadline - monotonicNow()));
   // Resolved once and threaded through ctx: reading it is a filesystem hit on
   // runtimes that have one, and refreshes should not repeat it.
   // `let`: both are replaced at boot when the site refuses the key (see below).
@@ -326,7 +343,7 @@ export async function createProtection(options = {}) {
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
   let bundle = await resolveRules(options, store, {
-    timeoutMs: bootTimeoutMs,
+    timeoutMs: bootBudget(),
     pulseAuth: rulesAuth,
     detectionState: preFetchState,
   });
@@ -346,7 +363,7 @@ export async function createProtection(options = {}) {
     pulseAuth = undefined;
     rulesAuth = reader;
     bundle = await resolveRules(options, store, {
-      timeoutMs: bootTimeoutMs,
+      timeoutMs: bootBudget(),
       pulseAuth: rulesAuth,
       detectionState: stateFor(await cachedOrigin()).state,
     });
@@ -363,6 +380,9 @@ export async function createProtection(options = {}) {
   });
   let synchronization = bundle.synchronization ?? null;
   let lastCheckedAt = bundle.source?.ok ? Date.now() : null;
+  // When the rules service last delivered or confirmed the rules in force, as resolved: the cache entry's
+  // stamp, the stamp setup writes into a bundled rules file, or now for a fresh answer. Null when unknown.
+  let rulesFetchedAt = typeof bundle.fetchedAt === 'number' ? bundle.fetchedAt : null;
   let requestRefresher = null;
   let refreshStopped = false;
 
@@ -397,6 +417,27 @@ export async function createProtection(options = {}) {
     );
   };
   noteRuleSource(bundle.source);
+  // Rules the service has not delivered or confirmed for a long time, said once per stale spell. A guard that
+  // cannot reach the rules service otherwise runs its last rules indefinitely, which looks exactly like
+  // running current ones.
+  let staleWarned = false;
+  const noteRuleAge = () => {
+    if (!hasLiveSource || rulesFetchedAt === null) return;
+    const age = Date.now() - rulesFetchedAt;
+    if (age <= RULE_AGE_WARNING_MS) {
+      staleWarned = false;
+      return;
+    }
+    if (staleWarned) return;
+    staleWarned = true;
+    const message =
+      `Patchstack: the guard's rules were last delivered or confirmed by the rules service ` +
+      `${Math.floor(age / 3_600_000)} hours ago (${new Date(rulesFetchedAt).toISOString()}); rules published since ` +
+      'then are not in force. Check that the app can reach the Patchstack API and has a working credential.';
+    if (typeof onError === 'function') notify(onError, new Error(message), 'onError');
+    else console.warn(`[patchstack] ${message}`);
+  };
+  noteRuleAge();
   // ON by default for an enrolled site running Patchstack-delivered rules, and off otherwise — a local
   // install and a guard running its own bundle send nothing. That default is a change in what an
   // installed app does on the network, so it is disclosed in `AGENT-INSTALL.md` and in the option
@@ -1835,6 +1876,7 @@ export async function createProtection(options = {}) {
     mapRules: synchronization?.mapRules ?? 'unknown',
     etag: synchronization?.etag ?? null,
     lastCheckedAt,
+    rulesFetchedAt,
     source: {...ruleSource},
     mode,
     devSync: typeof process !== 'undefined' && process.env.PATCHSTACK_DEV_SYNC === '1',
@@ -2218,9 +2260,15 @@ export async function createProtection(options = {}) {
   // manual `protection.refresh()`, or an authenticated push (`protection.refreshHandler()`).
   const cwd = workingDirectory(options);
   const live = Boolean(options.siteUuid || options.token);
-  const refreshMs = rulesRefreshMs(options.refreshMs);
+  const configuredRefreshMs = rulesRefreshMs(options.refreshMs ?? undefined);
+  // A live guard refreshes unless told not to: `refreshMs: 0` (or any value that is not positive) is the
+  // opt-out, and leaving it unset is not.
+  const refreshDefaulted = live && configuredRefreshMs === undefined;
+  const refreshMs = refreshDefaulted ? DEFAULT_LIVE_REFRESH_MS : configuredRefreshMs;
   const refreshSecret = options.refreshSecret ?? (typeof process !== 'undefined' ? process.env.PATCHSTACK_REFRESH_SECRET : undefined);
-  const refreshable = live && (refreshMs > 0 || Boolean(refreshSecret));
+  // The manifest re-post rides only on a refresh the caller asked for. The default interval exists to keep
+  // rules current, and must not start scanning the project and posting from a guard that never did.
+  const refreshable = live && ((refreshMs > 0 && !refreshDefaulted) || Boolean(refreshSecret));
 
   // On the Patchstack for JavaScript (siteUuid) path, re-post the dependency manifest before re-fetching. A targeted
   // `npm install <pkg>` fires no npm lifecycle hook, so nothing else re-scans; reporting here lets
@@ -2239,6 +2287,10 @@ export async function createProtection(options = {}) {
 
   let recovery = null;
   const requestInterval = options.requestRefreshMs ?? refreshMs ?? 0;
+  // The 30-second background re-check is for guards whose interval was chosen for them by a template or the
+  // caller. A guard on the default interval refreshes every 5 minutes: on a request only once its rules are
+  // that old, which is what keeps a host that freezes between requests current.
+  const backgroundMs = refreshDefaulted && options.requestRefreshMs === undefined ? 0 : BACKGROUND_CHECK_MS;
   // A request-triggered refresh is the ONLY one a freeze-between-requests host runs — its background timer
   // never fires — and on such a host the fetch cannot continue after the response, so it has to finish
   // in-request. The old 250ms budget aborted a cold fetch mid-handshake, so the refresh never completed and
@@ -2267,6 +2319,8 @@ export async function createProtection(options = {}) {
     if (refreshStopped) return {ok:false};
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
+    rulesFetchedAt = typeof next.fetchedAt === 'number' ? next.fetchedAt : null;
+    noteRuleAge();
     mode = resolveMode(options, next);
     noteModeOverride(next);
     applyBundle(next);
@@ -2298,7 +2352,7 @@ export async function createProtection(options = {}) {
 
   requestRefresher = requestRefresh(() => runRefreshTick(true), {
     intervalMs: live && (options.token || rulesAuth) && Number.isFinite(requestInterval) && requestInterval > 0 ? Math.max(1000, requestInterval) : 0,
-    backgroundMs: BACKGROUND_CHECK_MS,
+    backgroundMs,
     timeoutMs: requestBudget,
   });
 
@@ -2317,16 +2371,17 @@ export async function createProtection(options = {}) {
   const startupDeadline = options.startupRulesRetry === true && localBuildId ? Date.now() + 60_000 : 0;
   const startupInterval = () => Date.now() < startupDeadline
     && (ruleSource.ok !== true || synchronization?.matched !== true || synchronization.mapRules !== 'ready') ? 5000 : undefined;
-  const loop = refreshMs > 0 && live
+  // Only with a credential to ask with: the site-addressed rules endpoint refuses a request without one, the
+  // credential is resolved once at boot, and asking again forever would change nothing. The boot warning
+  // above already says what is missing. A loop the caller configured runs regardless, as it always has.
+  const canAsk = Boolean(options.token || rulesAuth);
+  const loop = refreshMs > 0 && live && (canAsk || !refreshDefaulted)
     ? startRefresh(refreshTick, { refreshMs, startupInterval, onError })
     : null;
-  // No loop to try again later, and the first resolution was not clean: retry until it is, rather than
-  // serving stale or fallback rules for the life of the process. Only with a credential to ask with: the
-  // site-addressed rules endpoint refuses a request without one, the credential is resolved once at
-  // boot, and asking again every ten minutes forever would change nothing. The boot warning above
-  // already says what is missing.
-  const canAsk = Boolean(options.token || rulesAuth);
-  recovery = live && canAsk && !loop && ruleSource.ok === false ? startRecovery(refreshTick, { onError }) : null;
+  // The first resolution was not clean and no configured loop will try again soon: retry on a short,
+  // lengthening schedule until one is clean, rather than serving stale or fallback rules until the next
+  // interval or for the life of the process. The default loop's interval is long, so it does not replace this.
+  recovery = live && canAsk && (!loop || refreshDefaulted) && ruleSource.ok === false ? startRecovery(refreshTick, { onError }) : null;
 
   // One method, always present, that reaches everything holding a timer, a buffer or a process-wide
   // hook: the refresh loop, the block log, the detection reporter, the outbound screen. Always present
@@ -2551,18 +2606,33 @@ function vercelRequestContext() {
 }
 
 /**
+ * Supabase Edge Functions' runtime global, which carries its `waitUntil`, or null. A function there receives
+ * the request alone, so this global is the only place it can be reached.
+ */
+function edgeRuntimeContext() {
+  try {
+    const runtime = globalThis.EdgeRuntime;
+    return runtime && typeof runtime === 'object' && typeof runtime.waitUntil === 'function' ? runtime : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The host's way to keep work alive after the response (`waitUntil` on Cloudflare Workers), or null.
  *
  * Hosts offer it in different places, so it is found by shape: an execution-context argument beside the
  * request (a Worker's own `fetch(request, env, ctx)`), on the request itself, where Nitro and srvx put
  * it (`request.waitUntil`, `request.runtime.cloudflare.context`) because they call the app with the
- * request alone, or in Vercel's request context. A host that refuses the work is treated as offering none.
+ * request alone, in Vercel's request context, or on Supabase's `EdgeRuntime` global. A host that refuses the
+ * work is treated as offering none.
  */
 function hostWaitUntil(request, hostArgs) {
   const ctx = hostArgs.find((arg) => arg && typeof arg === 'object' && typeof arg.waitUntil === 'function')
     ?? (request && typeof request.waitUntil === 'function' ? request : null)
     ?? (typeof request?.runtime?.cloudflare?.context?.waitUntil === 'function' ? request.runtime.cloudflare.context : null)
-    ?? vercelRequestContext();
+    ?? vercelRequestContext()
+    ?? edgeRuntimeContext();
   if (!ctx) return null;
 
   return (promise) => {
