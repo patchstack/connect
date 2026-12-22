@@ -3,8 +3,9 @@
 import { createProtection, sentinelAnswer, startProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./rules.json";
 
-// The configuration probe rules the guard ships with apply as this file loads, to report only, so a rule
-// about a setting the app makes at startup sees it; the protection built on the first request takes them over.
+// The configuration and patch probe rules the guard ships with apply as this file loads (configuration
+// rules only report), so a setting the app makes, or an object it builds, at startup is seen or patched;
+// the protection built on the first request takes them over.
 startProbeRules([fallbackRules]);
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";

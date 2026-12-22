@@ -13,9 +13,9 @@ try {
   console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
 }
 
-// The configuration probe rules the guard already holds apply as this file loads, to report only, so a
-// rule about a setting the app makes at startup sees it; the protection built on the first request takes
-// them over. The last bundle it fetched wins over the bundled one, read as the rule store reads it.
+// The configuration and patch probe rules the guard already holds apply as this file loads (configuration
+// rules only report), so a setting the app makes, or an object it builds, at startup is seen or patched;
+// the protection built on the first request takes them over. The last bundle it fetched wins over the bundled one, read as the rule store reads it.
 let cachedRules;
 try {
   const cache = ".patchstack/patchstack-rules.json";
