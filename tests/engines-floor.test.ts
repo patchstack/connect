@@ -16,6 +16,7 @@ describe('the exact version a `>=` floor admits', () => {
     ['>=20.19.4', '20.19.4'],
     ['>=21', '21.0.0'],
     ['>= 22', '22.0.0'],
+    ['>=22.12.0', '22.12.0'],
   ] as const) {
     it(`${range} -> ${floor}`, () => {
       expect(floorOf(range)).toBe(floor);

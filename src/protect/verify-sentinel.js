@@ -47,7 +47,7 @@ function sameValue(a, b) {
  *
  * Web crypto is relied on rather than worked around. A verification only happens in a process the
  * harness started, the harness only starts what Node can load directly, and every runtime at this
- * package's supported floor (Node 20) has `crypto.subtle`. The guard on an edge runtime never takes
+ * package's supported floor (Node 22) has `crypto.subtle`. The guard on an edge runtime never takes
  * this branch, because nothing there sets a challenge. A build with no web crypto at all would read to
  * the harness as a seam the request did not reach — stated here rather than dressed as a third outcome
  * the caller cannot act on.
