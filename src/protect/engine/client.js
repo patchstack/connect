@@ -105,6 +105,8 @@ export class PatchstackRuleClient {
         // Experimental probe rules, carried only when the API sends them; validated with the bundle.
         ...(data.experimental_probes !== undefined ? { experimental_probes: data.experimental_probes } : {}),
         ...(data.experimental_site !== undefined ? { experimental_site: data.experimental_site } : {}),
+        // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
+        ...(data.experimental_egress_enable === true ? { experimental_egress_enable: true } : {}),
         // The switch that turns every probe rule off, carried only when it is on.
         ...(data.experimental_probes_off === true ? { experimental_probes_off: true } : {})
       };

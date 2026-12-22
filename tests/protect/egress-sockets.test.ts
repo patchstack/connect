@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { connect as netConnect, Socket, type AddressInfo } from 'node:net';
 import { installEgressGuard } from '../../src/protect/egress.js';
@@ -126,12 +126,46 @@ describe('egress screening at connect', () => {
     expect(globalThis.fetch).toBe(native);
     await off.stop();
 
-    const live = await createProtection({ rules: { firewall: [rule] }, mode: 'block', cache: false, reportDetections: false } as never);
+    // Rules bundled with the app never turn it on, the opt-in included: only the live service's do.
+    const bundled = await createProtection({ rules: { firewall: [rule], experimental_egress_enable: true }, mode: 'block', cache: false, reportDetections: false } as never);
+    expect(globalThis.fetch).toBe(native);
+    await bundled.stop();
+
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const liveWith = async (body: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const cacheDir = mkdtempSync(join(tmpdir(), 'ps-egress-optin-'));
+      const fetchImpl = async (url: string) => {
+        if (String(url).endsWith('/token')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 });
+        return new Response(JSON.stringify({ whitelists: [], whitelist_keys: {}, ...body }), { status: 200, headers: { 'content-type': 'application/json' } });
+      };
+      const protection: any = await createProtection({
+        siteUuid: '11111111-2222-4333-8444-555555555555', pulseAuth: 'the-secret-987', pulseRulesUrl: 'https://x.test/monitor/pulse',
+        ruleFetchImpl: fetchImpl, fetchImpl, reportDetections: false, cacheDir, mode: 'block', refreshMs: 0, ...extra,
+      } as never);
+      return { protection, done: async () => { await protection.stop(); rmSync(cacheDir, { recursive: true, force: true }); } };
+    };
+
+    // An upgrade whose delivered rules carry egress rules but not the opt-in leaves fetch alone.
+    const noFlag = await liveWith({ firewall: [rule] });
+    expect(globalThis.fetch).toBe(native);
+    await noFlag.done();
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const live = await liveWith({ firewall: [rule], experimental_egress_enable: true });
     expect(globalThis.fetch).not.toBe(native);
+    expect(warn.mock.calls.filter(([m]) => /outbound calls are now screened/.test(String(m)))).toHaveLength(1);
     await expect(fetch(`http://127.0.0.1:${target.port}/`)).rejects.toThrow(/Patchstack blocked/);
     expect(target.hits()).toBe(0);
-    await live.stop();
+    await live.done();
     expect(globalThis.fetch).toBe(native);
+
+    // egress: false wins over the opt-in.
+    const refused = await liveWith({ firewall: [rule], experimental_egress_enable: true }, { egress: false });
+    expect(globalThis.fetch).toBe(native);
+    await refused.done();
+    warn.mockRestore();
   });
 
   it('GHSA-cjq9: an image fetched from a name that resolves to a metadata address is refused', async () => {
@@ -193,7 +227,7 @@ describe('egress screening at connect', () => {
     let firewall: unknown[] = [];
     const fetchImpl = async (url: string) => {
       if (String(url).endsWith('/token')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 });
-      return new Response(JSON.stringify({ firewall, whitelists: [], whitelist_keys: {} }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ firewall, whitelists: [], whitelist_keys: {}, experimental_egress_enable: true }), { status: 200, headers: { 'content-type': 'application/json' } });
     };
     const { mkdtempSync, rmSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');

@@ -681,8 +681,9 @@ export async function createProtection(options = {}) {
 
   // Split the delivered ruleset by phase (default "request"), merging phase defaults +
   // per-call overrides. Detection is fully rule-driven — nothing hardcoded.
-  // How many egress rules the last bundle delivered; with `egress` unset, the guard is installed while
-  // there are any (see `syncLiveEgress`).
+  // How many egress rules the last bundle delivered from the live rules service with its opt-in
+  // (`experimental_egress_enable`); with `egress` unset, the guard is installed while there are any (see
+  // `syncLiveEgress`). Bundled rules, and live ones without the opt-in, never install it.
   let deliveredEgressCount = 0;
   let syncLiveEgress = () => {};
   const applyBundle = (delivered) => {
@@ -694,7 +695,9 @@ export async function createProtection(options = {}) {
     // With `egress` left unset, only delivered egress rules apply: the guard is there for them alone.
     const deliveredEgress = byPhase(incoming, 'egress');
     egressRules = options.egress === false ? [] : [...(localEgressApplies ? configuredEgressRules : []), ...deliveredEgress];
-    deliveredEgressCount = deliveredEgress.length;
+    const liveOptIn = delivered.experimental_egress_enable === true
+      && (delivered.source?.origin === 'api' || delivered.source?.origin === 'cache');
+    deliveredEgressCount = liveOptIn ? deliveredEgress.length : 0;
     engine = new RuleEngine({
       firewall: requestRules,
       whitelists: delivered.whitelists,
@@ -2438,8 +2441,9 @@ export async function createProtection(options = {}) {
   });
 
   // Egress interception wraps the global fetch, node:http/https and node:net. `egress: true` installs it
-  // now. Left unset, it is installed while the delivered rules carry egress rules and released when they
-  // stop, so a site turns it on from its rules without a restart and pays nothing for it until then;
+  // now. Left unset, it is installed while the rules the live service delivered (fetched now, or cached
+  // from a fetch) carry egress rules and its opt-in, and released when they stop, so a site turns it on
+  // from its rules without a restart and pays nothing for it until then. Bundled rules never turn it on.
   // `egress: false` (or `PATCHSTACK_EGRESS=0`) keeps it off.
   if (options.egress) {
     protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
@@ -2447,9 +2451,15 @@ export async function createProtection(options = {}) {
     let installing = null;
     let uninstall = null;
     let stopped = false;
+    let announced = false;
     syncLiveEgress = () => {
       const wanted = deliveredEgressCount > 0 && !stopped;
       if (wanted && !installing) {
+        if (!announced) {
+          announced = true;
+          // eslint-disable-next-line no-console
+          console.warn('[patchstack] outbound calls are now screened: the delivered rules turned on the egress guard (egress: false or PATCHSTACK_EGRESS=0 keeps it off)');
+        }
         installing = installEgressGuard(egressGuardOptions()).then((release) => {
           if (stopped || deliveredEgressCount === 0) {
             release();

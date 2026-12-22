@@ -539,8 +539,9 @@ export interface CreateProtectionOptions {
   /**
    * Screen the app's outbound calls (SSRF): wraps the global fetch and, on Node, node:http/https and the
    * connections they open. `true` installs it now with the configured egress rules. Left unset, it is
-   * installed while the delivered rules carry egress rules, with those alone, and released when they
-   * stop. `false` (or `PATCHSTACK_EGRESS=0`) keeps it off.
+   * installed while the rules the live rules service delivered carry egress rules and its explicit opt-in
+   * (`experimental_egress_enable`), with those rules alone, and released when they stop; bundled rules
+   * never install it. `false` (or `PATCHSTACK_EGRESS=0`) keeps it off.
    */
   egress?: boolean;
   /**

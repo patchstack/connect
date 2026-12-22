@@ -564,6 +564,8 @@ export function normalizeBundle(b, options = {}) {
     ...(enforcement === 'block' || enforcement === 'dry-run' ? { enforcement } : {}),
     ...(probes ? { experimental_probes: probes.accepted } : {}),
     ...(probesOff ? { experimental_probes_off: true } : {}),
+    // The service's opt-in to the outbound-call screen (see the runtime's `egress`), kept only when it is on.
+    ...(b?.experimental_egress_enable === true ? { experimental_egress_enable: true } : {}),
     // The site's own hostnames and values for probe rules, kept only when they read as such.
     ...((options.probes || options[HOLD_PROBE_RULES]) && b?.experimental_site !== undefined && siteFieldProblem(b.experimental_site) === null
       ? { experimental_site: b.experimental_site } : {}),

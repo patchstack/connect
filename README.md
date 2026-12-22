@@ -1066,9 +1066,11 @@ The egress guard refuses outbound calls to internal, loopback, link-local and cl
 `node:https` and the TCP and TLS connections those calls open.
 
 - **On and off.** `egress: true` installs it at start with the guard's own rules. Left unset, it is
-  installed while the rules Patchstack delivers for the site carry egress rules, and released when they
-  stop: a site turns it on without a restart, and an application without such rules runs with `fetch`
-  and `node:http` untouched. `egress: false` or `PATCHSTACK_EGRESS=0` keeps it off.
+  installed while the rules Patchstack delivers live for the site carry egress rules together with the
+  service's explicit opt-in, and released when they stop: a site turns it on without a restart, and an
+  application without such rules runs with `fetch` and `node:http` untouched. Rules bundled with the app
+  never turn it on. The first time it turns on, the guard logs one line. `egress: false` or
+  `PATCHSTACK_EGRESS=0` keeps it off.
 - **Allowlist.** `allowHosts`, and `PATCHSTACK_EGRESS_ALLOW` (comma-separated), name hosts the guard lets
   through whatever they resolve to: an internal service the application is meant to call.
 - **Resolve once, and connect to what was checked.** A name can resolve to a public address when it is
@@ -1104,8 +1106,8 @@ If the host configures startup through environment variables, add
 values, waits for the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable
-outbound screening now (left unset, egress rules delivered for the site turn it on; `PATCHSTACK_EGRESS=0`
-keeps it off). Connect defaults to block mode for this integration.
+outbound screening now (left unset, egress rules delivered live for the site with the service's opt-in turn it
+on; `PATCHSTACK_EGRESS=0` keeps it off). Connect defaults to block mode for this integration.
 
 Import `protection` from the same entry point to inspect its `synchronization`
 and `coverage()` or to mount a request adapter. Preloading alone does not attach
