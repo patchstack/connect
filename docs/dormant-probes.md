@@ -204,9 +204,11 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   `callDepth`, `countMatches`, `read` on a leaf, `$request.method`, `$request.query.<name>` and the
   `random_words` and `random_bytes` generators only to `experimental-9` and later.
   An `experimental-8` client also rejects a rule whose pattern is outside the
-  linear-time subset (below), so every pattern delivered to it should be in that subset. A cached bundle is revalidated (`If-None-Match`)
-  only by a fetch with the same claim, so a cache written without probes, or for an older format, never
-  earns a 304 that keeps probe rules from the guard.
+  linear-time subset (below), so every pattern delivered to it should be in that subset. The claim is
+  part of the rule variant a cached bundle is stored with, so the bundle is revalidated (`If-None-Match`)
+  only by a fetch with the same claim: a cache written without probes, or for an older format, never earns
+  a 304 that keeps probe rules from the guard. The coverage and rule-state headers below are not part of
+  the variant: they change with every load and activation, and do not change which rules are served.
 - `X-Patchstack-Probe-Coverage`, which instrumented code the process has loaded:
   `modules=N;packages=K;digest=…;site=…;list=express@4.21.2,qs@6.13.0,…` (the list cut at 2 KB, the digest
   over all of it), or `modules=0;reason=no-instrumented-code` (`reason=setup` from `setup`, which runs
@@ -215,6 +217,9 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   a rebuild. `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
   `values:bundle`, `values:local`), or `site=none`: with none, a check on `$site.hosts` is inconclusive.
   A guard created with `reportDetections: false` sends the counts and the digest without the list.
+- An update the guard refuses for its request rules still applies its probe rules, which are validated
+  one by one, and they keep running while the same refused update is revalidated; an update that says
+  nothing of probe rules leaves the running ones as they are.
 - `X-Patchstack-Probe-Rules`, once the guard runs probe rules (not on its first fetch), where each
   delivered probe rule stands, read at the fetch so modules loaded since count: `active=…;uninstrumented=…;unaffected=…;missing=…;pending=…;rebuild=…;unsupported=…;rejected=…`.
   `uninstrumented`: no instrumented code of the rule's package has loaded (it was not instrumented, so a
@@ -907,6 +912,8 @@ fixed function.
 - While any `module.registerHooks` load hook is registered on Node 22, a CommonJS module that requires an ES
   module fails inside Node, whatever the hook returns. So before Node 24 the load-time path uses Node's
   CommonJS compiler and an off-thread loader instead (`allowBeforeNode24` takes the hook path anyway).
+  The Fastify preload (Node 22.15 and later) registers a resolve hook only, so it does not meet this, and
+  the probes' load-time path is the same with it or without it.
 - Turbopack has no hook to add a stub to its output or to collect a probe map. In a production build for
   Node, each instrumented module imports one shared stub module (a file in
   `node_modules/.cache/patchstack-probes/`, aliased in the config) and its probe names go to a record
@@ -932,7 +939,7 @@ with one probe on elsewhere and with one probe on in the hot path, and the bundl
 
 <!-- bench:start -->
 One run each (`node scripts/bench-probes.mjs --modules <dir with react>`), Node 24 in full and Node 22's
-optimised table; Node 20 is not supported.
+optimised table.
 
 Node 24.21.0, darwin/arm64, 7 rounds of 7 batches, ns per call (median)
 
