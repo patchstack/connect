@@ -174,17 +174,32 @@ describe('deep_key with a nested match on the value', () => {
   });
 
   it('compiles a nested regex once, not per value', () => {
-    const spec = (sub: Record<string, unknown>) => ({ paths: [['a']], keyPattern: null, valueMatch: sub });
-    const body = { a: Array(300_000).fill('zzzz') };
-    const timed = (sub: Record<string, unknown>) => {
-      const started = performance.now();
-      expect(deepKeyMatch(body, spec(sub)).matched).toBe(false);
-      return performance.now() - started;
+    const spec = { paths: [['a']], keyPattern: null, valueMatch: { type: 'regex', value: '/^x/' } };
+    // Counts every call of the RegExp constructor while the walk runs; a regex literal never reaches it.
+    const compilations = (values: number) => {
+      const NativeRegExp = globalThis.RegExp;
+      let count = 0;
+      globalThis.RegExp = new Proxy(NativeRegExp, {
+        construct(target, args) {
+          count++;
+          return Reflect.construct(target, args);
+        },
+        apply(target, self, args) {
+          count++;
+          return Reflect.apply(target, self, args);
+        },
+      });
+      try {
+        expect(deepKeyMatch({ a: Array(values).fill('zzzz') }, spec).matched).toBe(false);
+      } finally {
+        globalThis.RegExp = NativeRegExp;
+      }
+      return count;
     };
-    timed({ type: 'regex', value: '/^x/' });
-    const regex = timed({ type: 'regex', value: '/^x/' });
-    const equals = timed({ type: 'equals', value: 'x' });
-    expect(regex).toBeLessThan(equals * 3 + 20);
+    compilations(1); // the pattern's safety verdict is cached on first sight
+    const one = compilations(1);
+    expect(one).toBeGreaterThan(0);
+    expect(compilations(10_000)).toBe(one);
   });
 
   it('never matches with a nested match the engine cannot run', () => {
