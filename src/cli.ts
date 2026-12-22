@@ -1400,8 +1400,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       // Three states, not two. A check this machine cannot answer is marked `?` and always prints its
       // note: shown as a tick it would claim something nobody established, and as a cross it would fail a
       // correctly configured deployment.
-      const mark = c.unverifiable ? '?' : c.ok ? '✓' : c.optional ? '!' : '✗';
-      const note = c.unverifiable || !c.ok ? c.hint : undefined;
+      const mark = c.unverifiable ? '?' : c.info ? '-' : c.ok ? '✓' : c.optional ? '!' : '✗';
+      const note = c.unverifiable || c.info || !c.ok ? c.hint : undefined;
       console.log(`  ${mark} ${c.label}${note ? ` — ${note}` : ''}`);
     };
 

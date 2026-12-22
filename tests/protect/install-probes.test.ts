@@ -155,9 +155,14 @@ describe('protect --probes', () => {
 
   it('say in protect --check whether the build adds probes and whether node_modules carries them', () => {
     const bare = app({}, { express: '4' }, { start: 'node server.js' });
-    expect(probeChecks(bare, false).map((c) => [c.label, c.ok])).toEqual([
+    // A project that never set probes up is told they are optional, and how to add them: nothing fails.
+    const notSetUp = probeChecks(bare, false);
+    expect(notSetUp.map((c) => [c.label, c.ok, c.info])).toEqual([['dormant probes are optional and not set up', true, true]]);
+    expect(notSetUp[0].hint).toMatch(/npx @patchstack\/connect protect/);
+    // Set up on disk only: what the install still has to do is said.
+    expect(probeChecks(bare, true).map((c) => [c.label, c.ok])).toEqual([
       ['the build or install adds dormant probes', false],
-      ['node_modules carries probes now', false],
+      ['node_modules carries probes now', true],
     ]);
     wireProbes(bare, 'express');
     expect(probeChecks(bare, true).every((c) => c.ok && c.group === 'probes')).toBe(true);

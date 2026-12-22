@@ -45,6 +45,11 @@ export interface VerifyCheck {
    * decide `wired`: the guard screens requests without it.
    */
   optional?: boolean;
+  /**
+   * Neither passing nor failing: a note about something the project has not chosen, shown with its hint.
+   * Its `ok` is true, so it never fails the command.
+   */
+  info?: boolean;
 }
 
 export interface VerifyResult {

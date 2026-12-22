@@ -469,6 +469,11 @@ export function probeChecks(cwd: string, instrumented: boolean): VerifyCheck[] {
   const plugin = [...EXTENSIONS.flatMap((ext) => [`vite.config.${ext}`, `next.config.${ext}`, `nuxt.config.${ext}`])]
     .some((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(MODULE));
   const off = /^(0|off|false|no)$/i.test((process.env.PATCHSTACK_PROBES ?? '').trim());
+  // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
+  if (!step && !plugin && !instrumented) {
+    return [{ group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true,
+      hint: 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install' }];
+  }
   return [
     { group: 'probes', label: 'the build or install adds dormant probes', ok: step || plugin,
       hint: 'run `npx @patchstack/connect protect` again, or add `npx @patchstack/connect probes instrument` after install and after any build' },
