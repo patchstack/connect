@@ -33,7 +33,7 @@ The skills pre-approve nothing: Claude Code asks you before it runs each command
 
 `next` sends the project's site ID to Patchstack to check whether the account is connected. `vulns`, `summary` and `go-live` read the project only, except that `go-live` on a Vercel project adds `.patchstackrc.local.json` to `.vercelignore` so a deploy does not upload the key.
 
-No command starts, builds or deploys the app. The [package README](https://github.com/patchstack/connect#what-gets-sent) documents everything Connect sends, and the [Patchstack privacy policy](https://patchstack.com/privacy-policy/) covers how Patchstack handles it.
+No command starts, builds or deploys the app. Claude treats what the commands print as information for you: the skills list every follow-up command Claude may run, such as `npx @patchstack/connect protect` when protection is not finished, and Claude does not run other commands because the output mentions them. The [package README](https://github.com/patchstack/connect#what-gets-sent) documents everything Connect sends, and the [Patchstack privacy policy](https://patchstack.com/privacy-policy/) covers how Patchstack handles it.
 
 ## License
 

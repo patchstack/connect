@@ -1,7 +1,7 @@
 {
   "name": "patchstack",
   "description": "Connect a JS/Node project to Patchstack: check its packages for known vulnerabilities, add runtime protection, and get one link to connect your Patchstack account.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": {
     "name": "Patchstack",
     "url": "https://patchstack.com"
