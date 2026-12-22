@@ -85,7 +85,9 @@ export async function syncSetupProtection(cwd: string, config: Config, { waitMs 
     if (bundle.source.ok && bundleRulesAllowed(cwd)) {
       const cached = await store.read();
       const reader = await fetchRulesReader(config);
-      bundled = cached?.bundle ? writeBundledRules(cwd, cached.bundle, reader) : 'skipped';
+      bundled = cached?.bundle
+        ? writeBundledRules(cwd, cached.bundle, reader, typeof cached.fetchedAt === 'number' ? cached.fetchedAt : null)
+        : 'skipped';
       if (bundled === 'written') notices.push("Wrote this site's current rules into the guard's rules file, for the next publish.");
     }
     return {

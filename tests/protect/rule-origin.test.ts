@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { resolveRules } from '../../src/protect/rules/source.js';
+import { ruleRequestHeaders, ruleVariant } from '../../src/protect/engine/rule-request.js';
 
 /**
  * Where the rules in force came from.
@@ -47,7 +48,9 @@ describe('the origin of the rules in force', () => {
   it('is `cache` when the platform revalidated with no change', async () => {
     // 304: the running rules are the platform's, taken from the store rather than the wire.
     vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 304 })));
-    const store = memoryStore({ bundle: BUNDLE, etag: '"v1"' });
+    // Fetched by a request asking for the same rules (no credential here, so no capability headers), which
+    // is what lets the guard revalidate it at all.
+    const store = memoryStore({ bundle: BUNDLE, etag: '"v1"', buildId: null, variant: ruleVariant(ruleRequestHeaders()) });
 
     const res: any = await resolveRules({ siteUuid: 's1', pulseRulesUrl: 'https://x.test/p' }, store);
 

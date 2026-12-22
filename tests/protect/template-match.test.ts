@@ -31,8 +31,11 @@ describe('matchesGuardTemplate', () => {
   };
 
   const withOptions = (options: string) => (source: string): string => {
-    expect(source).toContain('const common = { mode, egress: true, refreshMs }');
-    return source.replace('const common = { mode, egress: true, refreshMs }', `const common = { mode, egress: true, refreshMs, ${options} }`);
+    expect(source).toContain('const common = { mode, egress: true, refreshMs, reportManifest: false }');
+    return source.replace(
+      'const common = { mode, egress: true, refreshMs, reportManifest: false }',
+      `const common = { mode, egress: true, refreshMs, reportManifest: false, ${options} }`,
+    );
   };
 
   for (const template of ['express-guard.ts', 'express-guard.js', 'generic-guard.ts']) {
@@ -50,6 +53,12 @@ describe('matchesGuardTemplate', () => {
       it('does not trust an option set to anything but false', () => {
         expect(matchesGuardTemplate(cwd, guard(template, withOptions('reportDetections: true')), template)).toBe(false);
         expect(matchesGuardTemplate(cwd, guard(template, withOptions('reportDetections: off')), template)).toBe(false);
+      });
+
+      it('still trusts a guard written before the template switched the manifest re-post off', () => {
+        const file = guard(template, (source) => source.replace(', reportManifest: false }', ' }'));
+
+        expect(matchesGuardTemplate(cwd, file, template)).toBe(true);
       });
 
       it('does not trust any other change to what it screens', () => {

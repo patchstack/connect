@@ -1,4 +1,15 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'tsup';
+
+/**
+ * The package version, baked into the runtime so the rules request can name it without reading a manifest
+ * at run time. `scripts/build-edge.mjs` and `vitest.config.ts` define the same constant.
+ */
+const define = {
+  __PATCHSTACK_CONNECT_VERSION__: JSON.stringify(
+    (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version,
+  ),
+};
 
 /**
  * Maps are published; the source text inside them is not.
@@ -23,6 +34,7 @@ export default defineConfig([
     clean: true,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
+    define,
     target: 'node20',
   },
   {
@@ -31,6 +43,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
+    define,
     target: 'node20',
     banner: { js: '#!/usr/bin/env node' },
     // `map` parses the target app's source with a TypeScript compiler resolved at RUNTIME (the app's
@@ -45,6 +58,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
+    define,
     target: 'node20',
     external: ['@patchstack/connect/protect'],
   },
@@ -56,6 +70,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
+    define,
     target: 'node20',
   },
 ]);

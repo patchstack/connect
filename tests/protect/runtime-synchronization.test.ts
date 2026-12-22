@@ -28,7 +28,7 @@ it('refreshes before evaluating resumed Fetch requests and shares a concurrent b
   try {
     expect(p.synchronization.mapRules).toBe('pending');
     const before = api.fetch.mock.calls.length;
-    api.publish(); vi.setSystemTime(Date.now()+2000);
+    api.publish(); await vi.advanceTimersByTimeAsync(2000);
     const results = await Promise.all(Array.from({length:20},()=>p.fetchGuard()(new Request('https://app.example.test/?q=attack'))));
     expect(results.every(response=>response?.status===403)).toBe(true);
     expect(api.fetch.mock.calls.length-before).toBe(1);
@@ -38,7 +38,7 @@ it('refreshes before evaluating resumed Fetch requests and shares a concurrent b
     expect(p.synchronization).toMatchObject({buildId:build,matched:false,mapRules:'unknown',source:{ok:false,origin:'cache'}});
     await p.stopRefresh();
     const stopped = api.fetch.mock.calls.length;
-    vi.setSystemTime(Date.now()+100000);
+    await vi.advanceTimersByTimeAsync(100000);
     await p.fetchGuard()(new Request('https://app.example.test/'));
     expect(api.fetch.mock.calls.length).toBe(stopped);
     await p.refresh();
@@ -50,7 +50,7 @@ it.each(['express','node'] as const)('refreshes a resumed %s request before scre
   vi.useFakeTimers(); const api=service();
   const p = await createProtection({...options,requestRefreshMs:1000});
   try {
-    api.publish(); vi.setSystemTime(Date.now()+2000);
+    api.publish(); await vi.advanceTimersByTimeAsync(2000);
     const req = {method:'GET',url:'/?q=attack',originalUrl:'/?q=attack',headers:{},query:{q:'attack'},body:{},socket:{remoteAddress:'127.0.0.1'}};
     const response: any = {statusCode:200,setHeader:vi.fn()};
     const end = new Promise<void>(resolve=> {response.end=()=>resolve();response.json=()=>resolve();response.send=()=>resolve();});
@@ -66,11 +66,11 @@ it('bounds a hung request refresh, backs off and stops without holding subsequen
   const tick = vi.fn(()=>new Promise(()=>{}));
   const scheduler = requestRefresh(tick,{intervalMs:1000,timeoutMs:100});
   expect(scheduler.check()).toBeNull();
-  vi.setSystemTime(Date.now()+1000);
+  await vi.advanceTimersByTimeAsync(1000);
   const first=scheduler.check(); expect(first?.wait).toBe(true); expect(scheduler.check()?.promise).toBe(first?.promise);
   await vi.advanceTimersByTimeAsync(101);await first?.promise;
   expect(scheduler.check()).toBeNull(); expect(tick).toHaveBeenCalledOnce();
-  scheduler.stop();vi.setSystemTime(Date.now()+100000);expect(scheduler.check()).toBeNull();
+  scheduler.stop();await vi.advanceTimersByTimeAsync(100000);expect(scheduler.check()).toBeNull();
 });
 
 it('lets a sync request fetch before the interval, at most once per gap, and not past a backoff otherwise', async () => {
@@ -80,7 +80,7 @@ it('lets a sync request fetch before the interval, at most once per gap, and not
   expect(scheduler.check()).toBeNull();
   await scheduler.check(true)?.promise; expect(tick).toHaveBeenCalledTimes(1);
   expect(scheduler.check(true)).toBeNull(); expect(tick).toHaveBeenCalledTimes(1);
-  vi.setSystemTime(Date.now()+15000);
+  await vi.advanceTimersByTimeAsync(15000);
   await scheduler.check(true)?.promise; expect(tick).toHaveBeenCalledTimes(2);
   expect(scheduler.check()).toBeNull();
 });
@@ -122,10 +122,10 @@ it('re-checks in the background every 30 seconds, so no request waits, and appli
   const p = await createProtection({...options,refreshMs:300000});
   try {
     const before = api.fetch.mock.calls.length;
-    vi.setSystemTime(Date.now()+10000);
+    await vi.advanceTimersByTimeAsync(10000);
     await p.fetchGuard()(new Request('https://app.example.test/'));
     expect(api.fetch.mock.calls.length).toBe(before);
-    api.publish(); vi.setSystemTime(Date.now()+21000);
+    api.publish(); await vi.advanceTimersByTimeAsync(21000);
     // The request that starts the check is answered with the rules it has; it does not wait for the fetch.
     const waitUntil = vi.fn();
     expect(await p.fetch(()=>new Response('ok'))(new Request('https://app.example.test/?q=attack'),{},{waitUntil}).then(r=>r.status)).toBe(200);
@@ -141,7 +141,7 @@ it('still makes the request wait once the rules are past the full interval', asy
   vi.useFakeTimers(); const api=service();
   const p = await createProtection({...options,refreshMs:300000});
   try {
-    api.publish(); vi.setSystemTime(Date.now()+301000);
+    api.publish(); await vi.advanceTimersByTimeAsync(301000);
     expect((await p.fetchGuard()(new Request('https://app.example.test/?q=attack')))?.status).toBe(403);
   } finally { await p.stop(); }
 });
@@ -150,7 +150,7 @@ it('waits once past an explicit requestRefreshMs', async () => {
   vi.useFakeTimers(); const api=service();
   const p = await createProtection({...options,refreshMs:300000,requestRefreshMs:60000});
   try {
-    api.publish(); vi.setSystemTime(Date.now()+61000);
+    api.publish(); await vi.advanceTimersByTimeAsync(61000);
     expect((await p.fetchGuard()(new Request('https://app.example.test/?q=attack')))?.status).toBe(403);
   } finally { await p.stop(); }
 });
@@ -159,12 +159,12 @@ it('keeps the stale deadline when a background check fails or is cut off', async
   vi.useFakeTimers();
   const tick = vi.fn(async () => { throw new Error('cut off'); });
   const scheduler = requestRefresh(tick,{intervalMs:300000,backgroundMs:30000,timeoutMs:100});
-  vi.setSystemTime(Date.now()+31000);
+  await vi.advanceTimersByTimeAsync(31000);
   const background = scheduler.check();
   expect(background?.wait).toBe(false);
   await background?.promise;
   // A host with no waitUntil cuts every background check off; the refresh a request waits for still comes due.
-  vi.setSystemTime(Date.now()+270000);
+  await vi.advanceTimersByTimeAsync(270000);
   expect(scheduler.check()?.wait).toBe(true);
 });
 
@@ -175,7 +175,7 @@ it('hands a background check to Vercel\'s request context when the request is th
   (globalThis as any)[key] = { get: () => ({ waitUntil: (work: Promise<unknown>) => { kept.push(work); } }) };
   const p = await createProtection({...options,refreshMs:300000});
   try {
-    vi.setSystemTime(Date.now()+31000);
+    await vi.advanceTimersByTimeAsync(31000);
     // As a Next.js middleware calls it: the request alone.
     expect(await p.fetchGuard()(new Request('https://app.example.test/'))).toBeNull();
     expect(kept).toHaveLength(1);
@@ -183,8 +183,8 @@ it('hands a background check to Vercel\'s request context when the request is th
 });
 
 it('does not create request-driven traffic for a manual-only guard', async () => {
-  vi.useFakeTimers();const api=service();const p=await createProtection(options);
-  try {const before=api.fetch.mock.calls.length;vi.setSystemTime(Date.now()+1000000);await p.fetchGuard()(new Request('https://app.example.test/'));expect(api.fetch.mock.calls.length).toBe(before);}
+  vi.useFakeTimers();const api=service();const p=await createProtection({...options,refreshMs:0});
+  try {const before=api.fetch.mock.calls.length;await vi.advanceTimersByTimeAsync(1000000);await p.fetchGuard()(new Request('https://app.example.test/'));expect(api.fetch.mock.calls.length).toBe(before);}
   finally {await p.stop();}
 });
 
@@ -196,7 +196,7 @@ it('queues an explicit refresh behind a request refresh without overlapping or l
   let attempts=0;
   vi.stubGlobal('fetch',async(url:string)=>{attempts++;if(attempts===1)await paused;return api.fetch(url);});
   try {
-    vi.setSystemTime(Date.now()+2000);
+    await vi.advanceTimersByTimeAsync(2000);
     const request=p.fetchGuard()(new Request('https://app.example.test/'));
     await vi.advanceTimersByTimeAsync(0);expect(attempts).toBe(1);
     const manual=p.refresh();await vi.advanceTimersByTimeAsync(0);expect(attempts).toBe(1);

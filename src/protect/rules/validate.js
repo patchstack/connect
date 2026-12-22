@@ -120,6 +120,31 @@ export function validateBundle(bundle, opts = {}) {
   };
 }
 
+// The reasons that mean "a name this guard does not know", as opposed to a rule that is malformed or over a
+// bound. Anchored at the start, so a whitelist's reason (prefixed `whitelist: `) never matches.
+const UNSUPPORTED_VOCABULARY = [
+  /^unknown (?:phase|action|match type|parameter source|mutation) "/,
+  /^"[^"]+" has no key "/,
+  /^when names no supported key /,
+];
+
+/**
+ * Whether a firewall rule was refused only because it names vocabulary this guard does not know: a phase,
+ * action, match type, parameter source, source key, mutation or scope key from a newer rule contract.
+ *
+ * Such a rule is not broken, it is newer than the guard. Refusing the whole update for it would keep every
+ * older guard on its previous rules until the package is upgraded, so a live update drops it alone. Any
+ * other reason (a bad shape, a bound exceeded, an unusable pattern) still refuses the whole update.
+ *
+ * @param {{id: string, reason: string}} rejection
+ */
+export function isUnsupportedVocabulary(rejection) {
+  const reason = typeof rejection?.reason === 'string' ? rejection.reason : '';
+  if (rejection?.id === '(bundle)') return false;
+
+  return UNSUPPORTED_VOCABULARY.some((pattern) => pattern.test(reason));
+}
+
 function idOf(rule) {
   const id = rule?.id ?? rule?.rule_id;
   if (id === undefined || id === null) return '(unidentified)';

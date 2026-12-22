@@ -18,8 +18,9 @@ export function matchesGuardTemplate(cwd: string, file: string, template: string
   return actual !== null && expected !== null && actual === expected;
 }
 
-/** `createProtection` options whose `false` only switches a report off. */
-const REPORTING_OPT_OUTS = new Set(['reportDetections', 'reportFirewallLog']);
+/** `createProtection` options whose `false` only switches a report off. The templates set `reportManifest: false`
+ *  themselves, so a guard written from an earlier template without it still matches. */
+const REPORTING_OPT_OUTS = new Set(['reportDetections', 'reportFirewallLog', 'reportManifest']);
 
 function isReportingOptOut(ts: Compiler, property: import('typescript').ObjectLiteralElementLike): boolean {
   return ts.isPropertyAssignment(property)
