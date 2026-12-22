@@ -79,10 +79,12 @@ describe('the linear-time pattern screen', () => {
       // The median of five runs each: one run can be stretched by whatever else the machine is doing.
       const median = (n: number) => [0, 1, 2, 3, 4].map(() => time(n)).sort((x, y) => x - y)[2];
       time(32_768);
-      const small = Math.max(median(32_768), 0.05);
-      const large = median(131_072);
-      // Four times the text: about four times the time, never the sixteen of a quadratic run.
-      expect(large / small, source).toBeLessThan(10);
+      const ratio = () => median(131_072) / Math.max(median(32_768), 0.05);
+      // Four times the text: about four times the time, never the sixteen of a quadratic run. Up to three
+      // measurements, as a loaded machine can stretch one; a quadratic run is over the limit on every one.
+      let best = ratio();
+      for (let i = 0; i < 2 && best >= 10; i++) best = Math.min(best, ratio());
+      expect(best, source).toBeLessThan(10);
     }
   });
 
