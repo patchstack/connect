@@ -217,9 +217,14 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   a rebuild. `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
   `values:bundle`, `values:local`), or `site=none`: with none, a check on `$site.hosts` is inconclusive.
   A guard created with `reportDetections: false` sends the counts and the digest without the list.
-- An update the guard refuses for its request rules still applies its probe rules, which are validated
-  one by one, and they keep running while the same refused update is revalidated; an update that says
-  nothing of probe rules leaves the running ones as they are.
+- An update the guard refuses for its request rules still applies its probe rules (validated one by one),
+  its site values and its `experimental_probes_off` switch. They hold while the same refused update is
+  revalidated and while the service cannot be reached; an update that says nothing of probe rules leaves
+  the running ones as they are. What a refused update said is held in memory: a guard that restarts
+  fetches it again.
+- The token-authenticated rules service is not sent the probe headers. A guard that reads probe rules
+  notes that on the variant it stores, so a cache written without them is fetched in full, not
+  revalidated.
 - `X-Patchstack-Probe-Rules`, once the guard runs probe rules (not on its first fetch), where each
   delivered probe rule stands, read at the fetch so modules loaded since count: `active=…;uninstrumented=…;unaffected=…;missing=…;pending=…;rebuild=…;unsupported=…;rejected=…`.
   `uninstrumented`: no instrumented code of the rule's package has loaded (it was not instrumented, so a

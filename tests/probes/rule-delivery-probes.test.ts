@@ -79,9 +79,114 @@ describe('an update refused for its request rules', () => {
     const again: any = await resolveRules(options, store, ctx);
     expect(state.sent.at(-1)!['If-None-Match']).toBe('"v2"');
     expect(probeIds(again)).toEqual(['P2']);
-    // A refused update that says nothing of probe rules leaves the running ones as they are.
+    // A refused update that says nothing of probe rules leaves the running ones as they are: P2, not the
+    // cached bundle's P1.
     state.bundle = { firewall: [{ id: 'broken', rule_v2: [] }] };
     state.etag = '"v3"';
-    expect(probeIds(await resolveRules(options, store, ctx))).toEqual(['P1']);
+    expect(probeIds(await resolveRules(options, store, ctx))).toEqual(['P2']);
+    expect(probeIds(await resolveRules(options, store, ctx))).toEqual(['P2']);
+  });
+
+  it('keeps its probe rules, its switch and its site values while the service cannot be reached', async () => {
+    const { state, fetchImpl } = service({ firewall: [rule('r1', 'AAA')], experimental_probes: [probe('P1')] });
+    const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected: () => {} } as any;
+    const store = makeStore(options);
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: 'experimental-9', state: null, coverage: null } };
+    await resolveRules(options, store, ctx);
+
+    const site = { hosts: ['shop.example.test'] };
+    state.bundle = { firewall: [{ id: 'broken', rule_v2: [] }], experimental_probes: [probe('P2')], experimental_site: site };
+    state.etag = '"v2"';
+    const refused: any = await resolveRules(options, store, ctx);
+    expect(refused.experimental_site).toEqual(site);
+    fetchImpl.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/token')) return json({ access_token: 'token-1', expires_in: 3600 }, '"t"');
+      throw new Error('unreachable');
+    });
+    const unreachable: any = await resolveRules(options, store, ctx);
+    expect(unreachable.source.reason).not.toBe('update rejected');
+    expect(unreachable.experimental_probes.map((r: any) => r.id)).toEqual(['P2']);
+    expect(unreachable.experimental_site).toEqual(site);
+  });
+
+  it('switches probe rules off when the refused update says so, through the 304s and failures after it', async () => {
+    const { state, fetchImpl } = service({ firewall: [rule('r1', 'AAA')], experimental_probes: [probe('P1')] });
+    const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected: () => {} } as any;
+    const store = makeStore(options);
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: 'experimental-9', state: null, coverage: null } };
+    await resolveRules(options, store, ctx);
+    state.bundle = { firewall: [{ id: 'broken', rule_v2: [] }], experimental_probes: [probe('P1')], experimental_probes_off: true };
+    state.etag = '"v2"';
+    for (let i = 0; i < 2; i++) {
+      const res: any = await resolveRules(options, store, ctx);
+      expect(res.experimental_probes).toEqual([]);
+      expect(res.experimental_probes_off).toBe(true);
+    }
+    fetchImpl.mockImplementation(async () => { throw new Error('unreachable'); });
+    expect((await resolveRules(options, store, ctx) as any).experimental_probes_off).toBe(true);
+  });
+
+  it('reports a probe rule it cannot run once, not again on every 304', async () => {
+    const { state, fetchImpl } = service({ firewall: [rule('r1', 'AAA')] });
+    const onRuleRejected = vi.fn();
+    const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected } as any;
+    const store = makeStore(options);
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: 'experimental-9', state: null, coverage: null } };
+    await resolveRules(options, store, ctx);
+    state.bundle = { firewall: [{ id: 'broken', rule_v2: [] }], experimental_probes: [probe('P2'), { id: 'P3', probe: {} }] };
+    state.etag = '"v2"';
+    await resolveRules(options, store, ctx);
+    const reported = onRuleRejected.mock.calls.length;
+    expect(reported).toBeGreaterThan(0);
+    await resolveRules(options, store, ctx);
+    await resolveRules(options, store, ctx);
+    expect(onRuleRejected.mock.calls.length).toBe(reported);
+  });
+});
+
+describe('the off switch on a live response', () => {
+  it('reaches the guard from the rules service', async () => {
+    const { fetchImpl } = service({ firewall: [rule('r1', 'AAA')], experimental_probes: [probe('P1')], experimental_probes_off: true });
+    const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false } as any;
+    const res: any = await resolveRules(options, makeStore(options), { pulseAuth: 'synthetic-auth-987', probes: { capability: 'experimental-9', state: null, coverage: null } });
+    expect(res.experimental_probes ?? []).toEqual([]);
+    expect(res.experimental_probes_off).toBe(true);
+  });
+
+  it('reaches the guard from the token rules service', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json({ firewall: [rule('r1', 'AAA')], experimental_probes: [probe('P1')], experimental_probes_off: true }, '"v1"')));
+    try {
+      const options = { token: 'synthetic-token', baseUrl: 'https://api.example.test', probes: true, cacheDir: false } as any;
+      const res: any = await resolveRules(options, makeStore(options));
+      expect(res.experimental_probes_off).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('a token-authenticated guard', () => {
+  it('does not revalidate a cache written by a guard that read probe rules differently', async () => {
+    const etag = '"v1"';
+    const body = { firewall: [rule('r1', 'AAA')], experimental_probes: [probe('P1')] };
+    const fetchMock = vi.fn(async (_url: string, init: any) =>
+      init.headers['If-None-Match'] === etag ? new Response(null, { status: 304, headers: { etag } }) : json(body, etag));
+    vi.stubGlobal('fetch', fetchMock);
+    let held: any = null;
+    // One cache, as a restart sees it.
+    const shared = () => ({ read: async () => held, write: async (next: any) => { held = next; } });
+    try {
+      const base = { token: 'synthetic-token', baseUrl: 'https://api.example.test', onError: () => {} };
+      await resolveRules({ ...base, probes: false } as any, shared());
+      expect(held.bundle.experimental_probes).toBeUndefined();
+      const withProbes: any = await resolveRules({ ...base, probes: true } as any, shared());
+      expect(fetchMock.mock.calls[1][1].headers['If-None-Match']).toBeUndefined();
+      expect(withProbes.experimental_probes.map((r: any) => r.id)).toEqual(['P1']);
+      // The same reading again: a 304.
+      await resolveRules({ ...base, probes: true } as any, shared());
+      expect(fetchMock.mock.calls[2][1].headers['If-None-Match']).toBe(etag);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
