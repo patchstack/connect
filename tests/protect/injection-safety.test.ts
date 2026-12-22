@@ -105,6 +105,8 @@ app.post('/submit', handler);
   it('upgrades a recognized unchanged helper and retains its baked site identity', () => {
     const template = readFileSync(new URL('../../src/protect/templates/next-guard.ts', import.meta.url),'utf8');
     const previous = template
+      .replace(/ {2}\/\/ The dependency manifest is reported at install and build time;[^\n]*\n[^\n]*\n/, '')
+      .replace(', reportManifest: false }', ' }')
       .replace(/\(typeof process === "undefined" \? undefined : process.env.(PATCHSTACK_\w+)\)/g, 'process.env.$1')
       .replace(/  const refreshMs =[^\n]*\n/, '').replace('mode, egress: true, refreshMs','mode, egress: true')
       .replace(/\/\/ Middleware and route handlers both run[\s\S]*?(?=\/\/ The handler's expression)/, '')

@@ -61,7 +61,9 @@ async function buildProtection() {
     /* ignore a malformed SUPABASE_URL — just don't add an allow entry */
   }
   const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
-  const common = { mode, egress: true, allowHosts, refreshMs };
+  // The dependency manifest is reported at install and build time; re-posting it from every worker on every
+  // rule refresh would repeat the same report, so a refresh fetches rules only.
+  const common = { mode, egress: true, allowHosts, refreshMs, reportManifest: false };
   return createProtection(
     siteUuid
       ? { ...common, siteUuid, rules: fallbackRules as never, cacheDir: ".patchstack" } // live per-site rules; bundled = offline fallback

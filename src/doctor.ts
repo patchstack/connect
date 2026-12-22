@@ -304,7 +304,9 @@ export async function runDoctorChecks(cwd: string, state: GuideState, config: Co
     const link = config.endpointTrusted !== false ? buildClaimUrl(config.endpoint, state.siteUuid) : null;
     findings.push({
       status: 'problem',
-      text: 'Not connected to a Patchstack account, so Patchstack only reports attacks and does not block them',
+      text: state.protectionApplicable
+        ? 'Not connected to a Patchstack account, so Patchstack only reports attacks and does not block them'
+        : "Not connected to a Patchstack account, so you can't see what Patchstack found",
       fix: [link ? `Open ${link} and sign in.` : 'Run: npx @patchstack/connect claim'],
       owner: true,
     });

@@ -179,7 +179,7 @@ jobs:
     name: Validate on Node ${{ matrix.node-version }}
     runs-on: ubuntu-latest
     env:
-      # The maintainer runtime range is a claim like any other, and npm treats an `engines` mismatch as
+      # The maintainer runtime floor is a claim like any other, and npm treats an `engines` mismatch as
       # a warning unless told otherwise — so a tool that raises its floor would keep this job green
       # until it happened to reach an API the runtime lacks. Strict, so the install is the check.
       NPM_CONFIG_ENGINE_STRICT: 'true'
@@ -188,20 +188,15 @@ jobs:
       fail-fast: false
       matrix:
         node-version:
-          # Run with the maintainer toolchain, whose runtime range is `^20.19.0 || >=22.12.0` — the
-          # Vite/Rolldown the test runner brings. That is a union, not a floor: Node 21, and 22.0
-          # through 22.11, are outside it. So both exact ends are pinned, because a floating `20.x` or
-          # `22.x` would stay green after something starts requiring a version released after the one
-          # documented, and the floating lines are kept beside them for the current releases.
+          # Node 22.12 is both the floor `engines` claims for consumers and the lowest version the
+          # maintainer toolchain (the Vite/Rolldown the test runner brings) accepts. The exact floor is
+          # pinned, because a floating `22.x` would stay green after something starts requiring a later
+          # 22 release, and the floating lines are kept beside it for the current releases.
           #
-          # The floor `engines` claims for CONSUMERS is a different number and is tested by
-          # `declared-floor`, which installs none of this.
+          # The consumer floor is also tested by `declared-floor`, with the published artifact and none
+          # of the devDependencies.
           #
-          # 20 is past its upstream support and is kept deliberately: this package exists to protect
-          # apps on whatever runtime a builder platform gives them, so the oldest line it claims is
-          # where a regression matters most.
-          - 20.19.0
-          - 20.x
+          # Node 20 is not supported.
           - 22.12.0
           - 22.x
           - 24.x
@@ -277,7 +272,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: 20.x
+          node-version: 22.x
           cache: npm
 
       - name: Install dependencies
@@ -333,8 +328,7 @@ jobs:
   # matrix runs all nine shapes on Node 22; only this declared-floor job narrows the set.
   #
   # `engines` is a CONSUMER contract: npm checks it when someone installs this package. The maintainer
-  # toolchain is a different question with a different answer — the test runner's Vite/Rolldown need
-  # 20.19 — and letting that decide `engines` would understate what the artifact supports. So the claim
+  # toolchain is a different question, even where today both answers are 22.12. So the claim
   # is tested the way it is made: install the tarball on the lowest version it names, and put a request
   # through the guard. No root `npm ci` here, by design.
   #

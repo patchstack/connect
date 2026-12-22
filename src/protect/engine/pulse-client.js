@@ -1,7 +1,8 @@
 import { safeBaseUrl } from '../safe-origin.js';
-import { pulseAuthHeader } from '../../pulse-token.js';
+import { clearPulseToken, pulseAuthHeader } from '../../pulse-token.js';
 import { canonicalBuildId } from '../../build-id.js';
 import { readBoundedJson } from './response-json.js';
+import { ruleRequestHeaders, ruleVariant, monotonicNow } from './rule-request.js';
 
 const DEFAULT_BASE_URL = 'https://api.patchstack.com/monitor/pulse';
 const DEFAULT_CACHE_TTL = 300_000;
@@ -15,6 +16,9 @@ const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
+// After a freshly exchanged token is refused too, how long before a refused token is retried with a new one.
+const REFUSED_RETRY_MS = 600_000;
+const freshTokenRefused = new Map();
 
 // Per-site rules client for Patchstack for JavaScript apps. The site UUID addresses the site in the path; it is
 // not a credential — the endpoint requires a verified token bound to that same site, so a fetch without
@@ -40,8 +44,9 @@ export class PulseRuleClient {
 
   #detectionState;
   #buildId;
+  #etagVariant;
 
-  constructor({ siteUuid, baseUrl, cacheTtl, etag, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl } = {}) {
+  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl } = {}) {
     // Bounded so app STARTUP can't hang on a slow API: hosted platforms fail a deploy whose health
     // check is slow, and we always have a cache/bundled fallback to boot from.
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
@@ -50,6 +55,9 @@ export class PulseRuleClient {
     this.#baseUrl = safeBaseUrl(baseUrl ?? process.env.PATCHSTACK_PULSE_RULES_URL, DEFAULT_BASE_URL, 'rule endpoint');
     this.#cacheTtl = Number.isFinite(cacheTtl) && cacheTtl > 0 ? cacheTtl : DEFAULT_CACHE_TTL;
     this.#etag = etag ?? null;
+    // The rule variant `etag` was served for (see `ruleVariant`). Left undefined, the etag is sent as given;
+    // otherwise it is sent only when this request asks for the same variant.
+    this.#etagVariant = etagVariant;
     this.#pulseAuth = pulseAuth ?? null;
     this.#fetchImpl = fetchImpl;
     // Whether this guard reports detections, declared on a request it already makes.
@@ -80,91 +88,36 @@ export class PulseRuleClient {
     if (this.#cache && this.#cacheTime !== null && now - this.#cacheTime < this.#ttlEffective) {
       return this.#cache;
     }
-    const url = `${this.#baseUrl}/rules/${encodeURIComponent(this.#siteUuid)}`;
+    // One budget for the whole call: the credential exchange, the rules request and a retry after a
+    // refused token all come out of it, so a boot is never held longer than the timeout it was given.
+    const deadline = monotonicNow() + this.#timeoutMs;
+    const remaining = () => Math.max(0, Math.ceil(deadline - monotonicNow()));
     try {
-      const fetchRules = this.#fetchImpl ?? globalThis.fetch;
-      // Sent without an `Authorization` header when no credential resolved or the exchange failed.
-      // The server refuses that, and the refusal is handled the same way as any other failure: fall
-      // back to cached or bundled rules. Attempting it anyway is deliberate — protection must never
-      // hinge on the token path, and the runtime warns at boot when no credential resolves.
-      const auth = await pulseAuthHeader(
-        { pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl, timeoutMs: this.#timeoutMs },
-        fetchRules,
-      );
-      const headers = { Accept: 'application/json', ...auth };
-      // Claimed only on an authenticated request. Fetching rules must never hinge on getting a token
-      // (protection comes first), but CLAIMING a capability may: an unauthenticated request is one whose
-      // statements about this site carry no weight, and this header asserts the reassuring thing — that
-      // reporting is on.
-      //
-      // A courtesy, never the guarantee: a client-side gate only removes the accidental case. Anything
-      // acting on this header has to require a verified token itself before believing it.
-      // The state itself, not a bit. "No events arrived" has several causes — nothing matched, an
-      // explicit opt-out, never enrolled, no credential — and a boolean collapses them into the
-      // reassuring reading. Sent on the fetch the guard already makes, so the platform learns the state
-      // without waiting for a rule to fire.
-      if (this.#detectionState !== null && typeof auth.Authorization === 'string') {
-        headers['X-Patchstack-Detections'] = this.#detectionState;
-      }
-      // Gated on the credential for the same reason: a build identity is only worth acting on when the
-      // request that carried it proved which site it belongs to.
-      if (this.#buildId !== null && typeof auth.Authorization === 'string') {
-        headers['X-Patchstack-Build'] = this.#buildId;
-      }
-      // Advertise the optional rule semantics this guard can honor to the authenticated rules service.
-      if (typeof auth.Authorization === 'string') {
-        headers[PER_RULE_DRY_RUN_HEADER] = '1';
-        headers[REQUEST_PATH_HEADER] = '1';
-        headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
-        headers[DEEP_KEY_HEADER] = '1';
-        headers[RAW_REQUEST_HEADER] = '1';
-      }
-      if (this.#etag) headers['If-None-Match'] = this.#etag;
-      const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(this.#timeoutMs) });
+      const first = await this.#request(remaining);
+      // A cached token can stop being valid before it expires: the credential may have been rotated or
+      // revoked. The server's 401 is authoritative over the local expiry, so the token is dropped and a
+      // fresh one asked for once, within what is left of the budget.
+      // A fresh token refused as well means the credential itself is refused; asking again on every check
+      // would cost an exchange and a second request each time, so the retry waits out REFUSED_RETRY_MS.
+      if (first.response.status === 401 && first.authenticated) {
+        clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
+        const key = `${this.#baseUrl}\n${this.#pulseAuth}`;
+        const refusedAt = freshTokenRefused.get(key);
+        if (remaining() > 0 && (refusedAt === undefined || monotonicNow() - refusedAt >= REFUSED_RETRY_MS)) {
+          const second = await this.#request(remaining);
+          if (second.response.status === 401 && second.authenticated) {
+            clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
+            if (freshTokenRefused.size >= 64) freshTokenRefused.clear();
+            freshTokenRefused.set(key, monotonicNow());
+          } else {
+            freshTokenRefused.delete(key);
+          }
 
-      if (response.status === 304) {
-        this.#touch(now); // revalidated — reset the clock (fresh jitter)
-        // The bundle body is unchanged, while the request-specific build verdict remains fresh response
-        // metadata. Reading it on a 304 prevents an earlier match surviving after the recorded map moves.
-        const result = {
-          ...(this.#cache ?? { firewall: [], whitelists: [], whitelist_keys: {} }),
-          success: true,
-          notModified: true,
-          etag: response.headers?.get?.('etag') ?? this.#etag,
-          build: buildVerdictOf(response.headers),
-          mapRules: mapRulesStateOf(response.headers),
-        };
-        this.#cache = result;
-        this.#etag = result.etag;
-        return result;
+          return await this.#settle(second, now);
+        }
       }
-      if (!response.ok) {
-        return { success: false, error: `API returned ${response.status}`, firewall: [], whitelists: [], whitelist_keys: {} };
-      }
-      const data = await readBoundedJson(response);
-      // A 200 that isn't a genuine rule envelope (schema drift, a proxy/interstitial page, an
-      // {error} body) must not be treated as "no rules". Report failure so the caller falls back to
-      // the cache / bundled rules rather than caching an empty bundle.
-      if (!data || !Array.isArray(data.firewall)) {
-        return { success: false, error: 'unexpected response shape (no firewall array)', firewall: [], whitelists: [], whitelist_keys: {} };
-      }
-      const result = {
-        success: true,
-        notModified: false,
-        etag: response.headers?.get?.('etag') ?? null,
-        firewall: data.firewall,
-        whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
-        whitelist_keys: data.whitelist_keys ?? {},
-        ...enforcementField(data),
-        // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
-        // rather than bundle content, because it varies with the build asking and is also present on 304.
-        build: buildVerdictOf(response.headers),
-        mapRules: mapRulesStateOf(response.headers),
-      };
-      this.#cache = result;
-      this.#etag = result.etag;
-      this.#touch(now);
-      return result;
+
+      return await this.#settle(first, now);
     } catch (err) {
       return {
         success: false,
@@ -172,6 +125,114 @@ export class PulseRuleClient {
         firewall: [], whitelists: [], whitelist_keys: {},
       };
     }
+  }
+
+  async #request(remaining) {
+    const url = `${this.#baseUrl}/rules/${encodeURIComponent(this.#siteUuid)}`;
+    const fetchRules = this.#fetchImpl ?? globalThis.fetch;
+    // Sent without an `Authorization` header when no credential resolved or the exchange failed.
+    // The server refuses that, and the refusal is handled the same way as any other failure: fall
+    // back to cached or bundled rules. Attempting it anyway is deliberate — protection must never
+    // hinge on the token path, and the runtime warns at boot when no credential resolves.
+    const auth = await withinBudget(
+      // The exchange keeps its own full timeout: it is shared with concurrent callers, and one caller with
+      // little time left stops waiting for it here rather than cutting it short for all of them.
+      pulseAuthHeader({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl, timeoutMs: this.#timeoutMs }, fetchRules),
+      remaining(),
+    );
+    const headers = { Accept: 'application/json', ...auth, ...ruleRequestHeaders() };
+    // Claimed only on an authenticated request. Fetching rules must never hinge on getting a token
+    // (protection comes first), but CLAIMING a capability may: an unauthenticated request is one whose
+    // statements about this site carry no weight, and this header asserts the reassuring thing — that
+    // reporting is on.
+    //
+    // A courtesy, never the guarantee: a client-side gate only removes the accidental case. Anything
+    // acting on this header has to require a verified token itself before believing it.
+    // The state itself, not a bit. "No events arrived" has several causes — nothing matched, an
+    // explicit opt-out, never enrolled, no credential — and a boolean collapses them into the
+    // reassuring reading. Sent on the fetch the guard already makes, so the platform learns the state
+    // without waiting for a rule to fire.
+    if (this.#detectionState !== null && typeof auth.Authorization === 'string') {
+      headers['X-Patchstack-Detections'] = this.#detectionState;
+    }
+    // Gated on the credential for the same reason: a build identity is only worth acting on when the
+    // request that carried it proved which site it belongs to.
+    if (this.#buildId !== null && typeof auth.Authorization === 'string') {
+      headers['X-Patchstack-Build'] = this.#buildId;
+    }
+    // Advertise the optional rule semantics this guard can honor to the authenticated rules service.
+    if (typeof auth.Authorization === 'string') {
+      headers[PER_RULE_DRY_RUN_HEADER] = '1';
+      headers[REQUEST_PATH_HEADER] = '1';
+      headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
+      headers[DEEP_KEY_HEADER] = '1';
+      headers[RAW_REQUEST_HEADER] = '1';
+    }
+    // Which rules this request asks for. A bundle is only revalidated against the same variant: a 304
+    // answers "unchanged since the bundle you hold", and a bundle served for other capabilities or another
+    // contract is not the one this request would be given.
+    const variant = ruleVariant(headers);
+    const conditional = Boolean(this.#etag) && (this.#etagVariant === undefined || this.#etagVariant === variant);
+    if (conditional) headers['If-None-Match'] = this.#etag;
+    const budget = remaining();
+    if (budget <= 0) throw Object.assign(new Error('Request timed out'), { name: 'TimeoutError' });
+    const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(budget) });
+
+    return { response, variant, conditional, authenticated: typeof auth.Authorization === 'string' };
+  }
+
+  async #settle({ response, variant, conditional }, now) {
+    // A 304 only answers a conditional request. One that arrives unasked for (a misbehaving proxy) would
+    // otherwise confirm a cached ruleset this request never named.
+    if (response.status === 304 && !conditional) {
+      return { success: false, error: 'API returned 304 to an unconditional request', firewall: [], whitelists: [], whitelist_keys: {} };
+    }
+    if (response.status === 304) {
+      this.#touch(now); // revalidated — reset the clock (fresh jitter)
+      // The bundle body is unchanged, while the request-specific build verdict remains fresh response
+      // metadata. Reading it on a 304 prevents an earlier match surviving after the recorded map moves.
+      const result = {
+        ...(this.#cache ?? { firewall: [], whitelists: [], whitelist_keys: {} }),
+        success: true,
+        notModified: true,
+        etag: response.headers?.get?.('etag') ?? this.#etag,
+        variant,
+        build: buildVerdictOf(response.headers),
+        mapRules: mapRulesStateOf(response.headers),
+      };
+      this.#cache = result;
+      this.#etag = result.etag;
+      return result;
+    }
+    if (!response.ok) {
+      return { success: false, error: `API returned ${response.status}`, firewall: [], whitelists: [], whitelist_keys: {} };
+    }
+    const data = await readBoundedJson(response);
+    // A 200 that isn't a genuine rule envelope (schema drift, a proxy/interstitial page, an
+    // {error} body) must not be treated as "no rules". Report failure so the caller falls back to
+    // the cache / bundled rules rather than caching an empty bundle.
+    if (!data || !Array.isArray(data.firewall)) {
+      return { success: false, error: 'unexpected response shape (no firewall array)', firewall: [], whitelists: [], whitelist_keys: {} };
+    }
+    const result = {
+      success: true,
+      notModified: false,
+      etag: response.headers?.get?.('etag') ?? null,
+      variant,
+      firewall: data.firewall,
+      whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
+      whitelist_keys: data.whitelist_keys ?? {},
+      ...enforcementField(data),
+      // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
+      // rather than bundle content, because it varies with the build asking and is also present on 304.
+      build: buildVerdictOf(response.headers),
+      mapRules: mapRulesStateOf(response.headers),
+    };
+    this.#cache = result;
+    this.#etag = result.etag;
+    this.#etagVariant = variant;
+    this.#touch(now);
+    return result;
   }
 
   #touch(now) {
@@ -219,6 +280,19 @@ export function buildVerdictOf(headers) {
 export function mapRulesStateOf(headers) {
   const value = headers?.get?.('X-Patchstack-Map-Rules');
   return value === 'ready' || value === 'pending' ? value : 'unknown';
+}
+
+/**
+ * Settle `promise`, or fail as timed out once `ms` has passed. The credential exchange is shared between
+ * callers and carries its own timeout, so a caller with less time left than that stops waiting for it here.
+ */
+function withinBudget(promise, ms) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('Request timed out'), { name: 'TimeoutError' })), ms);
+  });
+
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
 /** @param {unknown} data @returns {{ enforcement?: 'block'|'dry-run' }} */

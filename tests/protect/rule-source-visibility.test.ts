@@ -114,7 +114,7 @@ describe('a guard with no refresh loop whose first fetch failed', () => {
     vi.useFakeTimers();
     const service = rulesService(2);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const p: any = await guard();
+    const p: any = await guard({ refreshMs: 0 });
     expect(p.rules.request.map((r: any) => r.id)).toEqual([]);
 
     await vi.advanceTimersByTimeAsync(6_000); // first retry, still failing
@@ -133,7 +133,7 @@ describe('a guard with no refresh loop whose first fetch failed', () => {
     vi.useFakeTimers();
     const service = rulesService();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const p: any = await guard();
+    const p: any = await guard({ refreshMs: 0 });
 
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     // Boot, then roughly 5s, 15s, 45s, 2m, 5m, and every 10m after: a handful in an hour, not hundreds.
@@ -146,7 +146,7 @@ describe('a guard with no refresh loop whose first fetch failed', () => {
     vi.useFakeTimers();
     const service = rulesService();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const p: any = await guard();
+    const p: any = await guard({ refreshMs: 0 });
     p.stop();
 
     await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
