@@ -874,9 +874,9 @@ A patch rule:
   `stats.patched` and `stats.patchFailed`. Rule delivery sends patch rules only to clients that claim
   `experimental-3` or later.
 
-`tests/probes/patch-advisories.test.ts` reproduces the fixed behaviour for each advisory the coverage
-study lists as fixed by a change rather than a rejection, from mock versions of the vulnerable and the
-fixed function.
+`tests/probes/patch-advisories.test.ts` reproduces the fixed behaviour for the advisories in its set
+whose upstream fix changes the call rather than rejecting it, from mock versions of the vulnerable and
+the fixed function.
 
 ## Limits
 
