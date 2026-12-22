@@ -91,7 +91,7 @@ export async function bundleForNode(entry: string, name: string): Promise<string
     bundle: true,
     platform: 'node',
     format: 'esm',
-    target: 'node20',
+    target: 'node22',
     outfile,
     external: ['typescript'],
     logLevel: 'silent',

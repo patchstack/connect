@@ -1,7 +1,7 @@
 // ws, behind a Node server's `upgrade` event. Node stops reading headers at `maxHeadersCount`; a request
 // whose Upgrade header comes after that still reaches the listener, and the affected ws reads the missing
-// header. Lowered here from 2000 so the request stays small. Node 22 and later refuse such a request
-// themselves (431) before any listener sees it; Node 20 passes it on.
+// header. Lowered here from 2000 so the request stays small. The supported Node versions refuse such a
+// request themselves (431) before any listener sees it; a server that passes it on gets the rule's 403.
 import http from 'node:http';
 import { WebSocketServer } from 'ws';
 

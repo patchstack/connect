@@ -75,7 +75,7 @@ export default defineConfig([
     shims: true,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    target: 'node20',
+    target: 'node22',
     external: ['typescript'],
   },
   {
@@ -86,7 +86,7 @@ export default defineConfig([
     shims: true,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    target: 'node20',
+    target: 'node22',
     external: ['typescript'],
   },
   {
@@ -96,7 +96,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    target: 'node20',
+    target: 'node22',
     external: ['typescript'],
   },
   {
@@ -107,7 +107,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    target: 'node20',
+    target: 'node22',
     external: ['typescript'],
   },
   {
@@ -119,7 +119,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    target: 'node20',
+    target: 'node22',
   },
   {
     // `@patchstack/connect/probes/nitro-runtime`: the Nitro runtime plugin `patchstackProbesNitro()` adds,
@@ -139,7 +139,7 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    target: 'node20',
+    target: 'node22',
     external: ['typescript'],
   },
   {
