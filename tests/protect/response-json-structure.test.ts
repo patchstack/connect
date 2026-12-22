@@ -82,33 +82,84 @@ describe('a span rewrite inside a JSON document', () => {
   });
 });
 
+/**
+ * Characters read through the primitives the screen's own scanning is built from: each `charCodeAt`
+ * call, the stretch each `indexOf` searches, the length of each `slice`, each `startsWith` prefix, the
+ * input of each `RegExp#test` (the stretch a sticky or global one advances), and the text of each
+ * `JSON.parse`. The same request always gives the same count, whatever the machine's load.
+ */
+async function charactersRead(run: () => Promise<void>): Promise<number> {
+  const strings = String.prototype;
+  const { charCodeAt, indexOf, slice, startsWith } = strings;
+  const { test } = RegExp.prototype;
+  const { parse } = JSON;
+  let read = 0;
+  strings.charCodeAt = function (this: string, ...args: unknown[]) {
+    read++;
+    return Reflect.apply(charCodeAt, this, args);
+  };
+  strings.indexOf = function (this: string, search: string, from?: number) {
+    const at = Reflect.apply(indexOf, this, [search, from]);
+    const start = Math.max(0, Math.trunc(Number(from ?? 0)) || 0);
+    read += Math.max(1, (at === -1 ? String(this).length : at + String(search).length) - start);
+    return at;
+  };
+  strings.slice = function (this: string, ...args: unknown[]) {
+    const part = Reflect.apply(slice, this, args);
+    read += part.length;
+    return part;
+  };
+  strings.startsWith = function (this: string, prefix: string, ...args: unknown[]) {
+    read += String(prefix).length;
+    return Reflect.apply(startsWith, this, [prefix, ...args]);
+  };
+  RegExp.prototype.test = function (this: RegExp, input: string) {
+    const from = this.lastIndex;
+    const found = Reflect.apply(test, this, [input]);
+    read += this.sticky || this.global ? (found ? Math.max(1, this.lastIndex - from) : 1) : String(input).length;
+    return found;
+  };
+  JSON.parse = function (text: string, ...args: unknown[]) {
+    read += String(text).length;
+    return Reflect.apply(parse, JSON, [text, ...args]);
+  } as typeof JSON.parse;
+  try {
+    await run();
+  } finally {
+    Object.assign(strings, { charCodeAt, indexOf, slice, startsWith });
+    RegExp.prototype.test = test;
+    JSON.parse = parse;
+  }
+  return read;
+}
+
 describe('the cost of checking a JSON document', () => {
   const responseRules = Array.from({ length: 5 }, (_, k) =>
     spanRule(`value-${k}`, { type: 'regex', value: `/SAMPLE${k}\\d+/` }));
-  const document = JSON.stringify({
-    items: Array.from({ length: 12_000 }, (_, i) => ({ id: i, value: `SAMPLE${i % 5}${i}` })),
+  const documentOf = (items: number) => JSON.stringify({
+    items: Array.from({ length: items }, (_, i) => ({ id: i, value: `SAMPLE${i % 5}${i}` })),
   });
 
   it('stays a small multiple of the same rewrite on text that is not JSON', async () => {
     const protection: any = await createProtection({ mode: 'block', rules, responseRules });
-    const timed = async (body: string) => {
-      const startedAt = performance.now();
+    const screen = async (body: string) => {
       const response = await protection.screenResponse(new Response(body, { headers: { 'content-type': 'application/json' } }));
-      const text = await response.text();
-      const elapsed = performance.now() - startedAt;
-      expect(text).toContain('[REDACTED]');
-      return elapsed;
+      expect(await response.text()).toContain('[REDACTED]');
     };
-    // Compared with the same rules over the same bytes made invalid by one leading character, so the
-    // verdict is about what the structure check adds, not how fast this machine is.
-    const best = async (body: string) => {
-      await timed(body);
-      return Math.min(await timed(body), await timed(body), await timed(body));
+    const read = async (body: string) => {
+      await screen(body); // compiles and caches the rules' patterns
+      return charactersRead(() => screen(body));
     };
-    const json = await best(document);
-    const text = await best('x' + document);
+    const small = documentOf(750);
+    const large = documentOf(3_000);
+    const json = await read(large);
 
-    expect(json / Math.max(text, 0.5)).toBeLessThan(30);
+    // Compared with the same rules over the same bytes made invalid by one leading character, so the
+    // verdict is about what the structure check adds.
+    expect(json / await read('x' + large)).toBeLessThan(6);
+    // Four times the document: a linear check reads about four times as much, a rescan from every
+    // token about sixteen.
+    expect(json / await read(small)).toBeLessThan(5);
   });
 
   it('grows linearly when a rewrite leaves a string open over a run of escaped quotes', async () => {
