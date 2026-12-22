@@ -13,7 +13,7 @@ import { PatchstackRuleClient } from '../engine/index.js';
 import { PulseRuleClient } from '../engine/pulse-client.js';
 import { isUnsupportedVocabulary, validateBundle } from './validate.js';
 import { notify } from '../notify.js';
-import { validateProbeRules } from '../probes/rules.js';
+import { loadProbeRuleValidator, probeRuleValidator } from '../probes/load.js';
 import { siteFieldProblem } from '../probes/site.js';
 
 // A LIVE update is accepted ATOMICALLY. Dropping individual invalid rules is fine for a bundle we
@@ -299,13 +299,30 @@ function withSnapshotProbesReporting(bundle) {
   return { ...bundle, experimental_probes };
 }
 
+/**
+ * Load the probe rule validator where any of `bundles` carries probe rules this guard reads:
+ * `normalizeBundle` then validates them synchronously. A validator that cannot be loaded is said by
+ * `normalizeBundle` as it reads them.
+ */
+async function readyForProbeRules(options, ...bundles) {
+  if (!(options.probes || options[HOLD_PROBE_RULES])) return;
+  if (!bundles.some((b) => b && typeof b === 'object' && b.experimental_probes !== undefined && b.experimental_probes_off !== true)) return;
+  try {
+    await loadProbeRuleValidator();
+  } catch {
+    // Said where the rules are read.
+  }
+}
+
 export async function resolveRules(options, store, ctx = {}) {
+  await readyForProbeRules(options, options.rules);
   // The INITIAL load is on the app's startup path, so the runtime gives it a short budget (see
   // bootTimeoutMs) and falls back to cache/bundled rather than delaying boot; refreshes get the full
   // budget. A timeout here is not a protection gap by itself — last-known-good still applies.
   const timeoutMs = ctx.timeoutMs;
   if (options.siteUuid) {
     const prior = await store.read(); // { bundle, etag, buildId, matchedBuildId } | null
+    await readyForProbeRules(options, prior?.bundle);
     const identity = buildIdentity(options);
 
     // Whether the cache was fetched for this same map. Governs the CONDITIONAL REQUEST only:
@@ -352,6 +369,7 @@ export async function resolveRules(options, store, ctx = {}) {
       probes: ctx.probes ?? null,
     });
     const res = await client.getRules();
+    await readyForProbeRules(options, res);
     const now = Date.now();
     // Reached the source and refused what it sent. Not ok: the running rules are not the delivered ones.
     // The refused update's probe rules still apply (see `withDeliveredProbes`).
@@ -431,6 +449,7 @@ export async function resolveRules(options, store, ctx = {}) {
         ? bundle
         : withScopedDryRun(bundle, identity.id, identity.reason ?? 'these rules name a different map', options);
     const prior = await store.read();
+    await readyForProbeRules(options, prior?.bundle);
     const refused = store.refused?.() ?? null;
     const bundledAt = bundledFetchedAt(options.rules);
     // This service is not told whether the guard reads probe rules, and a guard that does not drops them
@@ -448,6 +467,7 @@ export async function resolveRules(options, store, ctx = {}) {
       timeoutMs,
     });
     const res = await client.getRules();
+    await readyForProbeRules(options, res);
     const now = Date.now();
     const keepPrevious = (delivered) => {
       if (prior?.bundle) return fromSource(withDeliveredProbes(remote(normalizeBundle(prior.bundle, options)), delivered), 'cache', 'update rejected', prior.fetchedAt ?? null);
@@ -549,7 +569,7 @@ export function normalizeBundle(b, options = {}) {
   const probesOff = b?.experimental_probes_off === true;
   const probes = probesOff
     ? { accepted: [], rejected: [] }
-    : b?.experimental_probes === undefined || !(options.probes || options[HOLD_PROBE_RULES]) ? null : validateProbeRules(b.experimental_probes);
+    : b?.experimental_probes === undefined || !(options.probes || options[HOLD_PROBE_RULES]) ? null : readProbeRules(b.experimental_probes, options);
   // Rejections are reported by a guard that runs probe rules; one only holding them says nothing yet.
   if (probes && probes.rejected.length > 0 && options.probes) {
     const report = options.onRuleRejected;
@@ -570,6 +590,18 @@ export function normalizeBundle(b, options = {}) {
     ...((options.probes || options[HOLD_PROBE_RULES]) && b?.experimental_site !== undefined && siteFieldProblem(b.experimental_site) === null
       ? { experimental_site: b.experimental_site } : {}),
   };
+}
+
+/**
+ * The probe rules validated by the probe runtime's validator (`resolveRules` loads it before it reads a
+ * bundle that carries any). Where it could not be loaded they cannot be validated, so none is kept, and
+ * that is said rather than passed over.
+ */
+function readProbeRules(rules, options) {
+  const validate = probeRuleValidator();
+  if (validate) return validate(rules);
+  notify(options.onError, new Error('Patchstack: probe rules were not read, as the probe rule validator could not be loaded'), 'onError');
+  return null;
 }
 
 export function emptyBundle() {

@@ -53,9 +53,17 @@ describe('protect runtime stays edge-safe', () => {
     const distMtime = statSync(dist).mtimeMs;
     const newestSrc = Math.max(...files.map((f) => statSync(f).mtimeMs));
     if (distMtime < newestSrc) return;
-    const built = readFileSync(dist, 'utf8');
-    // The bundler rewrites `node:fs` → `fs`; either form at top level would break an edge build.
-    const bad = built.match(/^import\s[^;]*?\sfrom\s*["'](?:node:)?(?:fs|path|child_process|dns|net|os)["']/gm);
-    expect(bad ?? []).toEqual([]);
+    // The guard, the probe runtime it imports when it is used, and the chunks either imports statically.
+    const dir = join(dist, '..');
+    const graph = new Set(['protect.js', 'protect-probes.js']);
+    for (const file of graph) {
+      for (const m of readFileSync(join(dir, file), 'utf8').matchAll(/^(?:import|export)\s[^;]*?from\s*"\.\/([^"]+)"/gm)) graph.add(m[1]!);
+    }
+    for (const file of [...graph].map((f) => join(dir, f))) {
+      const built = readFileSync(file, 'utf8');
+      // The bundler rewrites `node:fs` → `fs`; either form at top level would break an edge build.
+      const bad = built.match(/^import\s[^;]*?\sfrom\s*["'](?:node:)?(?:fs|path|child_process|dns|net|os)["']/gm);
+      expect(bad ?? []).toEqual([]);
+    }
   });
 });

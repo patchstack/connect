@@ -19,7 +19,6 @@
 // Vendored node-waf engine (this package is self-contained — no @patchstack/node-waf dep).
 import { peerTrustedAsProxy, readTrustPolicy, resolveClientIp } from './client-ip.js';
 import { hostList, mergeSite, platformHosts } from './probes/site.js';
-import { isProxyValue } from './probes/checks.js';
 import { RuleEngine } from './engine/index.js';
 import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engine.js';
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
@@ -51,9 +50,9 @@ import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, linkProbes, probeCapability, probeCoverage } from './probes/link.js';
-import { instrumentedCodePresent, PROBE_BLOCKED_CODE, probeStatus as currentProbeStatus, probesSwitchedOff } from './probes/runtime.js';
+import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
+import { loadProbeRuntime, probeRuntime } from './probes/load.js';
 import { refuseResponse } from './probes/refuse.js';
-import { installNodeServerSeam } from './probes/server-seam.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -72,7 +71,8 @@ export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
 export { PulseRuleClient };
 export { createSseSerializer } from './sse-serializer.js';
 // Dormant probes (experimental, opt-in): the runtime that switches probes inside instrumented dependencies
-// on and off. See `probes/runtime.js`; the instrumentation itself is `@patchstack/connect/probes`.
+// on and off. See `probes/runtime.js`; the instrumentation itself is `@patchstack/connect/probes`. The
+// runtime is loaded when it is used (see `probes/load.js`), so a guard without probes does not carry it.
 export {
   activateProbeRules,
   configureProbes,
@@ -81,10 +81,8 @@ export {
   installProbeRuntime,
   probeStatus,
   runInProbeRequest,
-  ProbeBlockedError,
-  PROBE_BLOCKED_CODE,
-  PROBE_MAP_FILE,
-} from './probes/runtime.js';
+} from './probes/api.js';
+export { ProbeBlockedError, PROBE_BLOCKED_CODE, PROBE_MAP_FILE } from './probes/core.js';
 export { startProbeRules } from './probes/link.js';
 
 // Server-function guard. Modern Lovable apps mutate data through TanStack server functions
@@ -210,6 +208,13 @@ export async function createProtection(options = {}) {
   let probesAwaited = options.probes === undefined && !probesSwitchedOff() && !instrumentedCodePresent();
   if (autoProbes) options = { ...options, probes: true };
   else if (probesAwaited) options = { ...options, [HOLD_PROBE_RULES]: true };
+  // The probe runtime, loaded only for a guard that links probes (instrumented code, or `probes` set); a
+  // guard holding probe rules loads it when rules arrive (see `resolveRules`). Awaited before the first
+  // rule fetch, which reports the instrumented code it finds.
+  const probeRuntimeLoad = options.probes ? loadProbeRuntime().then(() => true, (error) => {
+    notify(options.onError, new Error(`Patchstack: the probe runtime could not be loaded, so probe rules do not run (${error?.message ?? error})`), 'onError');
+    return false;
+  }) : null;
   const onError = options.onError;
   // Every list option is read here, once. Their readers run more than once — the egress guard and the
   // request-phase check both want `allowHosts`, and the rules are rebuilt on every refresh — and a
@@ -428,6 +433,7 @@ export async function createProtection(options = {}) {
   let deliveredSite = null;
   let probesOffSaid = false;
   const siteSources = () => mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite }).sources;
+  const probeRuntimeLoaded = probeRuntimeLoad ? await probeRuntimeLoad : false;
   let bundle = await resolveRules(options, store, {
     probes: probeFetchState(),
     timeoutMs: bootBudget(),
@@ -621,7 +627,7 @@ export async function createProtection(options = {}) {
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
-  probes = options.probes && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection) }) : null;
+  probes = options.probes && probeRuntimeLoaded && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection) }) : null;
   // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
   // rules (on its first bundle), and end here where this one applies none.
   if (!probes && !probesAwaited) endStartupProbes();
@@ -630,7 +636,8 @@ export async function createProtection(options = {}) {
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
   const installSeam = async () => {
     if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
-      if (!refreshStopped) installNodeServerSeam();
+      const runtime = await loadProbeRuntime().catch(() => null);
+      if (runtime && !refreshStopped) runtime.installNodeServerSeam();
     }
   };
   await installSeam();
@@ -646,6 +653,13 @@ export async function createProtection(options = {}) {
       endStartupProbes();
       return;
     }
+    try {
+      await loadProbeRuntime();
+    } catch (error) {
+      notify(onError, new Error(`Patchstack: the probe runtime could not be loaded, so probe rules do not run (${error?.message ?? error})`), 'onError');
+      return;
+    }
+    if (probes || refreshStopped) return;
     options = { ...options, probes: true };
     probes = linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
     await installSeam();
@@ -781,7 +795,7 @@ export async function createProtection(options = {}) {
 
   applyBundle(bundle);
   // Where instrumented code loaded with probe rules switched off, nothing links them: said here instead.
-  if (probesSwitchedOff()) announceProbes();
+  if (probesSwitchedOff() && instrumentedCodeRegistered() && await loadProbeRuntime().then(() => true, () => false)) announceProbes();
 
   // Fail-open COVERAGE, for the bypasses the guard can OBSERVE. It deliberately passes traffic through
   // rather than risk breaking the app: an oversized request body, a response past the screening cap, a
@@ -3854,7 +3868,7 @@ function announceProbes() {
   if (typeof process !== 'undefined' && process.env?.NEXT_PHASE === 'phase-production-build') return;
   let status;
   try {
-    status = currentProbeStatus();
+    status = probeRuntime({ load: false })?.status() ?? null;
   } catch {
     return;
   }

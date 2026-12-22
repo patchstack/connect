@@ -6,6 +6,9 @@ import { defineConfig } from 'tsup';
  * at run time. `scripts/build-edge.mjs` and `vitest.config.ts` define the same constant.
  */
 const define = {
+  // How `src/protect/probes/load.js` may load the probe runtime without waiting: not at all, except in the
+  // protect builds below, which set their own.
+  __PATCHSTACK_PROBES_LOAD__: JSON.stringify('none'),
   __PATCHSTACK_CONNECT_VERSION__: JSON.stringify(
     (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version,
   ),
@@ -145,12 +148,32 @@ export default defineConfig([
   {
     // Vendored runtime protection engine (node-waf + createProtection + Supabase guard),
     // exported as @patchstack/connect/protect. The scaffolded app guard imports this.
+    //
+    // The dormant-probe runtime is its own entry, `protect-probes.js`, which `src/protect/probes/load.js`
+    // imports only when it is used; the code both entries share is split into `protect-chunk-*.js`. The
+    // name is fixed because on Node the guard can also require it from beside itself, when probe rules have
+    // to apply before the import could land (see `load.js`).
+    entry: { protect: 'src/protect/runtime.js', 'protect-probes': 'src/protect/probes/full.js' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    splitting: true,
+    esbuildOptions: (options: { sourcesContent?: boolean; chunkNames?: string }) => {
+      noEmbeddedSources(options);
+      options.chunkNames = 'protect-chunk-[hash]';
+    },
+    define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('node') },
+    target: 'node22',
+  },
+  {
+    // The same, as CommonJS. CommonJS has no chunks: the probe runtime stays inline, evaluated only when
+    // `load.js` requires it.
     entry: { protect: 'src/protect/runtime.js' },
-    format: ['esm', 'cjs'],
+    format: ['cjs'],
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    define,
+    define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('require') },
     target: 'node22',
   },
 ]);

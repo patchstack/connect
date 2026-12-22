@@ -14,16 +14,18 @@
 // read a build's probe map from disk to learn the names of its probes. Loading this module twice (a
 // bundled copy and a Node copy, or the ESM and CommonJS builds) installs the runtime once; every copy then
 // works on the same registry and the same rules.
-import { currentRegistry, ensureRegistry, FLAG_PREFIX } from './stub.js';
-import { CHECK_LIMITS, compileCheck, isProxyValue, MAX_STATE_KEYS, MIN_FROM_REQUEST_LENGTH, UNRESOLVED } from './checks.js';
+import { ensureRegistry, FLAG_PREFIX } from './stub.js';
+import { CHECK_LIMITS, compileCheck, MAX_STATE_KEYS, MIN_FROM_REQUEST_LENGTH, UNRESOLVED } from './checks.js';
 import { compilePatch, PatchFailure } from './patch.js';
 import { checkCostVaries, PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
+import { instrumentedCodePresent, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
+import { PROVIDED_RUNTIME } from './stub.js';
+
+export { instrumentedCodePresent, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff };
 
 export const PROBE_RUNTIME_VERSION = 2;
-
-export const PROBE_BLOCKED_CODE = 'PATCHSTACK_PROBE_BLOCKED';
 
 // What `fromRequest` without coordinates compares with: every value of the query string and the body.
 const DEFAULT_INPUT_COORDINATES = Object.freeze(['query', 'body']);
@@ -123,38 +125,11 @@ function readRequestInputs(read, coordinates) {
 /** The inputs outside any request: none, and that is all of them. */
 const NO_REQUEST_INPUTS = Object.freeze({ exact: new Set(), contained: Object.freeze([]), complete: true });
 
-/** File name of the probe map a build writes next to its output. */
-export const PROBE_MAP_FILE = 'patchstack-probes.json';
-
 const KEY_LENGTH = 10;
 const FINGERPRINT_LENGTH = 8;
 /** Directories searched upwards from a chunk for its probe map. */
 const PROBE_MAP_SEARCH_DEPTH = 6;
 const PROBE_MAP_MAX_BYTES = 64 * 1024 * 1024;
-
-/**
- * What a blocking probe throws. Express, Koa, Fastify and most frameworks turn `status`/`statusCode` into
- * the response status, so a blocked call becomes a 403 rather than a 500. Inside an async function it is a
- * rejection; inside a generator it is thrown from the first `next()`.
- *
- * Its message, its stack and every enumerable field are safe to show a client: frameworks that honour
- * `expose` send them, and development error pages print the stack. So the stack holds the message only,
- * with no frames: a frame would name the dependency and the absolute path it was installed at. The rule
- * and the probe are kept in non-enumerable fields, for the application's own logs.
- */
-export class ProbeBlockedError extends Error {
-  constructor(ruleId, probe) {
-    super('Blocked by Patchstack');
-    this.name = 'ProbeBlockedError';
-    Object.defineProperty(this, 'stack', { value: 'ProbeBlockedError: Blocked by Patchstack', writable: true, configurable: true, enumerable: false });
-    this.code = PROBE_BLOCKED_CODE;
-    this.status = 403;
-    this.statusCode = 403;
-    this.expose = true;
-    Object.defineProperty(this, 'ruleId', { value: ruleId, enumerable: false, configurable: true });
-    Object.defineProperty(this, 'probe', { value: probe, enumerable: false, configurable: true });
-  }
-}
 
 /**
  * Node's `process`, read through `globalThis`: edge bundlers (Next.js middleware) warn on `process.<name>`
@@ -1604,25 +1579,6 @@ export function deactivateProbeRules(options) {
   return installProbeRuntime()?.deactivate(options) ?? unavailable();
 }
 
-/**
- * Whether instrumented code has loaded in this global scope: a build plugin, the load-time hooks or files
- * instrumented on disk registered at least one module. Reads the registry without creating it.
- */
-export function instrumentedCodePresent() {
-  try {
-    if (disabledByEnvironment()) return false;
-    const p = currentRegistry();
-    return Boolean(p && Array.isArray(p.m) && p.m.some((entry) => Array.isArray(entry) && entry[3] !== -1));
-  } catch {
-    return false;
-  }
-}
-
-/** Whether `PATCHSTACK_PROBES` switches probes off in this process. */
-export function probesSwitchedOff() {
-  return disabledByEnvironment();
-}
-
 /** Counts, active rules and hit statistics. */
 export function probeStatus() {
   return installProbeRuntime()?.status() ?? null;
@@ -1647,3 +1603,22 @@ export function runInProbeRequest(request, fn, ...args) {
 export function findProbes(text, limit) {
   return installProbeRuntime()?.find(text, limit) ?? [];
 }
+
+function offerRuntime() {
+  try {
+    if (!Object.hasOwn(globalThis, PROVIDED_RUNTIME)) {
+      Object.defineProperty(globalThis, PROVIDED_RUNTIME, { value: Object.freeze({ installProbeRuntime, validateProbeRules }), configurable: true });
+    }
+    return true;
+  } catch {
+    // A global scope that takes no new property: each guard loads the runtime itself.
+    return false;
+  }
+}
+
+/**
+ * This runtime, offered to every guard in this global scope that reads the same probe contract (see
+ * `load.js`): one that has not loaded the runtime itself uses this one, synchronously, rather than load its
+ * own. Marked pure so that a bundle taking one function from this module does not keep all of it for this.
+ */
+export const PROBE_RUNTIME_OFFERED = /* @__PURE__ */ offerRuntime();

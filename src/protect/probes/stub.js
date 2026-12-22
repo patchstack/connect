@@ -15,9 +15,17 @@
 // The source below is the stub exactly as it is emitted into bundles, and `ensureRegistry` evaluates the
 // same logic without code generation, for runtimes that forbid it.
 
+import { PROBE_CONTRACT_VERSION } from './probe-version.js';
+
 export const REGISTRY = '__patchstack_probes';
 export const REGISTRY_VERSION = 2;
 export const FLAG_PREFIX = '$ps';
+
+/**
+ * Where an evaluated probe runtime offers itself (`{ installProbeRuntime, validateProbeRules }`) to the guards
+ * in its global scope, per probe contract: a guard only uses a runtime that reads its own rule format.
+ */
+export const PROVIDED_RUNTIME = Symbol.for(`@patchstack/connect.probeRuntime:${PROBE_CONTRACT_VERSION}`);
 
 export const STUB_SOURCE =
   '(function(g){var o=Object.prototype.hasOwnProperty,d=Object.defineProperty,' +

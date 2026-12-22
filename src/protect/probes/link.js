@@ -2,14 +2,17 @@
 // at startup and on each refresh — replaces this protection's probe rules, and the guard's mode decides
 // whether a `block` rule may block. Several protections in one process each keep their own rules; the
 // runtime applies them together.
+//
+// Part of every guard: the probe runtime itself is loaded only when it is used (see `load.js`).
 import { notify } from '../notify.js';
-import { installProbeRuntime, instrumentedCodePresent, probeStatus, probesSwitchedOff } from './runtime.js';
-import { PROBE_CONTRACT } from './probe-contract.js';
+import { instrumentedCodePresent, probesSwitchedOff } from './core.js';
+import { afterProbeRuntimeLoads, probeRuntime } from './load.js';
+import { PROBE_CONTRACT_VERSION } from './probe-version.js';
 import { currentRegistry } from './stub.js';
 import { environmentValue, switchSetting } from './switch.js';
 
 /** Sent on rule fetches while probes are installed and enabled: the probe rule format this guard reads. */
-export const PROBE_CAPABILITY = PROBE_CONTRACT.version;
+export const PROBE_CAPABILITY = PROBE_CONTRACT_VERSION;
 
 /** One detection per rule and probe in this window; later violations in it are counted into the next one. */
 export const PROBE_DETECTION_INTERVAL_MS = 60_000;
@@ -77,7 +80,7 @@ export function probeCoverage({ list: withList = true, site: siteSources = null 
   if (!instrumentedCodePresent()) return 'modules=0;reason=no-instrumented-code';
   let found = null;
   try {
-    const ps = installProbeRuntime();
+    const ps = probeRuntime();
     found = ps && typeof ps.coverage === 'function' ? ps.coverage() : null;
   } catch {
     found = null;
@@ -133,6 +136,8 @@ const STARTUP_PATCH_OWNER = 'startup-patch';
 /** Startup events kept for the protection that takes the rules over, which reports them as its own. */
 const STARTUP_EVENTS = 64;
 let startupEvents = [];
+// The startup rules waiting for the runtime to load, until it lands or a protection takes over.
+let startupPending = null;
 
 /**
  * The `configuration` and `patch` rules of the newest bundle given: the last that is a rules bundle at
@@ -163,21 +168,42 @@ function startupRules(bundles) {
  *   - Block rules wait for the protection, with its mode and options: a block here could stop the
  *     application starting.
  * The first protection that links takes them over, and reports what they found as its own; one that
- * applies no probe rules ends them. Where no protection is ever built, they stay on. Never throws; false
- * where nothing applied.
+ * applies no probe rules ends them. Where no protection is ever built, they stay on.
+ *
+ * They apply at once where the probe runtime is loaded or can be loaded without waiting (an installed
+ * runtime, the CommonJS build, the ES module build on Node); otherwise as soon as it has loaded, unless a
+ * protection has taken over by then. Never throws; false where nothing applies.
  */
 export function startProbeRules(bundles, options = {}) {
   try {
     if (links.size > 0 || linkedProbeOwners() > 0) return false;
     const rules = startupRules(bundles);
-    if (rules.length === 0) return false;
+    if (rules.length === 0 || probesSwitchedOff()) return false;
     // As the protection will decide it: the environment, then the site's enforcement setting in the newest
     // bundle that has one, then the caller's mode, else block (the guards' default).
     const env = environmentValue('PATCHSTACK_MODE');
     const set = [...(Array.isArray(bundles) ? bundles : [])].reverse().find((b) => b?.enforcement === 'block' || b?.enforcement === 'dry-run')?.enforcement;
     const mode = env === 'block' || env === 'dry-run' ? env : set ?? (options?.mode === 'dry-run' ? 'dry-run' : 'block');
-    const ps = installProbeRuntime();
-    if (!ps || probeStatus()?.disabled) return false;
+    const ps = probeRuntime();
+    if (ps) return applyStartupRules(ps, rules, mode);
+    const pending = {};
+    startupPending = pending;
+    afterProbeRuntimeLoads(() => {
+      if (startupPending !== pending) return;
+      startupPending = null;
+      if (links.size > 0 || linkedProbeOwners() > 0) return;
+      const loaded = probeRuntime({ load: false });
+      if (loaded) applyStartupRules(loaded, rules, mode);
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function applyStartupRules(ps, rules, mode) {
+  try {
+    if (ps.status()?.disabled) return false;
     const said = new Set();
     startupEvents = [];
     const startupLink = {
@@ -206,10 +232,12 @@ export function startProbeRules(bundles, options = {}) {
 
 /** End the startup probe rules; the events they raised go to `take`, when given. */
 export function endStartupProbes(take) {
+  // Startup rules still waiting for the runtime never apply.
+  startupPending = null;
   // Nothing started here: nothing to end, and no runtime to install for it.
   if (!links.has(STARTUP_OWNER)) return;
   try {
-    const ps = installProbeRuntime();
+    const ps = probeRuntime({ load: false });
     ps?.activate([], { owner: STARTUP_OWNER });
     ps?.activate([], { owner: STARTUP_PATCH_OWNER });
   } catch {
@@ -235,7 +263,8 @@ function dispatchError(error) {
  * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number }} hooks
  */
 export function linkProbes(config, { onError, record, now = Date.now } = {}) {
-  const ps = installProbeRuntime();
+  // The caller loads the runtime first (`loadProbeRuntime`); where it is not loaded, nothing is linked.
+  const ps = probeRuntime();
   const owner = `protection-${++owners}`;
   const onProbe = config && typeof config === 'object' && typeof config.onProbe === 'function' ? config.onProbe : null;
   const logging = (config && typeof config === 'object' && config.log === true) || logFromEnvironment();
@@ -353,7 +382,7 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
     run(request, fn, ...args) {
       return ps ? ps.runInRequest(request, fn, ...args) : fn(...args);
     },
-    status: () => probeStatus(),
+    status: () => probeRuntime({ load: false })?.status() ?? null,
     capability: probeCapability,
     /**
      * Where the delivered probe rules stand now, for the rule fetch: `active`, `uninstrumented` (no

@@ -259,7 +259,11 @@ The same API is available directly, for tests and for applications that manage r
 `activateProbeRules(rules, { owner })`, `deactivateProbeRules({ owner })`, `probeStatus()`,
 `configureProbes({ report, onError, forceMonitor, blockOutsideRequests, manifest, site, trustProxy })`,
 `runInProbeRequest(request, fn)` and `findProbes(idOrFingerprint)`, all exported from
-`@patchstack/connect/protect`. `runInProbeRequest` takes it that the caller handles what `fn` returns, so
+`@patchstack/connect/protect`. The probe runtime behind them is loaded only when it is used, so a guard
+without instrumented code or probe rules does not carry it; on Node it loads as one of them is called.
+Where it cannot be loaded without waiting (the edge build, before its import has landed), the calls that
+change probes apply once it has loaded, `installProbeRuntime()` and `probeStatus()` answer null, and
+`findProbes()` an empty list. `runInProbeRequest` takes it that the caller handles what `fn` returns, so
 a block may reject `fn`'s promise in its own promise chain; pass `awaited: false` in `request` where the
 caller does not. `onBlock(error)` in `request` is called before a block is thrown inside the request, for a
 server that catches errors itself and would otherwise answer something else.
@@ -749,9 +753,12 @@ that adopts it, and they travel in the bundle field `experimental_probes`, which
   `rules.json`, at once (`startProbeRules`), to report only. `patch` rules held there start at once too,
   in each rule's own mode (only reporting where the guard runs in dry-run, `PATCHSTACK_MODE=dry-run`), so
   an object the application builds at startup, such as a JWT verifier built from its key, is built
-  through the patched call. A patch never stops a call, so it is safe outside a request. Block rules
-  wait: no rule blocks a call until the protection, with its mode and options, is built on the first
-  request, and it takes the startup rules over and reports what they found. A patch or configuration
+  through the patched call. "At once" holds where the guard can load the probe runtime without waiting:
+  the CommonJS build, the ES module build on Node with `protect-probes.js` beside it, or a runtime the
+  load-time hooks already installed. Elsewhere (the edge build, or a bundle that moved the file) they
+  apply as soon as the runtime's dynamic import lands. A patch never stops a call, so it is safe outside
+  a request. Block rules wait: no rule blocks a call until the protection, with its mode and options, is
+  built on the first request, and it takes the startup rules over and reports what they found. A patch or configuration
   rule that first arrives after its package loaded applies to calls from then on; what the package built
   before keeps its state, and the rule-state header names the rule under `restart=` until the process
   restarts with the rule in its store.

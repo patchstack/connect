@@ -41,6 +41,7 @@ import { MATCH_TYPES } from '../rules/contract.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { hostInSet, hostList, normalizeHost } from './site.js';
 import { fixedNoProxyMatcher } from './no-proxy.js';
+import { isProxyValue } from './core.js';
 
 export const CHECK_TYPES = PROBE_CONTRACT.check_types;
 
@@ -811,9 +812,8 @@ const NODE_TYPES = (() => {
     return null;
   }
 })();
-const IS_PROXY = typeof NODE_TYPES?.isProxy === 'function' ? NODE_TYPES.isProxy : null;
 const IS_KEY_OBJECT = typeof NODE_TYPES?.isKeyObject === 'function' ? NODE_TYPES.isKeyObject : null;
-export const isProxyValue = (v) => IS_PROXY !== null && IS_PROXY(v);
+export { isProxyValue };
 
 /**
  * A key object as Node made it: Node says it is one, it is no Proxy, its prototype is one of the key

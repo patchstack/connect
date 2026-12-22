@@ -6,7 +6,7 @@ import { runMapDetailed, type MapResult, type MapOptions } from './map-command.j
 import { HOLD_PROBE_RULES, resolveRules } from './protect/rules/source.js';
 import { makeStore } from './protect/rules/store.js';
 import { PROBE_CONTRACT } from './protect/probes/probe-contract.js';
-import { probesSwitchedOff } from './protect/probes/runtime.js';
+import { probesSwitchedOffByEnvironment as probesSwitchedOff } from './protect/probes/switch.js';
 import type { Config } from './types.js';
 import { bundleRulesAllowed, writeBundledRules, type BundledRulesResult } from './bundled-rules.js';
 

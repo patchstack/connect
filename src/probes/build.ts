@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { bannerSource } from '../protect/probes/stub.js';
-import { PROBE_MAP_FILE } from '../protect/probes/runtime.js';
+import { PROBE_MAP_FILE } from '../protect/probes/core.js';
 import { ADVISORY_PACKAGES, returnProbesFor } from './advisory-packages.js';
 import { EDGE_FRAMEWORK_PROFILES, fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';

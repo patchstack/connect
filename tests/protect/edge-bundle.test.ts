@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
@@ -37,8 +37,11 @@ describe('edge bundle', () => {
     expect(ok).toBe(true);
   }, 60_000);
 
-  it('contains no Node builtin import at all (static or dynamic)', () => {
-    const src = readFileSync(EDGE, 'utf8');
+  it('contains no Node builtin import at all (static or dynamic), in the artifact or its chunks', () => {
+    const chunks = readdirSync(root + 'dist').filter((f) => /^protect-edge-chunk-[^.]+\.js$/.test(f));
+    // The probe runtime is in a chunk of its own, imported only when it is used.
+    expect(chunks.length).toBeGreaterThan(0);
+    const src = [EDGE, ...chunks.map((f) => root + 'dist/' + f)].map((f) => readFileSync(f, 'utf8')).join('\n');
     const refs = src.match(/(?:^|[\s(])(?:import|require)\s*\(?\s*["'](?:node:)?(?:fs|fs\/promises|path|os|dns|net|crypto|child_process|worker_threads|module|zlib)["']/gm);
     expect(refs ?? []).toEqual([]);
     expect(src).not.toMatch(/process\.(?:cwd|platform)\b/);
