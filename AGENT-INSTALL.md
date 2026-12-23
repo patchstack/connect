@@ -1046,7 +1046,7 @@ Three more endpoints the package can call, for completeness:
 
 ## Verifying the install
 
-- `npx @patchstack/connect status` re-prints the site UUID and its link (to connect it, or to its dashboard once connected), and checks whether the site still exists on Patchstack (`Site status: active / removed / could not be verified`).
+- `npx @patchstack/connect status` re-prints the site UUID and its link (to connect it, or to its dashboard once connected), and checks whether the site still exists on Patchstack (`Site status: active / removed / re-connected from another copy of the app / could not be verified`).
 - `npx @patchstack/connect doctor` runs every check at once and prints each problem with its fix; `--url <live app>` adds the live app: whether its page names the build it runs (without that, the dashboard has to guess what is published), the widget, and a test attack.
 - `npx @patchstack/connect protect --check` verifies from the source that the runtime guard is connected to the request path. It does not run the app. When the project records a site, it also fails if a guard Connect wrote does not carry it (`the guard carries this project's Patchstack site`): such a guard blocks with the rules it shipped with but fetches no rule updates and reports nothing. Run `npx @patchstack/connect protect` from the project root to fill the site in, then deploy.
 - `npx @patchstack/connect protect --check --runtime` additionally **starts the app** on a loopback port and sends it one request, to establish that a request reaches the guard seam. Opt-in, and the only command that runs the application; exit `0`/`1`/`2` as described in step 4.
@@ -1061,6 +1061,8 @@ These are **two independent states** — never conflate them:
 2. **The local integration** (this repo): the widget `<script>` tag, `.patchstackrc.json`, the `@patchstack/connect` dependency, the runtime guard files, and the build hooks.
 
 Local files alone cannot tell you whether the site was removed from Patchstack. Run `npx @patchstack/connect status` and read the `Site status` line, then answer with both states. For example, when the site was removed but the local files remain, say: *"The site itself was removed from Patchstack — reporting has stopped and the widget no longer renders. The local integration code (widget tag, `.patchstackrc.json`, `.patchstackrc.local.json`, the dependency) is still in the project; want me to remove it?"* — not "Patchstack is still installed."
+
+`Site status: re-connected from another copy of the app` is different: the website still exists, under another copy of this app, and this copy no longer reports. Do not offer to uninstall. Relay the steps `status` prints.
 
 ## Attaching the site to an account — `claim`
 

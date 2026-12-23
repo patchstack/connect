@@ -14,7 +14,9 @@ import {
   connectHeaders,
   postRunNotice,
   setRunCommand,
+  reconnectedElsewhereMessage,
 } from '../src/client.js';
+import { requestDeviceCode } from '../src/device-flow.js';
 import { PatchstackError } from '../src/types.js';
 
 describe('buildEndpointUrl', () => {
@@ -781,5 +783,70 @@ describe('postRunNotice', () => {
     await expect(postRunNotice({ siteUuid: null, endpoint: 'https://example.com/monitor/pulse/manifest', timeoutMs: 1 } as never, 0)).resolves.toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
     await expect(postRunNotice({ siteUuid: 'uuid', endpoint: 'https://example.com/monitor/pulse/manifest', timeoutMs: 1 } as never, 0)).resolves.toBeUndefined();
+  });
+});
+
+describe('a website re-connected from another copy', () => {
+  const config = {
+    siteUuid: '11111111-1111-4111-8111-111111111111',
+    pulseAuth: 'a-secret-40-chars-long-enough-for-this-1',
+    endpoint: 'https://api.test/monitor/pulse/manifest',
+    timeoutMs: 5_000,
+    widget: true,
+    environment: 'production',
+  } as const;
+
+  const api = (settingsBody: object) =>
+    vi.fn(async (input: string | URL) =>
+      String(input).includes('/widget/settings/')
+        ? new Response(JSON.stringify(settingsBody), { status: 404 })
+        : new Response('{}', { status: 401 }),
+    );
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('is told apart from a removed site by the reason on the 404', async () => {
+    vi.stubGlobal('fetch', api({ error: 'Site not found.', reason: 'reconnected' }));
+
+    await expect(fetchSiteStatus(config)).resolves.toBe('reconnected');
+  });
+
+  it('is what a refused report says, instead of the refused key', async () => {
+    vi.stubGlobal('fetch', api({ error: 'Site not found.', reason: 'reconnected' }));
+
+    await expect(postManifest(config, { ecosystem: 'npm', packages: [] })).rejects.toMatchObject({
+      code: 'SITE_RECONNECTED',
+      message: reconnectedElsewhereMessage(config),
+    });
+  });
+
+  it('names the old site ID, which a runtime guard may still carry', () => {
+    expect(reconnectedElsewhereMessage(config)).toContain(config.siteUuid);
+  });
+
+  it('leaves the refused-key answer in place when the API gives no reason', async () => {
+    vi.stubGlobal('fetch', api({ error: 'Site not found.' }));
+
+    await expect(postManifest(config, { ecosystem: 'npm', packages: [] })).rejects.toMatchObject({
+      code: 'UNAUTHORIZED',
+    });
+  });
+
+  it('is what login says when the site UUID is not found', async () => {
+    vi.stubGlobal('fetch', api({ error: 'Site not found.', reason: 'reconnected' }));
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 404 }));
+
+    await expect(requestDeviceCode(config, 'login', 'conflict', { fetchImpl })).resolves.toEqual({
+      status: 'not-found',
+      message: reconnectedElsewhereMessage(config),
+    });
+  });
+
+  it('leaves nothing to signal on uninstall', async () => {
+    vi.stubGlobal('fetch', api({ error: 'Site not found.', reason: 'reconnected' }));
+
+    await expect(postPackageRemoved(config)).resolves.toEqual({ result: 'gone', message: null });
   });
 });

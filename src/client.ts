@@ -156,6 +156,34 @@ export function authFailureMessage(status: number, config: Config): string | nul
   return null;
 }
 
+/**
+ * What a copy of the app is told when its website was re-connected from another copy. The old site ID is
+ * named because a runtime guard keeps the one it was written with: `protect` does not overwrite it.
+ */
+export function reconnectedElsewhereLines(siteUuid: string): string[] {
+  return [
+    'This website was re-connected from another copy of the app, so this copy no longer reports.',
+    'If you still deploy this copy, connect it as its own website: remove "siteUuid" from .patchstackrc.json, ' +
+      'delete .patchstackrc.local.json, then run npx @patchstack/connect setup. If the connect page offers to ' +
+      're-connect, choose "Connect it as a new website".',
+    `Then replace ${siteUuid} with the new siteUuid wherever it is still written (such as patchstack/guard.js), ` +
+      'update PATCHSTACK_SITE_UUID and PATCHSTACK_API_KEY wherever you set them, and publish again.',
+    'If this is the same app, use the .patchstackrc.json of the re-connected copy instead, then run npx @patchstack/connect login.',
+  ];
+}
+
+export function reconnectedElsewhereMessage(config: Config): string {
+  return reconnectedElsewhereLines(config.siteUuid ?? '').join(' ');
+}
+
+/**
+ * Whether a 401 is down to the website having been re-connected from another copy. A refused key cannot
+ * say so, so the public site lookup is asked.
+ */
+async function reconnectedElsewhere(status: number, config: Config): Promise<boolean> {
+  return status === 401 && (await fetchSiteStatus(config)) === 'reconnected';
+}
+
 /** Build the live Patchstack for JavaScript rules URL corresponding to a manifest endpoint override. */
 /** Where a site's own credential reads when its app last fetched rules, beside the rules endpoint. */
 export function buildSyncStatusUrl(manifestEndpoint: string, siteUuid: string): string {
@@ -354,6 +382,9 @@ export async function postInputMap(
       // one side is out of date, and guessing at compatibility is how a consumer misreads a document.
       return { result: 'failed', message: `Patchstack does not accept this map schema (version ${map.version}). Update @patchstack/connect.` };
     }
+    if (await reconnectedElsewhere(response.status, config)) {
+      return { result: 'failed', message: reconnectedElsewhereMessage(config) };
+    }
     const refused = authFailureMessage(response.status, config);
     if (refused !== null) {
       return { result: 'failed', message: refused };
@@ -416,7 +447,7 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
     // an auth failure would tell someone to re-run `login` over a site that no longer exists, so the
     // question is put to the endpoint that can still answer it — widget settings, which needs no
     // credential and 404s for a removed site.
-    if (response.status === 401 && (await fetchSiteStatus(config)) === 'removed') {
+    if (response.status === 401 && ['removed', 'reconnected'].includes(await fetchSiteStatus(config))) {
       return { result: 'gone', message: null };
     }
     const refused = authFailureMessage(response.status, config);
@@ -442,11 +473,13 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
  * record — the local integration files stay in the project — so this is the
  * signal that distinguishes "removed from Patchstack" from "still active".
  */
-export type SiteStatus = 'active' | 'removed' | 'unknown';
+export type SiteStatus = 'active' | 'removed' | 'reconnected' | 'unknown';
 
 /**
  * Check the remote site status via the public widget-settings endpoint:
- * 200 means the site record exists, 404 means it was removed. Any other
+ * 200 means the site record exists, 404 means it was removed, and a 404 whose
+ * body says `reason: "reconnected"` means the website lives on under another
+ * copy of the app. Any other
  * response or a network failure is 'unknown' — never throws. The endpoint's
  * 200 responses are cacheable for an hour, so a cache-busting query param
  * keeps intermediaries from reporting a just-removed site as active.
@@ -468,7 +501,10 @@ export async function fetchSiteStatus(config: Config): Promise<SiteStatus> {
       },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
-    if (response.status === 404) return 'removed';
+    if (response.status === 404) {
+      const body = (await readBoundedJson(response).catch(() => null)) as { reason?: unknown } | null;
+      return body?.reason === 'reconnected' ? 'reconnected' : 'removed';
+    }
     if (response.ok) return 'active';
     return 'unknown';
   } catch {
@@ -968,6 +1004,10 @@ export async function postManifest(
     );
     refused.fields = validationFields(parsed);
     throw refused;
+  }
+
+  if (await reconnectedElsewhere(response.status, config)) {
+    throw new PatchstackError(reconnectedElsewhereMessage(config), 'SITE_RECONNECTED');
   }
 
   const refused = authFailureMessage(response.status, config);
