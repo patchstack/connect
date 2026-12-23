@@ -154,3 +154,16 @@ export function detectSiteUrl(env: NodeJS.ProcessEnv = process.env): DetectedSit
 
   return null;
 }
+
+/**
+ * The production address to show the owner, from a variable that names the production site in every
+ * build, preview ones included. Never reported to Patchstack: that takes `detectSiteUrl`, which also
+ * requires the build itself to be the production one.
+ */
+export function productionSiteUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  // `URL` is generic enough to belong to anything, so it counts only alongside Netlify's own marker.
+  return (
+    normaliseSiteUrl(env.VERCEL_PROJECT_PRODUCTION_URL) ??
+    (env.NETLIFY === 'true' ? normaliseSiteUrl(env.URL) : null)
+  );
+}
