@@ -18,6 +18,7 @@ import {
   fetchClaimPreview,
   fetchClaimState,
   fetchSiteStatus,
+  reconnectedElsewhereLines,
   postManifest,
   postManifestWithEnvironmentFallback,
   canRetryManifestPost,
@@ -2105,11 +2106,11 @@ async function runStatus(args: ParsedArgs): Promise<number> {
     const [claimState, siteStatus] = await Promise.all([fetchClaimState(config), fetchSiteStatus(config)]);
     if (claimState !== 'unknown') await recordClaimState(config, config.siteUuid, claimState === 'claimed');
     const siteLink =
-      config.endpointTrusted !== false && siteStatus !== 'removed' ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
+      config.endpointTrusted !== false && (siteStatus === 'active' || siteStatus === 'unknown') ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
     if (claimState === 'claimed') {
       if (siteLink !== null) console.log(`Dashboard link: ${siteLink}`);
       console.log('Connected:     yes, to a Patchstack account');
-    } else {
+    } else if (siteStatus !== 'reconnected') {
       if (siteLink !== null) console.log(`Connect link:  ${siteLink}`);
       if (claimState === 'unclaimed') {
         console.log(
@@ -2129,6 +2130,10 @@ async function runStatus(args: ParsedArgs): Promise<number> {
       case 'removed':
         console.log('Site status:   removed from Patchstack');
         console.log('  The local files are still here. See "Uninstalling" in AGENT-INSTALL.md to remove them.');
+        break;
+      case 'reconnected':
+        console.log('Site status:   re-connected from another copy of the app');
+        for (const line of reconnectedElsewhereLines(config.siteUuid)) console.log(`  ${line}`);
         break;
       case 'unknown':
         console.log('Site status:   could not be verified (Patchstack unreachable)');

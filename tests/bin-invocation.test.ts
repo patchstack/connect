@@ -838,7 +838,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     });
 
     describe('status', () => {
-      async function statusServer(answer: { claim: number | string; settings: number }) {
+      async function statusServer(answer: { claim: number | string; settings: number; reason?: string }) {
         const server = createServer((req, res) => {
           req.resume();
           req.on('end', () => {
@@ -849,7 +849,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
               return;
             }
             res.writeHead(answer.settings, { 'Content-Type': 'application/json' });
-            res.end('{}');
+            res.end(JSON.stringify({ reason: answer.reason }));
           });
         });
         await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -898,6 +898,15 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         expect(stdout).not.toContain('/monitor/claim?site=');
         expect(stdout).toContain('Connected:     could not be verified.\n');
         expect(stdout).toContain('Site status:   removed from Patchstack');
+      });
+
+      it('says a re-connected site moved to another copy, without offering to uninstall', async () => {
+        const { stdout } = await status({ claim: 500, settings: 404, reason: 'reconnected' });
+        expect(stdout).toContain('Site status:   re-connected from another copy of the app');
+        expect(stdout).toContain('npx @patchstack/connect setup');
+        expect(stdout).not.toContain('Uninstalling');
+        expect(stdout).not.toContain('Connected:');
+        expect(stdout).not.toContain('/monitor/claim?site=');
       });
 
       it('says a local environment is not the live app, and leaves a production one as it is', async () => {

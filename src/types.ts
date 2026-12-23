@@ -201,6 +201,7 @@ export class PatchstackError extends Error {
       | 'NETWORK_TIMEOUT'
       | 'SITE_NOT_FOUND'
       | 'UNAUTHORIZED'
+      | 'SITE_RECONNECTED'
       | 'VALIDATION_ERROR'
       | 'SERVER_ERROR',
     public readonly cause?: unknown,
