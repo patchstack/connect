@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectSiteUrl, normaliseSiteUrl } from '../src/site-url.js';
+import { detectSiteUrl, normaliseSiteUrl, productionSiteUrl } from '../src/site-url.js';
 
 describe('normaliseSiteUrl', () => {
   it('keeps a plain origin as it is', () => {
@@ -161,5 +161,24 @@ describe('detectSiteUrl', () => {
     expect(
       detectSiteUrl({ CF_PAGES: '1', CF_PAGES_URL: 'https://abc123.project.pages.dev' }),
     ).toBeNull();
+  });
+});
+
+describe('productionSiteUrl', () => {
+  it('drops credentials, path, query and fragment', () => {
+    expect(productionSiteUrl({ NETLIFY: 'true', URL: 'https://user:secret@shop.example.com/a/?x=1#y' })).toBe(
+      'https://shop.example.com',
+    );
+  });
+
+  it('refuses a local, non-web or per-deployment address', () => {
+    expect(productionSiteUrl({ NETLIFY: 'true', URL: 'http://localhost:8888' })).toBeNull();
+    expect(productionSiteUrl({ NETLIFY: 'true', URL: 'ftp://shop.example.com' })).toBeNull();
+    expect(productionSiteUrl({ NETLIFY: 'true', DEPLOY_PRIME_URL: 'https://branch--shop.netlify.app' })).toBeNull();
+    expect(productionSiteUrl({ VERCEL: '1', VERCEL_URL: 'shop-abc123.vercel.app' })).toBeNull();
+  });
+
+  it('ignores a bare URL variable that Netlify did not set', () => {
+    expect(productionSiteUrl({ URL: 'https://shop.example.com' })).toBeNull();
   });
 });

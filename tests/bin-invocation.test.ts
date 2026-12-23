@@ -53,6 +53,34 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   }
 
+  it.each([
+    ['Netlify', { NETLIFY: 'true', URL: 'https://qa-shop.netlify.app/' }, 'https://qa-shop.netlify.app/#patchstack'],
+    [
+      'a Vercel preview',
+      { VERCEL_ENV: 'preview', VERCEL_URL: 'qa-shop-abc123.vercel.app', VERCEL_PROJECT_PRODUCTION_URL: 'qa-shop.vercel.app' },
+      'https://qa-shop.vercel.app/#patchstack',
+    ],
+    ['no host', {}, "your live site's address followed by #patchstack"],
+  ])('names the live site in go-live when %s gives its address', (_host, env, address) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ps-live-address-'));
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'probe', version: '1.0.0' }));
+      writeFileSync(
+        path.join(dir, 'index.html'),
+        '<body><script src="https://cdn.patchstack.com/patchstack-widget.js" data-site-uuid="00000000-0000-4000-8000-000000000000"></script></body>',
+      );
+      const stdout = execFileSync('node', [bin, 'go-live', '--host', 'lovable'], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, ...env },
+      });
+
+      expect(stdout).toContain(`open ${address} to see the Patchstack panel.`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('says a Next.js server build has no pages to mark, rather than that no build was found', () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'ps-next-mark-'));
     try {

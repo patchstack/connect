@@ -58,6 +58,7 @@ import {
 } from './config.js';
 import { painter, renderBox, renderFindings, renderLogo } from './art.js';
 import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
+import { productionSiteUrl } from './site-url.js';
 import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
 import {
   buildInjectionSnippet,
@@ -2056,7 +2057,7 @@ async function runWidget(args: ParsedArgs): Promise<number> {
 /** The site's public address when the project or its build environment states one; null otherwise. */
 async function liveSiteUrl(cwd: string): Promise<string | null> {
   try {
-    return (await resolveConfig({ cwd, detectSiteIdentity: true })).siteUrl ?? null;
+    return (await resolveConfig({ cwd, detectSiteIdentity: true })).siteUrl ?? productionSiteUrl();
   } catch {
     return null;
   }
