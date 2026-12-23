@@ -1046,6 +1046,22 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           }
         });
 
+        it.each(['server.js', 'server.mjs'])('does not tell an app with a Node http server in %s that it has no server', async (file) => {
+          const server = await acceptingServer();
+          const dir = freshProject();
+          try {
+            writeFileSync(path.join(dir, file), "import http from 'node:http';\nhttp.createServer((req, res) => res.end('ok')).listen(3000);\n");
+
+            const setup = await run(dir, server.endpoint, ['setup'], CONCISE);
+
+            expect(setup).toContain(' ✘ Protection is not wired into your server yet');
+            expect(setup).not.toMatch(/needs a server|No server was found/);
+          } finally {
+            await server.close();
+            rmSync(dir, { recursive: true, force: true });
+          }
+        });
+
         it('protects a new project first, offers the widget at the end, and stays free of technical words', async () => {
           const server = await acceptingServer();
           const dir = freshProject();

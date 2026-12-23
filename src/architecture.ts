@@ -6,6 +6,7 @@ import {
   CLIENT_BUNDLERS,
   clientOnlyBundle,
   CONDITIONAL_SERVER_DEPENDENCIES,
+  nodeHttpServerEntries,
   PLAIN_HTML_LABEL,
   plainHtmlSite,
   SERVER_DEPENDENCIES,
@@ -151,6 +152,14 @@ function serverEntries(cwd: string, manifest: Manifest): string[] {
   }
 
   return found;
+}
+
+/**
+ * Whether a server was positively found, so nothing may tell the person the app has none. Node's built-in
+ * server leaves the request path `unknown` to the installer, and counts here all the same.
+ */
+export function serverFound(cwd: string): boolean {
+  return classifyArchitecture(cwd).requestPath === 'server' || nodeHttpServerEntries(cwd).length > 0;
 }
 
 export function classifyArchitecture(cwd: string): ArchitectureVerdict {

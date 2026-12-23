@@ -88,6 +88,7 @@ import {
   resolveWidgetFileHint,
   resolveWidgetShellDir,
 } from './guide.js';
+import { serverFound } from './architecture.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import {
   BUILD_SCRIPTS_CHANGE,
@@ -1571,8 +1572,10 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
     });
     return true;
   }
+  // The installer looks for a server entry by a shorter list of names than detection does.
   const scaffoldedWithoutServer =
-    protection.install.status === 'scaffolded' && protection.install.plan.includes('Could not locate a server entry');
+    protection.install.status === 'scaffolded' && protection.install.plan.includes('Could not locate a server entry') &&
+    !serverFound(process.cwd());
   if (protection.install.status === 'wired' || protection.install.status === 'scaffolded') {
     const what = scaffoldedWithoutServer ? 'protection files, for when your app has a server' : 'Patchstack protection';
     for (const file of protection.install.changed) recordChange(report, file, what);
