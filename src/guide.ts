@@ -10,6 +10,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+import { serverFound } from './architecture.js';
 import { DEFAULT_ENDPOINT, buildClaimUrl } from './client.js';
 import { resolveConfig } from './config.js';
 import { runVerify } from './protect/install/index.js';
@@ -79,6 +80,8 @@ export interface GuideState {
    * `protectionWired: false` is not a step anyone owes — see `VerifyReport.applicable`.
    */
   protectionApplicable: boolean;
+  /** A server was positively found in the project, whether or not an adapter can wire it. */
+  serverFound: boolean;
 }
 
 const INSTALL_COMMANDS: Record<PackageManager, string> = {
@@ -475,6 +478,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     protectionStack: protection.stack,
     protectionChecks: protection.checks,
     protectionApplicable: protection.applicable,
+    serverFound: serverFound(cwd),
   };
 }
 
@@ -626,12 +630,17 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
     const generic = state.protectionStack === 'generic';
     missing.push({
       key: 'runtime-protection',
-      plain: {
-        text: generic ? 'Blocking attacks needs a server' : 'Finish adding protection to your server',
-        hint: generic
-          ? ['If your app has one, run: npx @patchstack/connect protect. An app that runs only in the browser has nothing to add.']
-          : ['Run: npx @patchstack/connect protect'],
-      },
+      plain: !generic
+        ? { text: 'Finish adding protection to your server', hint: ['Run: npx @patchstack/connect protect'] }
+        : state.serverFound
+          ? {
+              text: 'Protection is not wired into your server yet',
+              hint: ['Run: npx @patchstack/connect protect. It prints the code to add to your server.'],
+            }
+          : {
+              text: 'Blocking attacks needs a server',
+              hint: ['If your app has one, run: npx @patchstack/connect protect. An app that runs only in the browser has nothing to add.'],
+            },
       text: generic
         ? 'Runtime protection: not added to your server yet'
         : `Runtime protection: not finished for ${state.protectionStack}`,

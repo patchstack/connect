@@ -153,7 +153,7 @@ describe('doctor', () => {
   it('flags a guard that is not wired', async () => {
     const cwd = project();
     writeFileSync(join(cwd, 'server.js'), "import http from 'node:http';\nhttp.createServer((req, res) => res.end('ok')).listen(3000);\n");
-    expect(problems(await doctor(cwd))).toEqual(['Blocking attacks needs a server']);
+    expect(problems(await doctor(cwd))).toEqual(['Protection is not wired into your server yet']);
   });
 
   describe('with --url', () => {

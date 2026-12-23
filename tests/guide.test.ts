@@ -231,6 +231,32 @@ describe('guide', () => {
     });
   });
 
+  describe('the unwired protection line', () => {
+    const line = async (files: Record<string, string>, dependencies: Record<string, string> = {}): Promise<string> => {
+      writeJson('package.json', { name: 'app', dependencies: { '@patchstack/connect': '^0.6.0', ...dependencies } });
+      writeJson('.patchstackrc.json', { siteUuid: VALID_UUID });
+      for (const [file, source] of Object.entries(files)) writeFileSync(path.join(cwd, file), source);
+
+      return renderGuideChecklist(await collectGuideState(cwd), false);
+    };
+    const nodeHttp = "import http from 'node:http';\nhttp.createServer((req, res) => res.end('ok')).listen(3000);\n";
+
+    it.each([
+      ['a Node http server', { 'server.js': nodeHttp }, {}],
+      ['a server framework with no adapter', {}, { fastify: '^5.0.0' }],
+    ])('says the guard is not wired into %s', async (_name, files, dependencies) => {
+      const output = await line(files, dependencies);
+
+      expect(output).toContain('Protection is not wired into your server yet');
+      expect(output).toContain('Run: npx @patchstack/connect protect. It prints the code to add to your server.');
+      expect(output).not.toContain('needs a server');
+    });
+
+    it('says blocking needs a server when none was found', async () => {
+      expect(await line({})).toContain('Blocking attacks needs a server');
+    });
+  });
+
   describe('renderGuideChecklist', () => {
     const wiredProject = (): void => {
       writeJson('package.json', {
