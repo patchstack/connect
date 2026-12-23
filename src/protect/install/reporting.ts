@@ -66,7 +66,8 @@ function siteIdentity(
  * `on` is never asserted from here — the honest answer is that it depends on something not yet known.
  *
  * @param env the environment to judge, defaulting to this process's. A deployment's is not this one.
- * @param options `hasGuard: false` for a project with no request path: there is no running guard to read delivery counters from, so that line is left out.
+ * @param options `hasGuard: false` for a project with no request path. There is no guard to detect or
+ * deliver anything, so only enrolment is reported.
  */
 export function reportingChecks(
   cwd: string,
@@ -74,6 +75,23 @@ export function reportingChecks(
   options: { hasGuard?: boolean } = {},
 ): VerifyCheck[] {
   const { uuid: siteUuid, found: identityFound } = siteIdentity(cwd, env);
+  const hasGuard = options.hasGuard !== false;
+
+  const unusableIdentity = 'a site identity is recorded but is not a usable UUID — check `siteUuid` in .patchstackrc.json, or PATCHSTACK_SITE_UUID.';
+  const noIdentity = 'no site identity — run `npx @patchstack/connect scan` to provision one, or set PATCHSTACK_SITE_UUID';
+  const checks: VerifyCheck[] = [
+    {
+      group: 'reporting',
+      label: 'this app is enrolled (a site identity is recorded)',
+      ok: siteUuid !== null,
+      hint: identityFound
+        ? `${unusableIdentity} ${hasGuard ? 'The guard protects the app and reports nothing, because there is nothing to attribute a detection to.' : 'There is no site to report this project to.'}`
+        : `${noIdentity}${hasGuard ? ' in the deployment. Without it the guard protects the app but reports nothing.' : '. Without it there is no site to report this project to.'}`,
+    },
+  ];
+
+  if (!hasGuard) return checks;
+
   const hasCredential = hasResolvableCredential(cwd, env);
 
   // Asked with the most favourable rule origin, so that anything OTHER than `on` came from a check
@@ -81,17 +99,6 @@ export function reportingChecks(
   // here. `on` under that assumption means the real state is either `on` or `no-managed-rules`, and
   // this machine cannot tell which.
   const { state } = reportingState({ siteUuid, hasCredential, ruleOrigin: 'api', env });
-
-  const checks: VerifyCheck[] = [
-    {
-      group: 'reporting',
-      label: 'this app is enrolled (a site identity is recorded)',
-      ok: siteUuid !== null,
-      hint: identityFound
-        ? 'a site identity is recorded but is not a usable UUID — check `siteUuid` in .patchstackrc.json, or PATCHSTACK_SITE_UUID. The guard protects the app and reports nothing, because there is nothing to attribute a detection to.'
-        : 'no site identity — run `npx @patchstack/connect scan` to provision one, or set PATCHSTACK_SITE_UUID in the deployment. Without it the guard protects the app but reports nothing.',
-    },
-  ];
 
   if (state === 'on') {
     checks.push({
@@ -129,8 +136,6 @@ export function reportingChecks(
       hint: `${explainReportingState(state)} Judged from this environment only; a deployment's is not this one.`,
     });
   }
-
-  if (options.hasGuard === false) return checks;
 
   checks.push({
     group: 'reporting',
