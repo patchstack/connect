@@ -1000,7 +1000,7 @@ Use `--url http://localhost:PORT/api/tasks` when the app does not use the defaul
 
 The Patchstack Connector is a floating control whose form follows the site's claim state: a "Connect this website" panel while the site is unclaimed, then your vulnerability overview in the pre-production version of your app. Visitors to your live site do not see it. Connect manages its install so the UUID never has to be copied by hand:
 
-- **`scan`** (after a successful post) adds this managed tag to the first root HTML shell it finds — `index.html`, `public/index.html`, or `src/app.html` — immediately before `</body>`:
+- **`scan`** (after a successful post) adds this managed tag to the first root HTML shell it finds — `index.html`, `public/index.html`, or `src/app.html` (in an Eleventy project, the layout the home page names, or the only template with a `</body>`) — immediately before `</body>`:
 
   ```html
   <script src="https://cdn.patchstack.com/patchstack-widget.js" data-site-uuid="<SITE_UUID>" defer data-patchstack-connect-widget="true"></script>

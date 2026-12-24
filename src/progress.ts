@@ -27,8 +27,9 @@ export interface NextStepContext {
 }
 
 /** The sync step names the environment the scan came from, as the dashboard does. */
-export function stepLabel(step: ProgressStep, environment?: Environment | null): string {
+export function stepLabel(step: ProgressStep, environment?: Environment | null, noServer = false): string {
   if (step === 'synced' && environment) return `Sync and monitor in ${environment} environment`;
+  if (step === 'deployed' && noServer) return 'Publish your app';
   return PROGRESS_STEPS.find((entry) => entry.step === step)!.label;
 }
 
@@ -94,7 +95,9 @@ export function plainNextStepTitle(step: ProgressStep, context: NextStepContext)
     case 'installed':
       return 'install Patchstack';
     case 'connected':
-      return 'connect your Patchstack account to turn on protection';
+      return context.noServer === true
+        ? 'connect your Patchstack account to see the details'
+        : 'connect your Patchstack account to turn on protection';
     case 'synced':
       return 'check your packages';
     case 'deployed':
@@ -126,9 +129,8 @@ export function nextStepTitle(step: ProgressStep, context: NextStepContext): str
     case 'synced':
       return 'sync this project with Patchstack';
     case 'deployed':
-      return context.environment === 'production'
-        ? 'open your live app so Patchstack can see it'
-        : 'deploy your project to protect the live app';
+      if (context.environment === 'production') return 'open your live app so Patchstack can see it';
+      return context.noServer === true ? 'publish your app' : 'deploy your project to protect the live app';
   }
 }
 
@@ -182,7 +184,7 @@ export function renderChecklist(progress: Progress, context: NextStepContext, op
     options.useColor ? `${code}${text}${ANSI.reset}` : text;
   const lines: string[] = [];
   for (const { step } of PROGRESS_STEPS) {
-    const label = options.plain === true ? plainStepLabel(step, progress[step], context.environment, context.noServer) : stepLabel(step, context.environment);
+    const label = options.plain === true ? plainStepLabel(step, progress[step], context.environment, context.noServer) : stepLabel(step, context.environment, context.noServer);
     lines.push(progress[step] ? ` ${paint(ANSI.green, '✔')} ${label}` : ` ${paint(ANSI.yellow, '✘')} ${label}`);
     const note =
       step === 'deployed' && !progress.deployed

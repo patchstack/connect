@@ -16,13 +16,14 @@ import { resolveConfig } from './config.js';
 import { runVerify } from './protect/install/index.js';
 import type { VerifyCheck } from './protect/install/types.js';
 import { workspacePackageDirs } from './protect/install/workspaces.js';
-import {
+import { findHtmlFiles, resolveBuildDir, type ResolveBuildDirOptions,
   buildSourceMarkerSnippet,
   hasEditableShell,
   productionGate,
 } from './mark-build.js';
 import { detectStack } from './stack.js';
-import { buildWidgetTag, widgetApiBase } from './widget.js';
+import { buildWidgetTag, findSourceShell, widgetApiBase } from './widget.js';
+import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import { renderStatus, type MissingItem } from './report.js';
 import type { Environment, EnvironmentSource } from './types.js';
@@ -68,6 +69,8 @@ export interface GuideState {
   framework: string | null;
   /** Existing file the widget snippet belongs in, best-effort. */
   widgetFileHint: string | null;
+  /** Eleventy layouts to choose between when no file is hinted. */
+  widgetLayoutCandidates?: string[];
   /**
    * True when the root shell already sets `__PATCHSTACK_PROD__`. Only meaningful
    * for code shells: HTML shells get the marker stamped by `mark-build` instead.
@@ -148,6 +151,7 @@ const SKIPPED_DIRS = new Set([
   '.netlify',
   'coverage',
   'vendor',
+  '_site',
 ]);
 
 /** Source extensions that can carry the widget <script> tags. */
@@ -165,6 +169,8 @@ const WIDGET_EXTENSIONS = new Set([
   '.astro',
   '.ejs',
   '.hbs',
+  '.njk',
+  '.liquid',
 ]);
 
 const WIDGET_SCAN_MAX_FILES = 4000;
@@ -326,6 +332,7 @@ function findProductionMarker(cwd: string, widgetFileHint: string | null): boole
 }
 
 export function resolveWidgetFileHint(cwd: string, framework: string | null): string | null {
+  if (findEleventyLayouts(cwd) !== null) return findSourceShell(cwd);
   const candidates = [
     ...(framework !== null ? WIDGET_FILE_CANDIDATES[framework] ?? [] : []),
     ...GENERIC_WIDGET_FILES,
@@ -347,13 +354,44 @@ export function resolveWidgetFileHint(cwd: string, framework: string | null): st
  * wired into the workspace app, so the widget lands in the same place.
  */
 export function resolveWidgetShellDir(cwd: string, framework: string | null): string {
-  if (resolveWidgetFileHint(cwd, framework) !== null) return cwd;
+  // Eleventy templates count even when no single layout can be picked from them.
+  const hasPage = (dir: string, name: string | null): boolean =>
+    resolveWidgetFileHint(dir, name) !== null || (findEleventyLayouts(dir)?.files.length ?? 0) > 0;
+  if (hasPage(cwd, framework)) return cwd;
   for (const dir of workspacePackageDirs(cwd)) {
     // The root of a workspace repo usually declares no framework; the app's shell is named by its own.
-    if (resolveWidgetFileHint(dir, framework ?? frameworkOf(dir)) !== null) return dir;
+    if (hasPage(dir, framework ?? frameworkOf(dir))) return dir;
   }
 
   return cwd;
+}
+
+export interface MarkBuildTarget {
+  /** The directory whose build is marked: `cwd`, or the workspace package that holds the app. */
+  appDir: string;
+  /** Its built pages, or null when no output directory exists. */
+  dir: string | null;
+  options: ResolveBuildDirOptions;
+}
+
+/**
+ * The build output `mark-build` marks. The project's own, or, where that has no pages, that of the
+ * workspace package holding the page shell, which is the package setup adds the widget to. A directory
+ * named with `--dir` is used as given.
+ */
+export function resolveMarkBuildTarget(cwd: string, framework: string | null, override?: string): MarkBuildTarget {
+  const target = (appDir: string, appFramework: string | null): MarkBuildTarget => {
+    const options = { framework: appFramework, buildScript: readPackageJson(appDir)?.scripts?.build };
+    return { appDir, dir: resolveBuildDir(appDir, override, options), options };
+  };
+
+  const own = target(cwd, framework);
+  if (override || (own.dir !== null && findHtmlFiles(own.dir).length > 0)) return own;
+  const appDir = resolveWidgetShellDir(cwd, frameworkOf(cwd));
+  if (appDir === cwd) return own;
+  const app = target(appDir, frameworkOf(appDir));
+
+  return app.dir !== null || own.dir === null ? app : own;
 }
 
 /** The framework a package declares, read from its package.json like the checklist does. */
@@ -478,6 +516,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     widgetOptOut,
     framework: stack.framework,
     widgetFileHint: widgetFileHint,
+    widgetLayoutCandidates: findEleventyLayouts(cwd)?.candidates,
     productionMarkerWired: findProductionMarker(cwd, widgetFileHint),
     protectionWired: protection.wired,
     protectionStack: protection.stack,
@@ -505,7 +544,7 @@ export function needsSourceProductionMarker(state: GuideState): boolean {
   if (state.siteUuid === null || state.widgetFileHint === null) {
     return false;
   }
-  return !state.widgetFileHint.toLowerCase().endsWith('.html');
+  return !isHtmlTemplate(state.widgetFileHint);
 }
 
 /**
@@ -557,6 +596,7 @@ export function guideNextStepContext(state: GuideState): NextStepContext {
     claimUrl: state.claimUrl,
     environment: state.environment,
     environmentSource: state.environmentSource,
+    noServer: !state.protectionApplicable,
   };
 }
 
@@ -564,11 +604,11 @@ export function guideNextStepContext(state: GuideState): NextStepContext {
  * An unconnected project can be connected by whoever loads it first, so the warning goes wherever the
  * project is shown as not connected. `why` leads when a claim token was tried and did not connect it.
  */
-export function notConnectedItem(why: string[] = []): MissingItem {
+export function notConnectedItem(why: string[] = [], noServer = false): MissingItem {
   return {
     key: 'not-connected',
     text: 'Not connected to your Patchstack account',
-    hint: [...why, 'Connect it to see the details and turn on protection.'],
+    hint: [...why, noServer ? 'Connect it to see the details.' : 'Connect it to see the details and turn on protection.'],
   };
 }
 
@@ -624,7 +664,7 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
       hint: [
         state.widgetFileHint !== null
           ? `Add this to ${state.widgetFileHint}, just before </body>:`
-          : 'Add this to your main page layout, just before </body>:',
+          : handAddLine(state.widgetLayoutCandidates ?? []),
         `  ${buildWidgetTag(state.siteUuid, state.widgetApiBase)}`,
       ],
     });
@@ -689,7 +729,7 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
     );
   }
 
-  if ((known.connected ?? state.claimed) !== true) missing.push(notConnectedItem());
+  if ((known.connected ?? state.claimed) !== true) missing.push(notConnectedItem([], !state.protectionApplicable));
 
   return missing;
 }

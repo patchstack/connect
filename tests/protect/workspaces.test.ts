@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
-import { workspacePackageDirs, workspaceRootWithSite } from '../../src/protect/install/workspaces.js';
+import { isPnpmWorkspaceRoot, workspacePackageDirs, workspaceRootWithSite } from '../../src/protect/install/workspaces.js';
 import { resolveWidgetShellDir } from '../../src/guide.js';
 import { ensureSourceWidget, WIDGET_MARKER_ATTR } from '../../src/widget.js';
 
@@ -301,5 +301,53 @@ describe('workspacePackageDirs', () => {
   it('returns nothing for a project with no workspaces', () => {
     const root = makeRoot(undefined, []);
     expect(workspacePackageDirs(root)).toEqual([]);
+  });
+});
+
+describe('a pnpm workspace', () => {
+  /** A root with a pnpm-workspace.yaml and one package in each of `members`. */
+  function makePnpmWorkspace(yaml: string, members: string[]): string {
+    const root = mkdtempSync(path.join(tmpdir(), 'ps-pnpm-'));
+    dirs.push(root);
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'mono', private: true }));
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), yaml);
+    for (const member of members) {
+      mkdirSync(path.join(root, member), { recursive: true });
+      writeFileSync(path.join(root, member, 'package.json'), JSON.stringify({ name: path.basename(member) }));
+    }
+    return root;
+  }
+  const members = (root: string) =>
+    workspacePackageDirs(root).map((dir) => path.relative(root, dir).split(path.sep).join('/')).sort();
+
+  it('reads the packages from pnpm-workspace.yaml, leaving out `!` patterns', () => {
+    const root = makePnpmWorkspace(
+      'packages:\n  - "apps/*"\n  - \'libs/**\' # nested\n  - tools\n  - "!apps/legacy"\n  - "!**/test/**"\nallowBuilds:\n  esbuild: true\n',
+      ['apps/web', 'apps/legacy', 'libs/a', 'libs/group/b', 'libs/a/test/fixture', 'libs/a/node_modules/dep', 'tools', 'other'],
+    );
+
+    expect(members(root)).toEqual(['apps/web', 'libs/a', 'libs/group/b', 'tools']);
+  });
+
+  it('has no packages when the file holds only settings', () => {
+    const root = makePnpmWorkspace('onlyBuiltDependencies:\n  - esbuild\n', ['apps/web']);
+
+    expect(members(root)).toEqual([]);
+    expect(isPnpmWorkspaceRoot(root)).toBe(false);
+  });
+
+  it('puts the widget in the app package, as in an npm workspace', () => {
+    const root = makePnpmWorkspace('packages: ["apps/*"]\n', ['apps/web']);
+    writeFileSync(path.join(root, 'apps/web/index.html'), '<html><body></body></html>');
+
+    expect(resolveWidgetShellDir(root, null)).toBe(path.join(root, 'apps/web'));
+    expect(isPnpmWorkspaceRoot(root)).toBe(true);
+  });
+
+  it('adopts the root site from inside a package', () => {
+    const root = makePnpmWorkspace('packages:\n- apps/*\n', ['apps/web']);
+    writeFileSync(path.join(root, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID }));
+
+    expect(workspaceRootWithSite(path.join(root, 'apps/web'))).toBe(root);
   });
 });
