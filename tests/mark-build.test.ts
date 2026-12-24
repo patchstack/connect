@@ -22,6 +22,7 @@ import {
   staleBuildAge,
   STALE_BUILD_WARNING_MS,
 } from '../src/mark-build.js';
+import { resolveMarkBuildTarget } from '../src/guide.js';
 
 describe('marksPublishedBuild', () => {
   it('is true only for production', () => {
@@ -781,5 +782,57 @@ describe('resolveBuildDir stays inside the project', () => {
 
   it('keeps an explicit --dir as the deliberate way out', () => {
     expect(resolveBuildDir(cwd, path.relative(cwd, outside))).toBe(outside);
+  });
+});
+
+describe('the build output of a workspace repo', () => {
+  const made: string[] = [];
+  afterEach(() => made.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+  /** A root with no pages of its own and an app in `apps/web`, declared as npm or pnpm declares it. */
+  function workspace(manager: 'npm' | 'pnpm'): { root: string; app: string } {
+    const root = mkdtempSync(path.join(tmpdir(), 'ps-mark-ws-'));
+    made.push(root);
+    const app = path.join(root, 'apps/web');
+    mkdirSync(path.join(app, 'dist'), { recursive: true });
+    mkdirSync(path.join(root, 'packages/lib'), { recursive: true });
+    writeFileSync(path.join(root, 'packages/lib/package.json'), '{"name":"lib"}');
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify(
+      manager === 'npm' ? { workspaces: ['packages/*', 'apps/*'] } : {},
+    ));
+    if (manager === 'pnpm') {
+      writeFileSync(path.join(root, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n  - "apps/*"\n');
+    }
+    writeFileSync(path.join(app, 'package.json'), '{"name":"web"}');
+    writeFileSync(path.join(app, 'index.html'), '<html><body></body></html>');
+    writeFileSync(path.join(app, 'dist/index.html'), '<html><body></body></html>');
+    return { root, app };
+  }
+
+  it.each(['npm', 'pnpm'] as const)('is the app package’s in an %s workspace', (manager) => {
+    const { root, app } = workspace(manager);
+
+    expect(resolveMarkBuildTarget(root, null)).toMatchObject({ appDir: app, dir: path.join(app, 'dist') });
+  });
+
+  it('stays the root’s own when the root has built pages', () => {
+    const { root } = workspace('pnpm');
+    mkdirSync(path.join(root, 'dist'));
+    writeFileSync(path.join(root, 'dist/index.html'), '<html></html>');
+
+    expect(resolveMarkBuildTarget(root, null).dir).toBe(path.join(root, 'dist'));
+  });
+
+  it('passes over a root output directory that holds no pages', () => {
+    const { root, app } = workspace('pnpm');
+    mkdirSync(path.join(root, 'build'));
+
+    expect(resolveMarkBuildTarget(root, null).dir).toBe(path.join(app, 'dist'));
+  });
+
+  it('uses the directory --dir names and no other', () => {
+    const { root } = workspace('pnpm');
+
+    expect(resolveMarkBuildTarget(root, null, 'missing').dir).toBeNull();
   });
 });
