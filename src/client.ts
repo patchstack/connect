@@ -402,7 +402,8 @@ export async function postInputMap(
       return { result: body.result, revision };
     }
     return { result: 'failed', message: noAnswerMessage(response.status) };
-  } catch {
+  } catch (err) {
+    if (err instanceof PatchstackError) return { result: 'failed', message: err.message };
     return { result: 'failed', message: answered === undefined ? `Could not reach Patchstack at ${url}.` : noAnswerMessage(answered) };
   }
 }
@@ -476,7 +477,8 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
       return { result: body.status, message: safeDisplayString(body.message) };
     }
     return { result: 'failed', message: noAnswerMessage(response.status) };
-  } catch {
+  } catch (err) {
+    if (err instanceof PatchstackError) return { result: 'failed', message: err.message };
     return { result: 'failed', message: answered === undefined ? `Could not reach Patchstack at ${url}.` : noAnswerMessage(answered) };
   }
 }
@@ -983,6 +985,7 @@ export async function postManifest(
     });
     markRunLogged();
   } catch (cause) {
+    if (cause instanceof PatchstackError) throw cause;
     if (isTimeoutError(cause)) {
       throw new PatchstackError(
         `Patchstack request to ${url} timed out after ${timeoutMs}ms. Override with PATCHSTACK_TIMEOUT_MS.`,
