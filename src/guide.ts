@@ -22,7 +22,8 @@ import {
   productionGate,
 } from './mark-build.js';
 import { detectStack } from './stack.js';
-import { buildWidgetTag } from './widget.js';
+import { buildWidgetTag, findSourceShell } from './widget.js';
+import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import { renderStatus, type MissingItem } from './report.js';
 import type { Environment, EnvironmentSource } from './types.js';
@@ -66,6 +67,8 @@ export interface GuideState {
   framework: string | null;
   /** Existing file the widget snippet belongs in, best-effort. */
   widgetFileHint: string | null;
+  /** Eleventy layouts to choose between when no file is hinted. */
+  widgetLayoutCandidates?: string[];
   /**
    * True when the root shell already sets `__PATCHSTACK_PROD__`. Only meaningful
    * for code shells: HTML shells get the marker stamped by `mark-build` instead.
@@ -146,6 +149,7 @@ const SKIPPED_DIRS = new Set([
   '.netlify',
   'coverage',
   'vendor',
+  '_site',
 ]);
 
 /** Source extensions that can carry the widget <script> tags. */
@@ -163,6 +167,8 @@ const WIDGET_EXTENSIONS = new Set([
   '.astro',
   '.ejs',
   '.hbs',
+  '.njk',
+  '.liquid',
 ]);
 
 const WIDGET_SCAN_MAX_FILES = 4000;
@@ -324,6 +330,7 @@ function findProductionMarker(cwd: string, widgetFileHint: string | null): boole
 }
 
 export function resolveWidgetFileHint(cwd: string, framework: string | null): string | null {
+  if (findEleventyLayouts(cwd) !== null) return findSourceShell(cwd);
   const candidates = [
     ...(framework !== null ? WIDGET_FILE_CANDIDATES[framework] ?? [] : []),
     ...GENERIC_WIDGET_FILES,
@@ -345,10 +352,13 @@ export function resolveWidgetFileHint(cwd: string, framework: string | null): st
  * wired into the workspace app, so the widget lands in the same place.
  */
 export function resolveWidgetShellDir(cwd: string, framework: string | null): string {
-  if (resolveWidgetFileHint(cwd, framework) !== null) return cwd;
+  // Eleventy templates count even when no single layout can be picked from them.
+  const hasPage = (dir: string, name: string | null): boolean =>
+    resolveWidgetFileHint(dir, name) !== null || (findEleventyLayouts(dir)?.files.length ?? 0) > 0;
+  if (hasPage(cwd, framework)) return cwd;
   for (const dir of workspacePackageDirs(cwd)) {
     // The root of a workspace repo usually declares no framework; the app's shell is named by its own.
-    if (resolveWidgetFileHint(dir, framework ?? frameworkOf(dir)) !== null) return dir;
+    if (hasPage(dir, framework ?? frameworkOf(dir))) return dir;
   }
 
   return cwd;
@@ -473,6 +483,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     widgetOptOut,
     framework: stack.framework,
     widgetFileHint: widgetFileHint,
+    widgetLayoutCandidates: findEleventyLayouts(cwd)?.candidates,
     productionMarkerWired: findProductionMarker(cwd, widgetFileHint),
     protectionWired: protection.wired,
     protectionStack: protection.stack,
@@ -500,7 +511,7 @@ export function needsSourceProductionMarker(state: GuideState): boolean {
   if (state.siteUuid === null || state.widgetFileHint === null) {
     return false;
   }
-  return !state.widgetFileHint.toLowerCase().endsWith('.html');
+  return !isHtmlTemplate(state.widgetFileHint);
 }
 
 /**
@@ -619,7 +630,7 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
       hint: [
         state.widgetFileHint !== null
           ? `Add this to ${state.widgetFileHint}, just before </body>:`
-          : 'Add this to your main page layout, just before </body>:',
+          : handAddLine(state.widgetLayoutCandidates ?? []),
         `  ${buildWidgetTag(state.siteUuid)}`,
       ],
     });

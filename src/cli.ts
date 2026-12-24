@@ -137,6 +137,7 @@ import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
 import { buildWidgetTag, ensureSourceWidget, ensureWidgetInHtml, removeSourceWidget } from './widget.js';
+import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { cspSourceLabel, findBlockingCsp, widgetCspHint, type BlockingCsp } from './csp.js';
 
 /** What `npx @patchstack/connect` shows with no command: where to start, and the few commands that follow. */
@@ -1249,7 +1250,7 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
         handAdd(`${shellPath} has no </body>. Add this to your main page layout, just before </body>:`);
         break;
       case 'no-shell':
-        handAdd('Add this to your main page layout, just before </body>:');
+        handAdd(handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRepo(file)!)));
         break;
     }
     if (checkCsp && result.action !== 'no-body' && result.action !== 'no-shell') {
@@ -1305,7 +1306,7 @@ function reportSourceMarker(framework: string | null, checksum: string | null, r
     // root `scan` runs in. Resolve the app directory, then report its files by the path from the root.
     const appDir = resolveWidgetShellDir(process.cwd(), framework);
     const shell = resolveWidgetFileHint(appDir, framework);
-    if (shell === null || shell.toLowerCase().endsWith('.html')) {
+    if (shell === null || isHtmlTemplate(shell)) {
       // An HTML shell needs nothing here: mark-build stamps the built copy.
       return;
     }
@@ -2044,7 +2045,7 @@ async function runWidget(args: ParsedArgs): Promise<number> {
       break;
     case 'no-body':
     case 'no-shell':
-      console.log(` ${paint('yellow', '✘')} Add this to your main page layout, just before </body>:`);
+      console.log(` ${paint('yellow', '✘')} ${handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRoot({ shell: file }).shell!))}`);
       console.log(`   ${buildWidgetTag(state.siteUuid)}`);
       break;
   }
