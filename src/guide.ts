@@ -552,6 +552,7 @@ export function guideNextStepContext(state: GuideState): NextStepContext {
     claimUrl: state.claimUrl,
     environment: state.environment,
     environmentSource: state.environmentSource,
+    noServer: !state.protectionApplicable,
   };
 }
 
@@ -559,11 +560,11 @@ export function guideNextStepContext(state: GuideState): NextStepContext {
  * An unconnected project can be connected by whoever loads it first, so the warning goes wherever the
  * project is shown as not connected. `why` leads when a claim token was tried and did not connect it.
  */
-export function notConnectedItem(why: string[] = []): MissingItem {
+export function notConnectedItem(why: string[] = [], noServer = false): MissingItem {
   return {
     key: 'not-connected',
     text: 'Not connected to your Patchstack account',
-    hint: [...why, 'Connect it to see the details and turn on protection.'],
+    hint: [...why, noServer ? 'Connect it to see the details.' : 'Connect it to see the details and turn on protection.'],
   };
 }
 
@@ -684,7 +685,7 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
     );
   }
 
-  if ((known.connected ?? state.claimed) !== true) missing.push(notConnectedItem());
+  if ((known.connected ?? state.claimed) !== true) missing.push(notConnectedItem([], !state.protectionApplicable));
 
   return missing;
 }
