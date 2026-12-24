@@ -836,7 +836,10 @@ describe('a website re-connected from another copy', () => {
 
   it('is what login says when the site UUID is not found', async () => {
     vi.stubGlobal('fetch', api({ error: 'Site not found.', reason: 'reconnected' }));
-    const fetchImpl = vi.fn(async () => new Response('{}', { status: 404 }));
+    // The key is refused, and the device-code request that follows is not found.
+    const fetchImpl = vi.fn(async (input: unknown) =>
+      new Response('{}', { status: String(input).endsWith('/token') ? 401 : 404 }),
+    );
 
     await expect(requestDeviceCode(config, 'login', 'conflict', { fetchImpl })).resolves.toEqual({
       status: 'not-found',
