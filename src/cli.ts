@@ -136,7 +136,13 @@ import { isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } fr
 import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
-import { buildWidgetTag, ensureSourceWidget, ensureWidgetInHtml, removeSourceWidget } from './widget.js';
+import {
+  buildWidgetTag,
+  ensureSourceWidget,
+  ensureWidgetInHtml,
+  removeSourceWidget,
+  widgetApiBase,
+} from './widget.js';
 import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { cspSourceLabel, findBlockingCsp, widgetCspHint, type BlockingCsp } from './csp.js';
 
@@ -1082,7 +1088,7 @@ async function runScan(
   // this point, and --dry-run returned above.
   const effectiveUuid = config.siteUuid ?? response.uuid ?? null;
   if (config.widget && effectiveUuid !== null && effectiveUuid.length > 0) {
-    reportSourceWidget(effectiveUuid, shellFramework, report, options.checkWidgetCsp === true);
+    reportSourceWidget(effectiveUuid, widgetApiBase(config), shellFramework, report, options.checkWidgetCsp === true);
   }
 
   const { connected, findings } = await resolveConnected(config, effectiveUuid, tokenConnected);
@@ -1210,11 +1216,17 @@ async function printScanReport(
  * widget management is a convenience layered on top of a successful scan and
  * must not turn one into a failure.
  */
-function reportSourceWidget(siteUuid: string, framework: string | null, report: StatusReport, checkCsp: boolean): void {
+function reportSourceWidget(
+  siteUuid: string,
+  apiBase: string | null | undefined,
+  framework: string | null,
+  report: StatusReport,
+  checkCsp: boolean,
+): void {
   const handAdd = (why: string): void => {
     report.missing.push({
       text: 'The Patchstack widget is not on your page yet',
-      hint: [why, `  ${buildWidgetTag(siteUuid)}`],
+      hint: [why, `  ${buildWidgetTag(siteUuid, apiBase)}`],
     });
   };
   try {
@@ -1230,7 +1242,7 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
     const hint = hasEditableShell(framework) ? resolveWidgetFileHint(appDir, framework) : null;
     const jsxShell = hint !== null && !hint.toLowerCase().endsWith('.html') ? hint : null;
 
-    const result = ensureSourceWidget(appDir, siteUuid, jsxShell);
+    const result = ensureSourceWidget(appDir, siteUuid, jsxShell, apiBase);
     const shellPath = atRepo(result.shell);
     switch (result.action) {
       case 'added':
@@ -1255,8 +1267,8 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
         break;
     }
     if (checkCsp && result.action !== 'no-body' && result.action !== 'no-shell') {
-      const csp = findBlockingCsp(appDir, result.shell);
-      if (csp !== null) report.missing.push(widgetCspItem(csp, csp.helmet ? null : atRepo(csp.source)));
+      const csp = findBlockingCsp(appDir, result.shell, apiBase);
+      if (csp !== null) report.missing.push(widgetCspItem(csp, csp.helmet ? null : atRepo(csp.source), apiBase));
     }
   } catch (err) {
     handAdd('Add this to your main page layout, just before </body>:');
@@ -1265,10 +1277,10 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
 }
 
 /** The report line for a Content-Security-Policy that does not list the widget's origins yet. */
-function widgetCspItem(csp: BlockingCsp, file: string | null): MissingItem {
+function widgetCspItem(csp: BlockingCsp, file: string | null, apiBase: string | null | undefined): MissingItem {
   const hint = [
     'Browsers block the widget until the policy allows it. Add these sources, keeping the ones already there:',
-    ...widgetCspHint(csp),
+    ...widgetCspHint(csp, apiBase),
   ];
   return {
     key: 'widget-csp',
@@ -2031,7 +2043,8 @@ async function runWidget(args: ParsedArgs): Promise<number> {
     return 1;
   }
   await persistWidgetChoice(cwd, true);
-  const placed = ensureSourceWidget(appDir, state.siteUuid, jsxShell);
+  const apiBase = widgetApiBase(await resolveCliConfig(args));
+  const placed = ensureSourceWidget(appDir, state.siteUuid, jsxShell, apiBase);
   const result = atRoot(placed);
   switch (result.action) {
     case 'added':
@@ -2049,12 +2062,12 @@ async function runWidget(args: ParsedArgs): Promise<number> {
     case 'no-body':
     case 'no-shell':
       console.log(` ${paint('yellow', '✘')} ${handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRoot({ shell: file }).shell!))}`);
-      console.log(`   ${buildWidgetTag(state.siteUuid)}`);
+      console.log(`   ${buildWidgetTag(state.siteUuid, apiBase)}`);
       break;
   }
-  const csp = placed.action === 'no-body' || placed.action === 'no-shell' ? null : findBlockingCsp(appDir, placed.shell);
+  const csp = placed.action === 'no-body' || placed.action === 'no-shell' ? null : findBlockingCsp(appDir, placed.shell, apiBase);
   if (csp !== null) {
-    const item = widgetCspItem(csp, csp.helmet ? null : atRoot({ shell: csp.source }).shell);
+    const item = widgetCspItem(csp, csp.helmet ? null : atRoot({ shell: csp.source }).shell, apiBase);
     console.log(` ${paint('yellow', '✘')} ${item.text}`);
     for (const line of item.hint ?? []) console.log(`   ${line}`);
   }
@@ -2290,6 +2303,7 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     config = await resolveConfig({
       cwd,
       cliSiteUuid: getStringFlag(args.flags, 'site-uuid'),
+      cliEndpoint: getStringFlag(args.flags, 'endpoint'),
     });
     if (config.widget) {
       widgetUuid = config.siteUuid;
@@ -2395,7 +2409,7 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // managed tag; this covers output whose source shell we couldn't edit.
     // Manual installs are adopted (left untouched), same as in scan.
     if (widgetUuid !== null) {
-      const ensured = ensureWidgetInHtml(after, widgetUuid);
+      const ensured = ensureWidgetInHtml(after, widgetUuid, config === null ? undefined : widgetApiBase(config));
       if (ensured.action === 'added' || ensured.action === 'updated') {
         widgetTouched += 1;
       }

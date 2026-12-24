@@ -7,8 +7,9 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
-/** The origins the widget loads from and calls. A policy naming both is taken to allow it. */
-const WIDGET_ORIGINS = ['https://cdn.patchstack.com', 'https://api.patchstack.com'];
+/** The origin the widget loads from, and the one it calls unless its tag names another. */
+const SCRIPT_ORIGIN = 'https://cdn.patchstack.com';
+const API_ORIGIN = 'https://api.patchstack.com';
 
 /** Files that set response headers for the frameworks and hosts Connect sets up. */
 const HEADER_CONFIGS = [
@@ -62,8 +63,8 @@ function readText(dir: string, rel: string): string | null {
   }
 }
 
-function namesWidgetOrigins(text: string): boolean {
-  return WIDGET_ORIGINS.every((origin) => text.includes(origin.slice('https://'.length)));
+function namesWidgetOrigins(text: string, apiOrigin: string): boolean {
+  return [SCRIPT_ORIGIN, apiOrigin].every((origin) => text.includes(new URL(origin).host));
 }
 
 function dependsOnHelmet(dir: string): boolean {
@@ -84,15 +85,16 @@ function dependsOnHelmet(dir: string): boolean {
  * dependencies (helmet sends a policy by default). A policy whose text already names both Patchstack
  * origins is left alone, so a second run does not repeat the warning once the entries are in.
  */
-export function findBlockingCsp(appDir: string, shell: string | null): BlockingCsp | null {
+export function findBlockingCsp(appDir: string, shell: string | null, apiBase?: string | null): BlockingCsp | null {
+  const apiOrigin = apiBase ?? API_ORIGIN;
   if (shell !== null) {
     const meta = readText(appDir, shell)?.match(CSP_META_RE)?.[0];
-    if (meta !== undefined && !namesWidgetOrigins(meta)) return { source: shell, helmet: false };
+    if (meta !== undefined && !namesWidgetOrigins(meta, apiOrigin)) return { source: shell, helmet: false };
   }
 
   for (const file of HEADER_CONFIGS) {
     const text = readText(appDir, file);
-    if (text !== null && /content-security-policy/i.test(text) && !namesWidgetOrigins(text)) {
+    if (text !== null && /content-security-policy/i.test(text) && !namesWidgetOrigins(text, apiOrigin)) {
       return { source: file, helmet: false };
     }
   }
@@ -100,7 +102,7 @@ export function findBlockingCsp(appDir: string, shell: string | null): BlockingC
   if (dependsOnHelmet(appDir)) {
     const allowed = SERVER_ENTRIES.some((file) => {
       const text = readText(appDir, file);
-      return text !== null && namesWidgetOrigins(text);
+      return text !== null && namesWidgetOrigins(text, apiOrigin);
     });
     if (!allowed) return { source: 'helmet', helmet: true };
   }
@@ -109,17 +111,18 @@ export function findBlockingCsp(appDir: string, shell: string | null): BlockingC
 }
 
 /** What to add, one line each: the directives, then helmet's own form of them when helmet sets the policy. */
-export function widgetCspHint(found: BlockingCsp): string[] {
+export function widgetCspHint(found: BlockingCsp, apiBase?: string | null): string[] {
+  const apiOrigin = apiBase ?? API_ORIGIN;
   const lines = [
-    "  script-src 'self' https://cdn.patchstack.com",
-    "  connect-src 'self' https://api.patchstack.com",
+    `  script-src 'self' ${SCRIPT_ORIGIN}`,
+    `  connect-src 'self' ${apiOrigin}`,
   ];
   if (found.helmet) {
     lines.push(
       'With helmet, pass them as directives; helmet keeps its other defaults:',
       '  helmet({ contentSecurityPolicy: { directives: {',
-      `    "script-src": ["'self'", "https://cdn.patchstack.com"],`,
-      `    "connect-src": ["'self'", "https://api.patchstack.com"],`,
+      `    "script-src": ["'self'", "${SCRIPT_ORIGIN}"],`,
+      `    "connect-src": ["'self'", "${apiOrigin}"],`,
       '  } } })',
     );
   }

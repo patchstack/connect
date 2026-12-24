@@ -1169,7 +1169,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
 
             expect(setup).toContain("Your app's Content-Security-Policy may block the Patchstack widget");
             expect(setup).toContain("script-src 'self' https://cdn.patchstack.com");
-            expect(setup).toContain("connect-src 'self' https://api.patchstack.com");
+            expect(setup).toContain(`connect-src 'self' ${new URL(server.endpoint).origin}`);
             expectPlain(setup);
             expect(await scan(dir, server.endpoint)).not.toContain('Content-Security-Policy');
           } finally {
