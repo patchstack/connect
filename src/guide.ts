@@ -22,7 +22,7 @@ import {
   productionGate,
 } from './mark-build.js';
 import { detectStack } from './stack.js';
-import { buildWidgetTag } from './widget.js';
+import { buildWidgetTag, widgetApiBase } from './widget.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import { renderStatus, type MissingItem } from './report.js';
 import type { Environment, EnvironmentSource } from './types.js';
@@ -48,6 +48,8 @@ export interface GuideState {
   claimed: boolean;
   /** Non-default API endpoint in effect (rc file, env, or flag), else null. */
   endpointOverride: string | null;
+  /** The API origin the widget tag names, when it is not Patchstack's own. */
+  widgetApiBase?: string | null;
   /** Where a scan from here reports from, and what decided it. Null when the config is unreadable. */
   environment: Environment | null;
   environmentSource: EnvironmentSource | null;
@@ -414,6 +416,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
   let claimUrl: string | null = null;
   let claimed = false;
   let endpointOverride: string | null = null;
+  let apiBase: string | null | undefined;
   let widgetOptOut = false;
   let environment: Environment | null = null;
   let environmentSource: EnvironmentSource | null = null;
@@ -429,6 +432,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     if (config.endpoint !== DEFAULT_ENDPOINT) {
       endpointOverride = config.endpoint;
     }
+    apiBase = widgetApiBase(config);
     widgetOptOut = !config.widget;
   } catch {
     // invalid config — the checklist just shows the site as not provisioned
@@ -455,6 +459,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     claimUrl,
     claimed,
     endpointOverride,
+    widgetApiBase: apiBase,
     environment,
     environmentSource,
     hasBuildScript: Boolean(pkg?.scripts?.build?.trim()),
@@ -620,7 +625,7 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
         state.widgetFileHint !== null
           ? `Add this to ${state.widgetFileHint}, just before </body>:`
           : 'Add this to your main page layout, just before </body>:',
-        `  ${buildWidgetTag(state.siteUuid)}`,
+        `  ${buildWidgetTag(state.siteUuid, state.widgetApiBase)}`,
       ],
     });
   }

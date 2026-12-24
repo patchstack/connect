@@ -10,7 +10,9 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_ENDPOINT } from './client.js';
 import { writeProjectFileSync } from './safe-file.js';
+import type { Config } from './types.js';
 
 export const WIDGET_SCRIPT_URL = 'https://cdn.patchstack.com/patchstack-widget.js';
 
@@ -28,14 +30,42 @@ const WIDGET_NEEDLE = 'patchstack-widget';
  */
 export const SOURCE_SHELL_CANDIDATES = ['index.html', 'public/index.html', 'src/app.html'];
 
-export function buildWidgetTag(siteUuid: string): string {
-  return `<script src="${WIDGET_SCRIPT_URL}" data-site-uuid="${siteUuid}" defer ${WIDGET_MARKER_ATTR}="true"></script>`;
+/**
+ * The API origin the widget tag has to name: null for Patchstack's own, which the widget calls by
+ * default, and undefined for an unconfirmed endpoint, which must neither add nor remove one.
+ */
+export function widgetApiBase(config: Pick<Config, 'endpoint' | 'endpointTrusted'>): string | null | undefined {
+  if (config.endpointTrusted === false) return undefined;
+  const { origin } = new URL(config.endpoint);
+  return origin === new URL(DEFAULT_ENDPOINT).origin ? null : origin;
+}
+
+function apiBaseAttr(apiBase: string | null | undefined): string {
+  if (!apiBase) return '';
+  const { protocol, origin } = new URL(apiBase);
+  if (protocol !== 'https:' && protocol !== 'http:') return '';
+  const value = origin.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return ` data-api-base="${value}"`;
+}
+
+export function buildWidgetTag(siteUuid: string, apiBase?: string | null): string {
+  return `<script src="${WIDGET_SCRIPT_URL}" data-site-uuid="${siteUuid}"${apiBaseAttr(apiBase)} defer ${WIDGET_MARKER_ATTR}="true"></script>`;
+}
+
+const API_BASE_ATTR_RE = /\s+data-api-base\s*=\s*(["'])(.*?)\1/i;
+
+/** Set or drop only the API origin, so anything else added to the tag stays. */
+function withApiBase(tag: string, apiBase: string | null | undefined): string {
+  if (apiBase === undefined) return tag;
+  const attr = apiBaseAttr(apiBase);
+  if (API_BASE_ATTR_RE.test(tag)) return tag.replace(API_BASE_ATTR_RE, () => attr);
+  return tag.replace(/data-site-uuid="[^"]*"/, (uuidAttr) => `${uuidAttr}${attr}`);
 }
 
 export type WidgetEnsureAction =
   /** No widget present — the managed tag was inserted before </body>. */
   | 'added'
-  /** A managed tag existed with a different UUID — replaced in place. */
+  /** A managed tag named a different UUID or API origin — updated in place. */
   | 'updated'
   /** The managed tag is already present and current. */
   | 'unchanged'
@@ -59,15 +89,16 @@ const MANAGED_TAG_RE = new RegExp(
  * updates the managed tag in place, adopts (leaves alone) manual installs, and
  * only ever inserts immediately before </body>.
  */
-export function ensureWidgetInHtml(html: string, siteUuid: string): WidgetEnsureResult {
-  const tag = buildWidgetTag(siteUuid);
+export function ensureWidgetInHtml(html: string, siteUuid: string, apiBase?: string | null): WidgetEnsureResult {
+  const tag = buildWidgetTag(siteUuid, apiBase);
 
   const managed = html.match(MANAGED_TAG_RE);
   if (managed !== null) {
-    if (managed[0].includes(`data-site-uuid="${siteUuid}"`)) {
+    const next = managed[0].includes(`data-site-uuid="${siteUuid}"`) ? withApiBase(managed[0], apiBase) : tag;
+    if (next === managed[0]) {
       return { html, action: 'unchanged' };
     }
-    return { html: html.replace(MANAGED_TAG_RE, tag), action: 'updated' };
+    return { html: html.replace(MANAGED_TAG_RE, () => next), action: 'updated' };
   }
 
   if (html.includes(WIDGET_NEEDLE)) {
@@ -124,6 +155,7 @@ export function ensureSourceWidget(
   cwd: string,
   siteUuid: string,
   jsxShell: string | null = null,
+  apiBase?: string | null,
 ): SourceWidgetResult {
   // A real HTML shell always wins: it is the document the build actually serves, and on a stack that
   // has one the JSX hint would point at a component that merely renders into it.
@@ -136,7 +168,7 @@ export function ensureSourceWidget(
     return { shell: null, action: 'no-shell' };
   }
   const before = readFileSync(file, 'utf8');
-  const { html, action } = ensureWidgetInHtml(before, siteUuid);
+  const { html, action } = ensureWidgetInHtml(before, siteUuid, apiBase);
   if (html !== before) {
     writeProjectFileSync(cwd, file, html, { encoding: 'utf8' });
   }
