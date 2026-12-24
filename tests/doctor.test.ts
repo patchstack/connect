@@ -144,6 +144,31 @@ describe('doctor', () => {
     expect(offline.find((f) => f.status === 'unknown')?.text).toBe('Could not reach Patchstack to check the read-only rules credential');
   });
 
+  it('does not blame the network when Patchstack answered with something unusable', async () => {
+    const texts = async (options: Parameters<typeof doctor>[1], cwd = project()) =>
+      (await doctor(cwd, options)).filter((f) => f.status === 'unknown').map((f) => f.text);
+    const unusable = 'Patchstack answered, but not in a way this version of Connect understands. Try again later or update Connect.';
+    const page = () => new Response('<html></html>');
+
+    const net = network();
+    net.fetchImpl = vi.fn(async () => page()) as unknown as typeof fetch;
+    expect(await texts({ net })).toEqual([`Could not check the read-only rules credential. ${unusable}`]);
+
+    const answering = network();
+    const answer = answering.fetchImpl;
+    answering.fetchImpl = (async (input: string | URL, init?: RequestInit) =>
+      String(input).includes('/sync-status/') ? page() : answer(input, init)) as typeof fetch;
+    expect(await texts({ net: answering, url: 'https://app.example' })).toEqual([
+      `Could not check whether the published app fetches its rules. ${unusable}`,
+    ]);
+
+    const unclaimed = project();
+    writeFileSync(join(unclaimed, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID, widget: false }));
+    expect(await texts({ claimPreview: async () => ({ state: 'unknown', summary: null, status: 503 }) }, unclaimed)).toEqual([
+      'Could not check whether this site is connected to an account. Patchstack could not handle the request right now. Try again in a few minutes.',
+    ]);
+  });
+
   it('flags a map that is not linked to the guard', async () => {
     expect(problems(await doctor(project({ rules_reader: READER })))).toEqual([
       "The app's map is not linked to the guard, so rules written for this app's own inputs can only report, not block",
