@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 
 import { readBuildStamp } from './build-id.js';
 import { findRulesFile, ruleBundleOf } from './build-stamp.js';
-import { buildClaimUrl, buildSyncStatusUrl, type ClaimPreview } from './client.js';
+import { buildClaimUrl, buildSyncStatusUrl, noAnswerMessage, type ClaimPreview } from './client.js';
 import { assertConnectableEndpoint } from './endpoint-policy.js';
 import { DEV_ONLY_INSTALL, guideMissing, needsSourceProductionMarker, type GuideState } from './guide.js';
 import { buildTokenUrl, parsePulseAuth } from './pulse-token.js';
@@ -44,12 +44,20 @@ const LIVE_TIMEOUT_MS = 10_000;
 /** A published app re-checks its rules every few minutes while it has visitors; older than this is worth a look. */
 const SYNC_STALE_MS = 2 * 60 * 60 * 1000;
 
-type Exchange = { verdict: 'accepted' | 'refused' | 'unreachable'; token: string | null };
+type Exchange = { verdict: 'accepted' | 'refused' | 'unchecked'; token: string | null; status?: number };
+
+/** What doctor says about a check it could not make. `status` is absent when nothing answered. */
+function uncheckedText(what: string, status?: number): string {
+  return status === undefined
+    ? `Could not reach Patchstack to check ${what}`
+    : `Could not check ${what}. ${noAnswerMessage(status)}`;
+}
 
 /** Ask Patchstack whether it accepts a credential. The token is used only for the sync-status read below. */
 async function exchangeCredential(config: Config, credential: string, fetchImpl: typeof fetch): Promise<Exchange> {
   const parsed = parsePulseAuth(credential);
   if (parsed === null) return { verdict: 'refused', token: null };
+  let status: number | undefined;
   try {
     const url = buildTokenUrl(config.endpoint);
     assertConnectableEndpoint(config, url);
@@ -60,12 +68,13 @@ async function exchangeCredential(config: Config, credential: string, fetchImpl:
       signal: AbortSignal.timeout(config.timeoutMs),
     });
 
-    if (!response.ok) return { verdict: response.status === 401 || response.status === 403 ? 'refused' : 'unreachable', token: null };
-    const token = ((await response.json().catch(() => null)) as { access_token?: unknown } | null)?.access_token;
+    status = response.status;
+    if (status === 401 || status === 403) return { verdict: 'refused', token: null };
+    const token = response.ok ? ((await response.json()) as { access_token?: unknown } | null)?.access_token : null;
 
-    return { verdict: 'accepted', token: typeof token === 'string' && token !== '' ? token : null };
+    return typeof token === 'string' && token !== '' ? { verdict: 'accepted', token } : { verdict: 'unchecked', token: null, status };
   } catch {
-    return { verdict: 'unreachable', token: null };
+    return { verdict: 'unchecked', token: null, status };
   }
 }
 
@@ -114,7 +123,7 @@ async function rulesFileFindings(cwd: string, config: Config, fetchImpl: typeof 
       fix: ['Run: npx @patchstack/connect setup (it writes the credential; it needs the site key on this machine)', 'Then publish the app again.'],
     });
   } else {
-    const { verdict, token: readerToken } = await exchangeCredential(config, reader, fetchImpl);
+    const { verdict, token: readerToken, status } = await exchangeCredential(config, reader, fetchImpl);
     token = readerToken;
     findings.push(
       verdict === 'accepted'
@@ -125,7 +134,7 @@ async function rulesFileFindings(cwd: string, config: Config, fetchImpl: typeof 
               text: 'Patchstack refused the read-only rules credential (the site key was replaced, or the site was removed)',
               fix: ['Run: npx @patchstack/connect setup (it writes a current one)', 'Then publish the app again.'],
             }
-          : { status: 'unknown', text: 'Could not reach Patchstack to check the read-only rules credential' },
+          : { status: 'unknown', text: uncheckedText('the read-only rules credential', status) },
     );
   }
   if (bundle === null || readBuildStamp(bundle) === null) {
@@ -163,6 +172,7 @@ type Fetch = { at: string; rule_count: number | null } | null;
  */
 async function syncFindings(config: Config, token: string, visited: boolean, fetchImpl: typeof fetch): Promise<DoctorFinding[]> {
   let body: { rules_fetches?: { reader?: Fetch; site_key?: Fetch } };
+  let status: number | undefined;
   try {
     const url = buildSyncStatusUrl(config.endpoint, config.siteUuid as string);
     assertConnectableEndpoint(config, url);
@@ -170,11 +180,12 @@ async function syncFindings(config: Config, token: string, visited: boolean, fet
       headers: { Accept: 'application/json', Authorization: `Bearer ${token}`, ...connectHeaders() },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    status = response.status;
     if (response.status === 404) return [{ status: 'unknown', text: 'Patchstack does not report rules syncing for this site yet' }];
     if (!response.ok) return [{ status: 'unknown', text: 'Could not get the rules sync status from Patchstack' }];
     body = (await response.json()) as typeof body;
   } catch {
-    return [{ status: 'unknown', text: 'Could not reach Patchstack to check whether the published app fetches its rules' }];
+    return [{ status: 'unknown', text: uncheckedText('whether the published app fetches its rules', status) }];
   }
 
   const now = Date.now();
@@ -295,8 +306,8 @@ export async function runDoctorChecks(cwd: string, state: GuideState, config: Co
   if (connected === null) {
     const preview = await options.claimPreview(config);
     connected = preview.state === 'claimed' ? true : preview.state === 'unclaimed' ? false : null;
+    if (connected === null) findings.push({ status: 'unknown', text: uncheckedText('whether this site is connected to an account', preview.status) });
   }
-  if (connected === null) findings.push({ status: 'unknown', text: 'Could not reach Patchstack to check whether this site is connected to an account' });
 
   // Each thing setup leaves to do, as setup and guide word it. The connection is reported above, with its link.
   const missing = guideMissing(state, { connected: true });

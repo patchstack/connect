@@ -351,6 +351,7 @@ export async function postInputMap(
   }
 
   const url = buildInputMapUrl(config.endpoint, config.siteUuid);
+  let answered: number | undefined;
   try {
     const canonical = canonicalBuildId(buildId);
     const response = await pulseFetch(config, url, {
@@ -373,6 +374,7 @@ export async function postInputMap(
       body: JSON.stringify(canonical === null ? map : { ...map, build_id: canonical }),
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    answered = response.status;
     markRunLogged();
     if (response.status === 404) {
       return { result: 'failed', message: 'Site not found — the configured site UUID is unknown to Patchstack.' };
@@ -399,10 +401,21 @@ export async function postInputMap(
     if ((body.result === 'stored' || body.result === 'unchanged') && Number.isInteger(revision) && revision > 0) {
       return { result: body.result, revision };
     }
-    return { result: 'failed', message: 'Patchstack returned an unexpected response.' };
+    return { result: 'failed', message: noAnswerMessage(response.status) };
   } catch (err) {
-    return { result: 'failed', message: err instanceof PatchstackError ? err.message : `Could not reach Patchstack at ${url}.` };
+    if (err instanceof PatchstackError) return { result: 'failed', message: err.message };
+    return { result: 'failed', message: answered === undefined ? `Could not reach Patchstack at ${url}.` : noAnswerMessage(answered) };
   }
+}
+
+/**
+ * Why a request to Patchstack gave nothing usable. `status` is the HTTP status of the answer, and is
+ * absent when nothing answered: only then is the network worth checking.
+ */
+export function noAnswerMessage(status?: number): string {
+  if (status === undefined) return 'Could not reach Patchstack. Check your connection and try again.';
+  if (status === 429 || status >= 500) return 'Patchstack could not handle the request right now. Try again in a few minutes.';
+  return 'Patchstack answered, but not in a way this version of Connect understands. Try again later or update Connect.';
 }
 
 /**
@@ -430,6 +443,7 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
   }
 
   const url = buildPackageRemovedUrl(config.endpoint, config.siteUuid);
+  let answered: number | undefined;
   try {
     const response = await pulseFetch(config, url, {
       method: 'POST',
@@ -439,6 +453,7 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
       },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    answered = response.status;
     if (response.status === 404) {
       return { result: 'gone', message: null };
     }
@@ -461,9 +476,10 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
     if (body.status === 'deleted' || body.status === 'flagged') {
       return { result: body.status, message: safeDisplayString(body.message) };
     }
-    return { result: 'failed', message: 'Patchstack returned an unexpected response.' };
+    return { result: 'failed', message: noAnswerMessage(response.status) };
   } catch (err) {
-    return { result: 'failed', message: err instanceof PatchstackError ? err.message : `Could not reach Patchstack at ${url}.` };
+    if (err instanceof PatchstackError) return { result: 'failed', message: err.message };
+    return { result: 'failed', message: answered === undefined ? `Could not reach Patchstack at ${url}.` : noAnswerMessage(answered) };
   }
 }
 
@@ -549,6 +565,8 @@ export interface ClaimPreview {
   state: ClaimState;
   /** Present only for a site nobody owns yet; the claim page says nothing about an owned site. */
   summary: PackageSummary | null;
+  /** On `unknown`, the HTTP status of the answer that could not be used; absent when nothing answered. */
+  status?: number;
 }
 
 /** The claim state plus the package summary the same public lookup returns for an unclaimed site. */
@@ -559,6 +577,7 @@ export async function fetchClaimPreview(config: Config): Promise<ClaimPreview> {
   const url = new URL('/monitor/claim/preview', new URL(config.endpoint).origin);
   url.searchParams.set('site', config.siteUuid);
 
+  let status: number | undefined;
   try {
     assertConnectableEndpoint(config, url.toString());
     const response = await fetch(url.toString(), {
@@ -573,15 +592,16 @@ export async function fetchClaimPreview(config: Config): Promise<ClaimPreview> {
       },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    status = response.status;
     // The activity log records this check only for a run without the key that is not a build.
     if (!hasSiteCredential(config) && reportTrigger() !== 'build') markRunLogged();
-    if (!response.ok) return unknown;
+    if (!response.ok) return { ...unknown, status };
     const body = (await readBoundedJson(response)) as { state?: unknown; package_summary?: unknown } | null;
     if (body?.state === 'claimable') return { state: 'unclaimed', summary: readPackageSummary(body.package_summary) };
     if (body?.state === 'owned-by-other' || body?.state === 'owned-by-you') return { state: 'claimed', summary: null };
-    return unknown;
+    return { ...unknown, status };
   } catch {
-    return unknown;
+    return { ...unknown, status };
   }
 }
 

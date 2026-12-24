@@ -16,7 +16,7 @@ import {
   DEFAULT_ENDPOINT,
   buildClaimUrl,
   fetchClaimPreview,
-  fetchClaimState,
+  noAnswerMessage,
   fetchSiteStatus,
   reconnectedElsewhereLines,
   postManifest,
@@ -28,7 +28,7 @@ import {
   postRunNotice,
   restoresKeyWithLogin,
 } from './client.js';
-import { runWasLogged } from './report-context.js';
+import { runWasLogged, markRunLogged } from './report-context.js';
 import { detectHostedBuilder } from './environment.js';
 import {
   assertDemoDependency,
@@ -71,7 +71,6 @@ import {
   injectMarker,
   removeHandMarkers,
   productionGate,
-  resolveBuildDir,
   buildDirCandidates,
   marksPublishedBuild,
   staleBuildAge,
@@ -88,8 +87,9 @@ import {
   renderGuideChecklist,
   resolveWidgetFileHint,
   resolveWidgetShellDir,
+  resolveMarkBuildTarget,
 } from './guide.js';
-import { serverFound } from './architecture.js';
+import { classifyArchitecture, serverFound } from './architecture.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import {
   BUILD_SCRIPTS_CHANGE,
@@ -119,7 +119,7 @@ import {
   type ClaimResult,
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
-import { workspaceRootWithSite } from './protect/install/workspaces.js';
+import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
 import { formatRuntimeCheck, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
@@ -137,6 +137,7 @@ import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
 import { buildWidgetTag, ensureSourceWidget, ensureWidgetInHtml, removeSourceWidget } from './widget.js';
+import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { cspSourceLabel, findBlockingCsp, widgetCspHint, type BlockingCsp } from './csp.js';
 
 /** What `npx @patchstack/connect` shows with no command: where to start, and the few commands that follow. */
@@ -1072,7 +1073,8 @@ async function runScan(
   if (claim !== null && claim.connected) {
     report.done.push(claim.dashboardUrl !== null ? `${claim.summary}: ${claim.dashboardUrl}` : claim.summary);
   } else if (claim !== null) {
-    report.missing.push(notConnectedItem([`${claim.summary}.`, ...claim.hint]));
+    const noServer = classifyArchitecture(process.cwd()).requestPath === 'none';
+    report.missing.push(notConnectedItem([`${claim.summary}.`, ...claim.hint], noServer));
   }
 
   // With a UUID in hand (existing or freshly provisioned), ensure the Patchstack widget's managed tag in
@@ -1249,7 +1251,7 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
         handAdd(`${shellPath} has no </body>. Add this to your main page layout, just before </body>:`);
         break;
       case 'no-shell':
-        handAdd('Add this to your main page layout, just before </body>:');
+        handAdd(handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRepo(file)!)));
         break;
     }
     if (checkCsp && result.action !== 'no-body' && result.action !== 'no-shell') {
@@ -1305,7 +1307,7 @@ function reportSourceMarker(framework: string | null, checksum: string | null, r
     // root `scan` runs in. Resolve the app directory, then report its files by the path from the root.
     const appDir = resolveWidgetShellDir(process.cwd(), framework);
     const shell = resolveWidgetFileHint(appDir, framework);
-    if (shell === null || shell.toLowerCase().endsWith('.html')) {
+    if (shell === null || isHtmlTemplate(shell)) {
       // An HTML shell needs nothing here: mark-build stamps the built copy.
       return;
     }
@@ -1686,6 +1688,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       const cli = installed.ok && before.installed !== null && before.installed.version !== running ? installedCli(cwd) : null;
       if (cli !== null) {
         console.log(`This project accepts @patchstack/connect ${before.installed!.version}, not ${running}, so setup continues with ${before.installed!.version}.`);
+        // The installed CLI is the whole run, notices included, so this one has none of its own to send.
+        markRunLogged();
         return runInstalledSetup(cli, process.argv.slice(2), cwd);
       }
       if (!installed.ok && heldBuilds === null && installed.output !== null) {
@@ -1697,7 +1701,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)
-          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`,
+          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}${before.packageManager === 'pnpm' && isPnpmWorkspaceRoot(cwd) ? ' --workspace-root' : ''}`,
       );
       if (lockfileNote !== null) console.error(lockfileNote);
       if (quiet) console.log(SETUP_NOT_FINISHED);
@@ -1921,19 +1925,19 @@ async function runNext(args: ParsedArgs): Promise<number> {
   if (!connected) {
     const preview = await fetchClaimPreview(config);
     if (preview.state === 'unknown') {
-      console.error('Could not reach Patchstack. Check your connection and try again.');
+      console.error(noAnswerMessage(preview.status));
       return 1;
     }
     connected = preview.state === 'claimed';
     await recordClaimState(config, config.siteUuid, connected);
   }
   const link = config.endpointTrusted !== false ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
-  const context = { ...guideNextStepContext(state), noServer: !state.protectionApplicable };
+  const context = guideNextStepContext(state);
   const host = detectHost(cwd);
   const widget = state.widgetInstalled ? { url: await liveSiteUrl(cwd) } : undefined;
   const lines = renderNext(guideProgress(state, { connected }), context, {
     link,
-    goLive: host !== null ? renderGoLive(host, { useColor: false, widget }) : null,
+    goLive: host !== null ? renderGoLive(host, { useColor: false, widget, noServer: context.noServer }) : null,
     liveWidget: widget !== undefined ? liveWidgetLines(widget.url) : undefined,
     hosts: Object.values(HOST_NAMES).filter((name) => name !== HOST_NAMES['cloudflare-workers']),
   });
@@ -1959,7 +1963,7 @@ async function runVulns(args: ParsedArgs): Promise<number> {
   const preview = await fetchClaimPreview(config);
 
   if (preview.state === 'unknown') {
-    console.error('Could not reach Patchstack. Check your connection and try again.');
+    console.error(noAnswerMessage(preview.status));
     return 1;
   }
 
@@ -2044,7 +2048,7 @@ async function runWidget(args: ParsedArgs): Promise<number> {
       break;
     case 'no-body':
     case 'no-shell':
-      console.log(` ${paint('yellow', '✘')} Add this to your main page layout, just before </body>:`);
+      console.log(` ${paint('yellow', '✘')} ${handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRoot({ shell: file }).shell!))}`);
       console.log(`   ${buildWidgetTag(state.siteUuid)}`);
       break;
   }
@@ -2088,8 +2092,9 @@ async function runGoLive(args: ParsedArgs): Promise<number> {
     return 1;
   }
   const vercelIgnore = host === 'vercel' ? await ensureVercelIgnored(process.cwd()) : undefined;
-  const widget = (await collectGuideState(process.cwd())).widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
-  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget })) console.log(line);
+  const state = await collectGuideState(process.cwd());
+  const widget = state.widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
+  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget, noServer: !state.protectionApplicable })) console.log(line);
   return 0;
 }
 
@@ -2103,7 +2108,8 @@ async function runStatus(args: ParsedArgs): Promise<number> {
   const describesThisMachine = config.environment !== 'production';
   console.log(`Environment: ${config.environment}${describesThisMachine ? ' (where this command runs, not your live app)' : ''}`);
   if (config.siteUuid !== null) {
-    const [claimState, siteStatus] = await Promise.all([fetchClaimState(config), fetchSiteStatus(config)]);
+    const [preview, siteStatus] = await Promise.all([fetchClaimPreview(config), fetchSiteStatus(config)]);
+    const claimState = preview.state;
     if (claimState !== 'unknown') await recordClaimState(config, config.siteUuid, claimState === 'claimed');
     const siteLink =
       config.endpointTrusted !== false && (siteStatus === 'active' || siteStatus === 'unknown') ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
@@ -2120,6 +2126,7 @@ async function runStatus(args: ParsedArgs): Promise<number> {
         );
       } else {
         console.log(`Connected:     could not be verified.${siteLink !== null ? ' Not connected yet? Open the link above.' : ''}`);
+        console.log(`  ${noAnswerMessage(preview.status)}`);
       }
     }
 
@@ -2136,7 +2143,7 @@ async function runStatus(args: ParsedArgs): Promise<number> {
         for (const line of reconnectedElsewhereLines(config.siteUuid)) console.log(`  ${line}`);
         break;
       case 'unknown':
-        console.log('Site status:   could not be verified (Patchstack unreachable)');
+        console.log('Site status:   could not be verified');
         break;
     }
   }
@@ -2189,7 +2196,7 @@ function describeStack(stack: StackDescriptor): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-/** The project's `build` script, so `mark-build` can honour an output directory it names. Best-effort. */
+/** The project's `build` script, which shows how `mark-build` was wired into it. Best-effort. */
 function readBuildScript(cwd: string): string | undefined {
   try {
     const pkg = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8')) as {
@@ -2313,9 +2320,8 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
       ? { ...config, environment: 'production', environmentSource: 'override' }
       : config;
 
-  const buildDirOptions = { framework: stack?.framework ?? null, buildScript: readBuildScript(cwd) };
-  const dir = resolveBuildDir(cwd, getStringFlag(args.flags, 'dir'), buildDirOptions);
-  if (dir === null && stack?.framework === 'next' && existsSync(path.join(cwd, '.next'))) {
+  const { appDir, dir, options } = resolveMarkBuildTarget(cwd, stack?.framework ?? null, getStringFlag(args.flags, 'dir'));
+  if (dir === null && options.framework === 'next' && existsSync(path.join(appDir, '.next'))) {
     // A Next.js build that is not a static export writes `.next/`, which holds no page files to mark:
     // its documents are produced per request. Said as that, not as a directory that could not be found.
     console.warn('mark-build: found .next/, a server-rendered Next.js build with no HTML files to mark.');
@@ -2328,12 +2334,17 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // Loud, and specific: this runs as a postbuild hook whose output scrolls past, and a build that
     // finished with nothing stamped is exactly what a published site with no production marker looks
     // like. Naming the directories actually tried is what lets the reader fix it in one edit.
-    const tried = buildDirCandidates(buildDirOptions).map((candidate) => `${candidate}/`).join(', ');
+    const tried = buildDirCandidates(options).map((candidate) => `${candidate}/`).join(', ');
+    const inApp = appDir === cwd ? '' : ` in ${path.relative(cwd, appDir).replace(/\\/g, '/')}`;
     console.warn(
-      `mark-build: no build output directory found (looked for ${tried}). Nothing to mark.`,
+      `mark-build: no build output directory found${inApp} (looked for ${tried}). Nothing to mark.`,
     );
+    // Setup chains the command inside `build` for every package manager but npm.
+    const chained = /\bmark-build\b/.test(readBuildScript(cwd) ?? '');
     console.warn(
-      'mark-build: if the build writes elsewhere, set it once in package.json → "postbuild": "patchstack-connect mark-build --dir <path>".',
+      chained
+        ? 'mark-build: if the build writes elsewhere, add --dir <path> to "patchstack-connect mark-build" in package.json → "build".'
+        : 'mark-build: if the build writes elsewhere, set it once in package.json → "postbuild": "patchstack-connect mark-build --dir <path>".',
     );
     await reportBuildStamp(reported, wirePayload, 'no-output');
     return 0;

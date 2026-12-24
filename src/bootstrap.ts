@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { PackageManager } from './guide.js';
+import { isPnpmWorkspaceRoot } from './protect/install/workspaces.js';
 import { writeProjectFileSync } from './safe-file.js';
 import { SITE_BUILD_SCRIPT } from './site-build.js';
 
@@ -51,8 +52,9 @@ export function createSiteProject(cwd: string): void {
 }
 
 /** The package manager's own add command, as argv. */
-export function installArgs(pm: PackageManager, spec: string): string[] {
-  return pm === 'npm' ? ['install', '--save', spec] : ['add', spec];
+export function installArgs(pm: PackageManager, spec: string, pnpmWorkspaceRoot = false): string[] {
+  if (pm === 'npm') return ['install', '--save', spec];
+  return pm === 'pnpm' && pnpmWorkspaceRoot ? ['add', '--workspace-root', spec] : ['add', spec];
 }
 
 /**
@@ -64,7 +66,7 @@ export function installArgs(pm: PackageManager, spec: string): string[] {
  */
 export function installSelf(cwd: string, pm: PackageManager, version: string | null, options: { quiet?: boolean } = {}): { ok: boolean; command: string; output: string | null } {
   const spec = version !== null && /^\d+\.\d+\.\d+/.test(version) ? `@patchstack/connect@${version}` : '@patchstack/connect';
-  const args = installArgs(pm, spec);
+  const args = installArgs(pm, spec, isPnpmWorkspaceRoot(cwd));
   const quiet = options.quiet === true;
   const result = spawnSync(pm, args, { cwd, stdio: quiet ? 'pipe' : 'inherit', encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, shell: process.platform === 'win32' });
   const output = quiet ? `${result.stdout ?? ''}${result.stderr ?? ''}`.trimEnd() : null;
