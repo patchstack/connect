@@ -86,7 +86,7 @@ function retryAfterMs(response: Response): number | null {
 function rateLimited(waitMs: number | null): PatchstackError {
   const when = waitMs === null || waitMs === 0 ? 'in a minute' : `in ${Math.ceil(waitMs / 1000)} seconds`;
   return new PatchstackError(
-    `Patchstack is busy and did not check this project's API key, so nothing was sent. The key is not the problem. Try again ${when}.`,
+    `Patchstack is busy and could not handle the request right now, so nothing was sent. Your API key is not the problem. Try again ${when}.`,
     'RATE_LIMITED',
   );
 }
@@ -159,7 +159,7 @@ async function exchangeToken(config: Config, fetchImpl: typeof fetch): Promise<s
         : null;
       if (!isHeaderValue(body?.access_token)) {
         throw new PatchstackError(
-          `Patchstack could not issue an access token (HTTP ${response.status}), so nothing was sent. Try again in a few minutes.`,
+          `Patchstack could not handle the request right now (HTTP ${response.status}), so nothing was sent. Try again in a few minutes.`,
           'SERVER_ERROR',
         );
       }

@@ -474,6 +474,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
   /** A direct scan ends on the same four-step checklist as `guide` and `setup`, filled in from this report. */
   describe('the progress checklist a scan ends on', () => {
     const SITE = '22222222-2222-4222-8222-222222222222';
+    const TOKEN = JSON.stringify({ access_token: 'synthetic-token', expires_in: 3600 });
 
     async function acceptingServer(
       claim?: Record<string, unknown>,
@@ -483,6 +484,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         req.on('end', () => {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           // Provisioning issues the site's key, as the API does: without it, later reports are not sent.
+          if (req.url?.endsWith('/token')) return void res.end(TOKEN);
           res.end(JSON.stringify({ uuid: SITE, stored: true, manifest_id: 7, checksum: 'abc', api_key: 'a-secret-40-chars-long-enough-for-this-1', ...(claim ? { claim } : {}) }));
         });
       });
@@ -811,6 +813,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             res.end(JSON.stringify({ state: 'owned-by-other' }));
             return;
           }
+          if (req.url?.endsWith('/token')) return void res.end(TOKEN);
           res.end(JSON.stringify({ uuid: SITE, api_key: 'a-secret-40-chars-long-enough-for-this-1', stored: true, manifest_id: 7, checksum: 'abc' }));
         });
       });
@@ -949,6 +952,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             res.end(JSON.stringify({ state: owner }));
             return;
           }
+          if (req.url?.endsWith('/token')) return void res.end(TOKEN);
           res.end(JSON.stringify({ uuid: SITE, api_key: 'a-secret-40-chars-long-enough-for-this-1', stored: true, manifest_id: 7, checksum: 'abc' }));
         });
       });
@@ -1206,6 +1210,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
                 res.end(JSON.stringify({ state: 'owned-by-you' }));
                 return;
               }
+              if (req.url?.endsWith('/token')) return void res.end(TOKEN);
               res.end(JSON.stringify({ uuid: SITE, api_key: 'a-secret-40-chars-long-enough-for-this-1', stored: true, manifest_id: 7, checksum: 'abc' }));
             });
           });
