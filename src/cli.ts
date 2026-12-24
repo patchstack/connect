@@ -16,7 +16,7 @@ import {
   DEFAULT_ENDPOINT,
   buildClaimUrl,
   fetchClaimPreview,
-  fetchClaimState,
+  noAnswerMessage,
   fetchSiteStatus,
   reconnectedElsewhereLines,
   postManifest,
@@ -28,7 +28,7 @@ import {
   postRunNotice,
   restoresKeyWithLogin,
 } from './client.js';
-import { runWasLogged } from './report-context.js';
+import { runWasLogged, markRunLogged } from './report-context.js';
 import { detectHostedBuilder } from './environment.js';
 import {
   assertDemoDependency,
@@ -1688,6 +1688,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       const cli = installed.ok && before.installed !== null && before.installed.version !== running ? installedCli(cwd) : null;
       if (cli !== null) {
         console.log(`This project accepts @patchstack/connect ${before.installed!.version}, not ${running}, so setup continues with ${before.installed!.version}.`);
+        // The installed CLI is the whole run, notices included, so this one has none of its own to send.
+        markRunLogged();
         return runInstalledSetup(cli, process.argv.slice(2), cwd);
       }
       if (!installed.ok && heldBuilds === null && installed.output !== null) {
@@ -1923,7 +1925,7 @@ async function runNext(args: ParsedArgs): Promise<number> {
   if (!connected) {
     const preview = await fetchClaimPreview(config);
     if (preview.state === 'unknown') {
-      console.error('Could not reach Patchstack. Check your connection and try again.');
+      console.error(noAnswerMessage(preview.status));
       return 1;
     }
     connected = preview.state === 'claimed';
@@ -1961,7 +1963,7 @@ async function runVulns(args: ParsedArgs): Promise<number> {
   const preview = await fetchClaimPreview(config);
 
   if (preview.state === 'unknown') {
-    console.error('Could not reach Patchstack. Check your connection and try again.');
+    console.error(noAnswerMessage(preview.status));
     return 1;
   }
 
@@ -2106,7 +2108,8 @@ async function runStatus(args: ParsedArgs): Promise<number> {
   const describesThisMachine = config.environment !== 'production';
   console.log(`Environment: ${config.environment}${describesThisMachine ? ' (where this command runs, not your live app)' : ''}`);
   if (config.siteUuid !== null) {
-    const [claimState, siteStatus] = await Promise.all([fetchClaimState(config), fetchSiteStatus(config)]);
+    const [preview, siteStatus] = await Promise.all([fetchClaimPreview(config), fetchSiteStatus(config)]);
+    const claimState = preview.state;
     if (claimState !== 'unknown') await recordClaimState(config, config.siteUuid, claimState === 'claimed');
     const siteLink =
       config.endpointTrusted !== false && (siteStatus === 'active' || siteStatus === 'unknown') ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
@@ -2123,6 +2126,7 @@ async function runStatus(args: ParsedArgs): Promise<number> {
         );
       } else {
         console.log(`Connected:     could not be verified.${siteLink !== null ? ' Not connected yet? Open the link above.' : ''}`);
+        console.log(`  ${noAnswerMessage(preview.status)}`);
       }
     }
 
@@ -2139,7 +2143,7 @@ async function runStatus(args: ParsedArgs): Promise<number> {
         for (const line of reconnectedElsewhereLines(config.siteUuid)) console.log(`  ${line}`);
         break;
       case 'unknown':
-        console.log('Site status:   could not be verified (Patchstack unreachable)');
+        console.log('Site status:   could not be verified');
         break;
     }
   }

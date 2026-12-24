@@ -289,6 +289,8 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       expect(result.status).toBe(0);
       expect(result.stdout).toContain('setup continues with 0.0.1');
       expect(result.stdout).toContain('older setup ran');
+      // The endpoint notice is the installed CLI's to print.
+      expect(result.stderr).not.toContain('this run uses');
       expect(readFileSync(path.join(project, 'handed.txt'), 'utf8')).toBe('setup --widget');
       // The newer setup stopped at the hand-over: the older one is the only one that wrote anything.
       expect(existsSync(path.join(project, '.patchstackrc.json'))).toBe(false);
