@@ -203,6 +203,8 @@ export interface GoLiveOptions {
    * steps end with how the owner opens it. `url` is the live address when it is known.
    */
   widget?: { url: string | null };
+  /** The app has no server, so no step may mention protection rules. */
+  noServer?: boolean;
 }
 
 /** How the owner opens the widget on the live build, which hides it from visitors. */
@@ -243,7 +245,7 @@ export function renderGoLive(host: Host | null, options: GoLiveOptions): string[
   if (host in BUILDER_PUBLISH) {
     lines.push(
       ` ${paint('cyan', '1.')} ${paint('bold', BUILDER_PUBLISH[host as keyof typeof BUILDER_PUBLISH])}`,
-      `    ${paint('dim', `There is no key to add. ${name} publishes without one, and your app already carries what it needs to get protection rules.`)}`,
+      `    ${paint('dim', `There is no key to add. ${name} publishes without one${options.noServer === true ? '.' : ', and your app already carries what it needs to get protection rules.'}`)}`,
       `    ${paint('dim', `Changed your packages since? Run npx @patchstack/connect scan in ${name} first.`)}`,
     );
     pushWidgetNote(lines, options, paint);
@@ -252,7 +254,10 @@ export function renderGoLive(host: Host | null, options: GoLiveOptions): string[
 
   const guide = GUIDES[host as keyof typeof GUIDES];
   lines.push(` ${paint('cyan', '1.')} ${paint('bold', `Add your Patchstack key to ${name}`)}`);
-  lines.push(`    ${paint('dim', 'Optional. Your live app gets protection rules without it; with the key, what it reports is verified.')}`);
+  const why = options.noServer === true
+    ? 'Optional. With the key, what your app reports is verified.'
+    : 'Optional. Your live app gets protection rules without it; with the key, what it reports is verified.';
+  lines.push(`    ${paint('dim', why)}`);
   if ('command' in guide.addKey) {
     lines.push(`    ${paint('cyan', guide.addKey.command)}`);
   } else {

@@ -129,7 +129,7 @@ function renderConcise(
   options: RenderStatusOptions,
   paint: (code: string, text: string) => string,
 ): string[] {
-  context = { ...context, noServer: !protectionPossible(report) };
+  context = { ...context, noServer: context.noServer === true || !protectionPossible(report) };
   const heading = report.checked !== undefined ? `Patchstack checked ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : title;
   const lines: string[] = [paint(ANSI.bold, heading), ''];
 
@@ -215,11 +215,9 @@ function nextStepBox(
   // Without a server there is no protection to turn on, so the step does not promise one.
   const vulnerable = (report.findings?.vulnerable ?? 0) > 0;
   const title =
-    next === 'connected' && !protectionPossible(report)
-      ? 'connect your Patchstack account to see the details'
-      : vulnerable && next === 'connected'
-        ? 'connect your Patchstack account to see the details and turn on protection'
-        : plainNextStepTitle(next, context);
+    vulnerable && next === 'connected' && context.noServer !== true
+      ? 'connect your Patchstack account to see the details and turn on protection'
+      : plainNextStepTitle(next, context);
   const [first, ...rest] = plainNextStepLines(next, context);
   const action = first?.startsWith('Open ') === true ? first.slice('Open '.length) : first;
   return [
@@ -315,7 +313,7 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   const findings = report.findings ?? null;
   const counted = findings !== null && findings.total > 0;
   const checked = report.checked !== undefined ? `Checked ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : null;
-  const canProtect = protectionPossible(report);
+  const canProtect = context.noServer !== true && protectionPossible(report);
   context = { ...context, noServer: !canProtect };
 
   const rules = canProtect && (report.rules ?? 0) > 0 ? `${report.rules} protection ${report.rules === 1 ? 'rule' : 'rules'} from Patchstack` : null;

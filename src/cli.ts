@@ -89,7 +89,7 @@ import {
   resolveWidgetFileHint,
   resolveWidgetShellDir,
 } from './guide.js';
-import { serverFound } from './architecture.js';
+import { classifyArchitecture, serverFound } from './architecture.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import {
   BUILD_SCRIPTS_CHANGE,
@@ -1073,7 +1073,8 @@ async function runScan(
   if (claim !== null && claim.connected) {
     report.done.push(claim.dashboardUrl !== null ? `${claim.summary}: ${claim.dashboardUrl}` : claim.summary);
   } else if (claim !== null) {
-    report.missing.push(notConnectedItem([`${claim.summary}.`, ...claim.hint]));
+    const noServer = classifyArchitecture(process.cwd()).requestPath === 'none';
+    report.missing.push(notConnectedItem([`${claim.summary}.`, ...claim.hint], noServer));
   }
 
   // With a UUID in hand (existing or freshly provisioned), ensure the Patchstack widget's managed tag in
@@ -1929,12 +1930,12 @@ async function runNext(args: ParsedArgs): Promise<number> {
     await recordClaimState(config, config.siteUuid, connected);
   }
   const link = config.endpointTrusted !== false ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
-  const context = { ...guideNextStepContext(state), noServer: !state.protectionApplicable };
+  const context = guideNextStepContext(state);
   const host = detectHost(cwd);
   const widget = state.widgetInstalled ? { url: await liveSiteUrl(cwd) } : undefined;
   const lines = renderNext(guideProgress(state, { connected }), context, {
     link,
-    goLive: host !== null ? renderGoLive(host, { useColor: false, widget }) : null,
+    goLive: host !== null ? renderGoLive(host, { useColor: false, widget, noServer: context.noServer }) : null,
     liveWidget: widget !== undefined ? liveWidgetLines(widget.url) : undefined,
     hosts: Object.values(HOST_NAMES).filter((name) => name !== HOST_NAMES['cloudflare-workers']),
   });
@@ -2089,8 +2090,9 @@ async function runGoLive(args: ParsedArgs): Promise<number> {
     return 1;
   }
   const vercelIgnore = host === 'vercel' ? await ensureVercelIgnored(process.cwd()) : undefined;
-  const widget = (await collectGuideState(process.cwd())).widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
-  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget })) console.log(line);
+  const state = await collectGuideState(process.cwd());
+  const widget = state.widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
+  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget, noServer: !state.protectionApplicable })) console.log(line);
   return 0;
 }
 
