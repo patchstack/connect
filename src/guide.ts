@@ -16,7 +16,7 @@ import { resolveConfig } from './config.js';
 import { runVerify } from './protect/install/index.js';
 import type { VerifyCheck } from './protect/install/types.js';
 import { workspacePackageDirs } from './protect/install/workspaces.js';
-import {
+import { findHtmlFiles, resolveBuildDir, type ResolveBuildDirOptions,
   buildSourceMarkerSnippet,
   hasEditableShell,
   productionGate,
@@ -362,6 +362,34 @@ export function resolveWidgetShellDir(cwd: string, framework: string | null): st
   }
 
   return cwd;
+}
+
+export interface MarkBuildTarget {
+  /** The directory whose build is marked: `cwd`, or the workspace package that holds the app. */
+  appDir: string;
+  /** Its built pages, or null when no output directory exists. */
+  dir: string | null;
+  options: ResolveBuildDirOptions;
+}
+
+/**
+ * The build output `mark-build` marks. The project's own, or, where that has no pages, that of the
+ * workspace package holding the page shell, which is the package setup adds the widget to. A directory
+ * named with `--dir` is used as given.
+ */
+export function resolveMarkBuildTarget(cwd: string, framework: string | null, override?: string): MarkBuildTarget {
+  const target = (appDir: string, appFramework: string | null): MarkBuildTarget => {
+    const options = { framework: appFramework, buildScript: readPackageJson(appDir)?.scripts?.build };
+    return { appDir, dir: resolveBuildDir(appDir, override, options), options };
+  };
+
+  const own = target(cwd, framework);
+  if (override || (own.dir !== null && findHtmlFiles(own.dir).length > 0)) return own;
+  const appDir = resolveWidgetShellDir(cwd, frameworkOf(cwd));
+  if (appDir === cwd) return own;
+  const app = target(appDir, frameworkOf(appDir));
+
+  return app.dir !== null || own.dir === null ? app : own;
 }
 
 /** The framework a package declares, read from its package.json like the checklist does. */

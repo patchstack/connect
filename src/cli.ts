@@ -71,7 +71,6 @@ import {
   injectMarker,
   removeHandMarkers,
   productionGate,
-  resolveBuildDir,
   buildDirCandidates,
   marksPublishedBuild,
   staleBuildAge,
@@ -88,6 +87,7 @@ import {
   renderGuideChecklist,
   resolveWidgetFileHint,
   resolveWidgetShellDir,
+  resolveMarkBuildTarget,
 } from './guide.js';
 import { classifyArchitecture, serverFound } from './architecture.js';
 import { type NextStepContext, type Progress } from './progress.js';
@@ -2196,7 +2196,7 @@ function describeStack(stack: StackDescriptor): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-/** The project's `build` script, so `mark-build` can honour an output directory it names. Best-effort. */
+/** The project's `build` script, which shows how `mark-build` was wired into it. Best-effort. */
 function readBuildScript(cwd: string): string | undefined {
   try {
     const pkg = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8')) as {
@@ -2320,9 +2320,8 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
       ? { ...config, environment: 'production', environmentSource: 'override' }
       : config;
 
-  const buildDirOptions = { framework: stack?.framework ?? null, buildScript: readBuildScript(cwd) };
-  const dir = resolveBuildDir(cwd, getStringFlag(args.flags, 'dir'), buildDirOptions);
-  if (dir === null && stack?.framework === 'next' && existsSync(path.join(cwd, '.next'))) {
+  const { appDir, dir, options } = resolveMarkBuildTarget(cwd, stack?.framework ?? null, getStringFlag(args.flags, 'dir'));
+  if (dir === null && options.framework === 'next' && existsSync(path.join(appDir, '.next'))) {
     // A Next.js build that is not a static export writes `.next/`, which holds no page files to mark:
     // its documents are produced per request. Said as that, not as a directory that could not be found.
     console.warn('mark-build: found .next/, a server-rendered Next.js build with no HTML files to mark.');
@@ -2335,12 +2334,17 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // Loud, and specific: this runs as a postbuild hook whose output scrolls past, and a build that
     // finished with nothing stamped is exactly what a published site with no production marker looks
     // like. Naming the directories actually tried is what lets the reader fix it in one edit.
-    const tried = buildDirCandidates(buildDirOptions).map((candidate) => `${candidate}/`).join(', ');
+    const tried = buildDirCandidates(options).map((candidate) => `${candidate}/`).join(', ');
+    const inApp = appDir === cwd ? '' : ` in ${path.relative(cwd, appDir).replace(/\\/g, '/')}`;
     console.warn(
-      `mark-build: no build output directory found (looked for ${tried}). Nothing to mark.`,
+      `mark-build: no build output directory found${inApp} (looked for ${tried}). Nothing to mark.`,
     );
+    // Setup chains the command inside `build` for every package manager but npm.
+    const chained = /\bmark-build\b/.test(readBuildScript(cwd) ?? '');
     console.warn(
-      'mark-build: if the build writes elsewhere, set it once in package.json → "postbuild": "patchstack-connect mark-build --dir <path>".',
+      chained
+        ? 'mark-build: if the build writes elsewhere, add --dir <path> to "patchstack-connect mark-build" in package.json → "build".'
+        : 'mark-build: if the build writes elsewhere, set it once in package.json → "postbuild": "patchstack-connect mark-build --dir <path>".',
     );
     await reportBuildStamp(reported, wirePayload, 'no-output');
     return 0;
