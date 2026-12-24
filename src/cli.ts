@@ -119,7 +119,7 @@ import {
   type ClaimResult,
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
-import { workspaceRootWithSite } from './protect/install/workspaces.js';
+import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
 import { formatRuntimeCheck, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
@@ -1701,7 +1701,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)
-          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`,
+          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}${before.packageManager === 'pnpm' && isPnpmWorkspaceRoot(cwd) ? ' --workspace-root' : ''}`,
       );
       if (lockfileNote !== null) console.error(lockfileNote);
       if (quiet) console.log(SETUP_NOT_FINISHED);
