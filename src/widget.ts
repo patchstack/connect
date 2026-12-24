@@ -10,6 +10,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { findEleventyLayouts } from './eleventy.js';
 import { writeProjectFileSync } from './safe-file.js';
 
 export const WIDGET_SCRIPT_URL = 'https://cdn.patchstack.com/patchstack-widget.js';
@@ -24,7 +25,8 @@ const WIDGET_NEEDLE = 'patchstack-widget';
  * Root HTML shells Connect is willing to edit, in priority order:
  * Vite/plain SPA, CRA-style, SvelteKit. A framework whose root is code rather
  * than HTML has no entry here; a JSX one is handled by `ensureSourceWidget`'s
- * fallback below, and the rest get the snippet printed by `guide`.
+ * fallback below, and the rest get the snippet printed by `guide`. Eleventy's
+ * layouts have no fixed names and come from `findEleventyLayouts`.
  */
 export const SOURCE_SHELL_CANDIDATES = ['index.html', 'public/index.html', 'src/app.html'];
 
@@ -86,14 +88,19 @@ export function ensureWidgetInHtml(html: string, siteUuid: string): WidgetEnsure
   };
 }
 
-/** First editable root HTML shell in the project, or null when there is none. */
+/** The project's editable HTML shell or Eleventy layout, or null when there is none. */
 export function findSourceShell(cwd: string): string | null {
-  for (const candidate of SOURCE_SHELL_CANDIDATES) {
-    if (existsSync(path.join(cwd, candidate))) {
-      return candidate;
-    }
+  const roots = SOURCE_SHELL_CANDIDATES.filter((candidate) => existsSync(path.join(cwd, candidate)));
+  const eleventy = findEleventyLayouts(cwd);
+  if (eleventy === null) {
+    return roots[0] ?? null;
   }
-  return null;
+  // An Eleventy page without </body> takes its document from a layout.
+  return (
+    eleventy.shell ??
+    roots.find((candidate) => /<\/body>/i.test(readFileSync(path.join(cwd, candidate), 'utf8'))) ??
+    null
+  );
 }
 
 export interface SourceWidgetResult {
@@ -153,19 +160,30 @@ export type WidgetRemoveAction =
   | 'no-shell';
 
 /**
- * Take the managed widget tag out of the project's root shell. Only the tag Connect wrote is removed; a
- * widget somebody added by hand is theirs, and is reported rather than edited.
+ * Take the managed widget tag out of the project's root shell, or out of any Eleventy template. Only the
+ * tag Connect wrote is removed; a widget somebody added by hand is theirs, and is reported rather than edited.
  */
 export function removeSourceWidget(cwd: string, jsxShell: string | null = null): { shell: string | null; action: WidgetRemoveAction } {
+  const eleventy = findEleventyLayouts(cwd);
   const shell = findSourceShell(cwd) ?? jsxShell;
-  if (shell === null || !existsSync(path.join(cwd, shell))) return { shell: null, action: 'no-shell' };
+  // Which layout Eleventy settles on can change after the tag is written, so every template is checked.
+  const files = (eleventy === null ? [shell] : [...new Set([shell, ...SOURCE_SHELL_CANDIDATES, ...eleventy.files])])
+    .filter((file): file is string => file !== null && existsSync(path.join(cwd, file)));
+  if (files.length === 0) return { shell: null, action: 'no-shell' };
 
-  const file = path.join(cwd, shell);
-  const before = readFileSync(file, 'utf8');
   const line = new RegExp(`[ \\t]*${MANAGED_TAG_RE.source}[ \\t]*\\r?\\n?`, 'i');
-  if (line.test(before)) {
-    writeProjectFileSync(cwd, file, before.replace(line, ''), { encoding: 'utf8' });
-    return { shell, action: 'removed' };
+  const removed: string[] = [];
+  let manual: string | null = null;
+  for (const name of files) {
+    const file = path.join(cwd, name);
+    const before = readFileSync(file, 'utf8');
+    if (line.test(before)) {
+      writeProjectFileSync(cwd, file, before.replace(line, ''), { encoding: 'utf8' });
+      removed.push(name);
+    } else if (before.includes(WIDGET_NEEDLE)) {
+      manual ??= name;
+    }
   }
-  return { shell, action: before.includes(WIDGET_NEEDLE) ? 'manual' : 'absent' };
+  if (removed.length > 0) return { shell: removed.join(', '), action: 'removed' };
+  return manual !== null ? { shell: manual, action: 'manual' } : { shell: files[0]!, action: 'absent' };
 }
