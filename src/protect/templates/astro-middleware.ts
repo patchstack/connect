@@ -74,6 +74,7 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
   // Response rules can be scoped to a route or a method, and the engine can only apply that scope if it is
   // given the request the response belongs to. Passed through here for that reason: without it a scoped
   // response rule is delivered, counted as protection, and never matches anything.
-  return protection.screenResponse(await next(), context.request);
+  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
+  return protection.screenResponse(await protection.probeRequest(context.request, () => next()), context.request);
 };
 // #endregion patchstack-astro

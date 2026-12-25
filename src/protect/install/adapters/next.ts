@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
-import { composeNextMiddleware, composeNextRoute, nextCompiler, nextSourceWired, standardNextRouting, NEXT_MARKER, ROUTE_MARKER } from './next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, ROUTE_MARKER } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 
 function middlewareInfo(cwd: string) {
@@ -143,7 +143,13 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     log(`scaffolded ${mw.relFile} (request-phase guard)`);
   } else if (existing.includes(NEXT_MARKER) || existing.includes('#region patchstack-next (')) {
     if (existing.includes('#region patchstack-next (') && installTemplate(cwd, mw.relFile, 'next-middleware.ts')) changed.push(mw.relFile);
-    log(`${mw.relFile} already has a Patchstack guard — left as-is`);
+    // Wired before its body ran as a probe request: now run as one, so a probe rule can block in it.
+    const scoped = ts && !guardConflict && existing.includes(NEXT_MARKER) ? scopeNextProbes(ts, mw.relFile, existing, importFrom(mw.relFile, mw.guard), false) : null;
+    if (scoped) {
+      writeProjectFileSync(cwd, join(cwd, mw.relFile), scoped);
+      changed.push(mw.relFile);
+      log(`${mw.relFile}: the middleware now runs as a probe request`);
+    } else log(`${mw.relFile} already has a Patchstack guard — left as-is`);
     if (ts && existing.includes(NEXT_MARKER)) ensureGuard();
   } else {
     const composed = ts && !guardConflict && !customRouting(cwd, ts) && composeNextMiddleware(ts, mw.relFile, existing, importFrom(mw.relFile, mw.guard), marked);
@@ -162,6 +168,12 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     const source = read(join(cwd, file));
     if (source.includes(ROUTE_MARKER)) {
       if (ts) ensureGuard();
+      const scoped = ts && !guardConflict ? scopeNextProbes(ts, file, source, importFrom(file, mw.guard), true) : null;
+      if (scoped) {
+        writeProjectFileSync(cwd, join(cwd, file), scoped);
+        changed.push(file);
+        log(`${file}: the handler now runs as a probe request`);
+      }
       continue;
     }
     const composed = ts && !guardConflict && /\.(?:ts|js)$/.test(file)
@@ -200,6 +212,10 @@ function verify(cwd: string): VerifyResult {
   const inventory = routes(cwd);
   const missing = inventory.files.filter(file => !(ts && shared
     && nextSourceWired(ts, file, read(join(cwd, file)), importFrom(file, mw.guard), true)));
+  // A wired handler whose body does not run as a probe request only reports a probe rule's match where no
+  // Node server seam is around it (an edge route, the middleware).
+  const unscoped = ts ? [...(composed ? [mw.relFile] : []), ...inventory.files.filter(file => !missing.includes(file))]
+    .filter(file => !nextProbesScoped(ts, file, read(join(cwd, file)), file !== mw.relFile)) : [];
   // The middleware screens every request; route files add response filtering on top. A route file this
   // could not compose is a gap in that extra coverage, reported, and not a reason to call the app unguarded.
   return {
@@ -211,6 +227,8 @@ function verify(cwd: string): VerifyResult {
       { label: `App Router request/response wiring: ${inventory.files.length - missing.length}/${inventory.files.length} route files`,
         ok: missing.length === 0 && !inventory.incomplete, optional: true,
         hint: `requests are screened by the middleware without it; run protect again after adding routes; manually integrate unsupported handlers: ${missing.join(', ') || 'inventory incomplete'}` },
+      { label: 'wired handlers run as probe requests, so a probe rule can block in them', ok: unscoped.length === 0, optional: true,
+        hint: `run \`patchstack-connect protect\` to update: ${unscoped.join(', ')}` },
       { label: 'rendered pages, Server Actions and Pages API response filtering are not verified', ok: true, unverifiable: true,
         hint: 'middleware cannot screen the downstream response; use a supported server boundary or add response filtering to those handlers' },
       { label: 'live rule delivery and enforcement are not established by source inspection', ok: true, unverifiable: true,

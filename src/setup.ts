@@ -54,8 +54,8 @@ export interface SetupProtectionResult {
  * best-effort result: an adapter can scaffold files but still need a manual merge
  * when an existing framework seam cannot safely be overwritten.
  */
-export function setupProtection(cwd: string): SetupProtectionResult {
-  const { result: install, lines: log } = collectProtectLog(() => runProtect(cwd));
+export function setupProtection(cwd: string, opts: { probes?: boolean } = {}): SetupProtectionResult {
+  const { result: install, lines: log } = collectProtectLog(() => runProtect(cwd, { probes: opts.probes !== false }));
   const verification = runVerify(cwd);
   return { install, verification, log };
 }
@@ -191,7 +191,8 @@ export function wireBuildScripts(
     const postbuild = appendHook(scripts.postbuild, MARK_BUILD_COMMAND);
     // npm's prebuild runs before an inline code generator. Re-map immediately before the known
     // bundler as well; the scan prefix makes this explicit build chain a binding lifecycle.
-    const nextBuild = splitAndChain(build).length > 1
+    // A `probes instrument` step the installer added does not make the build a chain of its own.
+    const nextBuild = splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes instrument\b/.test(part)).length > 1
       ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) ?? build : build;
     if (
       prebuild === scripts.prebuild &&

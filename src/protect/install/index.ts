@@ -22,6 +22,7 @@ import { fastifyAdapter } from './adapters/fastify.js';
 import { expressAdapter } from './adapters/express.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
 import { reportingChecks } from './reporting.js';
+import { wireProbes } from './probes.js';
 import { hasResolvableCredential, read } from './util.js';
 import { findRulesFile } from '../../build-stamp.js';
 import type { Adapter, VerifyCheck, WireOptions, ProtectResult, VerifyReport } from './types.js';
@@ -56,12 +57,20 @@ function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
   for (const candidate of matching) {
     const result = candidate.wire(cwd, opts);
     const verification = candidate.verify(cwd);
-    if (result.ok && verification.wired) return { status: 'wired', adapter: candidate.name, changed: result.changed };
+    if (result.ok && verification.wired) {
+      const probes = opts.probes ? wireProbes(cwd, candidate.name).changed : [];
+      return { status: 'wired', adapter: candidate.name, changed: [...result.changed, ...probes] };
+    }
     const plan = verification.checks.filter(check => !check.ok && !check.optional).map(check => check.hint ?? check.label).join('\n');
     first ??= { status: 'scaffolded', adapter: candidate.name, changed: result.changed, plan };
     if (result.changed.length > 0) break;
   }
 
+  // A guard left for the plan to finish still gets its probes: the dependencies are the app's either way,
+  // and the plan's last step is only where the guard is loaded.
+  if (first !== null && first.status === 'scaffolded' && opts.probes) {
+    first = { ...first, changed: [...first.changed, ...wireProbes(cwd, first.adapter).changed] };
+  }
   return first;
 }
 
@@ -137,7 +146,8 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
     const { changed, dir } = scaffoldGeneric(cwd, opts);
     const plan = wiringPlan(cwd, dir);
     log(plan);
-    return { status: 'scaffolded', adapter: 'generic', changed, plan };
+    const probes = opts.probes ? wireProbes(cwd, 'generic').changed.filter((file) => !changed.includes(file)) : [];
+    return { status: 'scaffolded', adapter: 'generic', changed: [...changed, ...probes], plan };
   } catch (err) {
     log(`could not scaffold the guard (${(err as Error)?.message ?? err})`);
     return { status: 'scaffolded', adapter: 'generic', changed: [], plan: '' };

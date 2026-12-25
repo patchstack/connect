@@ -3,7 +3,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
-import { instrumentOnDisk, instrumentTargets, instrumentedOnDisk, onDiskOriginal, restoreOnDisk, DISK_JOURNAL_DIR } from '../../src/probes/disk.js';
+import { forgetProbeSettings, instrumentOnDisk, instrumentTargets, instrumentedOnDisk, onDiskOriginal, recordProbeSettings, recordedProbeSettings, restoreOnDisk, unionProbeSettings, DISK_JOURNAL_DIR } from '../../src/probes/disk.js';
+import { DEFAULT_PATCH_SITES } from '../../src/probes/include.js';
 import { bundleForNode, repoRoot, runNode, scratchDir } from './helpers.js';
 
 // Probes written into node_modules on disk, for runtimes with neither a bundler nor load-time hooks.
@@ -509,6 +510,95 @@ describe('on-disk probes', () => {
       app(dir);
       instrumentOnDisk(dir);
       expect(JSON.parse(execFileSync('bun', [join(dir, 'entry.mjs')], { cwd: dir, encoding: 'utf8' }).trim())).toEqual(blocked);
+    } finally {
+      remove();
+    }
+  });
+
+  it('run from the command line', async () => {
+    const { dir, remove } = scratchDir('disk-cli');
+    try {
+      const { file } = app(dir);
+      const cli = await bundleForNode(join(repoRoot, 'src', 'cli.ts'), 'cli-for-disk-test');
+      const out = runNode([cli, 'probes', 'instrument', dir, '--dry-run'], { cwd: dir });
+      expect(out).toContain('Would instrument 1 files (1 probes)');
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
+      expect(runNode([cli, 'probes', 'instrument', dir], { cwd: dir })).toContain('Instrumented 1 files');
+      expect(runNode([cli, 'probes', 'restore', dir], { cwd: dir })).toContain('Restored 1 files');
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
+    } finally {
+      remove();
+    }
+  }, 60_000);
+});
+
+describe('settings each application records for a shared node_modules', () => {
+  it('unites settings so every application gets what its own would', () => {
+    // One application: its own settings, unchanged.
+    expect(unionProbeSettings([{ include: ['*', 'profile:nextjs'] }])).toEqual({ include: ['*', 'profile:nextjs'] });
+    // An application with no include stands for its default set (`*`). Where one puts patch sites
+    // everywhere and another keeps tiers (Next.js, a named set), the files they share keep the tiers: the
+    // workspace reconcile gives patch sites everywhere to the packages only the first one uses.
+    const tiers = [...DEFAULT_PATCH_SITES];
+    expect(unionProbeSettings([{ include: ['*', 'profile:nextjs', 'profile:next-externals'] }, {}])).toEqual({ include: ['*', 'profile:nextjs', 'profile:next-externals'], patchSites: tiers });
+    expect(unionProbeSettings([{ include: ['profile:advisories', 'qs'] }, { include: ['*', 'profile:express'] }])).toEqual({ include: ['profile:advisories', 'qs', '*', 'profile:express'], patchSites: tiers });
+    expect(unionProbeSettings([{}, {}])).toEqual({});
+    expect(unionProbeSettings([{ include: ['*', 'profile:express'] }, {}])).toEqual({ include: ['*', 'profile:express'] });
+    // `--all` is every package, and still not patch sites everywhere in what Next.js shares.
+    expect(unionProbeSettings([{ include: '*' }, { include: ['profile:advisories', 'profile:nextjs'] }])).toEqual({ include: '*', patchSites: tiers });
+    expect(unionProbeSettings([{ include: '*' }, { include: ['qs'], patchSites: ['qs'] }, { patchSites: false }])).toEqual({ include: '*', patchSites: ['qs'] });
+    // Every exclude: the files are shared.
+    expect(unionProbeSettings([{ exclude: ['a'] }, { exclude: ['b', 'a'] }, {}])).toEqual({ exclude: ['a', 'b'] });
+    // Return probes and patch sites wherever any asks for them; one's false is its own.
+    expect(unionProbeSettings([{ returnProbes: false }, { returnProbes: ['qs'] }])).toEqual({ returnProbes: ['qs'] });
+    expect(unionProbeSettings([{ returnProbes: true }, { returnProbes: false }])).toEqual({ returnProbes: true });
+    expect(unionProbeSettings([{ returnProbes: false }, { returnProbes: false }])).toEqual({ returnProbes: false });
+    expect(unionProbeSettings([{ returnProbes: false }, {}])).toEqual({});
+    expect(unionProbeSettings([{ patchSites: ['qs'] }, { include: ['profile:nextjs'] }]).patchSites).toEqual(expect.arrayContaining(['qs', ...DEFAULT_PATCH_SITES]));
+    // An application with nothing set puts patch sites everywhere; what it shares keeps the other's list.
+    expect(unionProbeSettings([{ patchSites: ['qs'] }, {}])).toEqual({ patchSites: ['qs'] });
+    expect(unionProbeSettings([{ patchSites: ['qs'] }, { patchSites: true }])).toEqual({ patchSites: ['qs'] });
+    expect(unionProbeSettings([{ patchSites: true }, { patchSites: ['*'] }])).toEqual({ patchSites: true });
+    expect(unionProbeSettings([{ patchSites: false }, {}])).toEqual({});
+  });
+
+  it('keeps each application\'s record through restore, and reads back only well-formed entries', () => {
+    const { dir, remove } = scratchDir('disk-apps-record');
+    try {
+      mkdirSync(join(dir, 'node_modules', 'qs'), { recursive: true });
+      writeFileSync(join(dir, 'node_modules', 'qs', 'package.json'), JSON.stringify({ name: 'qs', version: '1.0.0' }));
+      writeFileSync(join(dir, 'node_modules', 'qs', 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      const web = join(dir, 'apps', 'web');
+      const api = join(dir, 'apps', 'api');
+      const step = 'patchstack-connect probes instrument --best-effort';
+      recordProbeSettings(dir, web, { step, settings: { include: ['*', 'profile:nextjs'], patchSites: ['qs'] } });
+      recordProbeSettings(dir, api, { step: null, settings: { exclude: ['qs'] } });
+      recordProbeSettings(dir, web, { step, settings: { include: ['*', 'profile:nextjs', 'profile:next-externals'] } });
+      // The root's own application, under its own key.
+      recordProbeSettings(dir, dir, { step, settings: { returnProbes: true } });
+      expect(instrumentOnDisk(dir).instrumented).toBe(1);
+      restoreOnDisk(dir);
+      expect(existsSync(join(dir, 'node_modules', DISK_JOURNAL_DIR))).toBe(false);
+      expect(recordedProbeSettings(dir, web)).toEqual({ step, settings: { include: ['*', 'profile:nextjs', 'profile:next-externals'] } });
+      expect(recordedProbeSettings(dir, api)).toEqual({ step: null, settings: { exclude: ['qs'] } });
+      expect(recordedProbeSettings(dir, dir)).toEqual({ step, settings: { returnProbes: true } });
+      expect(recordedProbeSettings(dir, join(dir, 'apps', 'none'))).toBeNull();
+      // A removed application's entry goes; the others stay.
+      forgetProbeSettings(dir, [api]);
+      expect(recordedProbeSettings(dir, api)).toBeNull();
+      expect(recordedProbeSettings(dir, web)).not.toBeNull();
+      // An entry in another shape, a record of another version, or a file that does not parse, is left out.
+      const file = join(dir, 'node_modules', `${DISK_JOURNAL_DIR}-apps.json`);
+      writeFileSync(file, JSON.stringify({ version: 2, apps: { 'apps/web': { step, settings: { include: 3 } }, 'apps/api': { step: 4, settings: {} }, '.': { step: null, settings: { returnProbes: ['qs'] } } } }));
+      expect(recordedProbeSettings(dir, web)).toBeNull();
+      expect(recordedProbeSettings(dir, api)).toBeNull();
+      expect(recordedProbeSettings(dir, dir)).toEqual({ step: null, settings: { returnProbes: ['qs'] } });
+      writeFileSync(file, JSON.stringify({ version: 1, apps: { 'apps/web': {} } }));
+      expect(recordedProbeSettings(dir, web)).toBeNull();
+      writeFileSync(file, '{');
+      expect(recordedProbeSettings(dir, web)).toBeNull();
+      recordProbeSettings(dir, web, { step: null, settings: {} });
+      expect(recordedProbeSettings(dir, web)).toEqual({ step: null, settings: {} });
     } finally {
       remove();
     }
