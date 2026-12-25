@@ -647,7 +647,9 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
 }
 ```
 
-- `probe`: `package` (required), `versions` (npm or advisory range), `file`, `function` (the qualified name),
+- `probe`: `package` (required), `versions` (npm or advisory range; a comparator with no major number,
+  such as `v` or `=`, and an empty alternative beside `||` are refused rather than read as every version;
+  `*` and an empty range still mean every version), `file`, `function` (the qualified name),
   `fingerprint`. At least one of `function` and `fingerprint`.
 - `check`: a leaf `{ on, type, value }`, `{ on, match }` with any request-engine match, or `all` / `any` /
   `not` of checks. `on` is `arg:<n>` with an optional path (`arg:1.options.depth`, `*` for every element,
@@ -811,7 +813,11 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   yet, so it is inconclusive: target the call that receives the resolved path), `in` (one of a list), `hostIn` (a hostname, a
   `Host` value or a URL's host in a list of hostnames and `*.` patterns, or, through a ref, equal to one
   host, origin or URL read from the call: `{not: {on: "arg:0.host", type: "hostIn", ref: "this._currentUrl"}}`
-  says a redirect leaves the host it started from) take their second value from
+  says a redirect leaves the host it started from; a listed value written as a URL or origin is refused
+  where URL parsing reads a host other than the one its text shows, as with an escape, a tab, a backslash,
+  userinfo, fullwidth letters or an IDN (list it in punycode); an IPv6 address is compared in its canonical
+  form, so `http://[0:0:0:0:0:0:0:1]` is `[::1]`, and a `*.` pattern inside a URL is read as the pattern)
+  take their second value from
   `value` or `ref`; `ownKeyOf` takes it from `ref` (an own key of that object or `Map`, never an inherited
   one). A ref is read like `on`, one value, no `*` (`{on: "arg:0.num", type: "greaterThanOrEqual", ref:
   "arg:1.length"}`), or names a variable. A numeric comparison with a ref takes a `factor` (the bound is
@@ -972,15 +978,22 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   `onError`, once per rule, and `npx @patchstack/connect probes lint <rules.json>` checks a rule file
   for them and for anything the runtime would reject. Lint errors (exit 1) are rules that should not be
   delivered as they are: a patch without `probe.versions`, a patch or a `caller` block whose check holds
-  for nearly every call, two patch rules on one target, `hostIn` against `$request.host`, and patches
+  for nearly every call, two patch rules that can bind one function in one phase (checks that both read
+  the arguments or both the return value; the same package; files one module can match, an absent `file`
+  matching any; the same `function`, and the same `fingerprint`, where both give one; ranges with a
+  version in common, a prerelease counting as its release against a range that names no prerelease of that version, as in
+  matching), `hostIn` against `$request.host`, and patches
   that change an object the caller holds (`in_place`) or return a fixed value, and a patch or `caller`
   block whose check only asks what kind of value it reads (`typeof`, `brand`, `constructorName`, in any
   combination: `brand: "Array"` holds on every call of a function that is always passed an array);
   `--allow-risky` turns the last three into warnings for a rule reviewed for them. Warnings: a check that walks large values,
-  `outsideRequest: "block"`, a `typeof` with one type that is not under `not` (it holds where the value is
+  `outsideRequest: "block"`, a `hostIn` value written with a port number (hosts are compared without one,
+  so it holds on every port), a `*.` pattern written inside a URL (list the plain pattern), a `typeof` with one type that is not under `not` (it holds where the value is
   *not* that type, which reads the other way round), and a path through a name objects usually inherit
   rather than own (`nodeType`, `tagName`, `documentElement`, `byteLength` and the like), which a check,
-  reading own properties only, sees as absent.
+  reading own properties only, sees as absent, and `not` over a `*` or `**` path: it holds only where no
+  element matches, so one more element that does (another header in `rawHeaders`) turns it off; read the
+  one element meant (`headers.transfer-encoding`).
 - `action`: `block` (default), `log` or `configuration`. `mode`: `block` (default) or `monitor`. A rule
   blocks only when its action is `block`, its mode is `block`, protection runs in block mode, and the call
   happens inside a request. A `configuration` rule targets a function that receives the application's own
@@ -1096,15 +1109,16 @@ A patch rule:
 |---|---|---|
 | `delete` | removes own keys of the object at `at`; `keys_from` names a field holding a comma list of more (matched without case) | `keys`, `keys_from` |
 | `set` | writes a JSON `value`, another value of the call (`from`, e.g. `arg:0.buffer`), or a generated one (`generator`: `undefined`, `random_hex` with `length`; `random_words`, signed 32-bit words, and `random_bytes`, from the platform's secure random source, with `length` up to 4096 or, without one, as many as the array or binary value replaced, a Buffer for a Buffer) | `if_absent`, `type` |
-| `rename` | moves an own key | `from`, `to` |
-| `rewrite` | a string through `steps`: `lower`, `upper`, `trim`, `percent_decode`, `percent_encode`, `strip` (`pattern`), `collapse` (`char`), `cut_at` (`char`), `truncate` (`length`), `replace` (`pattern`, `with`: a literal with `$1`-`$9`) | `steps` |
+| `rename` | moves an own key: `from` and `to` are keys of the object at `at`, not paths | `from`, `to` |
+| `rewrite` | a string through `steps`: `lower`, `upper`, `trim`, `percent_decode`, `percent_encode`, `strip` (`pattern`), `collapse` (`char`), `cut_at` (`char`), `truncate` (`length`), `replace` (`pattern`, `with`: a literal with `$1`-`$9`, and `$$` for a `$`) | `steps` |
 | `clamp` | a number into `min`/`max` or through a bit `mask`; a string or array to `max_length` | |
 | `coerce` | an exact conversion `to` `string`, `number` (a decimal string), `boolean` (`"true"`/`"false"`/`"1"`/`"0"`), `bytes` (an array of byte values) | `to` |
 | `return` | skips the body and returns a `value`, `from` or `generator` (an `async` function returns it as a promise); or, with `call: "arg:<n>"`, what that argument returns, called once with no arguments and no `this` after the checks, as a middleware's fixed version does with `return next()`. The argument must be a function, or the patch does not apply and the call runs as it is; what it throws, the function throws, and the probes it reaches run | |
 | `callback_error` | skips the body and calls the function's own callback (`callback: "arg:1"`) with an error (`code`, `message`), on a later tick; what the callback throws is reported, not thrown | |
 
 - At most four operations, applied in order; `return` and `callback_error` come last. `at` is `arg:<n>`,
-  `this` or `return` with a property path (no `*`, never `__proto__`, `constructor` or `prototype`).
+  `this` or `return` with a property path (no `*` or `**`, never `__proto__`, `constructor` or `prototype`).
+  `this` itself is never replaced: at bare `this` only `delete` and `rename` apply.
 - **Copy on write.** An argument the patch changes is copied first (a shallow copy of each plain object
   or array along the path), and the copy becomes the parameter's new value; the caller's object is not
   touched. `in_place: true` changes the object the caller passed instead, and is the only way to change
