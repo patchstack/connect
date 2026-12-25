@@ -126,11 +126,12 @@ function measure(tarball, { shape, sideEffectsFalse = false, dropModule = false 
   // bundled for Node, which is where a root import actually happens.
   run(path.join(root, 'node_modules', '.bin', 'esbuild'), [
     'guard.js', '--bundle', '--minify', '--format=esm', '--outfile=bundle.js', '--log-level=error',
-    '--loader:.json=json',
+    '--loader:.json=json', '--metafile=meta.json',
     ...(edge ? ['--platform=browser', '--conditions=workerd'] : ['--platform=node']),
   ], dir);
 
   const bytes = statSync(path.join(dir, 'bundle.js')).size;
+  const lazy = lazyBytes(JSON.parse(readFileSync(path.join(dir, 'meta.json'), 'utf8')));
   let verdict = null;
   if (edge) {
     writeFileSync(path.join(dir, 'harness.mjs'), HARNESS);
@@ -138,7 +139,25 @@ function measure(tarball, { shape, sideEffectsFalse = false, dropModule = false 
   }
 
   rmSync(dir, { recursive: true, force: true });
-  return { bytes, verdict };
+  return { bytes, lazy, verdict };
+}
+
+// The bytes of the bundle that only a dynamic import reaches: code the guard evaluates when it is used and
+// never at startup (the dormant-probe runtime, which loads when probe rules arrive). A bundle in one file
+// carries it inline all the same, so it is measured, against a ceiling of its own.
+function lazyBytes(meta) {
+  const eager = new Set();
+  const visit = (file) => {
+    if (eager.has(file) || !meta.inputs[file]) return;
+    eager.add(file);
+    for (const { path: next, kind } of meta.inputs[file].imports) if (kind !== 'dynamic-import') visit(next);
+  };
+  visit('guard.js');
+  let lazy = 0;
+  for (const output of Object.values(meta.outputs)) {
+    for (const [file, { bytesInOutput }] of Object.entries(output.inputs)) if (!eager.has(file)) lazy += bytesInOutput;
+  }
+  return lazy;
 }
 
 const tarball = pack();
@@ -156,7 +175,14 @@ console.log(`bundling an edge guard from ${path.basename(tarball)} with esbuild 
 // size, so it stays a tripwire for unexpected growth rather than a budget that normal feature work hits.
 // Node-only code must stay out of the edge graph: put it behind a module with an edge twin, as
 // `node-servers.js` does with `node-servers.edge.js` (swapped in by `scripts/build-edge.mjs`).
+//
+// The ceiling applies to what the guard evaluates at startup. Code only a dynamic import reaches is measured
+// apart: the dormant-probe runtime (about 130 kB minified), which the guard loads only when probe rules
+// arrive. A bundler that writes one file, as esbuild and wrangler do for a Worker, inlines it, so it is in
+// the edge guard: probes on an edge runtime need it there, since nothing else in such a build brings it.
+// Its own ceiling, about 25% over what it measured in December 2026, keeps it a tripwire too.
 const CEILING = { 'root-import': 8 * 1024, 'edge-guard': 250 * 1024 };
+const LAZY_CEILING = 200 * 1024;
 
 const CONFIGS = [
   { label: 'as published', opts: {} },
@@ -172,21 +198,24 @@ for (const shape of ['edge-guard', 'root-import']) {
   sizes[shape] = {};
 
   for (const { label, opts } of CONFIGS) {
-    const { bytes, verdict } = measure(tarball, { shape, ...opts });
+    const { bytes, lazy, verdict } = measure(tarball, { shape, ...opts });
     sizes[shape][label] = bytes;
 
-    const overCeiling = bytes > CEILING[shape];
-    if (overCeiling) {
+    const eager = bytes - lazy;
+    const lazyNote = lazy > 0 ? ` (${(eager / 1024).toFixed(1)} kB at startup, ${(lazy / 1024).toFixed(1)} kB loaded when used)` : '';
+    if (eager > CEILING[shape] || lazy > LAZY_CEILING) {
       failed++;
       console.log(
-        `    FAIL  ${label.padEnd(20)} ${(bytes / 1024).toFixed(1).padStart(7)} kB   ` +
-          `over the ${(CEILING[shape] / 1024).toFixed(0)} kB ceiling for this shape`,
+        `    FAIL  ${label.padEnd(20)} ${(bytes / 1024).toFixed(1).padStart(7)} kB${lazyNote}   ` +
+          (eager > CEILING[shape]
+            ? `over the ${(CEILING[shape] / 1024).toFixed(0)} kB ceiling for this shape at startup`
+            : `over the ${(LAZY_CEILING / 1024).toFixed(0)} kB ceiling for what loads when used`),
       );
       continue;
     }
 
     if (verdict === null) {
-      console.log(`    ok    ${label.padEnd(20)} ${(bytes / 1024).toFixed(1).padStart(7)} kB`);
+      console.log(`    ok    ${label.padEnd(20)} ${(bytes / 1024).toFixed(1).padStart(7)} kB${lazyNote}`);
       continue;
     }
     // Blocked, benign allowed, scope honoured — asserted on the bundled output, which is the only place a
@@ -194,7 +223,7 @@ for (const shape of ['edge-guard', 'root-import']) {
     const ok = verdict.exploit === 403 && verdict.benign === null && verdict.scoped === null;
     if (!ok) failed++;
     console.log(
-      `    ${ok ? 'ok  ' : 'FAIL'}  ${label.padEnd(20)} ${(bytes / 1024).toFixed(1).padStart(7)} kB   ` +
+      `    ${ok ? 'ok  ' : 'FAIL'}  ${label.padEnd(20)} ${(bytes / 1024).toFixed(1).padStart(7)} kB${lazyNote}   ` +
         `exploit=${verdict.exploit} benign=${verdict.benign ?? 'allowed'} other-route=${verdict.scoped ?? 'allowed'}`,
     );
   }

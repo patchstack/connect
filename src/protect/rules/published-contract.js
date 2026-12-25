@@ -4,7 +4,11 @@
 // Apart from contract.js on purpose. Every guard loads contract.js to validate the rules it is sent, and the
 // probe schema is read only with the probe runtime: imported there, it would be in the code every guard
 // loads.
-import { PROBE_CONTRACT } from '../probes/probe-contract.js';
+//
+// It publishes the probe schema whole, prose included (`probe-contract-document.js`): the module the
+// runtime imports (`probe-contract.js`) carries the fields the runtime reads and none of the descriptions.
+// Scripts and tests load this module, never a guard.
+import { PROBE_CONTRACT_DOCUMENT } from '../probes/probe-contract-document.js';
 import { ruleContract } from './contract.js';
 
 /**
@@ -12,7 +16,7 @@ import { ruleContract } from './contract.js';
  * is the rule contract's, and without the note on how its source file is generated.
  */
 export function probeRuleSchema() {
-  const { $comment: _comment, version: _version, ...schema } = PROBE_CONTRACT;
+  const { $comment: _comment, version: _version, ...schema } = PROBE_CONTRACT_DOCUMENT;
   return JSON.parse(JSON.stringify(schema));
 }
 

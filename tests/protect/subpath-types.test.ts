@@ -174,3 +174,23 @@ it('typechecks the redirect policy and output projection through both package ex
   const diagnostics = ts.getPreEmitDiagnostics(program);
   expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'))).toEqual([]);
 });
+
+it('declares the protection types without errors, with library checking on', () => {
+  // The consumer tests above skip library checking; a consumer that does not reads every declaration in
+  // protect.d.ts, so a name exported twice or a module with no types fails its build.
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const file = join(root, 'src', 'protect', 'protect.d.ts');
+  const program = ts.createProgram([file], {
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    target: ts.ScriptTarget.ES2022,
+    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+    types: ['node'],
+    typeRoots: [join(root, 'node_modules', '@types')],
+    strict: true,
+    noEmit: true,
+  });
+  const source = program.getSourceFile(file)!;
+  const diagnostics = [...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source)];
+  expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'))).toEqual([]);
+});
