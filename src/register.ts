@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { createProtection, type Protection } from '@patchstack/connect/protect';
 import { readHostedDeployment } from './deployment-metadata.js';
 import { isCanonicalUuid, isCredential, safeRemoteUrl } from './endpoint-policy.js';
+import { switchSetting } from './protect/probes/switch.js';
 
 const siteUuid = process.env.PATCHSTACK_SITE_UUID;
 const apiKey = process.env.PATCHSTACK_API_KEY;
@@ -16,6 +17,21 @@ if (mode !== undefined && mode !== 'block' && mode !== 'dry-run') {
 }
 if (configuredRulesUrl !== undefined && (!pulseRulesUrl || /[?#]/.test(pulseRulesUrl))) {
   throw new Error('PATCHSTACK_PULSE_RULES_URL must be an HTTPS or loopback HTTP base URL without a query or fragment.');
+}
+
+// Experimental and opt-in: instrument dependencies with dormant probes as they load, and apply the probe
+// rules delivered with the rule bundle. Installed here, before the application's own modules load.
+const probes = switchSetting('PATCHSTACK_PROBES', process.env.PATCHSTACK_PROBES, false);
+if (probes) {
+  const { installProbeHooks } = await import('./probes/node-hooks.js');
+  const { probeSettings } = await import('./probes/settings.js');
+  // PATCHSTACK_PROBES_INCLUDE / _EXCLUDE / _RETURN / _PATCH_SITES, or the `probes` object of .patchstackrc.json.
+  const settings = probeSettings();
+  for (const problem of settings.problems) console.warn(`[patchstack] dormant probes: ${problem}`);
+  const hooks = installProbeHooks({ include: settings.include, exclude: settings.exclude, returnProbes: settings.returnProbes, patchSites: settings.patchSites });
+  if (!hooks.installed) console.warn(`[patchstack] dormant probes are not installed: ${hooks.reason}`);
+  // Every request and upgrade runs as a probe request, whatever framework serves it.
+  else (await import('./probes/next-server.js')).installNodeServerSeam();
 }
 
 const deploymentFile = process.env.PATCHSTACK_DEPLOYMENT_FILE;
@@ -42,6 +58,7 @@ export const protection: Protection = await createProtection({
   refreshMs: process.env.PATCHSTACK_ENVIRONMENT === 'sandbox' ? 15_000 : 300_000,
   reportManifest: false,
   cacheDir: join(process.cwd(), '.patchstack'),
+  probes,
 });
 
 export const expressProtection = protection.express({ screenResponses: true });

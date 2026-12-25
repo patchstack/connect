@@ -56,6 +56,9 @@
         "default": "./dist/probes.cjs"
       }
     },
+    "./probes/register": {
+      "import": "./dist/probes-register.js"
+    },
     "./probes/next": {
       "import": "./dist/probes-next.js"
     },
