@@ -87,7 +87,7 @@ export const ADVISORY_PACKAGES: readonly string[] = Object.freeze([
 ]);
 
 // Packages that get return probes whatever `returnProbes` says: rules for them check what a helper returns.
-export const RETURN_PROBE_PACKAGES: readonly string[] = Object.freeze(['crypto-js', 'node-forge', 'nodemailer']);
+export const RETURN_PROBE_PACKAGES: readonly string[] = Object.freeze(['crypto-js', 'minimatch', 'node-forge', 'nodemailer']);
 
 /** Whether a package's functions get return probes: those above always, the rest as `returnProbes` says. */
 export function returnProbesFor(name: string | null, returnProbes: boolean | readonly string[] | undefined): boolean {

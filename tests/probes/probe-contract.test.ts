@@ -28,6 +28,11 @@ describe('the probe contract', () => {
     expect(output).toContain('up to date');
   });
 
+  it('is rule contract 2.15: a change to the contract version changes this line too', () => {
+    expect(PROBE_CONTRACT.version).toBe('2.15');
+    expect(PROBE_CONTRACT_VERSION).toBe('2.15');
+  });
+
   it('drives the checks, the rule limits and the fingerprint length', () => {
     expect(CHECK_TYPES).toEqual(PROBE_CONTRACT.check_types);
     expect(CHECK_LIMITS).toEqual(PROBE_CONTRACT.check_limits);

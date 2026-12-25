@@ -51,8 +51,22 @@ Functions of at most 120 characters with plain parameters whose body is empty or
 expression without calls, assignments, computed-key reads, `in`, `instanceof`, `++`/`--` or `arguments`
 are left without a probe: a getter, an identity function, `a + b`. They cannot reach anything by
 themselves, their callers keep their probes, and leaving them as they are keeps them small enough for V8 to
-inline. The build lists them (`skipped` in the probe map) so a rule can target the caller instead.
-`trivialFunctions: true` keeps a probe in them as well.
+inline. The build lists them (`skipped` in the probe map, each `{ name, reason: "trivial" }`) so a rule can
+target the caller instead. `trivialFunctions: true` keeps a probe in them as well.
+
+A function whose source text its own file reads is left as it was written, with every function inside
+it: one the file passes to `String(fn)` or `Function.prototype.toString.call(fn)`, calls `fn.toString()`
+on, puts in an untagged template (`${fn}`) or adds to a string (`"(" + fn + ")"`). The name read (`fn`, or
+`obj.fn`) is resolved through the file's scopes to the binding it refers to there, and the read counts only
+when that binding holds the function for good: it is written exactly once, by the function's declaration,
+a variable's initialiser, an assignment (`obj.fn = function …`, with `obj` never assigned again), or a named
+function expression's own name. A parameter, a catch variable, a destructured or imported name, or any other
+local that only shares the name does not count, so a message such as `` `${e} failed` `` in minified code
+leaves every function named `e` elsewhere in the file with its probe. A serialiser that sends its own
+helpers to the client as code (seroval's promise, stream and iterator constructors) then sends the text it
+wrote, with no probe in it. These are listed in `skipped` with `reason: "source-read"`, and the coverage
+header counts the modules that have any (`sourceread=N`). A read the file cannot see, such as another
+module calling `toString` on an export, is not found.
 
 ### Naming probes
 
@@ -71,7 +85,8 @@ __patchstack_probes.r("1x8k2q0a", 3, "example-decoder@2.4.0:lib/decode.js:", 0);
 
 The probe names and fingerprints go in the build's probe map, `patchstack-probes.json`, written beside the
 server output (version 2: `modules`, by file key, each with `prefix`, `returnProbes`, `names`,
-`fingerprints` and `skipped`). The runtime finds it by looking beside the bundle and in up to six folders
+`fingerprints` and `skipped`, the functions left without a probe as `{ name, reason }` with `reason`
+`trivial`, `asm` or `source-read`). The runtime finds it by looking beside the bundle and in up to six folders
 above it, or takes it from `probes: { manifest }`. Edge builds, the webpack loader used without its plugin
 and the load-time hooks keep the names in the code instead, since there is no file to read beside them.
 Browser builds get no probe map.
@@ -101,9 +116,9 @@ bundler plugins emit source maps for the columns, naming each file relative to t
 does for application files. A file that does not parse, that belongs to no package, or that already
 carries probes is left unchanged. Hashbangs and `'use strict'` stay first in every bundle.
 
-What does change: `Function.prototype.toString()` shows the probe (evaluated elsewhere, the probe does
-nothing), and stack trace columns shift on the first line of a function body unless source maps are
-applied.
+What does change: `Function.prototype.toString()` shows the probe of a function whose text its own file
+does not read (evaluated elsewhere, the probe does nothing), and stack trace columns shift on the first
+line of a function body unless source maps are applied.
 
 ## Turning it on
 
@@ -205,7 +220,8 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   over all of it), or `modules=0;reason=no-instrumented-code` (`reason=setup` from `setup`, which runs
   no app code). `legacy=N` counts modules instrumented by an earlier version, and `blockonly=N` modules
   the build left out of its patch set (see Patch rules): the probes of either take no patch rules until
-  a rebuild. `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
+  a rebuild. `sourceread=N` counts modules with functions left without a probe because their own file
+  reads their source text (listed in the probe map with `reason: "source-read"`). `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
   `values:bundle`, `values:local`), or `site=none`: with none, a check on `$site.hosts` is inconclusive.
   A guard created with `reportDetections: false` sends the counts and the digest without the list.
 - An update the guard refuses for its request rules still applies its probe rules (validated one by one),
@@ -237,6 +253,12 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   without (block-only or older probes, no names), or that matched more than 64 functions, past which the
   rest run without the rule. `nonlinear=…` comes before `rejected`, only when there are any, naming the rejected rules whose pattern is outside the
   linear-time subset below: the rule needs rewriting, not a newer client.
+  `advisory=…` comes last, only when a delivered rule names an advisory: each advisory, sorted, with the
+  ids of its rules in delivery order, whatever their state (`advisory=ADV-0001:r1+r2,ADV-0002:r3`).
+  An advisory id holds none of `:+,;=`, and rule ids are URL-encoded. The header stays within 2,048
+  characters, `;truncated=1` included, which ends a header that was cut. A cut keeps whole ids and whole
+  advisory groups only, and a key with whatever of its list fits: `advisory=` with no group when not even
+  one fits. Being last, the advisory groups are cut first.
 
 The coverage and the rule states change from fetch to fetch and do not choose which rules are served; the
 capability does.
@@ -400,7 +422,7 @@ instrumented by the build plugins, each parsed as its extension says. The load-t
 instrument JavaScript only.
 
 Options common to every integration: `include` (what to instrument, below, or `'*'`), `exclude`,
-`returnProbes` (`true` or a list of packages; crypto-js, node-forge and nodemailer, `RETURN_PROBE_PACKAGES`, get them
+`returnProbes` (`true` or a list of packages; crypto-js, minimatch, node-forge and nodemailer, `RETURN_PROBE_PACKAGES`, get them
 unless it is `false`, as their fixes can only be checked on what a helper returns), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), `sourceMap` (default: where the build writes source maps; esbuild, Bun and
 webpack read a transformed file's map only then), and for the build plugins `cacheDir` (the plan cache they
@@ -497,6 +519,7 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
 {
   "id": "decode-proto-key",
   "kind": "probe",
+  "advisory": "ADV-0001",
   "probe": { "package": "example-decoder", "versions": ">= 2.0.0, < 2.4.1", "file": "lib/decode.js", "function": "decodeFields" },
   "check": { "on": "arg:0.*", "type": "regex", "value": "/^__proto__$/" },
   "action": "block",
@@ -509,7 +532,12 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
 - `check`: a leaf `{ on, type, value }`, `{ on, match }` with any request-engine match, or `all` / `any` /
   `not` of checks. `on` is `arg:<n>` with an optional path (`arg:1.options.depth`, `*` for every element,
   `**` once for the value there and every value under it at any depth), `args` (the parameters, or every
-  argument where the function reads `arguments`), `this`, or `return`.
+  argument where the function reads `arguments`), `this`, or `return`. `this` is the same object at a
+  function's entry and at its return, so a check on the return value may read it too; it may not read the
+  arguments. `on` may also name a value a state leaf kept, `$request.<key>` or `$instance.<key>`, or the
+  request's `$request.method` or `$request.host`, with `typeof`, `absent`, `present`, `falsy`, `truthy`,
+  `equals`, `notEquals`, `in`, `startsWith` and the numeric comparisons: a key nothing kept reads as
+  `undefined`, and outside a request (or with no `this` for `$instance`) the leaf is inconclusive.
   Types: `maxLength`, `maxDepth`, `maxKeys`, `maxNodes` and `maxBytes` (below), `deniedKeys` (keys
   anywhere in an object, a path array or a dotted path string), `typeof`, `absent`, `present`, `falsy`,
   `truthy`, `equals`, `regex`, `countMatches`, `callDepth`, and the types below. `regex` and the request-engine matches compare one
@@ -607,6 +635,32 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   first, stopped at a bound, so a block rule blocks; a runtime without it (or with `Error` frozen) is
   inconclusive. At most 256. A decoder's nesting limit,
   at the decoder itself.
+- `textDepth` (`{"open": "[{", "close": "]}", "max": n, "quotes"?: "\"", "escape"?: "\\"}`) holds where a
+  string nests deeper than `max`: outside quoted strings each character of `open` goes one level down and
+  each of `close` one back up; a string runs from a character of `quotes` to the same character, and
+  `escape` (`""` for none) takes the next character as text inside it. It reads the text once, whatever its
+  length, a step of budget per 256 characters, and stops at the first level past `max`. A parser that recurses once per level of nesting in its text.
+- `lookup` on a leaf reads the value at `on` as a key, a string or number, into the collection at another
+  target (no `*`): a `Map` entry, or an own data property by its string form, and applies the leaf to the
+  entry (`undefined` where there is none); a collection it cannot read leaves the leaf inconclusive.
+  `{on: "arg:2.f.i", lookup: "arg:0.base.refs", type: "brand", value: "ArrayBuffer"}` asks whether the value
+  a decoder already built under a node's id is an `ArrayBuffer`. Not on state leaves, `callDepth`,
+  `fromRequest` or `inherited`.
+- `view` on a leaf reads the value as something else before the leaf compares it, then the path after the
+  view's name in what it gives (`"view": "jwtHeader.alg"`). `text`: a string, or binary data (a Buffer,
+  typed array, `DataView` or `ArrayBuffer`) as UTF-8 text, as `String(buffer)` gives it, so a key read
+  from a file is matched like one written inline. `jwtHeader`: the header of a JWS or JWT, the text before
+  the first `.`, base64url-decoded as Node decodes it (characters outside the alphabet skipped, the first
+  `=` ends it) and parsed as JSON: a plain object, or `undefined`. `urlPath`: the path the
+  platform's URL parser gives a request target, as a server that parses it serves it: dot segments
+  resolved, backslashes as slashes, nothing decoded (`/a/../b%2F?q` is `/b%2F`); an absolute-form target by
+  its own URL; `*` as `/*`. A value that is not a string reads as `undefined`; a target the parser refuses
+  leaves the leaf inconclusive. Text of any length is read: binary data and a request target pay for their
+  characters, a token for those up to its first `.`, and a string read as `text` is paid for by the leaf
+  that reads it. On a
+  request wrapper whose `url` is a getter, which a check does not run, point `on` at the Node request it
+  wraps (`arg:0.runtime.node.req.url`, say): that one is the request's own data. Not with
+  `read`.
 - `countMatches` (`{"pattern": "/…/", "max": n}`) holds where a string holds more than `max` matches of
   the pattern, counted without overlap, one step of budget each; the pattern is in the linear-time subset
   (below), and the string is read whatever its length. `{"pattern": "/\\*\\*/", "max": 64}` limits
@@ -682,7 +736,7 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   `instanceof`: `Array`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Date`, `RegExp`, `Promise`, `Error`,
   `ArrayBuffer`, `SharedArrayBuffer`, `DataView`, `TypedArray` and each typed array, `Buffer`, `Function`,
   `AsyncFunction`, `GeneratorFunction`, `AsyncGeneratorFunction`, `Request`, `Response`, `Headers`, `URL`,
-  `URLSearchParams`, `FormData`, `Blob`, `KeyObject`. A Proxy is none of them, and is never read through
+  `URLSearchParams`, `FormData`, `Blob`, `ReadableStream`, `KeyObject`. A Proxy is none of them, and is never read through
   a built-in accessor. `constructorName` reads the name of the nearest
   `constructor` on the prototype chain, own data only; with `brand` it tells a value that claims a type
   from one that is it. Typed arrays' `length`, `byteLength`, `byteOffset` and `buffer`, a `DataView`'s and
@@ -698,11 +752,27 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
 - State. `calls` counts the calls that reach it, `total` sums a number, `bytes` sums the bytes each
   value carries (a Buffer, typed array, `ArrayBuffer` or `DataView` by its byte length, a string as
   UTF-8; anything else carries none), `remember` keeps a value, under
-  `key`, per request (`scope: "request"`) or per `this` (`scope: "instance"`, dropped with the object).
+  `key`, per request (`scope: "request"`), per `this` (`scope: "instance"`, dropped with the object), or
+  per object passed as an argument (`scope: "arg:<n>"`, at entry; a parser's state, so a sum runs over one
+  parse; a value that is not an object keeps nothing and the leaf is inconclusive). `total` with `sum:
+  "keys"` adds the number of own enumerable keys of the value (what `Object.keys` lists), a step of budget
+  each and only as far as one past the limit: `{on: "arg:2", type: "total", sum: "keys", key:
+  "mergedKeys", scope: "arg:0", value: 10000}` on a parser's merge step caps the keys merged in one parse
+  at 10,000.
   `calls`, `total` and `bytes` hold past a `value` limit, or past a ref times its `factor` (`{on: "arg:0.length",
   type: "total", key: "out", scope: "instance", ref: "$instance.in", factor: 100}`, a ratio of two sums);
   `remember` never holds and keeps the value, a scalar only, for a later `$request.<key>` or
-  `$instance.<key>`. `bytes` on a stream's write or transform with `scope: "instance"` counts what has
+  `$instance.<key>`. `mark` keeps the value itself, an object by identity (held weakly, dropped with the
+  object) or a scalar a list may hold, a longer string by a digest of it (its length and two 32-bit hashes,
+  read and paid for in full), and never holds: up to 4,096 values per key; `marked` (with `key` and `scope`, no
+  `value`, anywhere in a check) holds where the value is one a `mark` kept under that key. With nothing
+  kept, `marked` does not hold only where a rule that marks under the key is applied to a probe, and is
+  inconclusive otherwise, so a rule whose marking probe is not compiled in never blocks on it; a mark that
+  could not be kept (past 4,096, out of budget, not reached, or its rule paused or not run)
+  makes a value not found inconclusive. `{on: "return", type: "mark", key: "decoderSource", scope:
+  "request"}` on a decoder's stream factory, and `{not: {on: "arg:0", type: "marked", key: "decoderSource",
+  scope: "request"}}` where it consumes one, refuse a stream the decoder did not build, whatever it looks
+  like. Outside a request a `mark` keeps nothing. `bytes` on a stream's write or transform with `scope: "instance"` counts what has
   passed through that one stream: `{on: "arg:0", type: "bytes", key: "body", scope: "instance", ref:
   "this.maxBodyLength"}` on a client's request-body write holds once a string body passes the limit in
   bytes, where the client counted UTF-16 units. A sum only grows: negative numbers are not added. Keys are shared by every rule, so
@@ -738,6 +808,11 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   a pipe around a plain request value.
 - `class`: the generic class a rule belongs to (below), carried on its probe events (`ruleClass`) and in
   `probeStatus().rules`.
+- `advisory`: the id of the advisory the rule answers (a GitHub advisory id, a CVE id, or another
+  advisory id): a letter or digit, then letters, digits, `.`, `_` and `-`, at most 64 characters. Optional;
+  anything else is rejected with the rule. Carried on its probe events (`advisory`), in
+  `probeStatus().rules`, and in the rule-state header, where the rules of one advisory (one per version
+  band) are grouped under it.
 - `scope`: `request` (default, and recommended) or `caller`. On Node 22, a blocking rule with either scope
   turns on the request context, which costs about 50 ns per `await` in a request while the rule is active
   and nothing once it is withdrawn (see Performance). With `request`, a block throws only where the request's
@@ -905,7 +980,7 @@ A patch rule:
 | `rewrite` | a string through `steps`: `lower`, `upper`, `trim`, `percent_decode`, `percent_encode`, `strip` (`pattern`), `collapse` (`char`), `cut_at` (`char`), `truncate` (`length`), `replace` (`pattern`, `with`: a literal with `$1`-`$9`) | `steps` |
 | `clamp` | a number into `min`/`max` or through a bit `mask`; a string or array to `max_length` | |
 | `coerce` | an exact conversion `to` `string`, `number` (a decimal string), `boolean` (`"true"`/`"false"`/`"1"`/`"0"`), `bytes` (an array of byte values) | `to` |
-| `return` | skips the body and returns a `value`, `from` or `generator` (an `async` function returns it as a promise) | |
+| `return` | skips the body and returns a `value`, `from` or `generator` (an `async` function returns it as a promise); or, with `call: "arg:<n>"`, what that argument returns, called once with no arguments and no `this` after the checks, as a middleware's fixed version does with `return next()`. The argument must be a function, or the patch does not apply and the call runs as it is; what it throws, the function throws, and the probes it reaches run | |
 | `callback_error` | skips the body and calls the function's own callback (`callback: "arg:1"`) with an error (`code`, `message`), on a later tick; what the callback throws is reported, not thrown | |
 
 - At most four operations, applied in order; `return` and `callback_error` come last. `at` is `arg:<n>`,
@@ -1211,6 +1286,11 @@ in a route's promise chain, and on an upgraded socket long after its request (wi
 `outsideRequest: "block"`). Each is deployed as an application would be: dependencies instrumented on disk
 by `probes instrument`, then plain `node`, with no preload and no NODE_OPTIONS, and the guard created with
 default options. Every one blocks by default.
+
+`tests/probes/exposure-checks.test.ts` runs checks for the harder shapes rules take, each on a mock
+function reduced to the shape the check reads: nesting inside text, state one function sets and another
+reads, sums across calls (`sum` with a `scope`), values a decoder builds as it goes, values read through a
+`view`, return probes, and patch rules that return early.
 
 `tests/fixtures/probes/synthetic-next` is a reduced stand-in for `next`, with files where
 `profile:nextjs` looks (`dist/server`, `dist/compiled/next-server/*.prod.js`) and one it leaves out

@@ -39,7 +39,7 @@ afterEach(() => {
 describe('probe headers on the rule variant', () => {
   it('count the probe rule format, not the probe rules\' state or the instrumented code\'s coverage', () => {
     const base = ruleRequestHeaders();
-    const claimed = { ...base, 'X-Patchstack-Probes': '2.15' };
+    const claimed = { ...base, 'X-Patchstack-Probes': '2.14' };
     expect(ruleVariant(claimed)).not.toBe(ruleVariant(base));
     expect(ruleVariant({ ...claimed, 'X-Patchstack-Probes': '2.13' })).not.toBe(ruleVariant(claimed));
     // Both change with every load and activation: a variant holding them would never be revalidated.
@@ -54,8 +54,8 @@ describe('probe headers on the rule variant', () => {
     const fetchWith = (capability: string, stateHeader: string, coverage: string) =>
       resolveRules(options, store, { pulseAuth: 'synthetic-auth-987', probes: { capability, state: stateHeader, coverage } });
 
-    await fetchWith('2.15', 'none', 'modules=0;reason=none');
-    await fetchWith('2.15', 'active=P1', 'modules=4;digest=abc');
+    await fetchWith('2.14', 'none', 'modules=0;reason=none');
+    await fetchWith('2.14', 'active=P1', 'modules=4;digest=abc');
     expect(state.sent.map((h) => h['If-None-Match'])).toEqual([undefined, '"v1"']);
     expect(state.downloads).toBe(1);
     // Another probe rule format is served other rules: no 304 for the bundle served to this one.
@@ -78,7 +78,7 @@ describe('an update refused for its request rules', () => {
     const { state, fetchImpl } = service({ firewall: [rule('r1', 'AAA')], probes: [probe('P1')] });
     const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected: () => {} } as any;
     const store = makeStore(options);
-    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.15', state: null, coverage: null } };
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.14', state: null, coverage: null } };
     const probeIds = (b: any) => (b.probes ?? []).map((r: any) => r.id);
 
     expect(probeIds(await resolveRules(options, store, ctx))).toEqual(['P1']);
@@ -122,7 +122,7 @@ describe('an update refused for its request rules', () => {
     const { state, fetchImpl } = service({ firewall: [rule('r1', 'AAA')], probes: [probe('P1')] });
     const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected: () => {} } as any;
     const store = makeStore(options);
-    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.15', state: null, coverage: null } };
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.14', state: null, coverage: null } };
     await resolveRules(options, store, ctx);
 
     const site = { hosts: ['shop.example.test'] };
@@ -144,7 +144,7 @@ describe('an update refused for its request rules', () => {
     const { state, fetchImpl } = service({ firewall: [rule('r1', 'AAA')], probes: [probe('P1')] });
     const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected: () => {} } as any;
     const store = makeStore(options);
-    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.15', state: null, coverage: null } };
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.14', state: null, coverage: null } };
     await resolveRules(options, store, ctx);
     state.bundle = { firewall: [{ id: 'broken', rule_v2: [] }], probes: [probe('P1')], probes_off: true };
     state.etag = '"v2"';
@@ -162,7 +162,7 @@ describe('an update refused for its request rules', () => {
     const onRuleRejected = vi.fn();
     const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false, onError: () => {}, onRuleRejected } as any;
     const store = makeStore(options);
-    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.15', state: null, coverage: null } };
+    const ctx = { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.14', state: null, coverage: null } };
     await resolveRules(options, store, ctx);
     state.bundle = { firewall: [{ id: 'broken', rule_v2: [] }], probes: [probe('P2'), { id: 'P3', probe: {} }] };
     state.etag = '"v2"';
@@ -333,7 +333,7 @@ describe('the off switch on a live response', () => {
   it('reaches the guard from the rules service', async () => {
     const { fetchImpl } = service({ firewall: [rule('r1', 'AAA')], probes: [probe('P1')], probes_off: true });
     const options = { siteUuid: SITE, pulseRulesUrl: BASE, ruleFetchImpl: fetchImpl, probes: true, cacheDir: false } as any;
-    const res: any = await resolveRules(options, makeStore(options), { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.15', state: null, coverage: null } });
+    const res: any = await resolveRules(options, makeStore(options), { pulseAuth: 'synthetic-auth-987', probes: { capability: '2.14', state: null, coverage: null } });
     expect(res.probes ?? []).toEqual([]);
     expect(res.probes_off).toBe(true);
   });

@@ -59,7 +59,9 @@ function digest(text) {
  * none, `modules=0;reason=…`. `list: false` leaves the names out (a guard that opted out of reporting);
  * the counts and the digest still let the service tell one build from another. `legacy=N` counts modules
  * an earlier version instrumented, and `blockonly=N` modules the build left out of its patch set: the
- * probes of either take no patch rules until a rebuild. Null while probes are switched off.
+ * probes of either take no patch rules until a rebuild. `sourceread=N` counts modules with functions left
+ * without a probe because the file reads their source text (the probe map lists them). Null while probes
+ * are switched off.
  * Per-fetch state, never a capability. Installs nothing where no instrumented code has loaded.
  */
 export function probeCoverage({ list: withList = true, site: siteSources = null } = {}) {
@@ -80,7 +82,7 @@ export function probeCoverage({ list: withList = true, site: siteSources = null 
   // A guard passes the sources it would merge now (`site`); otherwise those of the last rules applied.
   const sources = Array.isArray(siteSources) ? siteSources : found.site;
   const site = Array.isArray(sources) && sources.length > 0 ? sources.map((x) => String(x).replace(/[^A-Za-z0-9:_-]/g, '')).join('+') : 'none';
-  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''};site=${site}`;
+  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''}${found.sourceRead > 0 ? `;sourceread=${found.sourceRead}` : ''};site=${site}`;
   if (!withList) return head;
   const entries = found.packages.map((p) => encodeURIComponent(p).replace(/%40/g, '@'));
   const room = MAX_STATE_CHARS - head.length - ';list='.length - ';truncated=1'.length;

@@ -725,7 +725,7 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0', type: 'calls', scope: 'request' })).toMatch(/needs a key/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'k', scope: 'global' })).toMatch(/scope/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'host', scope: 'request' })).toMatch(/host/);
-    expect(checkProblem({ on: 'arg:0', type: 'present', key: 'k' })).toMatch(/only calls, total, bytes and remember/);
+    expect(checkProblem({ on: 'arg:0', type: 'present', key: 'k' })).toMatch(/only calls, total, bytes, remember, mark and marked/);
     expect(checkProblem({ on: 'arg:0', type: 'hostIn', value: ['not a host/'] })).toMatch(/hostnames/);
   });
 });

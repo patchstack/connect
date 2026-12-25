@@ -585,6 +585,8 @@ export function installProbeRuntime() {
     requestState: 0,
     // What checks keep per `this` (`scope: "instance"`), dropped with the object.
     instances: new WeakMap(),
+    // Keys a `mark` leaf of a rule attached to a probe keeps values under; null until asked again.
+    liveMarks: null,
     // The site's own hostnames and values (`$site.…`), and the sources they came from (see site.js).
     site: { hosts: Object.freeze([]), values: Object.freeze(Object.create(null)), sources: Object.freeze([]) },
     // Whether `$request.host` may take the forwarded host: only behind a proxy the application trusts.
@@ -631,6 +633,8 @@ export function installProbeRuntime() {
       patchSites: key.charAt(0) === '_' || (flags & 2) === 2,
       // Its probes block and report only because the build left the package out of its patch set.
       blockOnly: (flags & 4) === 4,
+      // Some of its functions have no probe because the file reads their source text.
+      sourceRead: (flags & 8) === 8,
       name: at > 0 ? pkg.slice(0, at) : pkg,
       version: at > 0 ? pkg.slice(at + 1) : '',
       parsedVersion: null,
@@ -843,6 +847,7 @@ export function installProbeRuntime() {
     return {
       id: String(rule.id),
       ruleClass: typeof rule.class === 'string' ? rule.class : null,
+      advisory: typeof rule.advisory === 'string' ? rule.advisory : null,
       owner,
       target: rule.probe,
       action: rule.action ?? 'block',
@@ -867,7 +872,10 @@ export function installProbeRuntime() {
       pausedUntil: 0,
       phase: checked.phase,
       test: checked.test,
+      // For a call whose check does not run: its `mark` leaves record that they kept nothing.
+      skipMarks: checked.uses?.marks?.size > 0 ? checked.skipMarks : null,
       usesRequest: checked.uses?.request === true,
+      marks: checked.uses?.marks ?? new Set(),
       patch: rule.action === 'patch' ? compilePatch(rule.patch) : null,
       probes: new Set(),
       unsupported: null,
@@ -923,6 +931,7 @@ export function installProbeRuntime() {
     }
     compiled.probes.add(q);
     if (state.attaching !== null) state.attaching.add(q);
+    state.liveMarks = null;
     const table = compiled.phase === 'return' ? state.exit : state.entry;
     let list = table.get(q);
     if (list) list.push(compiled);
@@ -938,6 +947,7 @@ export function installProbeRuntime() {
   };
 
   const rebuild = () => {
+    state.liveMarks = null;
     state.entry.clear();
     state.exit.clear();
     state.rules = [];
@@ -1074,6 +1084,39 @@ export function installProbeRuntime() {
         if (frame.inputCache.size < MAX_STATE_KEYS) frame.inputCache.set(key, found);
       }
       return found;
+    },
+    // A value a state leaf kept, read by a leaf's `on`: `undefined` where nothing is kept under `name`;
+    // `UNRESOLVED` outside a request, or for `$instance` without an object. `$request.method` and
+    // `$request.host` are the request's own.
+    kept(kind, name, self) {
+      if (kind === 'request' && (name === 'method' || name === 'host')) return checkContext.variable(kind, name, self);
+      if (kind === 'request') {
+        const frame = currentFrame();
+        if (frame === null || !frames.has(frame)) return UNRESOLVED;
+      } else if (self === null || (typeof self !== 'object' && typeof self !== 'function')) {
+        return UNRESOLVED;
+      }
+      const store = checkContext.store(kind, self, false);
+      return store !== null && store !== undefined && store.has(name) ? store.get(name) : undefined;
+    },
+    // What `mark` leaves kept under `key`: the kept set, null where nothing is kept yet by a rule that marks
+    // under `key` and is attached to a probe, and `UNRESOLVED` where nothing can be said (no request, no
+    // object, or no rule that would have marked).
+    marks(scope, self, key) {
+      if (scope === 'request') {
+        const frame = currentFrame();
+        if (frame === null || !frames.has(frame)) return UNRESOLVED;
+      } else if (self === null || (typeof self !== 'object' && typeof self !== 'function')) {
+        return UNRESOLVED;
+      }
+      const store = checkContext.store(scope, self, false);
+      const kept = store === null ? undefined : store.get(key);
+      if (kept !== undefined) return kept;
+      if (state.liveMarks === null) {
+        state.liveMarks = new Set();
+        for (const c of state.rules) if (c.probes.size > 0) for (const k of c.marks) state.liveMarks.add(k);
+      }
+      return state.liveMarks.has(key) ? null : UNRESOLVED;
     },
     store(scope, self, create = true) {
       if (scope === 'request') {
@@ -1263,6 +1306,7 @@ export function installProbeRuntime() {
           type: 'probe',
           ruleId: compiled.id,
           ...(compiled.ruleClass !== null ? { ruleClass: compiled.ruleClass } : {}),
+          ...(compiled.advisory !== null ? { advisory: compiled.advisory } : {}),
           probe: idOf(q),
           phase: compiled.phase,
           action: 'patch',
@@ -1332,6 +1376,19 @@ export function installProbeRuntime() {
   };
 
   /**
+   * A rule's check did not run for this call (paused, over its share, failed, or a probe hit while another
+   * was checked): a value its `mark` leaves would have kept is not kept, so a `marked` miss is unknown.
+   */
+  const skipMarks = (compiled, args, self, ret) => {
+    if (compiled.skipMarks === null) return;
+    try {
+      compiled.skipMarks(args, self, ret, checkContext);
+    } catch {
+      // Keeping state never changes what the call does.
+    }
+  };
+
+  /**
    * A rule's check on this call. `shared`, where several rules on one probe are checked, holds the verdicts
    * of tests already run on this call: a test that keeps no state gives the same answer, so it runs once.
    */
@@ -1357,6 +1414,7 @@ export function installProbeRuntime() {
     const started = timed ? clock() : 0;
     if (timed && compiled.pausedUntil > started) {
       state.stats.paused++;
+      skipMarks(compiled, args, self, ret);
       return;
     }
     const frame = currentFrame();
@@ -1367,12 +1425,14 @@ export function installProbeRuntime() {
       // This request has had its share of this rule's checks: the rest of its calls are not checked. Not
       // for a rule that enforces, which costly calls earlier in a request must not switch off; each of its
       // checks still has its own step budget.
+      skipMarks(compiled, args, self, ret);
       verdict = undefined;
     } else {
       try {
         budget = { left: CHECK_LIMITS.budget, context: checkContext };
         verdict = runTest(compiled, args, self, ret, shared, budget);
       } catch (error) {
+        skipMarks(compiled, args, self, ret);
         reportError(compiled, error);
         // A check that throws is inconclusive, not a pass. A RangeError (the stack or a length ran out)
         // comes from input past a bound, so a block rule blocks on it; any other error is only reported.
@@ -1404,6 +1464,7 @@ export function installProbeRuntime() {
         type: 'probe',
         ruleId: compiled.id,
         ...(compiled.ruleClass !== null ? { ruleClass: compiled.ruleClass } : {}),
+        ...(compiled.advisory !== null ? { advisory: compiled.advisory } : {}),
         probe: idOf(q),
         phase: compiled.phase,
         action: compiled.action,
@@ -1464,7 +1525,10 @@ export function installProbeRuntime() {
     const list = state.entry.get(q);
     if (list === undefined) return undefined;
     callEntries = list.callsCounted > 0 ? callsEntered(q, list.callsCounted) : Infinity;
-    if (state.busy > 0) return undefined;
+    if (state.busy > 0) {
+      for (const compiled of list) skipMarks(compiled, args, self, undefined);
+      return undefined;
+    }
     state.stats.hits++;
     state.busy++;
     let patch = null;
@@ -1495,7 +1559,9 @@ export function installProbeRuntime() {
         }
       });
     }
-    if (result.exit !== null) return { r: 1, v: result.exit.value };
+    // `call`: the function returns what the argument it names returns, called once with no arguments and
+    // outside the check, so the probes it reaches run; what it throws, the function throws.
+    if (result.exit !== null) return { r: 1, v: result.exit.call !== undefined ? Reflect.apply(result.exit.call, undefined, []) : result.exit.value };
     if (result.args !== null) return { r: 0, a: siteArguments(site, result.args) };
     return undefined;
   }
@@ -1504,7 +1570,10 @@ export function installProbeRuntime() {
     const list = state.exit.get(q);
     if (list === undefined) return value;
     callEntries = Infinity;
-    if (state.busy > 0) return value;
+    if (state.busy > 0) {
+      for (const compiled of list) skipMarks(compiled, undefined, self, value);
+      return value;
+    }
     state.stats.hits++;
     state.busy++;
     let patch = null;
@@ -1545,7 +1614,8 @@ export function installProbeRuntime() {
   };
 
   function summary(owner, rejected) {
-    const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [], restart: [] };
+    // `advisories`: the rules that name an advisory, by advisory, in rule order, whatever state they are in.
+    const out = { active: [], pending: [], uninstrumented: [], unaffected: [], missing: [], rejected, unsupported: [], restart: [], advisories: Object.create(null) };
     // The loaded modules by package, made once: each inactive rule looks up its own package's.
     let byPackage = null;
     // Active rules that some loaded copies in range run without, with why.
@@ -1561,6 +1631,10 @@ export function installProbeRuntime() {
       return byPackage;
     };
     for (const c of state.owners.get(owner)?.rules ?? []) {
+      if (c.advisory !== null) {
+        if (Object.hasOwn(out.advisories, c.advisory)) out.advisories[c.advisory].push(c.id);
+        else out.advisories[c.advisory] = [c.id];
+      }
       if (c.probes.size > 0) {
         out.active.push({ id: c.id, probes: [...c.probes].map(idOf) });
         // Active on some copies only: another loaded copy in range could not take the rule (block-only
@@ -1676,12 +1750,14 @@ export function installProbeRuntime() {
     const packages = new Set();
     let legacy = 0;
     let blockOnly = 0;
+    let sourceRead = 0;
     for (const mod of state.modules.values()) {
       packages.add(mod.version ? `${mod.name}@${mod.version}` : mod.name);
       if (mod.blockOnly) blockOnly++;
       else if (!mod.patchSites) legacy++;
+      if (mod.sourceRead) sourceRead++;
     }
-    return { modules: state.modules.size, packages: [...packages].sort(), legacy, blockOnly, site: [...state.site.sources] };
+    return { modules: state.modules.size, packages: [...packages].sort(), legacy, blockOnly, sourceRead, site: [...state.site.sources] };
   });
   define('deactivate', function deactivate(options = {}) {
     return ps.activate([], options);
@@ -1817,7 +1893,7 @@ export function installProbeRuntime() {
       modules: state.modules.size,
       probes,
       conflicts: state.conflicts.size,
-      rules: state.rules.map((c) => ({ id: c.id, ...(c.ruleClass !== null ? { class: c.ruleClass } : {}), action: c.action, mode: c.mode, phase: c.phase, probes: c.probes.size })),
+      rules: state.rules.map((c) => ({ id: c.id, ...(c.ruleClass !== null ? { class: c.ruleClass } : {}), ...(c.advisory !== null ? { advisory: c.advisory } : {}), action: c.action, mode: c.mode, phase: c.phase, probes: c.probes.size })),
       stats: { ...state.stats },
       // The site's hostnames for `$site.hosts`, and the sources that gave them and its values.
       site: { hosts: [...state.site.hosts], sources: [...state.site.sources] },

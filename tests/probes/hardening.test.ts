@@ -141,11 +141,31 @@ describe('rules that cost too much, and blocks outside a request', () => {
       { id: 'other', probe: { package: name, function: 'exports.g' }, mode: 'block', check: { on: 'arg:0', type: 'present' } },
     ]);
     const wide = Object.fromEntries(Array.from({ length: 90_000 }, (_, i) => [`k${i}`, i]));
-    await runInProbeRequest({ method: 'POST', path: '/' }, async () => {
-      for (let i = 0; i < 400; i++) lib.f(wide);
-    });
     const { probeStatus } = await import('../../src/protect/probes/runtime.js');
-    expect(probeStatus()!.stats.inconclusive).toBeGreaterThan(0);
+    // The share is time; here the clock counts work, so the test does not depend on how fast the machine
+    // is: each reading of it is a millisecond later than the one before, so a check timed by two readings
+    // costs one millisecond, and a request has its share after 21 of them (20 ms).
+    const now = performance.now;
+    let ticks = 0;
+    performance.now = () => ++ticks;
+    const inconclusive = () => probeStatus()!.stats.inconclusive;
+    try {
+      await runInProbeRequest({ method: 'POST', path: '/' }, async () => {
+        for (let i = 0; i < 21; i++) lib.f(wide);
+        expect(inconclusive()).toBe(0);
+        for (let i = 0; i < 19; i++) lib.f(wide);
+      });
+      expect(inconclusive()).toBe(19);
+      // The share is per request: the next one is checked from its first call.
+      await runInProbeRequest({ method: 'POST', path: '/' }, async () => {
+        lib.f(wide);
+      });
+      expect(inconclusive()).toBe(19);
+    } finally {
+      performance.now = now;
+    }
+    // Every check was timed: two readings each.
+    expect(ticks).toBeGreaterThanOrEqual(2 * 22);
   });
 
   it('blocks where a check stops at a bound unless the rule says report, and where it cannot read a value only with block', () => {
