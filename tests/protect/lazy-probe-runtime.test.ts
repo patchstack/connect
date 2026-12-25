@@ -29,6 +29,15 @@ const blockRule = {
   action: 'block',
   mode: 'block',
 };
+const patchRule = {
+  id: 'S1',
+  kind: 'probe',
+  probe: { package: 'startlib', function: 'exports.build' },
+  check: { on: 'arg:0', type: 'regex', value: '/^x/' },
+  action: 'patch',
+  mode: 'block',
+  patch: [{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'upper' }] }],
+};
 
 /** A dependency as a build would leave it instrumented, as a CommonJS file. */
 function writeInstrumented(name: string, source: string, fn: string): void {
@@ -46,7 +55,7 @@ function writeInstrumented(name: string, source: string, fn: string): void {
 const DRIVER = `
 import { register, createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
-const [artifact, scenario, dir, blockRule] = [process.argv[2], process.argv[3], process.argv[4], JSON.parse(process.argv[5])];
+const [artifact, scenario, dir, blockRule, patchRule] = [process.argv[2], process.argv[3], process.argv[4], JSON.parse(process.argv[5]), JSON.parse(process.argv[6])];
 register(new URL('./hooks.mjs', import.meta.url));
 const require = createRequire(import.meta.url);
 const loadedWith = (mark) => [...new Set(readFileSync(process.env.PS_LOAD_LOG, 'utf8').split('\\n').filter(Boolean))]
@@ -96,6 +105,14 @@ if (scenario === 'idle') {
   out.rules = protection.probeStatus()?.rules.map((r) => r.id);
   out.status = (await request(protection, () => lib.parse('too long'))).status;
   await protection.stop();
+} else if (scenario === 'startup') {
+  const protect = artifact.endsWith('.cjs') ? require(artifact) : await import(artifact);
+  out.applied = protect.startProbeRules({ firewall: [], probes: [patchRule] });
+  // The application builds its object at once, in the same turn as the guard's module loaded.
+  const startlib = require(dir + '/startlib.cjs');
+  out.now = startlib.build('xkey').key;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  out.later = startlib.build('xkey').key;
 }
 console.log(JSON.stringify(out));
 `;
@@ -113,7 +130,7 @@ function run(artifact: string, scenario: string): Record<string, any> {
   writeFileSync(log, '');
   const stdout = execFileSync(
     process.execPath,
-    [join(dir, 'driver.mjs'), join(dist, artifact), scenario, dir, JSON.stringify(blockRule)],
+    [join(dir, 'driver.mjs'), join(dist, artifact), scenario, dir, JSON.stringify(blockRule), JSON.stringify(patchRule)],
     { cwd: dir, env: { ...process.env, PS_LOAD_LOG: log, PATCHSTACK_TELEMETRY: 'off', PATCHSTACK_PROBES: '', PATCHSTACK_MODE: '' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
   );
   return JSON.parse(stdout.trim().split('\n').pop()!);
@@ -130,6 +147,7 @@ describe('the probe runtime, loaded only when it is used', () => {
     writeFileSync(join(dir, 'driver.mjs'), DRIVER);
     writeFileSync(join(dir, 'hooks.mjs'), HOOKS);
     writeInstrumented('lib', 'exports.parse = function parse(s) { return s; };', 'parse');
+    writeInstrumented('startlib', 'exports.build = function build(key) { return { key }; };', 'build');
   }, 180_000);
 
   afterAll(() => {
@@ -172,5 +190,15 @@ describe('the probe runtime, loaded only when it is used', () => {
     expect(out.after).toEqual({ runtime: ['protect-probes.js'], validator: true });
     expect(out.rules).toEqual(['P1']);
     expect(out.status).toBe(403);
+  }, 60_000);
+
+  it('applies the startup probe rules at once on Node, from the ES module and the CommonJS build', () => {
+    for (const artifact of ['protect.js', 'protect.cjs']) {
+      expect(run(artifact, 'startup')).toEqual({ applied: true, now: 'XKEY', later: 'XKEY' });
+    }
+  }, 60_000);
+
+  it('applies them once the import lands where nothing can be loaded without waiting (the edge build)', () => {
+    expect(run('protect.edge.js', 'startup')).toEqual({ applied: true, now: 'xkey', later: 'XKEY' });
   }, 60_000);
 });
