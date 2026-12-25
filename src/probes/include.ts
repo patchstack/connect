@@ -6,10 +6,10 @@
 //   - a file pattern: the package name followed by a path inside it, where `*` matches within one path
 //     segment and `**` across segments (`next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js`);
 //   - a profile, `profile:<name>`, standing for a curated list of patterns (`profile:nextjs`);
-//   - `*`, the path's default set: every package for the build plugins and the hooks, the packages with
-//     advisories and the edge frameworks' profiles on edge targets, the application's production
-//     dependencies on disk. So `['*', 'profile:nextjs']` adds the Next.js server to what would be
-//     instrumented anyway.
+//   - `*`, the path's default set: every package for the build plugins (edge targets included) and the
+//     hooks, only the packages with advisories and the edge frameworks' profiles on edge targets built
+//     with `edgeAllDependencies: false`, the application's production dependencies on disk. So
+//     `['*', 'profile:nextjs']` adds the Next.js server to what would be instrumented anyway.
 //
 // Connect itself and its compiler are always left out, and framework internals (FRAMEWORK_PACKAGES) are
 // left out unless an entry names them, by name, pattern or profile, or `include` is the string `'*'`.
@@ -104,10 +104,11 @@ export const NEXT_EXTERNAL_TOOLS: readonly string[] = Object.freeze([
 ]);
 
 /**
- * The edge targets' default set besides the packages with advisories: the profiles of the frameworks that
- * deploy to edge runtimes, so a Workers build of Hono, Nitro, Astro, SvelteKit or React Router has probes
- * in its framework without an `include`, and the edge middleware libraries with advisories (Clerk's route
- * matching runs in Next.js middleware).
+ * An edge target's default set besides the packages with advisories when it is built with
+ * `edgeAllDependencies: false`: the profiles of the frameworks that deploy to edge runtimes, so a Workers
+ * build of Hono, Nitro, Astro, SvelteKit or React Router has probes in its framework without an
+ * `include`, and the edge middleware libraries with advisories (Clerk's route matching runs in Next.js
+ * middleware).
  */
 export const EDGE_FRAMEWORK_PROFILES: readonly string[] = Object.freeze(['profile:hono', 'profile:nitro', 'profile:astro', 'profile:sveltekit', 'profile:react-router', '@tanstack/start-server-core', '@clerk/shared']);
 

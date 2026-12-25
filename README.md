@@ -1332,8 +1332,13 @@ Request rules see what arrives at the server. Dormant probes let a rule look at 
 (a query parser's input, a template engine's filter lookup) and refuse it when it matches an advisory. A build
 plugin, the Node load-time hooks or `npx @patchstack/connect probes instrument` give the functions of
 your dependencies a dormant check that costs nothing measurable until a rule for that function arrives;
-`protect` wires the step that fits the project. Rules travel in the bundle field `probes`,
-separate from the rule contract, and start in monitor mode.
+`protect` wires the step that fits the project. Every server-side dependency gets a check that can block
+and report, on Node and edge builds alike; the packages with advisories and the framework profiles also
+get sites that a patch rule can rewrite parameters and return values at. `edgeAllDependencies: false` (or
+`PATCHSTACK_PROBES_EDGE_ALL_DEPENDENCIES=0`) keeps an edge build to the packages with advisories and its
+framework, for the smallest bundle. Browser builds are left alone unless a plugin is given `client: true`.
+Rules travel in the bundle field `probes`, separate from the rule contract, and start in
+monitor mode.
 
 ```bash
 npx @patchstack/connect probes instrument        # instrument node_modules on disk

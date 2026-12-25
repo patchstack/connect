@@ -427,13 +427,33 @@ unless it is `false`, as their fixes can only be checked on what a helper return
 `manifest` (file name, or `false`), `sourceMap` (default: where the build writes source maps; esbuild, Bun and
 webpack read a transformed file's map only then), and for the build plugins `cacheDir` (the plan cache they
 share with the load-time hooks, `plans-v<N>/`; `false` turns it off) and `advisoryLookup` (`false` keeps to
-the bundled advisory list and sends nothing; see the advisory list below). Edge targets instrument by default only
-packages with published advisories (`ADVISORY_PACKAGES`) and the profiles of the frameworks that deploy
-to edge runtimes (`EDGE_FRAMEWORK_PROFILES`: Hono, Nitro and h3, Astro, SvelteKit, React Router, TanStack
-Start's server core, and `@clerk/shared`, whose route matching runs in Next.js middleware), since each probe costs a global and bundle bytes where both are scarce;
-`include: '*'` instruments everything. Measured on minified Worker bundles of the framework alone, the
-framework profiles add 7.2 KB gzip to Hono 4 (478 probe references), 4.0 KB to h3 1 (182) and 19.5 KB to
-React Router 7 (988); an application's own code and dependencies come on top of the base size. Everywhere, framework internals are
+the bundled advisory list and sends nothing; see the advisory list below). Every server target, edge included (Workers,
+Next.js middleware and edge routes, Nitro's edge presets, Vite's edge environments), instruments every
+server-side dependency by default: block-only sites everywhere, and patch sites (and return probes where
+`RETURN_PROBE_PACKAGES` asks for them) in the packages with published advisories (`ADVISORY_PACKAGES`) and
+the framework profiles (see Patch rules). So a dependency can be protected by a block rule before an
+advisory for it joins the list. Browser builds are never instrumented unless `client: true`.
+
+`edgeAllDependencies: false` in a build plugin's options, or `PATCHSTACK_PROBES_EDGE_ALL_DEPENDENCIES=0`
+in the build's environment (the option wins where both are set), narrows an edge target's default set to
+the packages with published advisories and the profiles of the frameworks that deploy to edge runtimes
+(`EDGE_FRAMEWORK_PROFILES`: Hono, Nitro and h3, Astro, SvelteKit, React Router, TanStack Start's server
+core, and `@clerk/shared`, whose route matching runs in Next.js middleware), for the smallest bundle; Node
+targets are unchanged by it. A build whose edge target is inferred only from a signal that browser worker
+and isomorphic builds share (webpack's `target: 'webworker'`, esbuild's `platform: 'neutral'` or a bare
+`worker` condition) gets the narrow set by default; `target: 'edge'` in the plugin's options, the
+`workerd` or `edge-light` condition, or `edgeAllDependencies: true` gives it every dependency. Each
+block-only site costs about 22 bytes gzip in a minified bundle. Measured on a Hono Worker with zod, jose
+and one database client (`@libsql/client/web` or `@neondatabase/serverless`), the default adds about 13%
+gzip to the whole bundle against the narrow set (182 to 205 KB, 171 to 1,194 sites, with libSQL), and
+about 17% with both clients; workerd's start to first response grows by about 2 ms (69 to 71 ms) and the
+cost per request with no rules is within noise. On a Next.js 15 app the edge route grows 7.6% gzip and the
+middleware 1.7%; the Node server bundle is unchanged, since it already instrumented every dependency.
+Against a platform's limit on script or function size, 7-17% more gzip can matter; `edgeAllDependencies:
+false` is the way back under it. Measured on minified Worker bundles of the framework alone, the framework
+profiles add 7.2 KB gzip to Hono 4 (478 probe references), 4.0 KB to h3 1 (182) and 19.5 KB to React
+Router 7 (988); an application's own code and dependencies come on top of the base size. `include: '*'`
+instruments everything, framework internals included. Everywhere, framework internals are
 left out unless `include` names them or is `'*'`: `next`, `react`, `react-dom`, `react-server-dom-webpack`,
 `react-server-dom-turbopack`, `scheduler`, `@swc/helpers` and `styled-jsx` (`FRAMEWORK_PACKAGES`). They are
 most of a Next.js server build and rarely where an advisory's fix lands.
@@ -444,10 +464,12 @@ An `include` or `exclude` entry is one of:
 - a file pattern, a package name followed by a path inside it, where `*` matches within one path segment
   and `**` across segments: `next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js`;
 - a profile, `profile:<name>`, for a curated list of patterns (`PROBE_PROFILES`);
-- `*`, the path's default set: every package but framework internals for the build plugins and the
-  hooks, the packages with advisories and the edge frameworks' profiles on edge targets, the production
-  dependencies on disk. So
-  `['*', 'profile:nextjs']` adds to the default rather than replace it.
+- `*`, the path's default set. So `['*', 'profile:nextjs']` adds to the default rather than replace it.
+  The default set is:
+  - for the build plugins (edge targets included) and the hooks, every package but framework internals;
+  - for an edge target built with `edgeAllDependencies: false`, the packages with advisories and the
+    edge frameworks' profiles;
+  - on disk, the production dependencies.
 
 Naming a framework package, by name, pattern or profile, takes it in. `exclude` wins over `include`. The
 Vite plugin bundles the packages the entries name (a pattern bundles its package); by default it bundles
@@ -1343,8 +1365,9 @@ gives the cost back. Node 24 shows no difference. The egress guard keeps no cont
 
 Size: under Node the names go to the probe map and a bundle grows about 7-8% gzip for the bundles above,
 with patch sites in the packages with advisories and the framework (Express through its profile) and
-block-only sites elsewhere (10-14% with patch sites everywhere); an edge bundle instruments only packages
-with advisories by default. `probes instrument` keeps the original of each file it changes, compressed:
+block-only sites elsewhere (10-14% with patch sites everywhere); an edge bundle does the same by default
+(see Instrumentation for its measurements), and only the packages with advisories and the edge frameworks'
+profiles with `edgeAllDependencies: false`. `probes instrument` keeps the original of each file it changes, compressed:
 632 KB of originals take 194 KB for the 112 files of an Express app's default set.
 <!-- bench:end -->
 

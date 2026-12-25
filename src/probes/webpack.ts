@@ -33,7 +33,7 @@ import { REGISTRY, REGISTRY_VERSION, STUB_SOURCE } from '../protect/probes/stub.
 import { defaultCacheDir } from './plan-cache.js';
 import { writeWhole } from './write-whole.js';
 import { TRANSFORM_VERSION } from './transform.js';
-import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, ProbeBuildSession, advisoryListFor, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
+import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, EDGE_RUNTIME_CONDITIONS, ProbeBuildSession, advisoryListFor, edgeAllDependencies, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { instrumentedOnDisk, inWorkspace } from './disk.js';
 import { writeAdvisoryStamp } from './advisory-list.js';
 
@@ -62,6 +62,7 @@ interface Compiler {
     target?: unknown;
     output?: { module?: boolean; library?: { type?: string } };
     context?: string;
+    resolve?: { conditionNames?: unknown };
   };
   hooks: {
     thisCompilation: { tap(name: string, fn: (compilation: Compilation) => void): void };
@@ -85,7 +86,11 @@ export interface WebpackProbeOptions extends ProbeBuildOptions {
   loader?: string;
   /** Also instrument builds for a browser target. Off by default. */
   client?: boolean;
-  /** Where the output runs. Default: from webpack's `target` (`node…` → node, `webworker` → edge, else browser). */
+  /**
+   * Where the output runs. Default: from webpack's `target` (`node…` → node, `webworker` → edge, else
+   * browser). A `webworker` build is also how browser workers are built, so unless this is `'edge'` or
+   * the build resolves the `workerd` or `edge-light` condition, `edgeAllDependencies` defaults to false.
+   */
   target?: ProbeTarget;
 }
 
@@ -154,7 +159,15 @@ export class PatchstackProbesWebpackPlugin {
     // webpack 4 has no `processAssets` to put the stub at the top of each chunk, so every module carries
     // its own, and its probe names: larger output, but the build works and the probes register.
     const modern = Boolean(compiler.webpack?.sources && compiler.webpack.Compilation);
-    const loaderOptions: ProbeLoaderOptions = { ...build, target, ...(modern ? {} : { standalone: true }) };
+    const conditions = compiler.options.resolve?.conditionNames;
+    const clearEdge = this.options.target === 'edge' || (Array.isArray(conditions) && conditions.some((c) => EDGE_RUNTIME_CONDITIONS.includes(c)));
+    const loaderOptions: ProbeLoaderOptions = {
+      ...build,
+      target,
+      // Resolved here, environment included, so a persistent cache keyed on loader options sees a change.
+      ...(target === 'edge' ? { edgeAllDependencies: edgeAllDependencies(build, clearEdge) } : {}),
+      ...(modern ? {} : { standalone: true }),
+    };
     // The advisory list, looked up once before each run, goes to every module through the loader options.
     // Where neither hook runs, the loader looks it up itself.
     if (!build.advisoryList) {
@@ -410,6 +423,8 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
       // Turbopack runs loaders in their own processes, which look the advisory list up (once per request).
       ...(build.advisoryList ? {} : { advisoryRoot: process.cwd() }),
       target: target ?? runtime,
+      // Resolved here, environment included, so Turbopack's cache, keyed on loader options, sees a change.
+      ...((target ?? runtime) === 'edge' ? { edgeAllDependencies: edgeAllDependencies(build) } : {}),
       ...(shared && runtime === 'node' && (target ?? runtime) === 'node' ? { shared: { module: TURBOPACK_STUB, records: shared.records } } : { standalone: true }),
     } satisfies ProbeLoaderOptions,
   });
