@@ -17,6 +17,7 @@ describe('detectHostingPlatform', () => {
     expect(detectHostingPlatform({ AWS_APP_ID: 'd1abc' }).platform).toBe('aws');
     expect(detectHostingPlatform({ AWS_APP_ID: 'd1abc', AWS_BRANCH: 'main' }).evidence).toEqual(['AWS_APP_ID', 'AWS_BRANCH']);
     expect(detectHostingPlatform({ RENDER: 'true' }).platform).toBe('render');
+    expect(detectHostingPlatform({ SPACEFAST_BUILD_TARGET: 'production' }).platform).toBe('spacefast');
     expect(detectHostingPlatform({ DYNO: 'web.1' }).platform).toBe('heroku');
     expect(detectHostingPlatform({ K_SERVICE: 'api' }).platform).toBe('google-cloud');
   });
@@ -24,6 +25,7 @@ describe('detectHostingPlatform', () => {
   it('reports nothing for a developer machine or a platform it does not know', () => {
     expect(detectHostingPlatform({ HOME: '/Users/x', PATH: '/usr/bin' })).toEqual({ platform: null, evidence: [] });
     expect(detectHostingPlatform({ CI: 'true', GITHUB_ACTIONS: 'true' }).platform).toBeNull();
+    expect(detectHostingPlatform({ SPACEFAST_SPACE: 'my-app' }).platform).toBeNull();
   });
 
   it('ignores a variable that is set but empty', () => {

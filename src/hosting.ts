@@ -35,6 +35,8 @@ const RULES: readonly HostingRule[] = [
   { platform: 'aws', any: ['AWS_APP_ID', 'AWS_BRANCH', 'AWS_LAMBDA_FUNCTION_NAME', 'AWS_EXECUTION_ENV'] },
   { platform: 'render', any: ['RENDER', 'RENDER_SERVICE_ID', 'RENDER_EXTERNAL_URL'] },
   { platform: 'railway', any: ['RAILWAY_ENVIRONMENT', 'RAILWAY_ENVIRONMENT_NAME', 'RAILWAY_PROJECT_ID'] },
+  // Only the variable Spacefast sets on a build: the other SPACEFAST_ names configure its CLI, on any machine.
+  { platform: 'spacefast', any: ['SPACEFAST_BUILD_TARGET'] },
   { platform: 'fly', any: ['FLY_APP_NAME', 'FLY_REGION', 'FLY_ALLOC_ID'] },
   { platform: 'heroku', any: ['DYNO', 'HEROKU_APP_NAME'] },
   { platform: 'google-cloud', any: ['K_SERVICE', 'GAE_APPLICATION', 'GAE_SERVICE'] },

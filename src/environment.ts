@@ -146,6 +146,19 @@ const DISCRIMINATORS: readonly Discriminator[] = [
     },
   },
   {
+    // Spacefast documents these two values and no others. It does not promise the variable on every
+    // build, so its absence says nothing.
+    platform: 'spacefast',
+    read: (env) => {
+      const target = env.SPACEFAST_BUILD_TARGET;
+      if (target !== 'production' && target !== 'preview') return null;
+      return {
+        environment: target === 'production' ? 'production' : 'sandbox',
+        evidence: `SPACEFAST_BUILD_TARGET=${target}`,
+      };
+    },
+  },
+  {
     // Pages and Workers Builds both name the branch and neither names the tier.
     platform: 'cloudflare',
     read: (env) => {
