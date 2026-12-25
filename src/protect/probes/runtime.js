@@ -355,6 +355,118 @@ function callsCounted(check, depth = 0) {
   return most;
 }
 
+/** The directory of the package a file is in (through its last `node_modules`), or the file itself. */
+function packageOf(file) {
+  if (typeof file !== 'string') return null;
+  const path = file.replace(/\\/g, '/');
+  const at = path.lastIndexOf('/node_modules/');
+  if (at === -1) return path;
+  const rest = path.slice(at + 14).split('/');
+  return path.slice(0, at + 14) + (rest[0].startsWith('@') ? `${rest[0]}/${rest[1]}` : rest[0]);
+}
+
+// The methods of a V8 stack frame that `callerIn` calls, taken when this module loads from a frame of a
+// function of its own, and only where that frame names the function as written: a runtime whose frames
+// carry no names (Bun's) or that has no structured stack at all leaves `calledFrom` inconclusive.
+const FRAME_METHODS = (() => {
+  if (captureStack === null || !errorWritable()) return null;
+  const savedLimit = ErrorType.stackTraceLimit;
+  const savedPrepare = ErrorType.prepareStackTrace;
+  try {
+    ErrorType.stackTraceLimit = 1;
+    ErrorType.prepareStackTrace = (_, structured) => structured;
+    // Read as `callerIn` reads: the frames below a function, here those of a method that called it.
+    const below = function below() {
+      const holder = {};
+      captureStack(holder, below);
+      return holder.stack;
+    };
+    const sample = { sampleCaller: () => below() };
+    const frames = sample.sampleCaller();
+    const frame = Array.isArray(frames) ? frames[0] : undefined;
+    const proto = frame !== null && typeof frame === 'object' ? Object.getPrototypeOf(frame) : null;
+    const take = (key) => {
+      const d = proto ? Object.getOwnPropertyDescriptor(proto, key) : undefined;
+      return d !== undefined && typeof d.value === 'function' ? d.value : null;
+    };
+    const methods = { functionName: take('getFunctionName'), methodName: take('getMethodName'), fileName: take('getFileName'), scriptName: take('getScriptNameOrSourceURL') };
+    if (methods.functionName === null || methods.methodName === null || methods.fileName === null) return null;
+    return Reflect.apply(methods.functionName, frame, []) === 'sampleCaller' ? methods : null;
+  } catch {
+    return null;
+  } finally {
+    ErrorType.stackTraceLimit = savedLimit;
+    ErrorType.prepareStackTrace = savedPrepare;
+  }
+})();
+
+// The platform methods `callerIn` calls, taken when this module loads.
+const applyFrame = Reflect.apply;
+const setHas = Set.prototype.has;
+
+/** A frame's answer to one of the methods taken at load, or null. */
+function frameRead(method, frame) {
+  if (method === null) return null;
+  const value = applyFrame(method, frame, []);
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Whether a frame's function is one of `names`: by the name V8 gives it, by the part of that name after
+ * its last `.` (V8 names a function assigned as `Indexer.prototype.notify = function () {}` `Indexer.notify`, and
+ * `exports.x = function () {}` `exports.x`), or by the property of the receiver it was called through.
+ */
+function frameNamed(frame, names) {
+  const name = frameRead(FRAME_METHODS.functionName, frame);
+  if (name !== null) {
+    if (applyFrame(setHas, names, [name])) return true;
+    const dot = name.lastIndexOf('.');
+    if (dot !== -1 && applyFrame(setHas, names, [name.slice(dot + 1)])) return true;
+  }
+  const method = frameRead(FRAME_METHODS.methodName, frame);
+  return method !== null && applyFrame(setHas, names, [method]);
+}
+
+/** The file of a frame, for `packageOf`. */
+const frameFile = (frame) => frameRead(FRAME_METHODS.fileName, frame) ?? frameRead(FRAME_METHODS.scriptName, frame);
+
+/**
+ * Whether the function that called the probed one (the frame after it) is named one of `names` and is in
+ * the probed function's package: true or false, from the three frames read. `undefined` where V8's
+ * structured stack is not available or a frame cannot be read.
+ */
+function callerIn(below, names, budget) {
+  if (FRAME_METHODS === null || !errorWritable()) return undefined;
+  if (budget && (budget.left -= 3) < 0) return undefined;
+  const savedLimit = ErrorType.stackTraceLimit;
+  const savedPrepare = ErrorType.prepareStackTrace;
+  const holder = {};
+  let frames;
+  try {
+    ErrorType.stackTraceLimit = 3;
+    ErrorType.prepareStackTrace = (_, structured) => structured;
+    captureStack(holder, below);
+    frames = holder.stack;
+  } catch {
+    return undefined;
+  } finally {
+    ErrorType.stackTraceLimit = savedLimit;
+    ErrorType.prepareStackTrace = savedPrepare;
+  }
+  // The hook, then the probed function, then its caller: none means it was called from no function.
+  if (!Array.isArray(frames) || frames.length < 2) return undefined;
+  if (frames.length < 3) return false;
+  try {
+    if (!frameNamed(frames[2], names)) return false;
+    const own = packageOf(frameFile(frames[1]));
+    const caller = packageOf(frameFile(frames[2]));
+    if (own === null || caller === null) return undefined;
+    return own === caller;
+  } catch {
+    return undefined;
+  }
+}
+
 function createRequestContext(Als = globalThis.AsyncLocalStorage ?? builtinAsyncHooks()?.AsyncLocalStorage) {
   try {
     return typeof Als === 'function' ? new Als() : null;
@@ -1071,6 +1183,11 @@ export function installProbeRuntime() {
     callDepth(atLeast, budget) {
       if (callEntries < atLeast) return callEntries;
       return stackDepth(enter, atLeast, budget);
+    },
+    // Whether the function that called the probed one is named in `names`, in the same package, read
+    // from the stack. Inconclusive where the stack cannot be read. Only at a function's entry.
+    calledFrom(names, budget) {
+      return callerIn(enter, names, budget);
     },
     // The current request's input values at `coordinates` (every query and body value without), as
     // strings: read once per request and coordinates, when a check first asks, and bounded.

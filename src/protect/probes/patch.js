@@ -4,9 +4,14 @@
 // LF), drop a key, fall back to a safe value or skip the work. A probe rule with `action: "patch"` does the
 // same to the call it matches, from a closed set of operations:
 //
-//   delete          remove own keys of an object (`keys`, and the comma list in another field, `keys_from`)
+//   delete          remove own keys of an object (`keys`, and the comma list in another field, `keys_from`),
+//                   or entries of a fetch `Headers`
+//   append          add an entry to a fetch `Headers`
 //   set             write a JSON literal, another value of the call (`from`), or a generated value
 //   rename          move an own key to another name
+//   copy            replace an object with a shallow copy of it
+//   merge           replace an object with a new one: its own keys and another object's, one side winning
+//   filter          replace an array with one without the elements a check on each (`where`) holds for
 //   rewrite         a string through fixed steps: lower, upper, trim, percent_decode, percent_encode,
 //                   strip(pattern), collapse(char), cut_at(char), truncate(length), replace(pattern, with)
 //   clamp           a number into min/max or through a bit mask; a string or array to a length
@@ -33,7 +38,7 @@
 // values before and after (summarised, with secrets hidden), and nothing changes.
 //
 // Nothing here needs a Node built-in: patches run on edge runtimes as they do on Node.
-import { parseCheckTarget, readPath, readProperty, UNREADABLE_VALUE } from './checks.js';
+import { chainReaches, compileItemCheck, isProxyValue, itemCheckProblem, parseCheckTarget, readPath, readProperty, UNREADABLE_VALUE } from './checks.js';
 import { probePatternProblem, probeRegExp } from './linear-regex.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 
@@ -42,6 +47,21 @@ export const REWRITE_STEPS = PROBE_CONTRACT.rewrite_steps;
 export const PATCH_LIMITS = PROBE_CONTRACT.patch_limits;
 
 const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+// The platform methods the Headers, copy, merge and filter operations call, taken when this module loads,
+// so one an application replaced later is never the one called.
+const apply = Reflect.apply;
+const construct = Reflect.construct;
+const objectKeys = Object.keys;
+const ownDescriptor = Object.getOwnPropertyDescriptor;
+const defineOwn = Object.defineProperty;
+const protoOf = Object.getPrototypeOf;
+const createObject = Object.create;
+const isArray = Array.isArray;
+const ownHas = Object.prototype.hasOwnProperty;
+/** Whether a property descriptor is of data, read as its own field. */
+const isData = (d) => apply(ownHas, d, ['value']);
+/** An own, enumerable, writable data property `key` of `o` holding `value`, whatever its prototypes hold. */
+const defineData = (o, key, value) => defineOwn(o, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const COERCE_TYPES = ['string', 'number', 'boolean', 'bytes'];
 const SET_TYPES = ['string', 'number', 'boolean', 'null', 'undefined', 'object', 'array', 'bytes'];
@@ -49,11 +69,50 @@ const GENERATORS = ['undefined', 'random_hex', 'random_words', 'random_bytes'];
 // The most words or bytes a generator makes.
 const MAX_RANDOM_LENGTH = 4096;
 const LAST_OPS = new Set(['return', 'callback_error']);
+// A header name: an HTTP token.
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+// A header value the platform keeps as it is: a byte string of tab, printable ASCII and 0x80-0xFF (the
+// platform refuses any other character), no space at either end.
+const HEADER_VALUE = /^(?:[\x21-\x7e\x80-\x9f\xa1-\xff](?:[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\x9f\xa1-\xff])?)?$/;
+
+// A fetch `Headers` is changed through its own methods, taken when this module loads, so a method an
+// application replaced later is never the one called.
+const HEADERS_METHODS = (() => {
+  const proto = globalThis.Headers?.prototype;
+  const own = (name) => {
+    const d = proto ? Object.getOwnPropertyDescriptor(proto, name) : undefined;
+    return d && typeof d.value === 'function' ? d.value : null;
+  };
+  const ctor = globalThis.Headers;
+  const methods = { proto, has: own('has'), delete: own('delete'), append: own('append'), make: () => construct(ctor, []) };
+  return methods.has && methods.delete && methods.append ? methods : null;
+})();
+
+/**
+ * Whether `v` is a platform `Headers`. The platform's own `has` decides, but its brand check walks the
+ * prototype chain, which would ask a proxy on it: so a proxy is none, and the chain is walked first, a
+ * step at a time, and must reach `Headers.prototype` with no proxy on the way. An ordinary object stops
+ * there, without a thrown error.
+ */
+function isHeaders(v) {
+  if (HEADERS_METHODS === null || v === null || typeof v !== 'object' || isProxyValue(v)) return false;
+  if (chainReaches(v, HEADERS_METHODS.proto) !== true) return false;
+  try {
+    apply(HEADERS_METHODS.has, v, ['a']);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const FIELDS = {
   delete: ['op', 'at', 'keys', 'keys_from', 'in_place'],
+  append: ['op', 'at', 'name', 'value', 'from', 'in_place'],
   set: ['op', 'at', 'value', 'from', 'generator', 'length', 'if_absent', 'type', 'in_place'],
   rename: ['op', 'at', 'from', 'to', 'in_place'],
+  copy: ['op', 'at', 'in_place'],
+  merge: ['op', 'at', 'from', 'keep', 'in_place'],
+  filter: ['op', 'at', 'where', 'in_place'],
   rewrite: ['op', 'at', 'steps', 'in_place'],
   clamp: ['op', 'at', 'min', 'max', 'mask', 'max_length', 'in_place'],
   coerce: ['op', 'at', 'to', 'in_place'],
@@ -139,7 +198,7 @@ function stepProblem(step) {
   return null;
 }
 
-function opProblem(op) {
+function opProblem(op, phase) {
   if (!op || typeof op !== 'object' || Array.isArray(op)) return 'a patch operation must be an object';
   if (!PATCH_OPS.includes(op.op)) return `patch op "${String(op.op).slice(0, 32)}" is not one of ${PATCH_OPS.join(', ')}`;
   for (const key of Object.keys(op)) {
@@ -172,10 +231,28 @@ function opProblem(op) {
       if (hasOwn(op, 'keys_from')) return pathProblem(op.keys_from, 'keys_from');
       return null;
     }
+    case 'append':
+      if (op.in_place !== true) return 'append changes a Headers in place: set in_place: true';
+      if (typeof op.name !== 'string' || !HEADER_NAME.test(op.name)) return 'name must be a header name (an HTTP token of at most 128 characters)';
+      if (hasOwn(op, 'value') === hasOwn(op, 'from')) return 'append needs exactly one of value or from';
+      if (hasOwn(op, 'value') && (typeof op.value !== 'string' || op.value.length > PATCH_LIMITS.maxValueLength || !HEADER_VALUE.test(op.value))) {
+        return `value must be a header value of at most ${PATCH_LIMITS.maxValueLength} characters`;
+      }
+      return hasOwn(op, 'from') ? pathProblem(op.from, 'from') : null;
     case 'set':
       if (hasOwn(op, 'if_absent') && typeof op.if_absent !== 'boolean') return 'if_absent must be true or false';
       if (hasOwn(op, 'type') && !SET_TYPES.includes(op.type)) return `type must be one of ${SET_TYPES.join(', ')}`;
       return sourceProblem(op);
+    case 'copy':
+      return null;
+    case 'filter': {
+      if (op.where === null || typeof op.where !== 'object' || Array.isArray(op.where)) return 'filter needs where, a check on each element (item)';
+      const problem = itemCheckProblem(op.where, phase);
+      return problem ? `where: ${problem}` : null;
+    }
+    case 'merge':
+      if (hasOwn(op, 'keep') && op.keep !== 'at' && op.keep !== 'from') return 'keep must be at or from';
+      return pathProblem(op.from, 'from');
     case 'rename':
       return keyProblem(op.from, 'from') ?? keyProblem(op.to, 'to') ?? (op.from === op.to ? 'rename needs two different keys' : null);
     case 'rewrite': {
@@ -223,7 +300,7 @@ function opProblem(op) {
 export function patchProblem(patch, phase) {
   if (!Array.isArray(patch) || patch.length === 0 || patch.length > PATCH_LIMITS.maxOps) return `patch must list 1 to ${PATCH_LIMITS.maxOps} operations`;
   for (let i = 0; i < patch.length; i++) {
-    const problem = opProblem(patch[i]);
+    const problem = opProblem(patch[i], phase);
     if (problem) return `patch[${i}]: ${problem}`;
     const op = patch[i];
     if (LAST_OPS.has(op.op) && i !== patch.length - 1) return `patch[${i}]: ${op.op} must be the last operation`;
@@ -446,6 +523,7 @@ export function compilePatch(patch) {
     if (typeof op.from === 'string' && op.op !== 'rename') compiled.source = parseCheckTarget(op.from);
     if (typeof op.keys_from === 'string') compiled.keysFrom = parseCheckTarget(op.keys_from);
     if (hasOwn(op, 'value')) compiled.json = JSON.stringify(op.value);
+    if (op.op === 'filter') compiled.keep = compileItemCheck(op.where);
     if (op.op === 'callback_error') compiled.callbackIndex = Number(op.callback.slice(4));
     if (op.op === 'return' && typeof op.call === 'string') compiled.callIndex = Number(op.call.slice(4));
     return compiled;
@@ -461,6 +539,8 @@ function runPatch(ops, call) {
     retChanged: false,
     copies: new Map(),
     writes: [],
+    // The Headers changes among them, tried on a Headers of the patch's own before any write is made.
+    headerCalls: [],
     // In-place writes made so far, by object and key, so a later operation reads what an earlier one wrote.
     pending: new Map(),
     changes: [],
@@ -469,6 +549,51 @@ function runPatch(ops, call) {
   };
   const spendOne = () => {
     if (--budget.left < 0) failAtLimit('the patch went over its budget');
+  };
+  // Entries this patch removes from or adds to each Headers, by lower-case name, so a later operation
+  // sees them; and the Headers already found writable.
+  const headerEdits = new Map();
+  const editsOf = (h) => {
+    let edits = headerEdits.get(h);
+    if (edits === undefined) {
+      // A Headers the platform keeps immutable (a fetched response's) throws on any change, the guard
+      // before the name: removing a name it does not hold finds out without changing it.
+      const probe = 'x-patch-writable-check';
+      let writable = false;
+      try {
+        writable = !apply(HEADERS_METHODS.has, h, [probe]);
+        if (writable) apply(HEADERS_METHODS.delete, h, [probe]);
+      } catch {
+        writable = false;
+      }
+      if (!writable) fail('the Headers cannot be changed');
+      headerEdits.set(h, (edits = new Map()));
+    }
+    return edits;
+  };
+  const headerHas = (h, name) => {
+    const edit = headerEdits.get(h)?.get(name);
+    if (edit !== undefined) return edit !== DELETED;
+    try {
+      return apply(HEADERS_METHODS.has, h, [name]) === true;
+    } catch {
+      return fail(`${name} is not a header name`);
+    }
+  };
+  /** A change to a Headers, made through the platform's own method at commit. */
+  const headerWrite = (h, method, name, value) => {
+    const edits = editsOf(h);
+    edits.set(name, method === 'delete' ? DELETED : true);
+    const callArgs = method === 'delete' ? [name] : [name, value];
+    state.headerCalls.push({ method, callArgs });
+    state.writes.push(() => {
+      // Tried first at commit (see `rehearse`): a platform that still refuses fails the patch, reported.
+      try {
+        apply(HEADERS_METHODS[method], h, callArgs);
+      } catch {
+        fail(`the platform refused to ${method} ${name}`);
+      }
+    });
   };
   const rootOf = (target) => {
     if (target.source === 'arg') {
@@ -646,6 +771,26 @@ function runPatch(ops, call) {
         const list = op.keysFrom === undefined ? undefined : valueAt(op.keysFrom, op.keys_from);
         const o = objectAt(op.target, op.target.path, op.in_place === true);
         const removed = [];
+        if (isHeaders(o)) {
+          // A Headers names its entries without case: the names in `keys` and in the list, each a header name.
+          const names = (op.keys ?? []).map((k) => k.toLowerCase());
+          if (op.keysFrom !== undefined) {
+            if (typeof list === 'string') {
+              if (list.length > PATCH_LIMITS.maxTextLength) fail(`${op.keys_from} is too long`);
+              const listed = list.split(',').map((t) => t.trim().toLowerCase()).filter((t) => HEADER_NAME.test(t));
+              if (listed.length > PATCH_LIMITS.maxDeleteKeys) fail(`${op.keys_from} names more than ${PATCH_LIMITS.maxDeleteKeys} keys`);
+              names.push(...listed);
+            } else if (list !== undefined && list !== null) fail(`${op.keys_from} is not a string`);
+          }
+          for (const name of new Set(names)) {
+            spendOne();
+            if (!HEADER_NAME.test(name) || !headerHas(o, name)) continue;
+            headerWrite(o, 'delete', name);
+            removed.push(name);
+          }
+          if (removed.length > 0) state.changes.push({ op: 'delete', at: op.at, before: summarise(removed.join(',')), after: '(removed)' });
+          break;
+        }
         for (const key of op.keys ?? []) {
           spendOne();
           if (has(o, key)) {
@@ -673,6 +818,16 @@ function runPatch(ops, call) {
         if (removed.length > 0) state.changes.push({ op: 'delete', at: op.at, before: summarise(removed.join(',')), after: '(removed)' });
         break;
       }
+      case 'append': {
+        const o = objectAt(op.target, op.target.path, true);
+        if (!isHeaders(o)) fail(`${op.at} is not a Headers`);
+        const value = op.json !== undefined ? JSON.parse(op.json) : valueAt(op.source, op.from);
+        if (typeof value !== 'string' || value.length > PATCH_LIMITS.maxValueLength || !HEADER_VALUE.test(value)) fail('the value is not a header value');
+        const name = op.name.toLowerCase();
+        headerWrite(o, 'append', name, value);
+        state.changes.push({ op: 'append', at: op.at, before: summarise(name), after: summarise(value, name, op.from) });
+        break;
+      }
       case 'set': {
         const slot = slotAt(op);
         if (op.if_absent === true && slot.present && slot.current !== undefined) break;
@@ -681,6 +836,70 @@ function runPatch(ops, call) {
         if (want !== null && typeName(value) !== want) fail(`the new value is a ${typeName(value)}, not a ${want}`);
         slot.set(value);
         changed(op, slot.name, slot.current, value);
+        break;
+      }
+      case 'copy':
+      case 'merge': {
+        // Reads the other object first: it may be one this operation replaces.
+        const other = op.op === 'merge' ? valueAt(op.source, op.from) : undefined;
+        const slot = slotAt(op);
+        const mine = slot.current;
+        if (op.op === 'copy' && (mine === undefined || mine === null)) break;
+        if (op.op === 'merge' && (other === undefined || other === null)) break;
+        // The new object has the prototype kind of the one it replaces (of `from` where `at` holds none):
+        // an object without a prototype stays one, so a key it lacks is not then found on Object.prototype.
+        const kind = mine !== undefined && mine !== null ? mine : other;
+        const bare = typeof kind === 'object' && !isProxyValue(kind) && protoOf(kind) === null;
+        const merged = bare ? createObject(null) : {};
+        let keys = 0;
+        // Own enumerable string keys, as an object spread takes them, the winning side last.
+        const take = (o, name) => {
+          if (o === undefined || o === null) return;
+          // A proxy's traps are the application's code: it is never asked for its keys.
+          if (isProxyValue(o) || !isPlainObject(o)) fail(`${name} is a ${typeName(o)}, not a plain object`);
+          const own = objectKeys(o);
+          if ((keys += own.length) > PATCH_LIMITS.maxCopyKeys) fail(`more than ${PATCH_LIMITS.maxCopyKeys} keys to merge`);
+          for (let k = 0; k < own.length; k++) {
+            spendOne();
+            const d = ownDescriptor(o, own[k]);
+            if (!d || !isData(d)) fail(`${name} has an accessor`);
+            defineData(merged, own[k], d.value);
+          }
+        };
+        if (op.op === 'copy' || op.keep === 'from') {
+          take(mine, op.at);
+          take(other, op.from);
+        } else {
+          take(other, op.from);
+          take(mine, op.at);
+        }
+        slot.set(merged);
+        changed(op, slot.name, mine, merged);
+        break;
+      }
+      case 'filter': {
+        const slot = slotAt(op);
+        const list = slot.current;
+        if (list === undefined || list === null) break;
+        if (isProxyValue(list) || !isArray(list) || protoOf(list) !== Array.prototype) fail(`${op.at} is a ${typeName(list)}, not an array`);
+        if (list.length > PATCH_LIMITS.maxCopyLength) fail('the array is too long to filter');
+        const kept = [];
+        for (let i = 0; i < list.length; i++) {
+          spendOne();
+          const d = ownDescriptor(list, i);
+          // A hole is skipped, as Array.prototype.filter skips it: the new array has none.
+          if (d === undefined) continue;
+          if (!isData(d)) fail('the array has an accessor');
+          const item = d.value;
+          // An element the check cannot decide is not dropped on a guess: the whole patch fails instead.
+          const drop = op.keep(item, state.args ?? args, self, state.ret, budget);
+          if (drop === undefined) fail(`the check on element ${i} could not finish`);
+          if (drop !== true) defineData(kept, kept.length, item);
+        }
+        if (kept.length !== list.length) {
+          slot.set(kept);
+          changed(op, slot.name, list, kept);
+        }
         break;
       }
       case 'rename': {
@@ -782,9 +1001,30 @@ function runPatch(ops, call) {
     exit: state.exit,
     callback: state.callback,
     commit() {
+      if (state.headerCalls.length > 0) rehearse(state.headerCalls);
       for (const w of state.writes) w();
     },
   };
+}
+
+/**
+ * Makes every Headers change of a patch on a new, empty Headers first, through the same platform methods:
+ * a name or value the platform refuses fails the patch before any of its writes is made.
+ */
+function rehearse(calls) {
+  let scratch;
+  try {
+    scratch = HEADERS_METHODS.make();
+  } catch {
+    fail('no Headers to try the changes on');
+  }
+  for (const { method, callArgs } of calls) {
+    try {
+      apply(HEADERS_METHODS[method], scratch, callArgs);
+    } catch {
+      fail(`the platform refuses to ${method} ${callArgs[0]}`);
+    }
+  }
 }
 
 /** Exact conversions only: anything else fails the patch rather than guess. */

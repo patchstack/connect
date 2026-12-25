@@ -282,6 +282,68 @@ exports.charge = function charge(account, cents) { return account + ':' + cents;
     blocked: [[12, 'ßßß', 3], [12, 7, 2], [12, '€', 5]],
     allowed: [[12, 'abc', 4], [12, 'ßß', 3], [12, 6, 2], [12, '€', 4]],
   },
+  {
+    id: 'per-message',
+    title: 'a frame parser: more fragments in one message than the limit, counted per message',
+    rules: [
+      { fn: 'Parser.fragment', check: { on: 'this', type: 'calls', key: 'fragments', scope: 'instance', value: 4 } },
+      { fn: 'Parser.end', check: { on: 'this', type: 'reset', key: 'fragments', scope: 'instance' } },
+    ],
+    source: `exports.Parser = class Parser { constructor() { this.parts = 0; } fragment() { this.parts++; } end() { const n = this.parts; this.parts = 0; return n; } };`,
+    call: (m, messages) => {
+      const p = new m.Parser();
+      for (const n of messages) {
+        for (let i = 0; i < n; i++) p.fragment();
+        p.end();
+      }
+      return messages.length;
+    },
+    // Each message starts the count again: many messages of four fragments pass, one of five does not.
+    blocked: [[5], [2, 6], [4, 4, 5]],
+    allowed: [[4, 4, 4, 4, 4], [3, 1, 4]],
+  },
+  {
+    id: 'use-once',
+    title: 'a decoder: one value claimed by two nodes of the same payload',
+    rules: [{ fn: 'exports.claim', check: { any: [{ on: 'arg:0', type: 'mark', key: 'claimed', scope: 'request' }, { on: 'arg:0', type: 'marked', key: 'claimed', scope: 'request' }] } }],
+    source: `exports.claim = function claim(value) { return value; };`,
+    call: (m, ids) => {
+      const values = new Map();
+      for (const id of ids) m.claim(values.get(id) ?? values.set(id, typeof id === 'number' ? {} : id).get(id));
+      return ids.length;
+    },
+    // Numbers stand for objects (by identity), strings for scalars (by value).
+    blocked: [[1, 1], [1, 2, 1], ['a', 'b', 'a']],
+    allowed: [[1, 2, 3], ['a', 'b'], [1]],
+  },
+  {
+    id: 'added-keys',
+    title: 'a query builder: column keys inherited from a polluted Object.prototype that are not names',
+    rules: [{ fn: 'exports.select', check: { on: '$addedKeys.Object', type: 'count', value: 0, where: { on: 'item', type: 'regex', value: '/[()=,{}\\[\\]\\/\\s]/' } } }],
+    source: `exports.select = function select(table, options) { const columns = {}; for (const key in options.columns) columns[key] = 1; return Object.keys(columns).length; };`,
+    call: (m, key) => {
+      if (key !== null) (Object.prototype as any)[key] = 1;
+      try {
+        return m.select('t', { columns: { own: 1 } });
+      } finally {
+        if (key !== null) delete (Object.prototype as any)[key];
+      }
+    },
+    blocked: ['a){', 'x y'],
+    allowed: [null, 'total', '$name'],
+  },
+  {
+    id: 'called-from',
+    title: 'a shared pattern list: a found name with wildcard characters, added from the indexer that found it',
+    rules: [{ fn: 'Filter.add', check: { all: [{ on: 'args', type: 'calledFrom', value: '#record' }, { on: 'arg:0', type: 'regex', value: '/[%_]./' }] } }],
+    source: `
+      class Filter { constructor(user) { this.list = []; for (const p of user) this.add(p); } add(p) { this.list.push(p); } }
+      class Indexer { #filter = new Filter(['tmp_%']); #record(name) { this.#filter.add(name + '%'); } found(name) { this.#record(name); } }
+      exports.found = (name) => { new Indexer().found(name); return 'ok'; };`,
+    call: (m, name) => m.found(name),
+    blocked: ['a_b', 'x%', '50%_off'],
+    allowed: ['plain', 'dir/sub', 'a.b'],
+  },
 ];
 
 let module = 0;
@@ -725,7 +787,7 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem({ on: 'arg:0', type: 'calls', scope: 'request' })).toMatch(/needs a key/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'k', scope: 'global' })).toMatch(/scope/);
     expect(checkProblem({ on: 'arg:0', type: 'calls', key: 'host', scope: 'request' })).toMatch(/host/);
-    expect(checkProblem({ on: 'arg:0', type: 'present', key: 'k' })).toMatch(/only calls, total, bytes, remember, mark and marked/);
+    expect(checkProblem({ on: 'arg:0', type: 'present', key: 'k' })).toMatch(/only calls, total, bytes, remember, mark, marked and reset/);
     expect(checkProblem({ on: 'arg:0', type: 'hostIn', value: ['not a host/'] })).toMatch(/hostnames/);
   });
 });
