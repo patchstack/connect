@@ -46,6 +46,7 @@ import { createFirewallLogReporter, resolveApiBase, telemetryEnabled } from './f
 import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
+import { monotonicNow } from './engine/rule-request.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -148,6 +149,18 @@ const DETECTION_STALE_MS = 10_000;
 const BACKGROUND_CHECK_MS = 30_000;
 
 /**
+ * The rule refresh interval a guard with a live source uses when `refreshMs` is not set. Without one, a guard
+ * wired by hand would fetch its rules once at boot and never again. `refreshMs: 0` turns refreshing off.
+ */
+const DEFAULT_LIVE_REFRESH_MS = 300_000;
+
+/**
+ * Rules older than this are reported as stale: the rules service has not delivered or confirmed them for
+ * that long, so a rule published since may be missing.
+ */
+const RULE_AGE_WARNING_MS = 24 * 3_600_000;
+
+/**
  * A Vite plugin that screens the dev server (`vite`) and the preview server (`vite preview`). See
  * `node-servers.js`. Vite itself is never imported.
  */
@@ -171,9 +184,18 @@ export async function createProtection(options = {}) {
   // request-phase check both want `allowHosts`, and the rules are rebuilt on every refresh — and a
   // configuration mistake does not change while the process lives, so reading it per use would report
   // the same immutable mistake for as long as the guard runs.
-  const allowHosts = listOption(options.allowHosts, [], 'allowHosts', onError);
+  // Hosts the egress guard lets through whatever the rules say: the option's, and `PATCHSTACK_EGRESS_ALLOW`
+  // (comma-separated) for a deployment whose options cannot change.
+  const envAllow = typeof process !== 'undefined' && typeof process.env?.PATCHSTACK_EGRESS_ALLOW === 'string'
+    ? process.env.PATCHSTACK_EGRESS_ALLOW.split(',').map((h) => h.trim()).filter(Boolean)
+    : [];
+  const allowHosts = [...listOption(options.allowHosts, [], 'allowHosts', onError), ...envAllow];
   const configuredResponseRules = listOption(options.responseRules, DEFAULT_RESPONSE_RULES, 'responseRules', onError);
   const configuredEgressRules = listOption(options.egressRules, DEFAULT_EGRESS_RULES, 'egressRules', onError);
+  // The guard's own egress rules apply where it was asked to screen egress, or given egress rules.
+  const localEgressApplies = options.egress !== undefined || options.egressRules !== undefined;
+  // `PATCHSTACK_EGRESS=0` keeps the egress guard off whatever the options say, `egress: true` included.
+  const egressOff = options.egress === false || egressSwitchedOff();
   const userOnDetect = options.onDetect ?? defaultOnDetect;
 
   // Report enforced blocks via existing connector POST /api/logs/log (WP path).
@@ -263,6 +285,10 @@ export async function createProtection(options = {}) {
   // check is slow, and the guard can always boot from last-known-good / the bundled fallback. Refreshes
   // keep the full budget. Override with { bootTimeoutMs }.
   const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : 5_000;
+  // One deadline for everything boot waits on: the credential exchange, the rules request, and the second
+  // attempt with the bundled reader when the key is refused. Each resolution gets what is left of it.
+  const bootDeadline = monotonicNow() + bootTimeoutMs;
+  const bootBudget = () => Math.max(1, Math.ceil(bootDeadline - monotonicNow()));
   // Resolved once and threaded through ctx: reading it is a filesystem hit on
   // runtimes that have one, and refreshes should not repeat it.
   // `let`: both are replaced at boot when the site refuses the key (see below).
@@ -326,8 +352,9 @@ export async function createProtection(options = {}) {
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
   let bundle = await resolveRules(options, store, {
-    timeoutMs: bootTimeoutMs,
+    timeoutMs: bootBudget(),
     pulseAuth: rulesAuth,
+    egress: !egressOff,
     detectionState: preFetchState,
   });
   // A key that this site refuses can never fetch its rules or report for it: a revoked key, or one made for
@@ -346,8 +373,9 @@ export async function createProtection(options = {}) {
     pulseAuth = undefined;
     rulesAuth = reader;
     bundle = await resolveRules(options, store, {
-      timeoutMs: bootTimeoutMs,
+      timeoutMs: bootBudget(),
       pulseAuth: rulesAuth,
+      egress: !egressOff,
       detectionState: stateFor(await cachedOrigin()).state,
     });
   }
@@ -363,6 +391,9 @@ export async function createProtection(options = {}) {
   });
   let synchronization = bundle.synchronization ?? null;
   let lastCheckedAt = bundle.source?.ok ? Date.now() : null;
+  // When the rules service last delivered or confirmed the rules in force, as resolved: the cache entry's
+  // stamp, the stamp setup writes into a bundled rules file, or now for a fresh answer. Null when unknown.
+  let rulesFetchedAt = typeof bundle.fetchedAt === 'number' ? bundle.fetchedAt : null;
   let requestRefresher = null;
   let refreshStopped = false;
 
@@ -397,6 +428,27 @@ export async function createProtection(options = {}) {
     );
   };
   noteRuleSource(bundle.source);
+  // Rules the service has not delivered or confirmed for a long time, said once per stale spell. A guard that
+  // cannot reach the rules service otherwise runs its last rules indefinitely, which looks exactly like
+  // running current ones.
+  let staleWarned = false;
+  const noteRuleAge = () => {
+    if (!hasLiveSource || rulesFetchedAt === null) return;
+    const age = Date.now() - rulesFetchedAt;
+    if (age <= RULE_AGE_WARNING_MS) {
+      staleWarned = false;
+      return;
+    }
+    if (staleWarned) return;
+    staleWarned = true;
+    const message =
+      `Patchstack: the guard's rules were last delivered or confirmed by the rules service ` +
+      `${Math.floor(age / 3_600_000)} hours ago (${new Date(rulesFetchedAt).toISOString()}); rules published since ` +
+      'then are not in force. Check that the app can reach the Patchstack API and has a working credential.';
+    if (typeof onError === 'function') notify(onError, new Error(message), 'onError');
+    else console.warn(`[patchstack] ${message}`);
+  };
+  noteRuleAge();
   // ON by default for an enrolled site running Patchstack-delivered rules, and off otherwise — a local
   // install and a guard running its own bundle send nothing. That default is a change in what an
   // installed app does on the network, so it is disclosed in `AGENT-INSTALL.md` and in the option
@@ -522,13 +574,23 @@ export async function createProtection(options = {}) {
 
   // Split the delivered ruleset by phase (default "request"), merging phase defaults +
   // per-call overrides. Detection is fully rule-driven — nothing hardcoded.
+  // How many egress rules the last bundle delivered from the live rules service with its opt-in
+  // (`egress_enabled`); with `egress` unset, the guard is installed while there are any (see
+  // `syncLiveEgress`). Bundled rules, and live ones without the opt-in, never install it.
+  let deliveredEgressCount = 0;
+  let syncLiveEgress = () => {};
   const applyBundle = (delivered) => {
     const incoming = delivered.firewall ?? [];
     deliveredRuleCount = incoming.length;
     requestRules = byPhase(incoming, 'request');
     responseRules = [...configuredResponseRules, ...byPhase(incoming, 'response')];
     screenCap = responseScreenCap(responseRules);
-    egressRules = [...configuredEgressRules, ...byPhase(incoming, 'egress')];
+    // With `egress` left unset, only delivered egress rules apply: the guard is there for them alone.
+    const deliveredEgress = byPhase(incoming, 'egress');
+    egressRules = egressOff ? [] : [...(localEgressApplies ? configuredEgressRules : []), ...deliveredEgress];
+    const liveOptIn = delivered.egress_enabled === true
+      && (delivered.source?.origin === 'api' || delivered.source?.origin === 'cache');
+    deliveredEgressCount = liveOptIn ? deliveredEgress.length : 0;
     engine = new RuleEngine({
       firewall: requestRules,
       whitelists: delivered.whitelists,
@@ -597,6 +659,7 @@ export async function createProtection(options = {}) {
       rule,
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
+    syncLiveEgress();
   };
 
   applyBundle(bundle);
@@ -1835,11 +1898,12 @@ export async function createProtection(options = {}) {
     mapRules: synchronization?.mapRules ?? 'unknown',
     etag: synchronization?.etag ?? null,
     lastCheckedAt,
+    rulesFetchedAt,
     source: {...ruleSource},
     mode,
     devSync: typeof process !== 'undefined' && process.env.PATCHSTACK_DEV_SYNC === '1',
     rules: {request:requestRules.length, response:responseRules.length, egress:egressRules.length,
-      delivered: deliveredRuleCount, local: configuredResponseRules.length + configuredEgressRules.length,
+      delivered: deliveredRuleCount, local: configuredResponseRules.length + (localEgressApplies ? configuredEgressRules.length : 0),
       scoped: [...requestRules, ...responseRules, ...egressRules].filter(rule => 'build_scope' in rule).length,
       scopedBlocking: [...requestRules, ...responseRules, ...egressRules].filter(rule => 'build_scope' in rule && ruleMode(rule) === 'block').length},
   });
@@ -2195,20 +2259,70 @@ export async function createProtection(options = {}) {
     warnEgress('[patchstack] egressCredentialOrigins needs { egress: true } to screen outbound requests.');
   }
 
-  // Egress interception is opt-in (it wraps the global fetch, and node:http/https on Node).
-  if (options.egress) {
-    protection.uninstallEgress = await installEgressGuard({
-      shouldBlock: egressShouldBlock,
-      onBlock: options.onEgressBlock,
-      // Route egress coverage gaps (a DNS resolver failure / no resolver on this runtime) into the
-      // same skip accounting as the request/response phases.
-      onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
-      onWarning: warnEgress,
-      dnsScreen: options.screenDns !== false,
-      allowHosts,
-      redirectSensitiveHeaders: options.redirectSensitiveHeaders,
-      egressCredentialOrigins: options.egressCredentialOrigins,
-    });
+  const egressGuardOptions = () => ({
+    shouldBlock: egressShouldBlock,
+    onBlock: options.onEgressBlock,
+    // Route egress coverage gaps (a DNS resolver failure / no resolver on this runtime) into the
+    // same skip accounting as the request/response phases.
+    onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
+    onWarning: warnEgress,
+    dnsScreen: options.screenDns !== false,
+    allowHosts,
+    redirectSensitiveHeaders: options.redirectSensitiveHeaders,
+    egressCredentialOrigins: options.egressCredentialOrigins,
+    sockets: options.egressSockets === true,
+  });
+
+  // Egress interception wraps the global fetch, node:http/https and node:net. `egress: true` installs it
+  // now. Left unset, it is installed while the rules the live service delivered (fetched now, or cached
+  // from a fetch) carry egress rules and its opt-in, and released when they stop, so a site turns it on
+  // from its rules without a restart and pays nothing for it until then. Bundled rules never turn it on.
+  // `egress: false` (or `PATCHSTACK_EGRESS=0`) keeps it off.
+  if (egressOff) {
+    // Nothing is installed.
+  } else if (options.egress) {
+    protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
+  } else if (options.egress === undefined) {
+    let installing = null;
+    let uninstall = null;
+    let stopped = false;
+    let announced = false;
+    syncLiveEgress = () => {
+      const wanted = deliveredEgressCount > 0 && !stopped;
+      if (wanted && !installing) {
+        if (!announced) {
+          announced = true;
+          // eslint-disable-next-line no-console
+          console.warn('[patchstack] outbound calls are now screened: the delivered rules turned on the egress guard (egress: false or PATCHSTACK_EGRESS=0 keeps it off)');
+        }
+        installing = installEgressGuard(egressGuardOptions()).then((release) => {
+          if (stopped || deliveredEgressCount === 0) {
+            release();
+            installing = null;
+            return;
+          }
+          uninstall = release;
+        }, (err) => {
+          installing = null;
+          notify(onError, err, 'onError');
+        });
+      } else if (!wanted && uninstall) {
+        const release = uninstall;
+        uninstall = null;
+        installing = null;
+        release();
+      }
+    };
+    // Returns the pending install, if there is one, which releases the guard as it lands.
+    protection.uninstallEgress = () => {
+      stopped = true;
+      const pending = installing;
+      syncLiveEgress();
+      return pending ?? undefined;
+    };
+    syncLiveEgress();
+    // The guard installs asynchronously: a protection is returned once it is in place.
+    if (installing) await installing;
   }
 
   // Live rule refresh. The guard otherwise reads its rules once, at process start — so a rule that
@@ -2218,9 +2332,15 @@ export async function createProtection(options = {}) {
   // manual `protection.refresh()`, or an authenticated push (`protection.refreshHandler()`).
   const cwd = workingDirectory(options);
   const live = Boolean(options.siteUuid || options.token);
-  const refreshMs = rulesRefreshMs(options.refreshMs);
+  const configuredRefreshMs = rulesRefreshMs(options.refreshMs ?? undefined);
+  // A live guard refreshes unless told not to: `refreshMs: 0` (or any value that is not positive) is the
+  // opt-out, and leaving it unset is not.
+  const refreshDefaulted = live && configuredRefreshMs === undefined;
+  const refreshMs = refreshDefaulted ? DEFAULT_LIVE_REFRESH_MS : configuredRefreshMs;
   const refreshSecret = options.refreshSecret ?? (typeof process !== 'undefined' ? process.env.PATCHSTACK_REFRESH_SECRET : undefined);
-  const refreshable = live && (refreshMs > 0 || Boolean(refreshSecret));
+  // The manifest re-post rides only on a refresh the caller asked for. The default interval exists to keep
+  // rules current, and must not start scanning the project and posting from a guard that never did.
+  const refreshable = live && ((refreshMs > 0 && !refreshDefaulted) || Boolean(refreshSecret));
 
   // On the Patchstack for JavaScript (siteUuid) path, re-post the dependency manifest before re-fetching. A targeted
   // `npm install <pkg>` fires no npm lifecycle hook, so nothing else re-scans; reporting here lets
@@ -2239,6 +2359,10 @@ export async function createProtection(options = {}) {
 
   let recovery = null;
   const requestInterval = options.requestRefreshMs ?? refreshMs ?? 0;
+  // The 30-second background re-check is for guards whose interval was chosen for them by a template or the
+  // caller. A guard on the default interval refreshes every 5 minutes: on a request only once its rules are
+  // that old, which is what keeps a host that freezes between requests current.
+  const backgroundMs = refreshDefaulted && options.requestRefreshMs === undefined ? 0 : BACKGROUND_CHECK_MS;
   // A request-triggered refresh is the ONLY one a freeze-between-requests host runs — its background timer
   // never fires — and on such a host the fetch cannot continue after the response, so it has to finish
   // in-request. The old 250ms budget aborted a cold fetch mid-handshake, so the refresh never completed and
@@ -2262,11 +2386,14 @@ export async function createProtection(options = {}) {
     const next = await resolveRules(options, store, {
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
       pulseAuth: rulesAuth,
+      egress: !egressOff,
       detectionState: declaredState,
     });
     if (refreshStopped) return {ok:false};
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
+    rulesFetchedAt = typeof next.fetchedAt === 'number' ? next.fetchedAt : null;
+    noteRuleAge();
     mode = resolveMode(options, next);
     noteModeOverride(next);
     applyBundle(next);
@@ -2298,7 +2425,7 @@ export async function createProtection(options = {}) {
 
   requestRefresher = requestRefresh(() => runRefreshTick(true), {
     intervalMs: live && (options.token || rulesAuth) && Number.isFinite(requestInterval) && requestInterval > 0 ? Math.max(1000, requestInterval) : 0,
-    backgroundMs: BACKGROUND_CHECK_MS,
+    backgroundMs,
     timeoutMs: requestBudget,
   });
 
@@ -2317,16 +2444,17 @@ export async function createProtection(options = {}) {
   const startupDeadline = options.startupRulesRetry === true && localBuildId ? Date.now() + 60_000 : 0;
   const startupInterval = () => Date.now() < startupDeadline
     && (ruleSource.ok !== true || synchronization?.matched !== true || synchronization.mapRules !== 'ready') ? 5000 : undefined;
-  const loop = refreshMs > 0 && live
+  // Only with a credential to ask with: the site-addressed rules endpoint refuses a request without one, the
+  // credential is resolved once at boot, and asking again forever would change nothing. The boot warning
+  // above already says what is missing. A loop the caller configured runs regardless, as it always has.
+  const canAsk = Boolean(options.token || rulesAuth);
+  const loop = refreshMs > 0 && live && (canAsk || !refreshDefaulted)
     ? startRefresh(refreshTick, { refreshMs, startupInterval, onError })
     : null;
-  // No loop to try again later, and the first resolution was not clean: retry until it is, rather than
-  // serving stale or fallback rules for the life of the process. Only with a credential to ask with: the
-  // site-addressed rules endpoint refuses a request without one, the credential is resolved once at
-  // boot, and asking again every ten minutes forever would change nothing. The boot warning above
-  // already says what is missing.
-  const canAsk = Boolean(options.token || rulesAuth);
-  recovery = live && canAsk && !loop && ruleSource.ok === false ? startRecovery(refreshTick, { onError }) : null;
+  // The first resolution was not clean and no configured loop will try again soon: retry on a short,
+  // lengthening schedule until one is clean, rather than serving stale or fallback rules until the next
+  // interval or for the life of the process. The default loop's interval is long, so it does not replace this.
+  recovery = live && canAsk && (!loop || refreshDefaulted) && ruleSource.ok === false ? startRecovery(refreshTick, { onError }) : null;
 
   // One method, always present, that reaches everything holding a timer, a buffer or a process-wide
   // hook: the refresh loop, the block log, the detection reporter, the outbound screen. Always present
@@ -2342,12 +2470,13 @@ export async function createProtection(options = {}) {
     requestRefresher.stop();
     loop?.stop();
     recovery?.stop();
-    // This protection's outbound screen leaves the shared guard; other protections keep theirs.
-    protection.uninstallEgress?.();
+    // This protection's outbound screen leaves the shared guard; other protections keep theirs. A guard
+    // still being installed is released as it lands, which the returned promise waits for.
+    const egressLeaving = protection.uninstallEgress?.();
     // Both reporters, because the promise says every buffer this reaches is finished with. Waiting only
     // for one would resolve while the other still had records outstanding — and resolve immediately in a
     // configuration where the one being waited for was never built.
-    const outstanding = [firewallLog?.stop(), detections?.stop()].filter(
+    const outstanding = [firewallLog?.stop(), detections?.stop(), egressLeaving].filter(
       (wait) => wait && typeof wait.then === 'function',
     );
 
@@ -2470,6 +2599,12 @@ async function readCredentialField(options, field) {
   return undefined;
 }
 
+/** Whether `PATCHSTACK_EGRESS=0` (or `false`, `off`) keeps the egress guard off. */
+function egressSwitchedOff() {
+  const value = typeof process !== 'undefined' ? process.env?.PATCHSTACK_EGRESS : undefined;
+  return typeof value === 'string' && ['0', 'false', 'off', 'no'].includes(value.trim().toLowerCase());
+}
+
 /** WP-format api_key for connector /api/logs/log. Never use the public site UUID. */
 async function resolveApiKey(options) {
   if (typeof options?.apiKey === 'string' && options.apiKey.length > 0) return options.apiKey;
@@ -2551,18 +2686,33 @@ function vercelRequestContext() {
 }
 
 /**
+ * Supabase Edge Functions' runtime global, which carries its `waitUntil`, or null. A function there receives
+ * the request alone, so this global is the only place it can be reached.
+ */
+function edgeRuntimeContext() {
+  try {
+    const runtime = globalThis.EdgeRuntime;
+    return runtime && typeof runtime === 'object' && typeof runtime.waitUntil === 'function' ? runtime : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The host's way to keep work alive after the response (`waitUntil` on Cloudflare Workers), or null.
  *
  * Hosts offer it in different places, so it is found by shape: an execution-context argument beside the
  * request (a Worker's own `fetch(request, env, ctx)`), on the request itself, where Nitro and srvx put
  * it (`request.waitUntil`, `request.runtime.cloudflare.context`) because they call the app with the
- * request alone, or in Vercel's request context. A host that refuses the work is treated as offering none.
+ * request alone, in Vercel's request context, or on Supabase's `EdgeRuntime` global. A host that refuses the
+ * work is treated as offering none.
  */
 function hostWaitUntil(request, hostArgs) {
   const ctx = hostArgs.find((arg) => arg && typeof arg === 'object' && typeof arg.waitUntil === 'function')
     ?? (request && typeof request.waitUntil === 'function' ? request : null)
     ?? (typeof request?.runtime?.cloudflare?.context?.waitUntil === 'function' ? request.runtime.cloudflare.context : null)
-    ?? vercelRequestContext();
+    ?? vercelRequestContext()
+    ?? edgeRuntimeContext();
   if (!ctx) return null;
 
   return (promise) => {

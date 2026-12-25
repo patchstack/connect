@@ -9,6 +9,7 @@ import {
   PLAIN_HTML_LABEL,
   plainHtmlSite,
   SERVER_DEPENDENCIES,
+  SERVER_ENTRY_CANDIDATES,
   SSR_ADAPTERS,
   SSR_COMPANIONS,
   STATIC_GENERATORS,
@@ -77,19 +78,6 @@ const EDGE_RUNTIME_TOOLING = ['wrangler', '@cloudflare/workers-types', 'miniflar
 /** Deployment shapes that could be hiding a runtime, so a `none` verdict may not be claimed over them. */
 const RUNTIME_AMBIGUOUS_SHAPES = new Set(['cloudflare-workers']);
 
-/**
- * Where a hand-written server usually lives. The same list the generic installer's wiring plan reads, so
- * the file this rules on is the file that plan would have told the reader to wire.
- */
-const SERVER_ENTRY_CANDIDATES = [
-  'server.ts', 'server.js', 'server.mjs', 'server.cjs',
-  'src/server.ts', 'src/server.js', 'src/server.mjs',
-  'index.ts', 'index.js', 'index.mjs', 'index.cjs',
-  'src/index.ts', 'src/index.js', 'src/index.mjs',
-  'app.ts', 'app.js', 'app.mjs',
-  'src/app.ts', 'src/app.js', 'src/app.mjs',
-  'src/main.ts', 'src/main.js',
-];
 
 /** Calls that mean a request is received. Textual, and deliberately broad: a miss here withholds protection. */
 const SERVING_CALL = /\b(?:createServer|createSecureServer|Bun\.serve|Deno\.serve|serve\s*\(|\.listen\s*\(|express\s*\(|fastify\s*\(|new\s+(?:Hono|Koa|Elysia)\b)/;

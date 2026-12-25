@@ -66,8 +66,13 @@ function siteIdentity(
  * `on` is never asserted from here — the honest answer is that it depends on something not yet known.
  *
  * @param env the environment to judge, defaulting to this process's. A deployment's is not this one.
+ * @param options `hasGuard: false` for a project with no request path: there is no running guard to read delivery counters from, so that line is left out.
  */
-export function reportingChecks(cwd: string, env: Record<string, string | undefined> = process.env): VerifyCheck[] {
+export function reportingChecks(
+  cwd: string,
+  env: Record<string, string | undefined> = process.env,
+  options: { hasGuard?: boolean } = {},
+): VerifyCheck[] {
   const { uuid: siteUuid, found: identityFound } = siteIdentity(cwd, env);
   const hasCredential = hasResolvableCredential(cwd, env);
 
@@ -124,6 +129,8 @@ export function reportingChecks(cwd: string, env: Record<string, string | undefi
       hint: `${explainReportingState(state)} Judged from this environment only; a deployment's is not this one.`,
     });
   }
+
+  if (options.hasGuard === false) return checks;
 
   checks.push({
     group: 'reporting',

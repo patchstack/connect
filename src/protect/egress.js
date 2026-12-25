@@ -1,7 +1,7 @@
 // Egress guard MECHANISM only. Wraps the app's outbound calls so they can be screened; the
 // block DECISION is delegated to a caller-supplied `shouldBlock` predicate (which the runtime
 // builds from egress-phase rules — see defaults.js). No policy is hardcoded here.
-// WinterCG-first: always wraps the global `fetch` (Node 18+, Workers, Bun, Deno). On Node it
+// WinterCG-first: always wraps the global `fetch` (Node, Workers, Bun, Deno). On Node it
 // ALSO patches `node:http`/`node:https` so outbound calls made via those modules (axios, got,
 // the raw http client, …) — which never touch `fetch` — are screened too.
 
@@ -32,6 +32,195 @@ function egressRegistry() {
 }
 
 const refusal = (host) => new Error(`Patchstack blocked an outbound request to a disallowed address: ${host}`);
+
+// The application's own server. A call to a port this process listens on, at an address that reaches that
+// server, is the application calling itself: Next.js proxies a rewrite to its own port on localhost, and
+// frameworks fetch their own routes. Such a call is never refused, whatever the rules say about loopback.
+// What counts as the server's address: a loopback name or address for a server on loopback or on every
+// interface; the address it is bound to; for a server on every interface, the machine's own interface
+// addresses; and the machine's configured hostname (`HOSTNAME`, or the OS hostname). Where the runtime
+// cannot list its servers (an edge runtime), nothing counts and the rules decide.
+const LOOPBACK_V4 = /^127(?:\.\d{1,3}){3}$/;
+const DEFAULT_PORTS = { 'http:': 80, 'ws:': 80, 'https:': 443, 'wss:': 443 };
+const LOCAL_NAMES_MS = 10_000;
+// A URL's scheme, host and port, read without building a URL object.
+const AUTHORITY = /^([a-z][a-z0-9+.-]*:)\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^:/?#]*)(?::(\d*))?(?:[/?#]|$)/i;
+// Named through a variable, like the other builtins here, so an edge bundle never has to resolve it.
+const OS_MODULE = 'node:os';
+const NET_MODULE = 'node:net';
+
+function bareHost(raw) {
+  let host = String(raw ?? '').trim().toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  if (host.endsWith('.')) host = host.slice(0, -1);
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
+  return mapped ? mapped[1] : host;
+}
+
+const isLoopbackHost = (host) => LOOPBACK_V4.test(host) || host === '::1' || host === 'localhost' || host.endsWith('.localhost');
+const isUnspecified = (host) => host === '0.0.0.0' || host === '::' || host === '';
+
+// The handles of the process that are servers listening, as found by one pass over its active handles.
+// Empty where they cannot be listed.
+function activeServerHandles() {
+  const proc = globalThis.process;
+  let handles;
+  try {
+    handles = typeof proc?._getActiveHandles === 'function' ? proc._getActiveHandles() : null;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(handles)) return [];
+  return handles.filter((handle) => handle !== null && typeof handle === 'object' && handle.listening === true && typeof handle.address === 'function');
+}
+
+// The servers this process starts listening on, process-wide: a server is added as it starts listening
+// and removed as it closes, so finding the application's own server costs no pass over the process's
+// handles on each call. Shared through a global symbol by every copy of this module; `net` is node:net.
+const LISTENING = Symbol.for('patchstack.connect.listening-servers');
+
+export function listeningServerRegistry() {
+  const existing = globalThis[LISTENING];
+  if (existing && existing.servers instanceof Set) return existing;
+  const created = { servers: new Set(), watching: false, users: 0, release: null };
+  Object.defineProperty(globalThis, LISTENING, { value: created, configurable: true, writable: true });
+  return created;
+}
+
+// Starts watching servers as they listen and close, once for every guard that asks: each guard gets a
+// release, and the last one to release takes the watching out again (the listeners on the servers, and the
+// `listen` wrapper where it is still the outermost one), leaving nothing behind. Null where servers cannot
+// be watched.
+function watchListening(net) {
+  const registry = listeningServerRegistry();
+  if (typeof registry.release !== 'function') {
+    const proto = net?.Server?.prototype;
+    if (!proto || typeof proto.listen !== 'function') return null;
+    const watched = new Set();
+    // Looked up at each event, not captured: a registry swapped in later is the one served.
+    const onListening = function () { listeningServerRegistry().servers.add(this); };
+    const detach = (server) => {
+      watched.delete(server);
+      server.removeListener('listening', onListening);
+      server.removeListener('close', onClose);
+    };
+    const onClose = function () {
+      listeningServerRegistry().servers.delete(this);
+      detach(this);
+    };
+    const listen = proto.listen;
+    const wrapper = function (...args) {
+      // First, so a listener added before listen() that calls this server already finds it counted.
+      if (!watched.has(this) && typeof this?.prependListener === 'function') {
+        watched.add(this);
+        this.prependListener('listening', onListening).on('close', onClose);
+      }
+      return listen.apply(this, args);
+    };
+    try {
+      proto.listen = wrapper;
+    } catch {
+      return null;
+    }
+    registry.watching = true;
+    registry.users = 0;
+    registry.release = () => {
+      if (proto.listen === wrapper) proto.listen = listen;
+      for (const server of [...watched]) detach(server);
+      listeningServerRegistry().servers.clear();
+      registry.watching = false;
+      registry.release = null;
+    };
+  }
+  registry.users++;
+  let held = true;
+  return () => {
+    if (held && !(held = false) && --registry.users <= 0) registry.release?.();
+  };
+}
+
+// The TCP servers among `handles`, as { address, port }: a server on a unix socket, or one no longer
+// listening, is not one.
+function serverAddresses(handles) {
+  const servers = [];
+  for (const handle of handles) {
+    try {
+      if (handle === null || typeof handle !== 'object' || handle.listening !== true || typeof handle.address !== 'function') continue;
+      const bound = handle.address();
+      if (bound && typeof bound === 'object' && Number.isInteger(bound.port)) servers.push({ address: bareHost(bound.address), port: bound.port });
+    } catch {
+      /* a handle that cannot say its address is not counted */
+    }
+  }
+  return servers;
+}
+
+// A test for calls to this process's own server, or null where the runtime cannot tell. `os` is node:os,
+// `net` node:net. The servers already listening are found with one pass over the process's handles; the
+// ones started later are added as they listen (see watchListening). Where servers cannot be watched, each
+// call that may reach this machine passes over the handles instead.
+export function selfCallTest(os, net) {
+  if (typeof globalThis.process?._getActiveHandles !== 'function') return null;
+  const unwatch = watchListening(net);
+  const watching = unwatch !== null;
+  // Servers found by the pass, kept while they listen: a closed one stops listening, and is dropped.
+  const found = new Set(activeServerHandles());
+  const dropFound = function () { found.delete(this); };
+  // Each is checked for listening when read too, so one whose close cannot be heard is still dropped.
+  for (const server of found) if (typeof server.once === 'function') server.once('close', dropFound);
+  const listeningServers = () => {
+    if (!watching) return serverAddresses(activeServerHandles());
+    const servers = new Set(found);
+    for (const server of listeningServerRegistry().servers) servers.add(server);
+    return serverAddresses(servers);
+  };
+  let local = null;
+  const localNames = () => {
+    const now = Date.now();
+    if (local !== null && now - local.at < LOCAL_NAMES_MS) return local;
+    const addresses = new Set();
+    const names = new Set();
+    try {
+      for (const list of Object.values(os?.networkInterfaces?.() ?? {})) {
+        for (const each of list ?? []) if (each && typeof each.address === 'string') addresses.add(bareHost(each.address));
+      }
+    } catch {
+      /* interfaces unknown: loopback and the bound address still count */
+    }
+    for (const name of [globalThis.process?.env?.HOSTNAME, (() => { try { return os?.hostname?.(); } catch { return undefined; } })()]) {
+      if (typeof name === 'string' && name.trim() !== '') names.add(bareHost(name));
+    }
+    local = { at: now, addresses, names };
+    return local;
+  };
+  const test = (url, host) => {
+    const target = AUTHORITY.exec(String(url));
+    if (target === null) return false;
+    const checked = bareHost(host ?? target[2]);
+    if (checked === '') return false;
+    // Only a host that can reach this machine is looked at further.
+    const loopback = isLoopbackHost(checked);
+    const { addresses, names } = localNames();
+    if (!loopback && !names.has(checked) && !addresses.has(checked)) return false;
+    const port = target[3] === undefined || target[3] === '' ? DEFAULT_PORTS[target[1].toLowerCase()] : Number(target[3]);
+    if (!Number.isInteger(port)) return false;
+    const servers = listeningServers().filter((server) => server.port === port);
+    if (servers.length === 0) return false;
+    if (names.has(checked)) return true;
+    return servers.some((server) => {
+      if (server.address === checked) return true;
+      if (loopback) return isUnspecified(server.address) || isLoopbackHost(server.address);
+      return isUnspecified(server.address) && addresses.has(checked);
+    });
+  };
+  // What this guard added: its share of the watching, and the close listeners on the servers it found.
+  test.release = () => {
+    unwatch?.();
+    for (const server of found) server.removeListener?.('close', dropFound);
+    found.clear();
+  };
+  return test;
+}
 
 // The destination of a fetch call whose arguments `Request` would not accept, when one can be read: a
 // URL string, a URL object, or an object carrying `url`/`href`. Null when there is no parseable URL.
@@ -244,7 +433,7 @@ export function requestReferrer(referrer, policy, destination) {
     case 'strict-origin':
       return downgrade ? null : origin;
     // The standard sends the full referrer to the same origin under these three. Node's fetch never
-    // finds a referrer same-origin under the first two, and Node 20 and 22 send the third's origin only.
+    // finds a referrer same-origin under the first two, and Node 22 sends the third's origin only.
     case 'same-origin':
       return null;
     case 'origin-when-cross-origin':
@@ -270,7 +459,7 @@ const initIsEmpty = (init) =>
   init === null || init === undefined || REQUEST_INIT_MEMBERS.every((key) => init[key] === undefined);
 
 // Whether this runtime's Request keeps the referrer of a Request it copies. Node 24's does not, so its
-// fetch sends no Referer for a caller's Request; Node 20 and 22 keep it.
+// fetch sends no Referer for a caller's Request; Node 22 keeps it.
 let copyKeepsReferrer;
 function requestCopyKeepsReferrer() {
   if (copyKeepsReferrer === undefined) {
@@ -309,14 +498,30 @@ function credentialHeaderNames(names = []) {
 
 export async function installEgressGuard({
   shouldBlock, onBlock, onSkip, onWarning, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
-  egressCredentialOrigins,
+  egressCredentialOrigins, sockets = false,
 } = {}) {
   if (typeof shouldBlock !== 'function') return () => {};
   const sensitiveHeaders = credentialHeaderNames(redirectSensitiveHeaders);
   const credentialOrigins = parseCredentialOrigins(egressCredentialOrigins);
   const exempt = new Set((allowHosts ?? []).map((h) => String(h).toLowerCase()));
 
+  // Calls to the application's own server are never refused (see selfCallTest). Credentials are still
+  // taken off a redirect that leaves for another origin: that happens wherever the call goes.
+  let isSelfCall = null;
+  try {
+    const os = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ OS_MODULE);
+    let net = null;
+    try {
+      net = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ NET_MODULE);
+    } catch {
+      net = null;
+    }
+    isSelfCall = selfCallTest(os, net);
+  } catch {
+    isSelfCall = null;
+  }
   const block = (url, host, method) => {
+    if (isSelfCall !== null && isSelfCall(url, host)) return false;
     if (!shouldBlock(url, host, method)) return false;
     // Reported AFTER the decision and contained, because this call sits between deciding to block and
     // saying so. An escaping throw would replace a controlled block with the callback's exception, which
@@ -374,9 +579,13 @@ export async function installEgressGuard({
       try {
         screen.lookup(host, { all: true }, (err, addresses) => {
           if (err || !Array.isArray(addresses)) { skip('resolver-failed', { host }); return resolve(false); }
+          const record = outboundRecord(registry);
           for (const a of addresses) {
             const ip = a && typeof a === 'object' ? a.address : a;
             if (ip && block(url, ip, method)) return resolve(true);
+            // Only an address that passed, and only for the name it was resolved for: the record may be
+            // shared by the calls in flight, and a refused address must never count as checked.
+            if (ip && record) record.addresses.add(checkedKey(host, ip));
           }
           resolve(false);
         });
@@ -387,8 +596,16 @@ export async function installEgressGuard({
     });
 
   const registry = egressRegistry();
-  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders, credentialOrigins };
+  const own = {
+    block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders, credentialOrigins, sockets: sockets === true,
+  };
   registry.screens.add(own);
+
+  // The outbound calls this guard makes (fetch, node:http/https) run in a context the socket screen below
+  // recognises, so the connection a call opens is screened, and pinned, where the client resolves the name
+  // itself: Node's fetch connects without consulting the pre-screen's resolution, so without this a name
+  // could resolve to a public address for the screen and to an internal one for the socket.
+  if (registry.context === undefined) registry.context = await outboundContext();
 
   // 1. global fetch — synchronous install, so it's active the instant this returns (no startup race).
   const originalFetch = globalThis.fetch;
@@ -469,9 +686,13 @@ export async function installEgressGuard({
       };
     };
 
+    // Not awaited: a framework's fetch beneath (Next.js caching a GET) can hand back one branch of a teed
+    // body, and cancelling one branch settles only once the other is cancelled or read to its end, which
+    // may wait on this very call.
     const discardResponseBody = async (response) => {
       try {
-        await response?.body?.cancel?.();
+        const cancelled = response?.body?.cancel?.();
+        if (typeof cancelled?.catch === 'function') cancelled.catch(() => {});
       } catch {
         // A redirect body is not returned to the caller, so cleanup failure does not change the hop.
       }
@@ -483,6 +704,8 @@ export async function installEgressGuard({
       let host = null;
       try {
         host = new URL(u).hostname;
+        const record = outboundRecord(registry);
+        if (record && host) record.hosts.add(normalizeHost(host));
       } catch {
         host = null;
       }
@@ -492,7 +715,30 @@ export async function installEgressGuard({
       if (resolved.includes(true)) throw refusal(host ?? u);
     };
 
-    const guarded = async (input, init) => {
+    // The call runs with its own outbound record: the hosts it goes to (every redirect hop added as it
+    // is screened) and the addresses the pre-screen checked for them.
+    // Before Node 24 a context would slow every await in the process from the first call on, so the calls in
+    // flight share one record instead, kept while any of them runs.
+    const guarded = (input, init) => {
+      if (registry.context) return registry.context.run({ [OUTBOUND]: { hosts: new Set(), addresses: new Set() } }, () => guardedFetch(input, init));
+      const shared = (registry.shared ??= { hosts: new Set(), addresses: new Set(), calls: 0 });
+      shared.calls++;
+      const done = () => {
+        if (--shared.calls === 0) {
+          shared.hosts.clear();
+          shared.addresses.clear();
+        }
+      };
+      let result;
+      try {
+        result = guardedFetch(input, init);
+      } catch (error) {
+        done();
+        throw error;
+      }
+      return Promise.resolve(result).finally(done);
+    };
+    const guardedFetch = async (input, init) => {
       const callerRedirect = (init && init.redirect) || (input && input.redirect) || 'follow';
       const policies = activeCredentialPolicies(registry.screens);
 
@@ -734,7 +980,7 @@ export async function installEgressGuard({
   let patchedAny = false;
   for (const moduleName of ['node:http', 'node:https']) {
     try {
-      const mod = await import(moduleName);
+      const mod = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ moduleName);
       const http = mod.default ?? mod;
       if (credentialOrigins.size && http.__patchstackGuarded && !http.request?.__patchstackCredentialOrigins) {
         notify(onWarning, '[patchstack] An earlier Connect HTTP guard does not apply egressCredentialOrigins. Use one Connect version throughout the process.', 'onWarning');
@@ -757,6 +1003,26 @@ export async function installEgressGuard({
   }
   if (patchedAny) syncBuiltins();
 
+  // node:net — every TCP and TLS connection goes through `Socket.prototype.connect`. A connection opened
+  // by a call the guard screened is screened at connect too, through a resolver that hands the socket the
+  // addresses it checked; with `sockets`, every connection the process opens is.
+  if (!registry.surfaces.has('node:net')) {
+    try {
+      const net = await import('node:net');
+      const release = patchSocketConnect(net.default ?? net, registry);
+      if (release) registry.surfaces.set('node:net', { release });
+    } catch {
+      /* no node:net on this runtime */
+    }
+  }
+
+  // undici's own redirects: the `undici` package's fetch and redirect handler, and a fetch saved before
+  // the guard, which follow a redirect themselves.
+  if (!registry.surfaces.has('undici:request')) {
+    const release = await subscribeUndiciRedirects(registry);
+    if (release) registry.surfaces.set('undici:request', { release });
+  }
+
   // WebSocket egress is intentionally NOT screened. The WebSocket constructor is synchronous, so
   // the only check possible inline is a textual hostname match — which cannot screen what a name
   // resolves to (a name that resolves to an internal address would pass). The fetch path screens the
@@ -768,6 +1034,7 @@ export async function installEgressGuard({
   // Removes this screen only. The last screen to leave releases the surfaces it can; one that is no
   // longer the outermost wrapper stays registered, screening nothing until a screen registers again.
   return () => {
+    isSelfCall?.release?.();
     registry.screens.delete(own);
     if (registry.screens.size > 0) return;
     for (const [name, surface] of registry.surfaces) {
@@ -853,13 +1120,19 @@ function patchHttpModule(http, registry, protocol) {
     return args;
   };
 
+  // Credentials a client re-sends after a redirect to another site are taken off (below). A request is
+  // scoped to the configured credential origins first, then to the redirect it follows: a header either
+  // removes is not sent.
+  const redirects = redirectTracker(registry);
   const wrap = (original) =>
     function (...args) {
       const screened = guardArgs(args);
       const policies = activeCredentialPolicies(registry.screens);
-      if (!policies.length) return original.apply(this, screened);
-      const scoped = scopeHttpArguments(screened, protocol, policies, transportVerifiable);
-      return scopeHttpInstance(original.apply(this, scoped.args), scoped.origin, policies);
+      const scoped = policies.length ? scopeHttpArguments(screened, protocol, policies, transportVerifiable) : { args: screened };
+      const hop = redirects.prepare(scoped.args, protocol);
+      const request = original.apply(this, hop.args);
+      redirects.watch(request, hop, hop.args, protocol);
+      return policies.length ? scopeHttpInstance(request, scoped.origin, scoped.connected, policies) : request;
     };
 
   const guardedRequest = wrap(originalRequest);
@@ -881,10 +1154,12 @@ function patchHttpModule(http, registry, protocol) {
       const screened = guardArgs(args);
       const policies = activeCredentialPolicies(registry.screens);
       const scoped = policies.length ? scopeHttpArguments(screened, protocol, policies, transportVerifiable) : { args: screened };
+      const hop = redirects.prepare(scoped.args, protocol);
       const request = new.target
-        ? Reflect.construct(OriginalClientRequest, scoped.args, new.target)
-        : Reflect.construct(OriginalClientRequest, scoped.args);
-      return policies.length ? scopeHttpInstance(request, scoped.origin, policies) : request;
+        ? Reflect.construct(OriginalClientRequest, hop.args, new.target)
+        : Reflect.construct(OriginalClientRequest, hop.args);
+      redirects.watch(request, hop, hop.args, protocol);
+      return policies.length ? scopeHttpInstance(request, scoped.origin, scoped.connected, policies) : request;
     };
     GuardedClientRequest.prototype = OriginalClientRequest.prototype;
     Object.setPrototypeOf(GuardedClientRequest, OriginalClientRequest);
@@ -907,6 +1182,481 @@ function patchHttpModule(http, registry, protocol) {
   };
 }
 
+// The answers a node:http client may follow: every 3xx, 304 included, since follow-redirects (and so
+// axios) follows any 3xx with a Location. A redirect still needs a Location to count, and only a request
+// the client makes while it handles the answer is taken as the redirect's next hop.
+export const HTTP_REDIRECTS = Object.freeze({
+  has: (status) => Number.isInteger(status) && status >= 300 && status <= 399,
+});
+
+// The answers undici follows: every 3xx but 304. Its next request is matched to the answer rather than
+// made while the answer is handled, so a 304 it never follows is not counted.
+export const UNDICI_REDIRECTS = Object.freeze({
+  has: (status) => HTTP_REDIRECTS.has(status) && status !== 304,
+});
+
+const headerText = (value) => (value === undefined || value === null ? undefined : Array.isArray(value) ? value.map(String).join(', ') : String(value));
+/**
+ * Whether a credential first sent to `owner` may go on to `next` after a redirect:
+ *   - a cookie: to the same host, on any port, and never from https to http. Each cookie is judged by
+ *     its own name and the host it was first sent to;
+ *   - every other credential: to the same origin only (scheme, host and port), so a move from http to
+ *     https on the same host takes it off too. Proxy-Authorization is judged by the proxy connected to.
+ * No credential goes to another host, a host under its own included: telling one site's hosts from
+ * another tenant's on a shared domain needs the public suffix list.
+ */
+export function credentialMayFollow(name, owner, next) {
+  const from = new URL(owner);
+  const to = new URL(next);
+  if (from.protocol === 'https:' && to.protocol === 'http:') return false;
+  if (name === 'cookie') return from.hostname.toLowerCase() === to.hostname.toLowerCase();
+  return from.origin === to.origin;
+}
+
+/**
+ * Redirects that node:http clients follow themselves (node-fetch, follow-redirects and so axios).
+ * While a 3xx answer with a Location, to a request that carried a credential header, is handed to the
+ * client's listeners, the redirect is the one in hand: its Location's origin and the credentials sent.
+ * node-fetch and follow-redirects send the next request from inside the listener; got strips
+ * credentials itself. The first request made there, to that origin, that sends one of those credential
+ * headers again, in its options or set on it before it is sent, is the redirect followed. Each credential
+ * is taken off by name, whatever its value, where it may not follow, and once taken off stays off along
+ * the chain, as fetch does. A Cookie header is judged pair by pair: a pair whose name an earlier request
+ * of the chain sent, to a host it may not follow from, is taken off whatever its value, and a pair with
+ * any other name (one a cookie jar holds for the new host) stays. A Cookie left with no pair is not
+ * sent. A request is only taken as the redirect followed while the listeners run, so
+ * a request made anywhere else, or later, is never changed.
+ */
+const REDIRECT_TRACKERS = new WeakMap();
+function redirectTracker(registry) {
+  let tracker = REDIRECT_TRACKERS.get(registry);
+  if (!tracker) REDIRECT_TRACKERS.set(registry, (tracker = createRedirectTracker(registry)));
+  return tracker;
+}
+
+/** The index of a `request(url[, options][, cb])` / `request(options[, cb])` call's options, or -1. */
+function optionsIndex(args) {
+  const first = args[0];
+  if (typeof first === 'string' || first instanceof URL) return args.findIndex((a, i) => i > 0 && a && typeof a === 'object' && !(a instanceof URL));
+  return first && typeof first === 'object' ? 0 : -1;
+}
+
+/**
+ * A request's arguments as they were when it was made: a URL as its text, and the options copied one
+ * level down (a list of headers too), so a caller that changes its objects while the request is out
+ * changes nothing here.
+ */
+function argumentsAsMade(args) {
+  const index = optionsIndex(args);
+  const made = [...args];
+  if (args[0] instanceof URL) made[0] = args[0].href;
+  if (index >= 0) {
+    const options = { ...args[index] };
+    if (Array.isArray(options.headers)) options.headers = options.headers.slice();
+    made[index] = options;
+  }
+  return made;
+}
+
+/** The origin a request connects to (a forward proxy's own), whatever its path holds. */
+function connectedOrigin(target) {
+  return target.origin;
+}
+
+/** The URL a request goes to: through a forward proxy, the absolute URL in its path. */
+function requestUrl(target, options) {
+  const path = options && typeof options.path === 'string' ? options.path : '';
+  try {
+    return new URL(/^https?:\/\//i.test(path) ? path : path.startsWith('/') || path === '' ? target.url : `${target.origin}/`);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A request's headers option as [name, value] pairs: an object's entries, a flat list's pairs, or a list
+ * of pairs as given. A list is a list of pairs when its first item is a list, as Node reads it.
+ */
+function headerEntries(headers) {
+  if (Array.isArray(headers)) {
+    if (Array.isArray(headers[0])) return headers.map((entry) => [entry?.[0], entry?.[1]]);
+    const entries = [];
+    for (let i = 0; i < headers.length; i += 2) entries.push(headers.slice(i, i + 2));
+    return entries;
+  }
+  return headers && typeof headers === 'object' ? Object.entries(headers) : [];
+}
+
+/** A cookie pair's name: the text before its first `=`, trimmed; a pair without `=` is all name. */
+function cookiePairName(pair) {
+  const eq = pair.indexOf('=');
+  return (eq < 0 ? pair : pair.slice(0, eq)).trim();
+}
+
+/** The `;`-separated pairs of a Cookie header value, a string or a list of strings, trimmed, empty ones left out. */
+function cookiePairs(value) {
+  const texts = Array.isArray(value) ? value : [value];
+  return texts.flatMap((text) => String(text).split(';').map((pair) => pair.trim()).filter((pair) => pair !== ''));
+}
+
+/** The names of the cookies a Cookie header value sends. */
+function cookieNames(value) {
+  return cookiePairs(value).map(cookiePairName);
+}
+
+/**
+ * A Cookie header value without the pairs whose names are in `names`: the value itself when none is, and
+ * undefined when none is left.
+ */
+export function cookieWithout(value, names) {
+  const keep = (text) => {
+    const pairs = cookiePairs(text);
+    const kept = pairs.filter((pair) => !names.has(cookiePairName(pair)));
+    return kept.length === pairs.length ? text : kept.join('; ');
+  };
+  if (Array.isArray(value)) {
+    const each = value.map(keep);
+    if (each.every((text, i) => text === value[i])) return value;
+    const kept = each.filter((text) => cookiePairs(text).length > 0);
+    return kept.length === 0 ? undefined : kept;
+  }
+  const kept = keep(value);
+  return cookiePairs(kept).length === 0 ? undefined : kept;
+}
+
+/** The credential headers a followed redirect may take off: the defaults and every screen's configured names. */
+export function redirectCredentialNames(registry) {
+  const all = new Set(DEFAULT_REDIRECT_CREDENTIALS);
+  for (const screen of registry.screens) for (const name of screen.sensitiveHeaders ?? []) all.add(name);
+  return all;
+}
+
+/**
+ * The credentials of a redirect that are taken off for a request to `next` (a URL, or null where it
+ * cannot be read) connected to `connected`: the names to take off, the cookie names to take off, and
+ * the credentials carried on along the chain, each marked once taken off. A cookie is judged pair by
+ * pair, by the owner each name was first sent to.
+ */
+export function credentialsFor(redirect, next, connected) {
+  // Whether a credential may follow to `to`; never where `to` cannot be read.
+  const mayFollow = (name, owner, to) => {
+    try {
+      return to !== null && credentialMayFollow(name, owner, to);
+    } catch {
+      return false;
+    }
+  };
+  const deny = new Set();
+  const cookieDeny = new Set();
+  const carried = redirect.credentials.map((credential) => {
+    if (credential.name === 'cookie') {
+      const pairs = new Map();
+      for (const [cookie, from] of credential.pairs) {
+        const stripped = from.stripped || !mayFollow('cookie', from.owner, next?.href ?? null);
+        if (stripped) cookieDeny.add(cookie);
+        pairs.set(cookie, stripped && !from.stripped ? { ...from, stripped: true } : from);
+      }
+      return { ...credential, pairs };
+    }
+    const to = credential.name === 'proxy-authorization' ? connected : next?.href ?? null;
+    const stripped = credential.stripped || !mayFollow(credential.name, credential.owner, to);
+    if (stripped) deny.add(credential.name);
+    return stripped && !credential.stripped ? { ...credential, stripped: true } : credential;
+  });
+  return { deny, cookieDeny, carried };
+}
+
+/**
+ * The credentials a redirect answer carries on: those carried to the request that got it, then the
+ * credential headers it sent, each owned by where it was first sent (`url`; Proxy-Authorization by
+ * `connected`, the proxy). `valueOf(name)` reads a header the request sent.
+ */
+export function redirectCredentials(carried, credentialNames, valueOf, url, connected) {
+  const credentials = [...(carried ?? [])];
+  const sentCookie = credentialNames.has('cookie') ? valueOf('cookie') : undefined;
+  if (sentCookie !== undefined && sentCookie !== null) {
+    const at = credentials.findIndex((c) => c.name === 'cookie');
+    const cookie = at < 0 ? { name: 'cookie', owner: url, pairs: new Map() } : { ...credentials[at], pairs: new Map(credentials[at].pairs) };
+    for (const name of cookieNames(sentCookie)) if (!cookie.pairs.has(name)) cookie.pairs.set(name, { owner: url, stripped: false });
+    if (at < 0) credentials.push(cookie);
+    else credentials[at] = cookie;
+  }
+  for (const name of credentialNames) {
+    if (name === 'cookie') continue;
+    const value = headerText(valueOf(name));
+    const owner = name === 'proxy-authorization' ? connected : url;
+    if (value !== undefined && !credentials.some((c) => c.name === name)) credentials.push({ name, owner });
+  }
+  return credentials;
+}
+
+function createRedirectTracker(registry) {
+  // The redirect whose listeners are running, while they run.
+  let current = null;
+  const names = () => redirectCredentialNames(registry);
+  // One request follows one redirect: the first to claim it. A request whose origin cannot be worked out
+  // has the credentials taken off as for another origin, and leaves the redirect to the request that
+  // follows it.
+  const claim = (follow, hop) => {
+    if (!follow.unknown) follow.redirect.used = true;
+    follow.claimed = true;
+    hop.carried = follow.carried;
+  };
+  return {
+    // The arguments to send: without the credentials a followed redirect may not carry on. A request made
+    // in the listeners to the Location's origin that does not send a credential yet is still a candidate
+    // (`follow`): one it sets before it is sent makes it the redirect followed.
+    prepare(args, protocol) {
+      const none = { args, carried: null, follow: null };
+      const redirect = current;
+      if (!redirect || redirect.used || registry.screens.size === 0) return none;
+      const index = optionsIndex(args);
+      const options = index < 0 ? undefined : args[index];
+      if (options?.socketPath) return none;
+      const target = extractHttpTarget(args, protocol);
+      const next = target ? requestUrl(target, options) : null;
+      if (next && redirect.origins !== null && !redirect.origins.has(next.origin)) return none;
+      // Each credential of the redirect, judged for this request by name; a cookie by the name of each pair.
+      const { deny, cookieDeny, carried } = credentialsFor(redirect, next, target ? connectedOrigin(target) : null);
+      const hop = { args, carried: null, follow: { redirect, carried, deny, cookieDeny, claimed: false, unknown: next === null } };
+      const credentialNames = new Set(redirect.credentials.map((credential) => credential.name));
+      const configured = options?.headers;
+      const entries = headerEntries(configured);
+      // `auth`, or a URL's user and password where it is not given, is sent as Authorization.
+      let fromUrl = null;
+      try {
+        if (typeof args[0] === 'string' || args[0] instanceof URL) fromUrl = new URL(String(args[0]));
+      } catch {
+        fromUrl = null;
+      }
+      const auth = options?.auth !== undefined && options?.auth !== null ? typeof options.auth === 'string'
+        : Boolean(fromUrl && (fromUrl.username || fromUrl.password));
+      // A header with no value is not sent: Node refuses it, and it is left for Node to refuse.
+      const sent = ([name, value]) => typeof name === 'string' && value !== undefined && value !== null;
+      const sends = (auth && credentialNames.has('authorization'))
+        || entries.some((entry) => sent(entry) && credentialNames.has(entry[0].toLowerCase()));
+      if (!sends) return hop;
+      claim(hop.follow, hop);
+      let changed = false;
+      const kept = [];
+      for (const entry of entries) {
+        const key = sent(entry) ? entry[0].toLowerCase() : undefined;
+        if (key !== undefined && deny.has(key)) {
+          changed = true;
+          continue;
+        }
+        if (key === 'cookie' && cookieDeny.size > 0) {
+          const value = cookieWithout(entry[1], cookieDeny);
+          if (value === entry[1]) kept.push(entry);
+          else {
+            changed = true;
+            if (value !== undefined) kept.push([entry[0], value]);
+          }
+          continue;
+        }
+        kept.push(entry);
+      }
+      const dropAuth = auth && deny.has('authorization');
+      if (!changed && !dropAuth) return hop;
+      const copy = { ...options };
+      if (changed) copy.headers = !Array.isArray(configured) ? Object.fromEntries(kept) : Array.isArray(configured[0]) ? kept : kept.flat();
+      if (dropAuth) copy.auth = undefined;
+      const out = [...args];
+      if (index < 0) out.splice(1, 0, copy);
+      else out[index] = copy;
+      hop.args = out;
+      return hop;
+    },
+    // A request holds its 3xx answer while its listeners run, where it sent a credential or carried one
+    // taken off. A request that may be the redirect followed keeps the credentials it may not carry off
+    // while its headers can still change. Where it went and what it sent are worked out only when a 3xx
+    // answer comes, from its arguments as they were when it was made and its headers as it holds them.
+    watch(request, hop, args, protocol) {
+      if (registry.screens.size === 0 || !request || typeof request.emit !== 'function' || typeof request.getHeader !== 'function') return;
+      if (hop.follow) {
+        const { follow } = hop;
+        const credentialNames = new Set(follow.redirect.credentials.map((credential) => credential.name));
+        // Only while the redirect's listeners run can a request become the redirect followed.
+        const mayClaim = () => !follow.claimed && !follow.redirect.used && current === follow.redirect;
+        // A credential set while the request was built (by an agent, say) and not given in its options.
+        try {
+          if (mayClaim() && [...credentialNames].some((name) => request.getHeader(name) !== undefined)) claim(follow, hop);
+          if (follow.claimed && !request.headersSent) {
+            for (const name of follow.deny) if (request.getHeader(name) !== undefined) request.removeHeader(name);
+            const cookie = request.getHeader('cookie');
+            if (follow.cookieDeny.size > 0 && cookie !== undefined) {
+              const value = cookieWithout(cookie, follow.cookieDeny);
+              if (value === undefined) request.removeHeader('cookie');
+              else if (value !== cookie) request.setHeader('cookie', value);
+            }
+          }
+        } catch {
+          // Headers already written cannot change.
+        }
+        for (const method of ['setHeader', 'appendHeader']) {
+          const original = request[method];
+          if (typeof original !== 'function') continue;
+          request[method] = function (name, value) {
+            const key = typeof name === 'string' ? name.toLowerCase() : undefined;
+            if (!this.headersSent && credentialNames.has(key)) {
+              if (mayClaim()) claim(follow, hop);
+              if (follow.claimed && follow.deny.has(key)) return this;
+              if (follow.claimed && key === 'cookie' && follow.cookieDeny.size > 0 && value !== undefined && value !== null) {
+                const kept = cookieWithout(value, follow.cookieDeny);
+                if (kept !== undefined) return original.call(this, name, kept);
+                // Setting nothing in place of a Cookie leaves none; appending nothing adds none.
+                if (method === 'setHeader' && this.getHeader('cookie') !== undefined) this.removeHeader('cookie');
+                return this;
+              }
+            }
+            return original.call(this, name, value);
+          };
+        }
+      }
+      const made = argumentsAsMade(args);
+      const emit = request.emit;
+      const watched = function (type, response) {
+        const redirect = type === 'response' && HTTP_REDIRECTS.has(response?.statusCode)
+          ? redirectOf(this, made, protocol, response, hop, names())
+          : null;
+        if (!redirect) return Reflect.apply(emit, this, arguments);
+        const outer = current;
+        current = redirect;
+        try {
+          return Reflect.apply(emit, this, arguments);
+        } finally {
+          current = outer;
+        }
+      };
+      try {
+        Object.defineProperty(request, 'emit', { value: watched, writable: true, configurable: true, enumerable: false });
+      } catch {
+        // A request that takes no own property is not watched.
+      }
+    },
+  };
+}
+
+/**
+ * Subscribes the undici redirect guard (./egress-undici.js) to undici's request channels, where the
+ * runtime has them. Returns the release, or null.
+ */
+async function subscribeUndiciRedirects(registry) {
+  let dc;
+  let createUndiciRedirectTracker;
+  try {
+    // Named through a variable: a bundler for an edge target (Next.js middleware, say) refuses a builtin it
+    // does not know when the name is written out, and this runs only where the runtime has it.
+    const name = 'node:diagnostics_channel';
+    const channels = globalThis.process?.getBuiltinModule?.(name) ?? (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ name));
+    dc = channels.default ?? channels;
+    ({ createUndiciRedirectTracker } = await import('./egress-undici.js'));
+  } catch {
+    return null;
+  }
+  if (typeof dc?.channel !== 'function') return null;
+  const tracker = createUndiciRedirectTracker(registry);
+  const create = dc.channel('undici:request:create');
+  const headers = dc.channel('undici:request:headers');
+  create.subscribe(tracker.create);
+  headers.subscribe(tracker.answered);
+  return () => {
+    create.unsubscribe(tracker.create);
+    headers.unsubscribe(tracker.answered);
+    return true;
+  };
+}
+
+/**
+ * The value of a header a request sent: as it holds it, or, where its headers were given as a list,
+ * which Node writes out as given and does not hold, from that list (a list of values where it repeats).
+ */
+function sentHeader(request, headers, name) {
+  const held = request.getHeader(name);
+  if (held !== undefined || !Array.isArray(headers)) return held;
+  const values = headerEntries(headers)
+    .filter(([key, value]) => typeof key === 'string' && key.toLowerCase() === name && value !== undefined && value !== null)
+    .map(([, value]) => value);
+  return values.length === 0 ? undefined : values.length === 1 ? values[0] : values.flat();
+}
+
+/**
+ * The origins a client may follow a Location to, from the URL it was sent to: as the WHATWG URL parser
+ * reads it (fetch, undici, got) and as the legacy url.resolve reads it (node-fetch 2, follow-redirects
+ * and so axios, needle, superagent): ends trimmed, backslashes as slashes, and an http or https scheme
+ * with no slashes after it (`HTTP:host/x`) still naming a host, which WHATWG reads as a path when the
+ * scheme is the base's. null where a reading cannot be worked out (a Location one parser refuses): the
+ * credentials are then judged for any request that follows. An empty set where no reading is http or
+ * https, which none of these clients follows.
+ */
+export function locationOrigins(location, base) {
+  const origins = new Set();
+  let unsure = false;
+  const add = (text) => {
+    try {
+      const url = new URL(text);
+      if (url.protocol === 'http:' || url.protocol === 'https:') origins.add(url.origin);
+    } catch {
+      unsure = true;
+    }
+  };
+  try {
+    const url = new URL(location, base);
+    if (url.protocol === 'http:' || url.protocol === 'https:') origins.add(url.origin);
+  } catch {
+    unsure = true;
+  }
+  // eslint-disable-next-line no-control-regex
+  const text = location.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/\\/g, '/');
+  const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(text);
+  let protocol = base.protocol;
+  let authority = null;
+  if (scheme) {
+    protocol = `${scheme[1].toLowerCase()}:`;
+    if (protocol === 'http:' || protocol === 'https:') {
+      const rest = text.slice(scheme[0].length);
+      authority = rest.replace(/^\/+/, '');
+      // Without slashes, a scheme the base has is read as a path by some resolvers.
+      if (!rest.startsWith('/') && protocol === base.protocol) origins.add(base.origin);
+    }
+  } else if (text.startsWith('//')) authority = text.slice(2);
+  else origins.add(base.origin);
+  if (authority !== null) {
+    const end = authority.search(/[/?#]/);
+    const host = end < 0 ? authority : authority.slice(0, end);
+    add(`${protocol}//${host.slice(host.lastIndexOf('@') + 1)}/`);
+  }
+  return unsure ? null : origins;
+}
+
+/**
+ * The redirect a 3xx answer is: the origins a client may follow the Location to (null: any) and the
+ * credentials sent, or null. `made` is the
+ * request's arguments as it was made with them.
+ */
+function redirectOf(request, made, protocol, response, hop, credentialNames) {
+  try {
+    if (!response || !HTTP_REDIRECTS.has(response.statusCode)) return null;
+    const location = response.headers?.location;
+    if (typeof location !== 'string') return null;
+    const target = extractHttpTarget(made, protocol);
+    const index = optionsIndex(made);
+    const headers = index < 0 ? undefined : made[index].headers;
+    const sentTo = target ? requestUrl(target, index < 0 ? undefined : made[index]) : null;
+    if (!sentTo) return null;
+    const url = sentTo.href;
+    const connected = connectedOrigin(target);
+    const origins = locationOrigins(location, sentTo);
+    if (origins !== null && origins.size === 0) return null;
+    // The credentials carried along the chain keep the owner they were first sent to; a cookie, by name,
+    // the owner it was first sent to, so a pair a cookie jar adds for a later host is that host's.
+    const credentials = redirectCredentials(hop.carried, credentialNames, (name) => sentHeader(request, headers, name), url, connected);
+    return credentials.length > 0 ? { origins, credentials } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The destination a `request(url[, options][, cb])` / `request(options[, cb])` call connects to.
  *
@@ -914,16 +1664,16 @@ function patchHttpModule(http, registry, protocol) {
  * carries on top — so an `options.hostname` or `port` beats the URL's. `hostname` beats `host`, and an
  * absent host is `localhost`.
  */
-function extractHttpTarget(args) {
+function extractHttpTarget(args, defaultProtocol) {
   const first = args[0];
   try {
     if (typeof first === 'string' || first instanceof URL) {
       const url = new URL(String(first));
       const opts = args.find((a) => a && typeof a === 'object' && !(a instanceof URL));
 
-      return targetOf({ ...optionsFromUrl(url), ...(opts ?? {}) });
+      return targetOf({ ...optionsFromUrl(url), ...(opts ?? {}) }, defaultProtocol);
     }
-    if (first && typeof first === 'object') return targetOf(first);
+    if (first && typeof first === 'object') return targetOf(first, defaultProtocol);
   } catch {
     /* fall through */
   }
@@ -962,9 +1712,11 @@ function scopeHttpArguments(args, defaultProtocol, policies, transportVerifiable
   // A custom socket factory can connect independently of the supplied authority.
   const unverifiedTransport = options.socketPath || typeof options.createConnection === 'function'
     || !transportVerifiable(options);
-  let origin = unverifiedTransport || options.method?.toUpperCase() === 'CONNECT' || (path && !String(path).startsWith('/'))
+  // The origin of the host and port connected to: through a forward proxy, the proxy's own.
+  const connected = unverifiedTransport ? null : httpOrigin(protocol, `${authority}:${port}`);
+  let origin = options.method?.toUpperCase() === 'CONNECT' || (path && !String(path).startsWith('/'))
     ? null
-    : httpOrigin(protocol, `${authority}:${port}`);
+    : connected;
 
   const configured = options.headers;
   let entries = [];
@@ -976,22 +1728,22 @@ function scopeHttpArguments(args, defaultProtocol, policies, transportVerifiable
   for (const [name, value] of entries) {
     if (typeof name === 'string' && name.toLowerCase() === 'host') origin = originWithHost(origin, value);
   }
-  const denied = restrictedCredentials(policies, origin);
-  if (!denied.size) return { args, origin };
+  const denied = restrictedCredentials(policies, origin, connected);
+  if (!denied.size) return { args, origin, connected };
   const filtered = entries.filter(([name]) => typeof name !== 'string' || !denied.has(name.toLowerCase()));
   const stripAuth = denied.has('authorization') && (options.auth || source?.username || source?.password);
-  if (entries.length === filtered.length && !stripAuth) return { args, origin };
+  if (entries.length === filtered.length && !stripAuth) return { args, origin, connected };
   const scoped = { ...options };
   if (filtered.length !== entries.length) scoped.headers = Array.isArray(configured) ? filtered.flat() : Object.fromEntries(filtered);
   if (stripAuth) scoped.auth = undefined;
   const result = [...args];
   if (args[index] === options) result[index] = scoped;
   else result.splice(index, 0, scoped);
-  return { args: result, origin };
+  return { args: result, origin, connected };
 }
 
-function scopeHttpInstance(request, origin, policies) {
-  let denied = restrictedCredentials(policies, origin);
+function scopeHttpInstance(request, origin, connected, policies) {
+  let denied = restrictedCredentials(policies, origin, connected);
   for (const method of ['setHeader', 'appendHeader']) {
     const original = request[method];
     if (typeof original !== 'function') continue;
@@ -1001,7 +1753,7 @@ function scopeHttpInstance(request, origin, policies) {
       const result = original.call(this, name, value);
       if (key === 'host' && origin !== null && (method === 'appendHeader' || originWithHost(origin, value) === null)) {
         origin = null;
-        denied = restrictedCredentials(policies, origin);
+        denied = restrictedCredentials(policies, origin, connected);
         for (const header of denied) this.removeHeader(header);
       }
       return result;
@@ -1019,14 +1771,18 @@ function optionsFromUrl(url) {
   return options;
 }
 
-function targetOf(options) {
+/**
+ * Where a request goes. Its protocol, where the options give none, is its default agent's, then that of
+ * the module it was made with (`defaultProtocol`), as Node picks it; http: where neither is known.
+ */
+function targetOf(options, defaultProtocol) {
   const host = normalizeHost(options.hostname || options.host) || 'localhost';
-  const protocol = options.protocol || 'http:';
+  const protocol = options.protocol || options._defaultAgent?.protocol || defaultProtocol || 'http:';
   const port = options.port ? `:${options.port}` : '';
   const path = options.path || '/';
   const authority = host.includes(':') ? `[${host}]` : host;
 
-  return { url: `${protocol}//${authority}${port}${path}`, host, method: options.method || 'GET' };
+  return { url: `${protocol}//${authority}${port}${path}`, origin: `${protocol}//${authority}${port}`, host, method: options.method || 'GET' };
 }
 
 // Extract the bare host from a node http(s) options `host`/`hostname`, WITHOUT mangling IPv6.
@@ -1125,6 +1881,7 @@ export function withScreeningLookup(args, target, block, lookup, skip) {
       return cb(err);
     }
   };
+  screeningLookup[SCREENING] = true;
   return injectLookupOption(args, screeningLookup);
 }
 
@@ -1154,4 +1911,154 @@ function injectLookupOption(args, lookup) {
   const cbIdx = rest.findIndex((a) => typeof a === 'function');
   if (cbIdx === -1) return [first, { lookup }, ...rest];
   return [first, ...rest.slice(0, cbIdx), { lookup }, ...rest.slice(cbIdx)];
+}
+
+// What the guard's own fetch calls carry in their context: the hosts the call goes to and the addresses
+// already screened for them. Shared by name, so every copy of this module reads every copy's record.
+const OUTBOUND = Symbol.for('patchstack.connect.outbound');
+
+/** The outbound record of the fetch call this code runs in, or null. */
+/** An address the pre-screen passed for a name, as the outbound record keeps it. */
+function checkedKey(host, address) {
+  return `${normalizeHost(host)}\u0000${normalizeHost(String(address))}`;
+}
+
+function outboundRecord(registry) {
+  try {
+    const store = registry.context?.getStore();
+    const record = store && typeof store === 'object' ? store[OUTBOUND] : null;
+    if (record && record.hosts instanceof Set && record.addresses instanceof Set) return record;
+    const shared = registry.shared;
+    return shared && shared.calls > 0 ? shared : null;
+  } catch {
+    return null;
+  }
+}
+// A resolver that already screens what it returns.
+const SCREENING = Symbol.for('patchstack.connect.screening-lookup');
+
+/**
+ * An AsyncLocalStorage for the outbound context: on Node 24 and later, where it costs a promise nothing.
+ * Null before that, and where the runtime has none: the calls in flight then share one record.
+ */
+async function outboundContext() {
+  try {
+    const major = Number(String(globalThis.process?.versions?.node ?? '').split('.')[0]);
+    if (!(major >= 24)) return null;
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    return typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The host, port and options of a `Socket.prototype.connect` call, in the forms Node accepts: the
+ * normalised array `net.connect` passes, an options object, or `(port[, host][, callback])`. Null for a
+ * Unix socket or a named pipe, which reach no network address.
+ */
+function socketTarget(args) {
+  const first = args[0];
+  let options;
+  if (Array.isArray(first)) options = first[0];
+  else if (first && typeof first === 'object') options = first;
+  else if (typeof first === 'number' || (typeof first === 'string' && /^\d+$/.test(first))) {
+    options = { port: first, host: typeof args[1] === 'string' ? args[1] : undefined };
+  } else return null;
+  // Node opens a pipe only for a path it can use; an empty one connects over TCP to host and port.
+  if (!options || typeof options !== 'object' || options.path) return null;
+  const host = normalizeHost(options.host || 'localhost');
+  const authority = host.includes(':') ? `[${host}]` : host;
+  return { options, host, url: `tcp://${authority}:${options.port ?? ''}`, method: 'CONNECT' };
+}
+
+/** The arguments with `lookup` set on the connection's options, in the form they came in. */
+function withSocketLookup(args, options, lookup) {
+  const first = args[0];
+  if (Array.isArray(first)) {
+    const copy = first.slice();
+    // `net.connect` marks its normalised arguments with a symbol; the copy carries it too.
+    for (const key of Object.getOwnPropertySymbols(first)) copy[key] = first[key];
+    copy[0] = { ...options, lookup };
+    return [copy, ...args.slice(1)];
+  }
+  if (first && typeof first === 'object') return [{ ...options, lookup }, ...args.slice(1)];
+  const callback = args.find((a) => typeof a === 'function');
+  return callback ? [{ ...options, lookup }, callback] : [{ ...options, lookup }];
+}
+
+/** Whether a registered screen asked for every connection. */
+function hasSocketScreens(registry) {
+  for (const each of registry.screens) if (each.sockets) return true;
+  return false;
+}
+
+function patchSocketConnect(net, registry) {
+  const Socket = net?.Socket;
+  const original = Socket?.prototype?.connect;
+  if (typeof original !== 'function' || original.__patchstackGuarded || typeof net.isIP !== 'function') return null;
+  const guardedConnect = function connect(...args) {
+    if (registry.screens.size === 0) return Reflect.apply(original, this, args);
+    const record = outboundRecord(registry);
+    if (record === null && !hasSocketScreens(registry)) return Reflect.apply(original, this, args);
+    let target;
+    try {
+      target = socketTarget(args);
+    } catch {
+      target = null;
+    }
+    if (!target) return Reflect.apply(original, this, args);
+    // A connection to a host a screened fetch goes to answers to every screen, for the addresses the
+    // pre-screen did not already check (a second answer from DNS); any other connection (a proxy on the
+    // way, a client the application runs alongside) only to the screens that asked for every connection.
+    const ofCall = record !== null && record.hosts.has(target.host);
+    const screens = ofCall ? [...registry.screens] : [...registry.screens].filter((each) => each.sockets);
+    if (screens.length === 0) return Reflect.apply(original, this, args);
+    if (net.isIP(target.host) !== 0) {
+      // A literal address the fetch named was screened as its host already.
+      if (ofCall && !screens.some((each) => each.sockets)) return Reflect.apply(original, this, args);
+      if (anyRefuses(screens, target.url, target.host, target.method)) {
+        const error = refusal(target.host);
+        // As a failed connection reports itself: asynchronously, through the socket.
+        // Read through `globalThis`: edge bundlers warn on `process.nextTick`, and this runs on Node only.
+        const { nextTick } = globalThis.process;
+        nextTick(() => this.destroy(error));
+        return this;
+      }
+      return Reflect.apply(original, this, args);
+    }
+    const resolving = screens.filter((each) => each.dns && !each.dns.isExempt(target.host));
+    const own = target.options.lookup;
+    // Nothing to resolve through, or a resolver that already screens: the connection goes on as it came.
+    if (resolving.length === 0 || (typeof own === 'function' && own[SCREENING] === true)) return Reflect.apply(original, this, args);
+    // An address the pre-screen already checked for this call is not asked about, or reported, twice by
+    // the screens that judged the call's URL and method. The screens that asked for every connection judge
+    // this one as a connection, to its port: where the calls in flight share one record (Node before 24),
+    // it may be another client's connection to the same host.
+    const block = (url, host, method) => {
+      const checked = ofCall && record.addresses.has(checkedKey(target.host, host));
+      return anyRefuses(checked ? resolving.filter((each) => each.sockets) : resolving, url, host, method);
+    };
+    const skip = (reason, detail) => {
+      for (const each of resolving) each.skip(reason, detail);
+    };
+    let screened;
+    try {
+      // `withScreeningLookup` composes with a resolver the options carry, and hands back new options.
+      const [options] = withScreeningLookup([target.options], target, block, resolving[0].dns.lookup, skip);
+      screened = withSocketLookup(args, target.options, options.lookup);
+    } catch {
+      // The connection goes ahead with its addresses unscreened: said, as every other skip is.
+      skip('screen-failed', { host: target.host });
+      screened = args;
+    }
+    return Reflect.apply(original, this, screened);
+  };
+  guardedConnect.__patchstackGuarded = true;
+  Socket.prototype.connect = guardedConnect;
+  return () => {
+    if (Socket.prototype.connect !== guardedConnect) return false;
+    Socket.prototype.connect = original;
+    return true;
+  };
 }

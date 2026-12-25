@@ -219,6 +219,8 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       // A lockfile that names a package package.json does not makes `pnpm approve-builds` fail.
       expect(readFileSync(path.join(project, 'pnpm-lock.yaml'), 'utf8')).toBe("lockfileVersion: '9.0'\n");
       expect(result.stderr).toContain('setup put pnpm-lock.yaml back as it was');
+      // The decision the person has to make comes first; the lockfile note is housekeeping after it.
+      expect(result.stderr.indexOf('\n  pnpm approve-builds\n')).toBeLessThan(result.stderr.indexOf('setup put pnpm-lock.yaml back as it was'));
     } finally {
       rmSync(project, { recursive: true, force: true });
       rmSync(fakeBin, { recursive: true, force: true });

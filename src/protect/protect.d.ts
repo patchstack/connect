@@ -18,6 +18,11 @@ export interface SynchronizationStatus {
   mapRules: "ready" | "pending" | "unknown";
   etag: string | null;
   lastCheckedAt: number | null;
+  /** When the rules service last delivered or confirmed the rules in force (epoch ms): the time of the last
+   *  clean fetch, the cached entry's stamp, or the `_patchstack.fetched_at` stamp setup writes into the
+   *  guard's rules file. Null when unknown. A guard with a live source warns once, through `onError` or the
+   *  console, when this is more than 24 hours old. */
+  rulesFetchedAt: number | null;
   source: {ok: boolean; origin: "api" | "cache" | "bundled" | "empty"; reason?: string};
   mode: "block" | "dry-run";
   devSync: boolean;
@@ -331,10 +336,10 @@ export interface CreateProtectionOptions {
   /** Optional transport for site UUID rule delivery and its credential exchange. */
   ruleFetchImpl?: typeof fetch;
   /**
-   * Re-fetch and hot-swap the live rules every N ms. For long-lived runtimes that aren't restarted
-   * on change (an AI builder's sandbox/preview) so a rule that becomes relevant after boot still
-   * applies. Default 0 (off) — a real deploy restarts the process, which re-fetches anyway. Only
-   * meaningful with a live source (`siteUuid`/`token`).
+   * Re-fetch and hot-swap the live rules every N ms, so a rule published after boot applies without a
+   * restart. Only meaningful with a live source (`siteUuid`/`token`), where it defaults to 300000 (5 minutes);
+   * set 0 to turn refreshing off. The default interval asks only with a credential, adds no 30-second background
+   * check on requests, and does not re-post the dependency manifest (see `reportManifest`).
    */
   refreshMs?: number;
   /** Refresh stale rules on incoming requests, including after a host resumes a frozen instance.
@@ -359,8 +364,9 @@ export interface CreateProtectionOptions {
    * During a refresh, also re-post the dependency manifest (the runtime counterpart to `scan`) so a
    * dependency added after boot — e.g. via `npm install <pkg>`, which fires no npm lifecycle hook —
    * is reported and enforced without a restart. Defaults on when a `siteUuid` is set; set false to
-   * refresh rules only. Only meaningful with a Patchstack for JavaScript `siteUuid` and a refresh path: `refreshMs > 0` or a
-   * refresh secret. A manual `refresh()` re-posts too when either is configured.
+   * refresh rules only. Only meaningful with a Patchstack for JavaScript `siteUuid` and a refresh path the
+   * caller configured: an explicit `refreshMs > 0` or a refresh secret. A manual `refresh()` re-posts too
+   * when either is configured. The scaffolded guards set it false.
    */
   reportManifest?: boolean;
   /** Directory the manifest re-scan reads the lockfile from during a refresh. Default process.cwd(). */
@@ -422,8 +428,9 @@ export interface CreateProtectionOptions {
     header?: string;
     isTrusted?: (ip: string) => boolean;
   };
-  /** How long the boot-time rules fetch may take before the guard starts on its cache or bundled
-   *  fallback. Default 5000ms. Refreshes use `refreshTimeoutMs`. */
+  /** How long boot may wait for its rules before the guard starts on its cache or bundled fallback: the
+   *  credential exchange, the rules request and any retry share this one budget. Default 5000ms. Refreshes
+   *  use `refreshTimeoutMs`. */
   bootTimeoutMs?: number;
   /** How long a refresh's rules fetch may take. Default 30000ms. */
   refreshTimeoutMs?: number;
@@ -434,14 +441,18 @@ export interface CreateProtectionOptions {
   /**
    * Apply the valid part of a live rules update when some of its rules fail validation. By default the
    * whole update is refused, the previous rules stay in force and the response is not cached; either
-   * way every rejected rule is reported through `onRuleRejected`.
+   * way every rejected rule is reported through `onRuleRejected`. A rule refused only for using
+   * vocabulary newer than this package never refuses the update: it alone is left out.
    */
   acceptPartialBundle?: boolean;
   /** Permit whitelist entries with no `rule_id`, which apply to every rule. Refused by default. */
   allowGlobalWhitelists?: boolean;
   /** Called for each delivered rule that failed validation and is not enforced. Without it, rejections
-   *  are written to the console. */
-  onRuleRejected?: (rejection: { id: string | number; reason: string; accepted?: boolean }) => void;
+   *  are written to the console. `accepted: false` means the whole live update was refused for it.
+   *  `unsupported: true` means the rule uses vocabulary newer than this package (a match type, source,
+   *  phase, action, mutation or scope key it does not know): that rule alone is left out (a rule with the same
+   *  id the guard already ran keeps its previous version), and the rest of the update applies. */
+  onRuleRejected?: (rejection: { id: string | number; reason: string; accepted?: boolean; unsupported?: boolean }) => void;
   /** Called each time the guard passes something through without inspecting it (an oversized or
    *  encoded body, a live stream, a binary body, an outbound call it could not resolve). `detail` carries
    *  operational context such as sizes and hostnames — keep it server-side. `protection.coverage()`
@@ -489,13 +500,30 @@ export interface CreateProtectionOptions {
    * vendors a rule against a fixed fixture, or a build that generates both together.
    */
   trustLocalRuleScope?: boolean;
-  /** Opt in to wrapping global fetch to screen the app's outbound calls (SSRF). */
+  /**
+   * Screen the app's outbound calls (SSRF): wraps the global fetch and, on Node, node:http/https and the
+   * connections they open. `true` installs it now with the configured egress rules. Left unset, it is
+   * installed while the rules the live rules service delivered carry egress rules and its explicit opt-in
+   * (`egress_enabled`), with those rules alone, and released when they stop; bundled rules
+   * never install it. Installed that way, the built-in internal-address rules do not apply: they refuse
+   * loopback, private, link-local and metadata addresses a site may call on purpose (cloud credential
+   * lookups at 169.254.169.254 and 169.254.170.2, internal services). Set `true`, with `allowHosts` for
+   * the internal hosts the app calls, to screen with them. `false` keeps it off, and
+   * `PATCHSTACK_EGRESS=0` keeps it off whatever this says.
+   */
   egress?: boolean;
+  /**
+   * Screen every TCP and TLS connection the process opens with the egress rules (database and cache
+   * clients included), not only those of the outbound calls the egress guard wraps. Such a connection is
+   * screened on the addresses it resolves to, as `tcp://host:port` with method `CONNECT`. Default false.
+   */
+  egressSockets?: boolean;
   /** Additional credentials to strip from cross-origin redirects followed by the egress Fetch guard.
    * Header names are case-insensitive. Active guards combine their configured names. */
   redirectSensitiveHeaders?: readonly string[];
   /** Exact destination origins allowed to receive a configured header on guarded Fetch or Node HTTP requests.
    * Header names are case-insensitive. An empty origin list suppresses that header on every guarded call.
+   * On Node HTTP, `proxy-authorization` is checked against the origin of the proxy connected to.
    * Custom Fetch dispatchers and Node HTTP/HTTPS agents are trusted to honor the checked origin.
    * Node Unix sockets and per-request socket factories receive no scoped headers. */
   egressCredentialOrigins?: Readonly<Record<string, readonly string[]>>;

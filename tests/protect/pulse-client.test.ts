@@ -41,6 +41,19 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Response-Body-Framing']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Deep-Key']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Raw-Request']).toBe('1');
+    // Said only by a guard that reads the egress opt-in.
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Egress']).toBeUndefined();
+  });
+
+  it('says it reads the egress opt-in on an authenticated request, when told to', async () => {
+    clearPulseToken();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(RULES), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await new PulseRuleClient({ siteUuid: 'abc-123', baseUrl: 'https://x.test/monitor/pulse', pulseAuth: 'the-secret-987', egress: true }).getRules();
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Egress']).toBe('1');
   });
 
   it('fetches unauthenticated when no credential is configured', async () => {

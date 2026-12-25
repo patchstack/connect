@@ -6,43 +6,77 @@ import { writeProjectFileSync } from '../../safe-file.js';
 
 // Fingerprints of public generated helpers. Only the baked site identity is excluded.
 const PREVIOUS: Record<string, string | readonly string[]> = {
-  'generic-guard.ts': '2c6bb8324b909e646049c36725704b474a8bfb1b6849c392eb3462eed83727e9',
-  'generic-guard.js': '42357bcf0cb0541e584821d03e06ced28f98d4ef91a76a50e39008ef18c63709',
-  'generic-guard.cjs': '8de21893474a3139eff9e8fc48a0c13e976e64421281db9e8e93b0c0549361b8',
-  'express-guard.ts': '6c30cc82b7cbd3fee62d423fcb20b27eba1d6cc1ed054efcf9d64eb360bc7b17',
-  'express-guard.js': 'bce7c76a061297621791d4ebf838449e3880d05f333588fed7bf88431d1e712e',
-  'express-guard.cjs': '3a6430f00fc159c28a897e700cc492c306f39b556f0f4cb4b1e718993b6c40b4',
+  'generic-guard.ts': [
+    '2c6bb8324b909e646049c36725704b474a8bfb1b6849c392eb3462eed83727e9',
+    '8ba904429ef2db5c9f13ffe6ffd4381bbd60a5ef32d6fd9f9873e75520b5ba5a',
+  ],
+  'generic-guard.js': [
+    '42357bcf0cb0541e584821d03e06ced28f98d4ef91a76a50e39008ef18c63709',
+    'a644635902ee7075a0d0bd572c029d053e0256922d9cb1d8b937949f16dce19f',
+  ],
+  'generic-guard.cjs': [
+    '8de21893474a3139eff9e8fc48a0c13e976e64421281db9e8e93b0c0549361b8',
+    '67462a92485de1d30143e45e220291fdc9b500ef3b3eff36c452a2d84299f7d7',
+  ],
+  'express-guard.ts': [
+    '6c30cc82b7cbd3fee62d423fcb20b27eba1d6cc1ed054efcf9d64eb360bc7b17',
+    '5c0a1bb839294a1222eb848d0be514ce371200450de6b5ca7190b95a626780f5',
+  ],
+  'express-guard.js': [
+    'bce7c76a061297621791d4ebf838449e3880d05f333588fed7bf88431d1e712e',
+    'b041024b4f3922060429e9dbb943fc4d93f55df8248392480941587cca8ac172',
+  ],
+  'express-guard.cjs': [
+    '3a6430f00fc159c28a897e700cc492c306f39b556f0f4cb4b1e718993b6c40b4',
+    '19ae07e3a5f916b2c5a0faf0f7d2d4f2f51108305235727160f3a8f08cb053a6',
+  ],
   'fastify-plugin.ts': [
     '5d606cb8f8f2e6fe35b9d377c5568c5a2090a81af9f0acb219ebc15a713792e9',
     '1b995704a608397fd6e2fe47b4e46461299cb444110b2988fd9ebedee9804d05',
     '877d491e982ad43b3f3ab7f70293fd959662d929714b90304a44a9030be745d6',
+    'ceac8833dfe1d3b6156331ab38b5a0f7c970cc5def06471775e383ca7b22b9c3',
   ],
   'fastify-plugin.js': [
     '03327d437513571d53554ca34c84ba170ebeebb5e89c2602ae340fb82178ab48',
     '71bcd3699bad8fba0fa347332c6739219d2e3cf7a594a85442fe853f23ab5d53',
     '18ea5c583badf23d4b7d893d1ed3246962286b1ce930b5cdc3abbee5b4c5df55',
+    '3ccbec4024d6f2b2549d14076f1156eb6f76461e3fc5a29c3d698aad8d7852d1',
   ],
   'fastify-plugin.cjs': [
     'b3754bf023ebb5f2a22e0a95cfe74bb783034ec3db9ce61a3e7202237e09e1dd',
     'fd90ef3a4be1234307e3b631d1ac7e898b24a025043c928b7ae48189f19af45d',
     '88fa3ceb74548b68b1236bc7fa417ed4f7132a8888e7009cd7e7af649e991286',
+    '2f9c07a3059630b139a646219d0ccb319529f4f3106c5c61415a68166173db6f',
   ],
-  'guard.ts': '270e29769f5a7b3ab70ee39970be5a4e150e1b3949877687dca1ed83596afae7',
-  'sveltekit-hooks.ts': '0a68389ac9018dc0ab5805356ad78301f039cb4c701bf642e7f986cc959da990',
-  'astro-middleware.ts': 'f217e302fb7019de451c7538e9266a5ce38aa6a6651072b6291d4593b31f60ce',
+  'guard.ts': [
+    '270e29769f5a7b3ab70ee39970be5a4e150e1b3949877687dca1ed83596afae7',
+    '9936b7905f69539ab8cfeaa6596e99d59c3657b6c737abb0b4cffb7986f60459',
+  ],
+  'sveltekit-hooks.ts': [
+    '0a68389ac9018dc0ab5805356ad78301f039cb4c701bf642e7f986cc959da990',
+    '846b8b8de7f680a4ea8892e703ac6957b7f4e6c12a79b3b0bc8d8b7863f1d6af',
+  ],
+  'astro-middleware.ts': [
+    'f217e302fb7019de451c7538e9266a5ce38aa6a6651072b6291d4593b31f60ce',
+    'de293ae299ca1bd521238a0433a79fd2fbc14ed144d8e1ef1f5952107992d21b',
+  ],
   'nuxt-middleware.ts': [
     'e377c48cc8c08d20c61c6119bb5f4c8991f0eed3ebd31310b8a0fc6eb5505e4e',
     'c4d1cf018db3d8c25d09b4b042c24059db97af5d0ea1847ddb75ab8f6baa8eae',
     'e2beb775a8bbbac1d5523018910d43b557c090f7f2c8e6bda782e9dedfd78b65',
+    '0669f06d6caded234acc8b3c0abe08dd81bd238d43b3b918505acf007746334f',
   ],
   'next-middleware.ts': [
     '65c163cdb2ddda4fe53c1a3cd20aa6ab63ad7595a66985d9141d595374ecfab3',
     'a1c0c91a8302fe471b9fa557d24ce43e7b37c0ee0eb958c95cefef4a8e2bb6cc',
+    '5596ac4fb57467c5d4ebcaaa22b5942b4c78db861af659905ac692747c19f37d',
   ],
   'next-guard.ts': [
     'e37c4d67619df9d850a7d94b567bd76841b6ac8e774a5b442689482f5374c451',
     'e2ce145198e1868eb8431b0ad79c70d70cae68fad7f35b03aeaaa968f1bf4199',
+    '5b6cacd9e8ea0022dd590c789d02e7d6fc3d38ffe5fa55b7276c41af2ae79d21',
   ],
+  'fetch-guard.ts': '1589a2f3538c4395e4dda65514148bab1d6897d145064f9b77960192f4e7efe9',
 };
 const identity = /const PS_SITE_UUID = "([^"]*)";/;
 const normalized = (source: string) => source.replace(identity, 'const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";');

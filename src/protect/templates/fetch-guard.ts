@@ -28,6 +28,9 @@ async function getProtection(bindings: unknown) {
       rules: fallbackRules as never,
       cacheDir: ".patchstack",
       refreshMs: value("PATCHSTACK_ENVIRONMENT") === "sandbox" ? 15000 : 300000,
+      // The dependency manifest is reported at install and build time; re-posting it from every isolate on
+      // every rule refresh would repeat the same report, so a refresh fetches rules only.
+      reportManifest: false,
       egress: true,
     }).catch(error => { policies.delete(env); throw error; });
     policies.set(env, pending);

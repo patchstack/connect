@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { genericVerify, scaffoldGeneric } from '../../src/protect/install/generic.js';
+import { genericVerify, scaffoldGeneric, wiringPlan } from '../../src/protect/install/generic.js';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
 import { expressAdapter } from '../../src/protect/install/adapters/express.js';
 import { createProtection } from '../../src/protect/runtime.js';
@@ -215,6 +215,22 @@ describe('what counts as the generic guard being wired', () => {
       ].join('\n'),
     });
 
+    expect(genericVerify(cwd).wired).toBe(true);
+  });
+
+  it('is satisfied by the Node http snippet the wiring plan prints', () => {
+    const cwd = scaffolded({
+      'src/server.ts': [
+        'import http from "node:http";',
+        'import { patchstackMiddleware } from "./patchstack/guard";',
+        '',
+        'const handler = (req: http.IncomingMessage, res: http.ServerResponse) => res.end("ok");',
+        'http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res))).listen(3000);',
+        '',
+      ].join('\n'),
+    });
+
+    expect(wiringPlan(cwd, 'src/patchstack')).toContain('http.createServer((req, res) => patchstackMiddleware(');
     expect(genericVerify(cwd).wired).toBe(true);
   });
 

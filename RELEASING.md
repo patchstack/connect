@@ -76,7 +76,7 @@ depends on where the version is:
 - **from `1.0` onward** — a `major`. A caret range then spans every minor, so a
   minor would deliver the break to exactly the installers it has to be kept from.
 
-The release that carries the floor move to `>=20` is therefore **`0.5.0`**:
+The release that carries the floor move to `>=22.12.0` is therefore **`0.6.0`**:
 `gh workflow run Release -f bump=minor`. The workflow cannot infer any of this,
 so it is the caller's to pass.
 

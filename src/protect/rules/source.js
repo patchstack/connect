@@ -11,7 +11,7 @@ import { canonicalBuildId, readBuildStamp } from '../../build-id.js';
 import { BUILD_SCOPE_PROPERTY } from './contract.js';
 import { PatchstackRuleClient } from '../engine/index.js';
 import { PulseRuleClient } from '../engine/pulse-client.js';
-import { validateBundle } from './validate.js';
+import { isUnsupportedVocabulary, validateBundle } from './validate.js';
 import { notify } from '../notify.js';
 
 // A LIVE update is accepted ATOMICALLY. Dropping individual invalid rules is fine for a bundle we
@@ -20,9 +20,21 @@ import { notify } from '../notify.js';
 // a loss of protection, and caching that loss. So: if any rule/whitelist fails validation, reject the
 // whole update, keep last-known-good, report it, and do NOT write the cache. Opt in to the old
 // behaviour with `acceptPartialBundle: true` (metrics still report every drop).
-function liveUpdateRejections(res, options) {
-  if (options.acceptPartialBundle) return [];
-  const { rejected } = validateBundle(
+//
+// One exception: a firewall rule refused only for naming vocabulary this guard does not know (see
+// `isUnsupportedVocabulary`). That rule is newer than the guard, not broken, and refusing the update for it
+// would hold every older guard on its previous rules until the package is upgraded. It alone is dropped and
+// reported; the rest of the update applies and is cached.
+//
+// Where the guard already runs a rule with the same id, that previous version stays in force: a rule moved to
+// newer vocabulary must not lose the protection the older form gave. An update whose rules are ALL unsupported
+// and replaced by nothing is refused as a whole, since accepting it would leave the guard with no rules.
+//
+// Returns `{ refused, unsupported, accepted }`: `refused` non-empty means the whole update is refused;
+// otherwise `accepted` is the response with the unsupported rules left out or kept at their previous version.
+function liveUpdateVerdict(res, options, priorFirewall = []) {
+  if (options.acceptPartialBundle) return { refused: [], unsupported: [], accepted: res };
+  const { bundle, rejected } = validateBundle(
     {
       firewall: Array.isArray(res.firewall) ? res.firewall : [],
       whitelists: Array.isArray(res.whitelists) ? res.whitelists : [],
@@ -30,7 +42,31 @@ function liveUpdateRejections(res, options) {
     },
     { allowGlobalWhitelists: options.allowGlobalWhitelists },
   );
-  return rejected;
+  if (rejected.length === 0) return { refused: [], unsupported: [], accepted: res };
+  if (!rejected.every(isUnsupportedVocabulary)) return { refused: rejected, unsupported: [], accepted: null };
+
+  const previous = new Map();
+  for (const rule of Array.isArray(priorFirewall) ? priorFirewall : []) {
+    const id = ruleId(rule);
+    if (id !== null && !previous.has(id)) previous.set(id, rule);
+  }
+  const kept = rejected.map((r) => previous.get(r.id)).filter((rule) => rule !== undefined);
+  const firewall = [...bundle.firewall, ...kept];
+  if (firewall.length === 0 && Array.isArray(res.firewall) && res.firewall.length > 0) {
+    return { refused: rejected, unsupported: [], accepted: null };
+  }
+
+  return { refused: [], unsupported: rejected, accepted: { ...res, firewall } };
+}
+
+function ruleId(rule) {
+  const id = rule?.id ?? rule?.rule_id;
+  if (id === undefined || id === null) return null;
+  try {
+    return String(id).slice(0, 128);
+  } catch {
+    return null;
+  }
 }
 
 function reportRejections(rejected, options, label) {
@@ -45,6 +81,21 @@ function reportRejections(rejected, options, label) {
     `${label}: rejected the entire update because ${rejected.length} rule(s) failed validation — ` +
     `keeping the previous ruleset and NOT caching this response: ${sample}${rejected.length > 3 ? ', …' : ''}`,
   ), 'onError');
+}
+
+function reportUnsupported(unsupported, options) {
+  const report = options.onRuleRejected;
+  if (typeof report === 'function') {
+    for (const r of unsupported) notify(report, { ...r, unsupported: true }, 'onRuleRejected');
+  }
+  const sample = unsupported.slice(0, 3).map((r) => `${r.id} (${r.reason})`).join('; ');
+  const message =
+    `${unsupported.length} delivered rule(s) failed validation because they use rule features this version of ` +
+    `@patchstack/connect does not support, and are NOT enforced (a rule this guard already ran keeps its previous ` +
+    `version); the rest of the update was applied. Update ` +
+    `@patchstack/connect to enforce them: ${sample}${unsupported.length > 3 ? ', …' : ''}`;
+  if (typeof options.onError === 'function') notify(options.onError, new Error(message), 'onError');
+  else if (typeof report !== 'function') warnOnce(message);
 }
 
 /** A bundle plus the outcome of the attempt that produced it. `source` is never written to the store. */
@@ -68,11 +119,24 @@ function reportRejections(rejected, options, label) {
  * @param {'api'|'cache'|'bundled'|'empty'} origin
  * @param {string} [reason]
  */
-function fromSource(bundle, origin, reason) {
+function fromSource(bundle, origin, reason, fetchedAt = null) {
   return {
     ...bundle,
     source: reason === undefined ? { ok: true, origin } : { ok: false, origin, reason },
+    fetchedAt,
   };
+}
+
+/**
+ * When the rules a caller supplied were fetched, from the `_patchstack.fetched_at` stamp that setup writes
+ * into a guard's rules file. Null when there is no stamp or it is not a time.
+ */
+export function bundledFetchedAt(rules) {
+  const stamp = rules?._patchstack?.fetched_at;
+  if (typeof stamp !== 'string') return null;
+  const ms = Date.parse(stamp);
+
+  return Number.isFinite(ms) && ms > 0 ? ms : null;
 }
 
 /**
@@ -150,18 +214,19 @@ export function withScopedDryRun(bundle, confirmed, reason, options = {}) {
   ];
   const message = `${held} build-scoped rule(s) are detecting only, not blocking: ${explanations.join('; ')}`;
   if (typeof options.onError === 'function') notify(options.onError, new Error(message), 'onError');
-  else warnHeldOnce(message);
+  else warnOnce(message);
 
   return { ...bundle, firewall };
 }
 
-// Rules that detect where they were delivered to block are a protection gap the application may not
-// know it has, so without an `onError` to receive it the reason goes to the console — once per distinct
-// reason, since the same bundle is re-resolved on every refresh.
-const warnedHeld = new Set();
-function warnHeldOnce(message) {
-  if (warnedHeld.has(message)) return;
-  warnedHeld.add(message);
+// Rules that detect where they were delivered to block, and rules this guard cannot run, are protection
+// gaps the application may not know it has, so without an `onError` to receive it the reason goes to the
+// console — once per distinct reason, since the same bundle is re-resolved on every refresh.
+const warned = new Set();
+function warnOnce(message) {
+  if (warned.has(message)) return;
+  if (warned.size >= 256) warned.clear();
+  warned.add(message);
   console.warn(`[patchstack] ${message}. Pass { onError } to handle this yourself.`);
 }
 
@@ -215,55 +280,79 @@ export async function resolveRules(options, store, ctx = {}) {
         ? bundle
         : withScopedDryRun(bundle, identity.id, identity.reason ?? 'these rules name a different map', options);
 
+    // The last update this guard refused, if it answered this same build. Revalidating against it rather
+    // than the cached bundle means an unchanged refused update costs a 304, not a full download per check.
+    const refused = store.refused?.() ?? null;
+    const refusedHere = refused !== null && refused.buildId === identity.id ? refused : null;
+    const bundledAt = bundledFetchedAt(options.rules);
+
     const client = new PulseRuleClient({
       siteUuid: options.siteUuid,
       baseUrl: options.pulseRulesUrl,
-      etag: sameBuild ? prior?.etag : null,
+      etag: refusedHere ? refusedHere.etag : sameBuild ? prior?.etag : null,
+      etagVariant: refusedHere ? refusedHere.variant : prior?.variant ?? null,
       timeoutMs,
       pulseAuth: ctx.pulseAuth,
       fetchImpl: options.ruleFetchImpl,
       detectionState: ctx.detectionState,
       buildId: identity.id,
+      egress: ctx.egress === true,
     });
     const res = await client.getRules();
+    const now = Date.now();
+    // Reached the source and refused what it sent. Not ok: the running rules are not the delivered ones.
+    const keepPrevious = () => {
+      if (prior?.bundle) {
+        return fromSource(served(normalizeBundle(prior.bundle, options), cacheConfirmed), 'cache', 'update rejected', prior.fetchedAt ?? null);
+      }
+      if (options.rules) return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', 'update rejected', bundledAt);
+      return fromSource(emptyBundle(), 'empty', 'update rejected');
+    };
+    if (res.success && res.notModified && refusedHere) {
+      // Still the update refused before, already reported.
+      return keepPrevious();
+    }
     if (res.success && res.notModified && prior?.bundle) {
       // The bundle is unchanged, but corroboration is request-specific and therefore refreshed even on
       // a 304. Persisting the new answer prevents a prior match surviving after the recorded map moves.
       const confirmed = confirmedBy(res, identity.id);
-      await store.write({
-        bundle: prior.bundle,
-        etag: res.etag ?? prior.etag ?? null,
-        buildId: identity.id,
-        matchedBuildId: confirmed,
-      });
-      return { ...fromSource(served(normalizeBundle(prior.bundle, options), confirmed), 'cache'),
-        synchronization: { buildId: identity.id, matched: confirmed !== null, mapRules: confirmed === null ? 'unknown' : res.mapRules, etag: res.etag ?? prior.etag ?? null } };
+      const etag = res.etag ?? prior.etag ?? null;
+      const variant = res.variant ?? prior.variant ?? null;
+      store.noteRefused?.(null);
+      await store.write(
+        { bundle: prior.bundle, etag, variant, fetchedAt: now, buildId: identity.id, matchedBuildId: confirmed },
+        {
+          revalidated: etag === prior.etag && variant === prior.variant && prior.buildId === identity.id
+            && (prior.matchedBuildId ?? null) === confirmed,
+        },
+      );
+      return { ...fromSource(served(normalizeBundle(prior.bundle, options), confirmed), 'cache', undefined, now),
+        synchronization: { buildId: identity.id, matched: confirmed !== null, mapRules: confirmed === null ? 'unknown' : res.mapRules, etag } };
     }
     if (res.success && !res.notModified) {
       const confirmed = confirmedBy(res, identity.id);
-      const rejected = liveUpdateRejections(res, options);
-      if (rejected.length > 0) {
-        reportRejections(rejected, options, 'rule update rejected');
-        // Reached the source and refused what it sent. Not ok: the running rules are not the delivered
-        // ones, and asking again at the normal interval re-downloads the same rejected bundle.
-        if (prior?.bundle) return fromSource(served(normalizeBundle(prior.bundle, options), cacheConfirmed), 'cache', 'update rejected');
-        if (options.rules) return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', 'update rejected');
-        return fromSource(emptyBundle(), 'empty', 'update rejected');
+      const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
+      if (verdict.refused.length > 0) {
+        reportRejections(verdict.refused, options, 'rule update rejected');
+        store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: identity.id });
+        return keepPrevious();
       }
-      const bundle = normalizeBundle(res, options);
+      if (verdict.unsupported.length > 0) reportUnsupported(verdict.unsupported, options);
+      store.noteRefused?.(null);
+      const bundle = normalizeBundle(verdict.accepted, options);
       // The verdict is stored, not the claim: `matchedBuildId` is what the platform confirmed, so a
       // later run cannot read this cache as a corroboration the platform never gave.
-      await store.write({ bundle, etag: res.etag ?? null, buildId: identity.id, matchedBuildId: confirmed });
-      return { ...fromSource(served(bundle, confirmed), 'api'),
+      await store.write({ bundle, etag: res.etag ?? null, variant: res.variant ?? null, fetchedAt: now, buildId: identity.id, matchedBuildId: confirmed });
+      return { ...fromSource(served(bundle, confirmed), 'api', undefined, now),
         synchronization: { buildId: identity.id, matched: confirmed !== null, mapRules: confirmed === null ? 'unknown' : res.mapRules, etag: res.etag ?? null } };
     }
     if (prior?.bundle) {
       notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); using cached bundle`), 'onError');
-      return fromSource(served(normalizeBundle(prior.bundle, options), cacheConfirmed), 'cache', res.error ?? 'no usable response');
+      return fromSource(served(normalizeBundle(prior.bundle, options), cacheConfirmed), 'cache', res.error ?? 'no usable response', prior.fetchedAt ?? null);
     }
     if (options.rules) {
       notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); using bundled fallback`), 'onError');
-      return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', res.error ?? 'no usable response');
+      return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', res.error ?? 'no usable response', bundledAt);
     }
     notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); no cache — running with no rules`), 'onError');
     return fromSource(emptyBundle(), 'empty', res.error ?? 'no usable response');
@@ -286,28 +375,53 @@ export async function resolveRules(options, store, ctx = {}) {
         ? bundle
         : withScopedDryRun(bundle, identity.id, identity.reason ?? 'these rules name a different map', options);
     const prior = await store.read();
-    const client = new PatchstackRuleClient({ token: options.token, baseUrl: options.baseUrl, etag: prior?.etag, timeoutMs });
+    const refused = store.refused?.() ?? null;
+    const bundledAt = bundledFetchedAt(options.rules);
+    const client = new PatchstackRuleClient({
+      token: options.token,
+      baseUrl: options.baseUrl,
+      etag: refused ? refused.etag : prior?.etag,
+      etagVariant: refused ? refused.variant : prior?.variant ?? null,
+      timeoutMs,
+    });
     const res = await client.getRules();
+    const now = Date.now();
+    const keepPrevious = () => {
+      if (prior?.bundle) return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', 'update rejected', prior.fetchedAt ?? null);
+      if (options.rules) return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', 'update rejected', bundledAt);
+      return fromSource(emptyBundle(), 'empty', 'update rejected');
+    };
+    if (res.success && res.notModified && refused) return keepPrevious();
     if (res.success && res.notModified && prior?.bundle) {
-      return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache');
+      const etag = res.etag ?? prior.etag ?? null;
+      const variant = res.variant ?? prior.variant ?? null;
+      store.noteRefused?.(null);
+      await store.write(
+        { bundle: prior.bundle, etag, variant, fetchedAt: now },
+        { revalidated: etag === prior.etag && variant === prior.variant },
+      );
+      return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', undefined, now);
     }
     if (res.success && !res.notModified) {
-      const rejected = liveUpdateRejections(res, options);
-      if (rejected.length > 0) {
-        reportRejections(rejected, options, 'rule update rejected');
-        // Reached the source and refused what it sent. Not ok: the running rules are not the delivered
-        // ones, and asking again at the normal interval re-downloads the same rejected bundle.
-        if (prior?.bundle) return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', 'update rejected');
-        if (options.rules) return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', 'update rejected');
-        return fromSource(emptyBundle(), 'empty', 'update rejected');
+      const verdict = liveUpdateVerdict(res, options, prior?.bundle?.firewall);
+      if (verdict.refused.length > 0) {
+        reportRejections(verdict.refused, options, 'rule update rejected');
+        store.noteRefused?.({ etag: res.etag ?? null, variant: res.variant ?? null, buildId: null });
+        return keepPrevious();
       }
-      const bundle = normalizeBundle(res, options);
-      await store.write({ bundle, etag: res.etag ?? null });
-      return fromSource(remote(bundle), 'api');
+      if (verdict.unsupported.length > 0) reportUnsupported(verdict.unsupported, options);
+      store.noteRefused?.(null);
+      const bundle = normalizeBundle(verdict.accepted, options);
+      await store.write({ bundle, etag: res.etag ?? null, variant: res.variant ?? null, fetchedAt: now });
+      return fromSource(remote(bundle), 'api', undefined, now);
     }
     if (prior?.bundle) {
       notify(options.onError, new Error(`rule fetch failed (${res.error ?? 'no usable response'}); using cached bundle`), 'onError');
-      return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', res.error ?? 'no usable response');
+      return fromSource(remote(normalizeBundle(prior.bundle, options)), 'cache', res.error ?? 'no usable response', prior.fetchedAt ?? null);
+    }
+    if (options.rules) {
+      notify(options.onError, new Error(`rule fetch failed (${res.error ?? 'no usable response'}); using bundled fallback`), 'onError');
+      return fromSource(local(normalizeBundle(options.rules, options)), 'bundled', res.error ?? 'no usable response', bundledAt);
     }
     notify(options.onError, new Error(`rule fetch failed (${res.error ?? 'no usable response'}); no cache — running with no rules`), 'onError');
     return fromSource(emptyBundle(), 'empty', res.error ?? 'no usable response');
@@ -319,11 +433,14 @@ export async function resolveRules(options, store, ctx = {}) {
   if (options.rules) {
     const identity = buildIdentity(options);
     const bundle = normalizeBundle(options.rules, options);
-    if (options.trustLocalRuleScope === true) return fromSource(bundle, 'bundled');
+    const fetchedAt = bundledFetchedAt(options.rules);
+    if (options.trustLocalRuleScope === true) return fromSource(bundle, 'bundled', undefined, fetchedAt);
 
     return fromSource(
       withScopedDryRun(bundle, identity.id, identity.reason ?? 'these rules name a different map', options),
       'bundled',
+      undefined,
+      fetchedAt,
     );
   }
 
@@ -364,6 +481,8 @@ export function normalizeBundle(b, options = {}) {
     whitelists: checked.whitelists,
     whitelist_keys: checked.whitelist_keys,
     ...(enforcement === 'block' || enforcement === 'dry-run' ? { enforcement } : {}),
+    // The service's opt-in to the outbound-call screen (see the runtime's `egress`), kept only when it is on.
+    ...(b?.egress_enabled === true ? { egress_enabled: true } : {}),
   };
 }
 

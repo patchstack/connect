@@ -268,7 +268,7 @@ export function runVerify(cwd: string): VerifyReport {
             ok: true,
             hint: architecture.note,
           },
-          ...reportingChecks(cwd),
+          ...reportingChecks(cwd, process.env, { hasGuard: false }),
         ],
       };
     }

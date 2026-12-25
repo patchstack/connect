@@ -1,7 +1,7 @@
 # Host-managed startup without app source changes
 
 The Fastify fixture starts the same entry file with and without a host-owned
-Node loader hook. The hook uses `node:module.registerHooks()` to attach the
+Node loader hook. The hook uses `node:module.registerHooks()`, available from Node 22.15, to attach the
 existing Fastify adapter when the app imports its installed Fastify factory.
 It preserves the default and named exports. The fixture pins one copy of
 Fastify 5.12.1 and uses a local synthetic rule bundle.

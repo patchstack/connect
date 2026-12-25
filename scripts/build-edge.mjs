@@ -15,6 +15,7 @@
 // before a plugin can intercept them (and drops the `node:` prefix while doing so).
 import * as esbuild from 'esbuild';
 import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 
 const NODE_ONLY = /^(node:)?(fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
 // `refresh-manifest` pulls in the lockfile scanner (node:fs/promises) — Node-only by nature.
@@ -49,7 +50,14 @@ const result = await esbuild.build({
   target: 'es2022',
   // Edge has no working directory or filesystem platform, even when the host exposes a process
   // facade. Keep these calls out of the artifact as well as failing safely in the universal source.
-  define: { 'process.cwd': 'undefined', 'process.platform': 'undefined' },
+  define: {
+    'process.cwd': 'undefined',
+    'process.platform': 'undefined',
+    // The package version the rules request names; `tsup.config.ts` defines the same constant.
+    __PATCHSTACK_CONNECT_VERSION__: JSON.stringify(
+      JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
+    ),
+  },
   sourcemap: true,
   // The map resolves a stack frame to file and line without carrying the source text, which is published
   // in this repository anyway. `tsup.config.ts` sets the same thing for the other three artifacts, and
