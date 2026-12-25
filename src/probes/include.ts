@@ -159,12 +159,15 @@ export function includeEntryProblem(entry: unknown, { exclude = false }: { exclu
   return null;
 }
 
-/** Profiles replaced by their patterns. */
-export function expandEntries(entries: readonly string[]): string[] {
+/**
+ * Profiles replaced by their patterns. `advisories` are the packages the API added to the advisory list
+ * for this build: `profile:advisories` stands for them too.
+ */
+export function expandEntries(entries: readonly string[], advisories: readonly string[] = []): string[] {
   const out: string[] = [];
   for (const entry of entries) {
     const profile = PROFILE.exec(entry);
-    if (profile && Object.hasOwn(PROBE_PROFILES, profile[1]!)) out.push(...PROBE_PROFILES[profile[1]!]!);
+    if (profile && Object.hasOwn(PROBE_PROFILES, profile[1]!)) out.push(...PROBE_PROFILES[profile[1]!]!, ...(profile[1] === 'advisories' ? advisories : []));
     else out.push(entry);
   }
   return out;
@@ -185,9 +188,9 @@ interface Matcher {
   all: boolean;
 }
 
-function matcher(entries: readonly string[]): Matcher {
+function matcher(entries: readonly string[], advisories: readonly string[] = []): Matcher {
   const m: Matcher = { names: new Set(), patterns: new Map(), all: false };
-  for (const entry of expandEntries(entries)) {
+  for (const entry of expandEntries(entries, advisories)) {
     if (includeEntryProblem(entry) !== null) continue;
     if (entry === '*') {
       m.all = true;
@@ -214,19 +217,20 @@ const NOT_LOADED = /^(?:test|tests|__tests__|spec|specs|example|examples|bench|b
 /**
  * Decide, for a file in package `name` at `rel` inside it, whether it gets probes. `fallback` is the
  * path's default set, used when `include` is undefined and for a `*` entry in it; a `*` in `fallback`
- * itself means every package but framework internals.
+ * itself means every package but framework internals. `advisories` join `profile:advisories`.
  */
 export function fileFilter(
   include: readonly string[] | '*' | undefined,
   exclude: readonly string[] = [],
   fallback: readonly string[] = ['*'],
+  advisories: readonly string[] = [],
 ): (name: string, rel: string) => boolean {
   const out = matcher([...ALWAYS_EXCLUDED, ...exclude.filter((entry) => entry !== '*')]);
   // A single package name given as a string, from JavaScript callers.
   if (typeof include === 'string' && include !== '*') include = [include];
   if (include === '*') return (name, rel) => !matches(out, name, rel) && !NOT_LOADED.test(rel);
   const chosen = include === undefined ? fallback : include.flatMap((entry) => (entry === '*' ? fallback : [entry]));
-  const into = matcher(chosen);
+  const into = matcher(chosen, advisories);
   const frameworks = new Set(FRAMEWORK_PACKAGES);
   return (name, rel) => {
     if (matches(out, name, rel)) return false;
@@ -251,13 +255,16 @@ export const DEFAULT_PATCH_SITES: readonly string[] = Object.freeze([
 /**
  * Decide, for an instrumented file in package `name` at `rel`, whether its probes are patch sites: every
  * file (`true` or a `*` entry), none (`false`), the files the entries name, or by default
- * `DEFAULT_PATCH_SITES`.
+ * `DEFAULT_PATCH_SITES`. `advisories` join `profile:advisories`, which the default set holds.
  */
-export function patchSiteFilter(patchSites: boolean | string | readonly string[] | undefined): (name: string, rel: string) => boolean {
+export function patchSiteFilter(
+  patchSites: boolean | string | readonly string[] | undefined,
+  advisories: readonly string[] = [],
+): (name: string, rel: string) => boolean {
   if (patchSites === true) return () => true;
   if (patchSites === false) return () => false;
   // A single entry given as a string, from JavaScript callers.
-  const into = matcher(typeof patchSites === 'string' ? [patchSites] : (patchSites ?? DEFAULT_PATCH_SITES));
+  const into = matcher(typeof patchSites === 'string' ? [patchSites] : (patchSites ?? DEFAULT_PATCH_SITES), advisories);
   return (name, rel) => into.all || matches(into, name, rel);
 }
 

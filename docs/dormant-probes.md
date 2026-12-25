@@ -414,8 +414,8 @@ still works.
 | Deno, Supabase Edge Functions | Pre-bundle with esbuild and the plugin (`target: 'edge'`, `conditions: ['deno']`, `platform: 'neutral'`); files in Deno's npm cache (`<DENO_DIR>/npm/<registry>/<name>/<version>/`) count as dependencies, as do files in a `node_modules` folder (`nodeModulesDir`). Hand `Deno.serve` the handler wrapped in `protection.fetch(handler)`, so each request runs as a probe request and a block answers 403, and deploy the bundle as the function's entry point. |
 | webpack | `new PatchstackProbesWebpackPlugin()` in `plugins`. Server targets only unless `client: true`. Instrumented modules are cached by webpack like any other. On webpack 4, each module carries its own stub and names. |
 | Next.js | `export default withPatchstackProbes(nextConfig)`, where `nextConfig` is an object, a function of the phase (sync or async) or a promise. Server and edge builds, with webpack or Turbopack (`turbopack.rules`, on by default from Next.js 16, beside rules the config already has; `turbopack: false` to leave it out). With `bundleDependencies: true`, sets `bundlePagesRouterDependencies: true` unless the config sets it; otherwise external dependencies get probes from `probes instrument`. Lists the probe map in `outputFileTracingIncludes` so standalone output carries it. Packages in `serverExternalPackages` stay external. |
-| No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`. |
-| Any of the above, from the installer | `npx @patchstack/connect protect` (and `setup`) adds dormant probes by default, choosing what needs no NODE_OPTIONS and never the load-time hooks (on a 50-dependency Express app they add about 0.15 s and 15 MB to a start with the plan cache, and about 1.9 s and 135 MB to the first start, which plans every file): the plugin or module for a Vite or Nuxt config it can read; for Next.js the config wrapper, `probes instrument` before `next build` in the build script, and the `instrumentation.ts` hook (created, or merged into an existing `register()` function); for React Router and SvelteKit also `probes instrument` before the build (React Router's runtime stays external to the server build; adapter-node's bundler copies the instrumented `@sveltejs/kit/node` into `build/handler.js`); for Astro, Express, Fastify, NestJS and other servers without a bundler (Hono, Koa), `probes instrument` in the build script, or in `postinstall` where there is none. The step goes before the build only where a Connect build plugin is in the config (it puts the originals back in browser bundles); anywhere else it goes after the build, with `probes restore` before the build (one already there, written by hand, is not added again), so no other bundler reads an instrumented file however often the app is built with the same `node_modules`, and a server bundled without the plugin gets probes in the packages it keeps external. What `probes instrument` covers: on a Node server whose dependencies stay in `node_modules` (Express, Fastify, NestJS, Koa, Hono with `@hono/node-server` and other servers without a bundler; SvelteKit with `@sveltejs/adapter-node`, Astro with `@astrojs/node`, React Router with its Node server), `*` (every production dependency, framework internals left out), `profile:advisories` and the framework's profile, so a dependency carries probes before an advisory for it is published; for Next.js, `profile:advisories`, `profile:nextjs`, `profile:next-externals` (the production dependencies Next.js keeps out of its server build, such as mongoose, mongodb, pg and firebase-admin, and what they load) and the packages the config lists in `serverExternalPackages`; anywhere the server may run on an edge runtime (a `wrangler` config or dependency, a Cloudflare, Vercel or Netlify adapter, Hono without its Node server), only `profile:advisories` and the framework's profile. `profile:realtime` is added where the app depends on `ws`, `socket.io`, `engine.io`, `@fastify/websocket` or `express-ws`. The steps it writes carry `--best-effort`: where `probes instrument` cannot instrument (no `node_modules`, a read-only folder, Yarn Plug'n'Play, another run holding the lock), or `probes restore` cannot put a file back or take the lock, it warns and exits 0, so neither ever fails a build or an install, and an `--include` entry this version does not know (a profile a newer installer wrote) is left out with a warning while the rest is instrumented; in a workspace package it also instruments the workspace root's `node_modules`, where the package manager hoists dependencies. `--no-probes` leaves probes out; `--probes` is accepted and changes nothing. Running it again changes nothing; `protect --remove-probes` takes out what it added (the step wherever it now stands in the script, the Vite plugin, the Nuxt module, the Next.js wrapper and hook), in the app and in each workspace package, including what earlier versions wrote. Where a file has a shape it cannot edit, it prints the line to add. |
+| No build plugin and no hooks (Node before 18.19, Bun or Deno running `node_modules`, Lambda zips, Docker images, unbundled serverless functions, nft-traced output) | `npx @patchstack/connect probes instrument [dir]` after install, and after any build step, rewrites the scripts of the production dependencies in `dir/node_modules` (or in `dir`, when it is a `node_modules` folder): the packages `dependencies`, `optionalDependencies` and `peerDependencies` of the package.json beside it reach, not build tools. `--all` instruments every package, `--include` the listed entries (`--include profile:nextjs` for a Next.js server). Each file carries its own stub and names, so nothing needs to load first. Running it again skips instrumented files. A file is replaced, never written through, so a hard link into pnpm's store is not changed, and it keeps its mode and owner. Every original is kept as bytes in `node_modules/.patchstack-probes/` and journalled before its file changes, so `probes restore [dir]` puts back every file byte for byte, even after an interrupted run; a lock file keeps two runs apart. Files that are not valid UTF-8 are left alone. A bundler that later reads these files for the browser would carry the probes: the Vite, esbuild, webpack and Next.js plugins put the originals back in browser builds; with any other bundler, build first. `--exclude`, `--return-probes`, `--dry-run`, `--no-advisory-lookup` (see the advisory list below). |
+| Any of the above, from the installer | `npx @patchstack/connect protect` (and `setup`) adds dormant probes by default, choosing what needs no NODE_OPTIONS and never the load-time hooks (on a 50-dependency Express app they add about 0.15 s and 15 MB to a start with the plan cache, and about 1.9 s and 135 MB to the first start, which plans every file): the plugin or module for a Vite or Nuxt config it can read; for Next.js the config wrapper, `probes instrument` before `next build` in the build script, and the `instrumentation.ts` hook (created, or merged into an existing `register()` function); for React Router and SvelteKit also `probes instrument` before the build (React Router's runtime stays external to the server build; adapter-node's bundler copies the instrumented `@sveltejs/kit/node` into `build/handler.js`); for Astro, Express, Fastify, NestJS and other servers without a bundler (Hono, Koa), `probes instrument` in the build script, or in `postinstall` where there is none. The step goes before the build only where a Connect build plugin is in the config (it puts the originals back in browser bundles); anywhere else it goes after the build, with `probes restore` before the build (one already there, written by hand, is not added again), so no other bundler reads an instrumented file however often the app is built with the same `node_modules`, and a server bundled without the plugin gets probes in the packages it keeps external. What `probes instrument` covers: on a Node server whose dependencies stay in `node_modules` (Express, Fastify, NestJS, Koa, Hono with `@hono/node-server` and other servers without a bundler; SvelteKit with `@sveltejs/adapter-node`, Astro with `@astrojs/node`, React Router with its Node server), `*` (every production dependency, framework internals left out), `profile:advisories` and the framework's profile, so a dependency carries probes before an advisory for it is published; for Next.js, `profile:advisories`, `profile:nextjs`, `profile:next-externals` (the production dependencies Next.js keeps out of its server build, such as mongoose, mongodb, pg and firebase-admin, and what they load) and the packages the config lists in `serverExternalPackages`; anywhere the server may run on an edge runtime (a `wrangler` config or dependency, a Cloudflare, Vercel or Netlify adapter, Hono without its Node server), only `profile:advisories` and the framework's profile. `profile:realtime` is added where the app depends on `ws`, `socket.io`, `engine.io`, `@fastify/websocket` or `express-ws`. The steps it writes carry `--best-effort`: where `probes instrument` cannot instrument (no `node_modules`, a read-only folder, Yarn Plug'n'Play, another run holding the lock), or `probes restore` cannot put a file back or take the lock, it warns and exits 0, so neither ever fails a build or an install, and an `--include` entry this version does not know (a profile a newer installer wrote) is left out with a warning while the rest is instrumented; in a workspace package it also instruments the workspace root's `node_modules`, where the package manager hoists dependencies, and the `node_modules` of each workspace library the app needs at run time that keeps its own copies, however many links away (a folder under the workspace root that the workspace declares as one of its packages; a checkout linked from outside the workspace, with `npm link` or a `file:` path, is never changed by the app's step: run `probes instrument <its folder>` for it, and `probes restore <its folder>` before bundling). A `node_modules` several applications share (a workspace root's) is instrumented for every application whose scripts run the step there, the root's own among them, whichever builds: for the union of what each asks for, as its last run recorded it beside `node_modules` (`.patchstack-probes-apps.json`, which `probes restore` keeps) or, where its step changed since, as its step says, with the packages the API's advisory lookup gave each for the current lockfiles (looked up for one with none recorded). `protect --remove-probes` in one of them puts back the originals and instruments again for those that still run the step. `--no-probes` leaves probes out; `--probes` is accepted and changes nothing. Running it again changes nothing; `protect --remove-probes` takes out what it added (the step wherever it now stands in the script, the Vite plugin, the Nuxt module, the Next.js wrapper and hook), in the app and in each workspace package, including what earlier versions wrote. Where a file has a shape it cannot edit, it prints the line to add. |
 
 TypeScript and JSX sources in dependencies (`.ts`, `.tsx`, `.mts`, `.cts`, `.jsx`; never `.d.ts`) are
 instrumented by the build plugins, each parsed as its extension says. The load-time and on-disk paths
@@ -426,7 +426,8 @@ Options common to every integration: `include` (what to instrument, below, or `'
 unless it is `false`, as their fixes can only be checked on what a helper returns), `trivialFunctions`, `names` (`'inline'` or `'manifest'`) and
 `manifest` (file name, or `false`), `sourceMap` (default: where the build writes source maps; esbuild, Bun and
 webpack read a transformed file's map only then), and for the build plugins `cacheDir` (the plan cache they
-share with the load-time hooks, `plans-v<N>/`; `false` turns it off). Edge targets instrument by default only
+share with the load-time hooks, `plans-v<N>/`; `false` turns it off) and `advisoryLookup` (`false` keeps to
+the bundled advisory list and sends nothing; see the advisory list below). Edge targets instrument by default only
 packages with published advisories (`ADVISORY_PACKAGES`) and the profiles of the frameworks that deploy
 to edge runtimes (`EDGE_FRAMEWORK_PROFILES`: Hono, Nitro and h3, Astro, SvelteKit, React Router, TanStack
 Start's server core, and `@clerk/shared`, whose route matching runs in Next.js middleware), since each probe costs a global and bundle bytes where both are scarce;
@@ -460,7 +461,7 @@ requests to:
 | Profile | Entries |
 |---|---|
 | `advisories` | the packages with published advisories (`ADVISORY_PACKAGES`) |
-| `nextjs` | `next/dist/server/**`, `next/dist/compiled/next-server/*.prod.js` |
+| `nextjs` | `next/dist/server/**`, `next/dist/esm/server/**`, `next/dist/compiled/next-server/*.prod.js`, `next/dist/shared/lib/**`, `next/dist/esm/shared/lib/**`, `next/dist/lib/**`, `next/dist/esm/lib/**`, and `next/dist/compiled/<name>/**` for the request-path packages Next.js vendors: `path-to-regexp`, `cookie`, `@edge-runtime/cookies`, `send`, `fresh`, `content-disposition`, `bytes`, `@hapi/accept`, `ipaddr.js`, `picomatch`, `image-size`, `image-detector`, `is-animated`, `compression`, `semver`, `zod`, `ua-parser-js`, `ws`, `raw-body`, `busboy` |
 | `next-externals` | on disk only: the app's production dependencies on Next.js's default `serverExternalPackages` list (read from the installed Next.js, and known to this version), with the packages they load; build, lint and test tools on that list are left out |
 | `express` | `express/lib/**`, `express/index.js`, `router`, `qs`, `body-parser`, `path-to-regexp`, `send`, `serve-static`, `cookie`, `multer`, `append-field`, `busboy`, `dicer`, `proxy-addr` |
 | `fastify` | `fastify/fastify.js`, `fastify/lib/**`, `find-my-way`, `fast-querystring`, `secure-json-parse`, `@fastify/static`, `@fastify/multipart`, `@fastify/busboy`, `@fastify/express`, `@fastify/reply-from`, `@fastify/formbody`, `@fastify/cookie`, `@fastify/jwt`, `fast-jwt`, `get-jwks` |
@@ -471,11 +472,93 @@ requests to:
 | `react-router` | `react-router/dist/**`, `@react-router/node`, `@react-router/express`, `@remix-run/server-runtime`, `@remix-run/node`, `@remix-run/express` |
 | `realtime` | `ws`, `engine.io`, `engine.io-parser`, `socket.io`, `socket.io-parser`, `busboy`, `dicer`, `multer`, `append-field`, `@fastify/busboy` |
 
-`profile:nextjs` is `next/dist/server/**` and `next/dist/compiled/next-server/*.prod.js`: the Node server
-`next start` and standalone servers run, and the bundled request runtimes that carry the React server,
-where Next.js's security fixes land; not its build tooling, compilers or client code. On Next.js 16.5,
-`next start` loads about 190 of those files (about 5,700 probes, against about 155,000 for all of
-`next`); on disk the profile covers 445 files (about 23,000 probes).
+`profile:nextjs` is the Node server `next start` and standalone servers run (`dist/server`), its ESM build
+that edge routes and middleware bundle (`dist/esm/server`), the bundled request runtimes that carry the
+React server, the router and request helpers in `dist/shared/lib` and `dist/lib`, and the copies of
+request-path packages Next.js vendors in `dist/compiled`, where Next.js's security fixes land; not its
+build tooling, compilers or client code. A vendored copy carries its own name in probe IDs where Next.js
+pins its version (`cookie@0.4.1:index.js:parse`), so a rule for that package reaches it; one whose
+version Next.js does not pin keeps `next`'s name and version. On Next.js 16.5 the profile covers 1,427
+files on disk (about 32,700 probes; `dist/server` and the runtimes alone are 445 files and 23,200). On a
+Next.js 15.5 app instrumented on disk before a webpack build, the server output grows 12.0% gzip with it
+(953 to 1,067 KB; 4.2% with `dist/server` and the runtimes alone), the edge output 13.3%, and the browser
+output not at all.
+
+**The advisory list.** The packages with advisories (`ADVISORY_PACKAGES`, bundled with each release) get
+the full tier: instrumented by default on edge targets, patch sites by default, and `profile:advisories`
+stands for them; `RETURN_PROBE_PACKAGES` also get return probes. When a build holds a site credential, every
+build integration (the Vite, esbuild, webpack and Next.js plugins, the Nitro and Nuxt modules) and `probes
+instrument` also ask the Patchstack API which of the app's locked package versions have advisories, and
+give those packages the same tier (`full`), or the tier with return probes (`return`). The list is never
+smaller than the bundled one: the API's packages are added to it.
+
+- **Credential.** The one every other command uses: `PATCHSTACK_PULSE_AUTH` or `PATCHSTACK_API_KEY`, else
+  `.patchstackrc.local.json`, with the site UUID from `PATCHSTACK_SITE_UUID` or `.patchstackrc.json`. It is
+  exchanged for a bearer token as the rule fetch does. The API is the one `PATCHSTACK_ENDPOINT` (or
+  `endpoint` in `.patchstackrc.json`) names. Without a credential no request is made and nothing is
+  said; where the exchange gives no token, the package list is not sent.
+- **What is sent.** `POST /monitor/pulse/probe-advisories/<site>` with the probe contract version and the
+  name and exact version of each package the lockfile records as installed from the public npm registry
+  (`registry.npmjs.org` or `registry.yarnpkg.com`), deduplicated: public-registry package names and versions
+  only. No source, no paths, no registry URLs or hashes, nothing else. Never sent: workspace members (an
+  npm lockfile path with no `node_modules/` segment), local folders and tarballs (`file:`, `link:`,
+  `workspace:`, `portal:`), git dependencies, patched packages, tarballs from any other host, packages from
+  a private registry or from a scope set to one, and entries that record no source where their format
+  records one. Each lockfile is read for what it records: `resolved` in `npm-shrinkwrap.json`,
+  `package-lock.json` and `yarn.lock` v1; `resolution` in `pnpm-lock.yaml` (an `integrity` alone is the
+  configured registry, a `tarball` names its host) and in `yarn.lock` berry (`<name>@npm:<version>`, the
+  configured registry); the registry field of `bun.lock` (empty for the configured registry). The configured
+  registry counts as public unless `.npmrc` (the project's, the lockfile folder's or the user's),
+  `.yarnrc.yml`, `bunfig.toml` or `npm_config_registry` names another one, for every package or for the
+  package's scope. `bun.lockb` is binary, and nothing is sent from it. A project installed through a
+  mirror of the public registry therefore sends nothing. At most 5,000 packages and 256 KiB: production
+  packages go first, then development-only ones, each by name; what is past the cap is not looked up and
+  keeps the bundled tier, and the build line says how many.
+- **When.** Once per project folder per process, before the first module is instrumented: one request
+  per build, whatever the number of modules or bundler environments. Build processes that start the same
+  lookup at once (Turbopack's loader workers) share one request through a lock file. The budget is 3
+  seconds, the credential exchange included (`PATCHSTACK_PROBES_ADVISORY_TIMEOUT_MS`, 500 to 10,000);
+  a refused token is renewed once within it, and nothing else is retried.
+- **Cache.** `node_modules/.cache/patchstack/advisory-list-<key>.json`, keyed by a hash of the request
+  body, the endpoint (which names the site) and the contract version, and written whole through a
+  temporary file. It is used for the TTL the API gives (24 hours by default, 5 minutes to 7 days). Only an
+  answer that fits the contract is cached; a cache file that is a link, does not parse or is larger than
+  512 KiB is not read. `advisory-source-<hash>.json` maps a hash of the unparsed lockfiles, `package.json`
+  and registry settings to that key, so a build whose lockfile has not changed finds a fresh answer without
+  parsing it (Turbopack's loader workers each look up once). A 403, 404 or 410 is remembered for an hour in
+  `advisory-refused-<key>.json`: meanwhile no request is made and no line is printed, and the build uses an
+  expired answer for the same request, else the bundled list. A 5xx, a timeout or a network failure is
+  never remembered. With no `node_modules`, or a read-only one, nothing is cached and the build goes on.
+- **Fallback.** Any failure (no credential, no lockfile, the network, the timeout, a status other than
+  200, a body that is not JSON, does not fit the contract or is larger than 256 KiB) uses the cached answer
+  for the same request however old, else the bundled list. The build goes on either way, and one line
+  says which (none without a credential or a lockfile, and none while a refusal is remembered):
+  `advisory list from the Patchstack API`, `from the cache`, `from an expired cache entry`, or `the
+  advisory list bundled with this release` with the reason. The probe map records the source in
+  `advisoryList` (`api`, `cache`, `stale-cache` or `bundled`). Entries for a package or version that was
+  not sent are ignored.
+- **Turning it off.** `advisoryLookup: false` in a plugin's or module's options, `--no-advisory-lookup` on
+  `probes instrument`, `PATCHSTACK_PROBES_ADVISORY_LOOKUP=0` or `"probes": { "advisoryLookup": false }` in
+  `.patchstackrc.json` keep to the bundled list and send nothing. `PATCHSTACK_PROBES=0`, which turns
+  build-time instrumentation off, sends nothing either.
+- **webpack and Next.js.** With webpack the plugin looks the list up before each run. Under Turbopack the
+  loader workers look it up themselves, from the project folder Next.js runs in. Each instrumented module
+  depends on `node_modules/.cache/patchstack/advisory-list.stamp`, a hash of the list rewritten only when
+  the list changes, so a persistent cache (webpack's `cache: { type: 'filesystem' }`, Turbopack's where its
+  loaders take dependencies) rebuilds the modules the loader handled when the list changes, and keeps
+  them while it does not. Where the stamp cannot be written (a read-only `node_modules`), the build goes
+  on without it.
+- **`probes instrument`.** The list is not one of the settings a run compares with the last one, so a
+  build that gets the bundled list after one that got the API's does not warn. A package the list gives a
+  higher tier than any earlier run (newly `full`, or newly `return`) has its instrumented files planned
+  again from their kept originals and replaced, and the command says which; `probes restore` still puts
+  back the originals byte for byte. Where the files were instrumented with other settings, they keep their
+  probes and the warning to restore and instrument again stands.
+- **Not covered.** The load-time hooks (`@patchstack/connect/probes/register`) keep to the bundled list:
+  they run as the server starts, where no request is made.
+
+The endpoint is defined in `advisory_lookup` of `src/protect/probes/probe-contract.json`. Until the API
+offers it, every build uses the bundled list.
 
 Return-value probes also let a rule check what a function returns. They rewrite every `return`, so they are
 off by default and can be switched on per package.

@@ -17,7 +17,7 @@
 // They take the originals of dependencies `probes instrument` changed on disk.
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import { ProbeBuildSession, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeTarget } from './build.js';
+import { ProbeBuildSession, advisoryListFor, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeTarget } from './build.js';
 import { browserOriginal } from './disk.js';
 
 const PLACEHOLDER = '/*__patchstack_probes__*/';
@@ -43,7 +43,7 @@ interface EsbuildBuild {
   };
   /** Bun.build: the options as it reads them; `initialOptions` there is a copy. */
   config?: { banner?: string; sourcemap?: unknown; outdir?: string };
-  onStart(callback: () => void): void;
+  onStart(callback: () => void | Promise<void>): void;
   onLoad(
     options: { filter: RegExp; namespace?: string },
     callback: (args: { path: string }) => Promise<{ contents: string; loader: EsbuildLoader } | undefined>,
@@ -154,10 +154,18 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
         initial.metafile = true;
       }
 
+      // The advisory list is looked up once per process, before any file loads. A host that does not wait
+      // for `onStart` (or never calls it) still gets one session per build: each load waits for the
+      // lookup, and without one the bundled list stands.
+      let starting: Promise<void> | null = null;
       build.onStart(() => {
-        session = new ProbeBuildSession(sessionOptions, target);
+        starting = advisoryListFor(sessionOptions, initial.absWorkingDir ?? process.cwd()).then((advisoryList) => {
+          session = new ProbeBuildSession({ ...sessionOptions, advisoryList }, target);
+        });
+        return starting;
       });
       build.onLoad({ filter: /[\\/](?:node_modules|npm)[\\/].*\.(?:(?:c|m)?js|jsx|tsx|(?:c|m)?ts)$/, namespace: 'file' }, async (args) => {
+        if (starting !== null) await starting;
         const file = session.wants(args.path);
         if (!file) {
           // Another build's output carries its own probes; its probe map is carried into this one.
@@ -171,6 +179,7 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
         return { contents: out.code + map, loader: loaderFor(file) };
       });
       build.onEnd(async (result) => {
+        if (starting !== null) await starting;
         if ((result.errors?.length ?? 0) > 0 || result.success === false) return;
         const banner = session.banner(format);
         if (bun && inMemory) {

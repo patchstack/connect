@@ -33,8 +33,9 @@ import { REGISTRY, REGISTRY_VERSION, STUB_SOURCE } from '../protect/probes/stub.
 import { defaultCacheDir } from './plan-cache.js';
 import { writeWhole } from './write-whole.js';
 import { TRANSFORM_VERSION } from './transform.js';
-import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, ProbeBuildSession, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
+import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, ProbeBuildSession, advisoryListFor, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { instrumentedOnDisk, inWorkspace } from './disk.js';
+import { writeAdvisoryStamp } from './advisory-list.js';
 
 /** Where the loader leaves a module's probe map entry. */
 export const BUILD_INFO_KEY = 'patchstackProbes';
@@ -64,6 +65,8 @@ interface Compiler {
   };
   hooks: {
     thisCompilation: { tap(name: string, fn: (compilation: Compilation) => void): void };
+    beforeRun?: { tapPromise(name: string, fn: () => Promise<void>): void };
+    watchRun?: { tapPromise(name: string, fn: () => Promise<void>): void };
   };
   /** webpack 5 and Rspack; absent in webpack 4. */
   webpack?: {
@@ -101,6 +104,17 @@ export interface ProbeLoaderOptions extends ProbeBuildOptions {
    * `records`, which the build gathers into the probe map: for Turbopack production builds on Node.
    */
   shared?: { module: string; records: string };
+  /**
+   * The project folder the loader looks the advisory list up for, where no plugin hook has given it
+   * `advisoryList` (Turbopack, whose loaders run in their own processes): once per build in each process,
+   * and once per request across processes (see advisory-list.ts).
+   */
+  advisoryRoot?: string;
+  /**
+   * A file holding a hash of the advisory list (see `writeAdvisoryStamp`), which each instrumented module
+   * depends on, so a bundler cache rebuilds the module when the list changes. Set by the plugin.
+   */
+  advisoryStamp?: string;
 }
 
 function targetOf(target: unknown): ProbeTarget {
@@ -141,6 +155,23 @@ export class PatchstackProbesWebpackPlugin {
     // its own, and its probe names: larger output, but the build works and the probes register.
     const modern = Boolean(compiler.webpack?.sources && compiler.webpack.Compilation);
     const loaderOptions: ProbeLoaderOptions = { ...build, target, ...(modern ? {} : { standalone: true }) };
+    // The advisory list, looked up once before each run, goes to every module through the loader options.
+    // Where neither hook runs, the loader looks it up itself.
+    if (!build.advisoryList) {
+      const root = typeof compiler.options.context === 'string' ? compiler.options.context : process.cwd();
+      loaderOptions.advisoryRoot = root;
+      const lookUp = async () => {
+        const list = await advisoryListFor(build, root);
+        loaderOptions.advisoryList = list;
+        // webpack's cache keys a module by the loader's place in the rules, not by its options: each
+        // module depends on a stamp of the list instead, which changes only when the list does.
+        const stamp = writeAdvisoryStamp(root, list);
+        if (stamp !== null) loaderOptions.advisoryStamp = stamp;
+        else delete loaderOptions.advisoryStamp;
+      };
+      compiler.hooks.beforeRun?.tapPromise(name, lookUp);
+      compiler.hooks.watchRun?.tapPromise(name, lookUp);
+    }
     compiler.options.module.rules.push({
       test: DEPENDENCY_SCRIPT,
       include: /[\\/]node_modules[\\/]/,
@@ -376,6 +407,8 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
     loader: loader ?? WEBPACK_LOADER,
     options: {
       ...build,
+      // Turbopack runs loaders in their own processes, which look the advisory list up (once per request).
+      ...(build.advisoryList ? {} : { advisoryRoot: process.cwd() }),
       target: target ?? runtime,
       ...(shared && runtime === 'node' && (target ?? runtime) === 'node' ? { shared: { module: TURBOPACK_STUB, records: shared.records } } : { standalone: true }),
     } satisfies ProbeLoaderOptions,

@@ -19,6 +19,7 @@ export {
   type ProbeTarget,
 } from './build.js';
 export { ADVISORY_PACKAGES, RETURN_PROBE_PACKAGES } from './advisory-packages.js';
+export { resolveAdvisoryList, ADVISORY_CACHE_DIR, type AdvisoryList, type AdvisoryListSource, type AdvisoryLookupOptions } from './advisory-list.js';
 export { fromRequestCoordinates, type FromRequestQuery } from './from-request.js';
 export { classCheck, classProbeRules, PROBE_CLASSES, type ClassProbeRuleOptions, type ClassRuleSink, type ProbeClass } from './class-rules.js';
 export { HASHED_CHUNK_PACKAGES, probeFileMatches, probeRuleWarnings } from '../protect/probes/rules.js';

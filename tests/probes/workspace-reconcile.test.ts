@@ -4,7 +4,9 @@ import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { probeWiringDirs, unwireProbes } from '../../src/protect/install/probes.js';
 import { workspacePackageDirs } from '../../src/protect/install/workspaces.js';
-import { instrumentingApps, instrumentsOwn, reconcileAfterRemoval, reconcileTargets, stepFlags, stepSettings } from '../../src/probes/workspace.js';
+import type { AdvisoryList } from '../../src/probes/advisory-list.js';
+import { recordedProbeSettings } from '../../src/probes/disk.js';
+import { appProbeSettings, appsWithoutAdvisories, instrumentingApps, instrumentsOwn, reconcileAfterRemoval, reconcileTargets, stepFlags, stepSettings } from '../../src/probes/workspace.js';
 
 // A workspace whose root node_modules serves every application, built and changed in every order: after
 // each step, every application that still runs `probes instrument` has each file it needs instrumented at
@@ -33,6 +35,13 @@ const ROOTS: Record<Kind, App> = {
   next: { at: '.', kind: 'next', deps: ['next', 'root-lib', 'cookie'] },
 };
 const script = (kind: Kind) => (kind === 'express' ? EXPRESS : NEXT);
+// What the API's advisory lookup adds for each application, where it answers: its own library at the
+// full tier with return probes.
+const API: Record<string, AdvisoryList> = {
+  '.': { source: 'api', packages: ['root-lib'], returnProbes: ['root-lib'] },
+  'apps/api': { source: 'api', packages: ['api-lib'], returnProbes: ['api-lib'] },
+  'apps/web': { source: 'api', packages: ['web-lib'], returnProbes: ['web-lib'] },
+};
 const appsOf = (root: RootKind): App[] => [...(root === 'none' ? [] : [ROOTS[root]]), ...MEMBERS];
 
 const scratch: string[] = [];
@@ -57,6 +66,8 @@ function workspace(root: RootKind, wired: readonly string[], declare: 'package.j
   const declared = declare === 'package.json' ? { workspaces: ['apps/*'] } : {};
   if (declare === 'pnpm-workspace.yaml') writeFileSync(join(dir, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n");
   writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest(root === 'none' ? null : ROOTS[root], { name: 'root', private: true, ...declared })));
+  // The lockfile an advisory list is looked up for.
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ name: 'root', lockfileVersion: 3, packages: {} }));
   for (const app of MEMBERS) {
     mkdirSync(join(dir, app.at), { recursive: true });
     writeFileSync(join(dir, app.at, 'package.json'), JSON.stringify(manifest(app, { name: app.at.split('/')[1] })));
@@ -75,15 +86,20 @@ function tiers(dir: string): Record<string, Tier> {
   return out;
 }
 
-/** Run an application's build script as its package manager would: the steps in-process, the bundler as `bundle`. */
-function build(dir: string, at: string, bundle: () => void): void {
+/**
+ * Run an application's build script as its package manager would: the steps in-process, the bundler as
+ * `bundle`. With `api`, its step's advisory lookup gives the API's list for it.
+ */
+function build(dir: string, at: string, bundle: () => void, api = false): void {
   const app = join(dir, at);
   const scripts = (JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')) as { scripts?: Record<string, string> }).scripts ?? {};
   for (const part of (scripts.build ?? '').split('&&').map((p) => p.trim())) {
     if (/probes restore/.test(part)) {
       expect(reconcileTargets(app, { restore: true, instrument: false }).errors).toEqual([]);
     } else if (instrumentsOwn(part)) {
-      const done = reconcileTargets(app, { run: { app, settings: stepSettings(app, part) } });
+      // As the command does: this application's list, and one looked up for each other with none recorded.
+      const lookups = api ? new Map(appsWithoutAdvisories(app, app).map((other) => [other, API[relative(dir, other) || '.']!])) : undefined;
+      const done = reconcileTargets(app, { run: { app, settings: stepSettings(app, part), ...(api ? { advisoryList: API[at]! } : {}) }, ...(lookups ? { lookups } : {}) });
       expect(done.errors).toEqual([]);
       for (const one of done.results) expect(one.result?.failed ?? []).toEqual([]);
     } else {
@@ -99,12 +115,12 @@ const originals = (dir: string, what: string) => () => {
 
 // Each application's files and tiers as its own build gives them where it is the only one that runs the step.
 const alone = new Map<string, Record<string, Tier>>();
-function aloneTiers(root: RootKind, at: string): Record<string, Tier> {
-  const key = `${root} ${at}`;
+function aloneTiers(root: RootKind, at: string, api: boolean): Record<string, Tier> {
+  const key = `${root} ${at} ${api}`;
   let found = alone.get(key);
   if (!found) {
     const dir = workspace(root, [at]);
-    build(dir, at, () => {});
+    build(dir, at, () => {}, api);
     found = tiers(dir);
     alone.set(key, found);
   }
@@ -119,11 +135,11 @@ const packageOf = (rel: string) => rel.split('/')[0]!;
  * excepted in a package a wired Next.js application uses too: its bundles read that file, and it keeps the
  * two tiers Next.js needs.
  */
-function expectKept(dir: string, root: RootKind, wired: readonly string[], when: string): void {
+function expectKept(dir: string, root: RootKind, wired: readonly string[], when: string, api: boolean): void {
   const now = tiers(dir);
   const nextUses = new Set(wired.map((at) => appAt(root, at)).filter((app) => app.kind === 'next').flatMap((app) => app.deps));
   for (const at of wired) {
-    for (const [rel, tier] of Object.entries(aloneTiers(root, at))) {
+    for (const [rel, tier] of Object.entries(aloneTiers(root, at, api))) {
       if (tier === null) continue;
       const got = now[rel];
       expect(got, `${when}: ${at} needs ${rel} instrumented`).not.toBeNull();
@@ -158,27 +174,29 @@ describe('one reconcile for a shared node_modules', () => {
     expect(stepSettings(dir, 'patchstack-connect probes instrument --all --no-return-probes --patch-sites qs')).toEqual({ include: '*', returnProbes: false, patchSites: ['qs'] });
   });
 
-  // Every root (none, Express, Next) with an Express and a Next.js workspace package; each application's
-  // build in every order, then each one removed.
-  const cases: Array<{ root: RootKind; op: string; apps: string[] }> = [];
+  // Every root (none, Express, Next) with an Express and a Next.js workspace package, with the API's
+  // advisory tier and without; each application's build in every order, then each one removed.
+  const cases: Array<{ root: RootKind; api: boolean; op: string; apps: string[] }> = [];
   for (const root of ['none', 'express', 'next'] as const) {
-    const apps = appsOf(root).map((app) => app.at);
-    for (const order of permutations(apps)) cases.push({ root, op: `build ${order.join(' > ')}`, apps: order });
-    for (const at of apps) cases.push({ root, op: `remove ${at}`, apps: [at] });
+    for (const api of [false, true]) {
+      const apps = appsOf(root).map((app) => app.at);
+      for (const order of permutations(apps)) cases.push({ root, api, op: `build ${order.join(' > ')}`, apps: order });
+      for (const at of apps) cases.push({ root, api, op: `remove ${at}`, apps: [at] });
+    }
   }
 
-  it.each(cases)('root $root: $op', ({ root, op, apps }) => {
+  it.each(cases)('root $root, API tier $api: $op', ({ root, api, op, apps }) => {
     const all = appsOf(root).map((app) => app.at);
     const dir = workspace(root, all);
     if (op.startsWith('build')) {
       for (const at of apps) {
-        build(dir, at, originals(dir, `bundle of ${at}`));
-        expectKept(dir, root, all, `after ${at}`);
+        build(dir, at, originals(dir, `bundle of ${at}`), api);
+        expectKept(dir, root, all, `after ${at}`, api);
       }
       return;
     }
     const [gone] = apps;
-    for (const at of all) build(dir, at, () => {});
+    for (const at of all) build(dir, at, () => {}, api);
     // `protect --remove-probes` in that application: its step out, its files back, the others' kept.
     unwireProbes(join(dir, gone!));
     const removed = reconcileAfterRemoval(probeWiringDirs(join(dir, gone!)));
@@ -186,10 +204,10 @@ describe('one reconcile for a shared node_modules', () => {
     expect(removed.failed).toEqual([]);
     // At the root it takes out every package's step too.
     const left = gone === '.' ? [] : all.filter((at) => at !== gone);
-    expectKept(dir, root, left, `after removing ${gone}`);
+    expectKept(dir, root, left, `after removing ${gone}`, api);
     // What only the removed application needed is back to its original: neither instrumented for another
     // nor one of another's dependencies (which a remaining `*` include reads as the default set).
-    const needed = new Set(left.flatMap((at) => Object.entries(aloneTiers(root, at)).filter(([, t]) => t !== null).map(([rel]) => rel)));
+    const needed = new Set(left.flatMap((at) => Object.entries(aloneTiers(root, at, api)).filter(([, t]) => t !== null).map(([rel]) => rel)));
     for (const rel of FILES) if (left.some((at) => appAt(root, at).deps.includes(packageOf(rel)))) needed.add(rel);
     for (const [rel, tier] of Object.entries(tiers(dir))) if (!needed.has(rel)) expect(tier, `${rel} after removing ${gone}`).toBeNull();
   });
@@ -343,6 +361,9 @@ describe('one reconcile for a shared node_modules', () => {
     build(dir, 'apps/web', () => expect(kept()).toBe(LIB));
     build(dir, 'apps/api', () => expect(kept()).toBe(LIB));
     expect(kept()).toContain('__patchstack_probes');
+    // The Next.js build's restore puts the library two links away back before it bundles, then instruments it again.
+    build(dir, 'apps/web', () => expect(kept()).toBe(LIB));
+    expect(kept()).toContain('__patchstack_probes');
     unwireProbes(join(dir, 'apps/web'));
     expect(reconcileAfterRemoval(probeWiringDirs(join(dir, 'apps/web'))).errors).toEqual([]);
     expect(kept()).toContain('__patchstack_probes');
@@ -399,6 +420,28 @@ describe('one reconcile for a shared node_modules', () => {
       expect(tier(dir)).toBeNull();
       expectKept(dir, 'none', ['apps/web'], 'after removing apps/api');
     });
+  });
+
+  it('keeps what the API added for an application only while the lockfiles it was looked up for are unchanged', () => {
+    const dir = workspace('none', ['apps/api', 'apps/web']);
+    const api = join(dir, 'apps', 'api');
+    build(dir, 'apps/api', () => {}, true);
+    expect(recordedProbeSettings(dir, api)?.advisory).toMatchObject({ packages: ['api-lib'], returnProbes: ['api-lib'] });
+    // The other package's build, with no answer from the API for it: the first one's return probes stay.
+    build(dir, 'apps/web', () => {});
+    expect(tiers(dir)['api-lib/index.js']).toEqual({ patch: true, ret: true });
+    // An install changes the lockfile: that answer no longer holds. The next build of another package
+    // looks it up for the first as well; where the API gives nothing for it, its tier is left out until a
+    // lookup does.
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ name: 'root', lockfileVersion: 3, packages: { 'node_modules/api-lib': { version: '1.0.1' } } }));
+    expect(appProbeSettings(dir, api).advisory).toBeUndefined();
+    expect(appsWithoutAdvisories(join(dir, 'apps', 'web'), join(dir, 'apps', 'web'))).toEqual([api]);
+    build(dir, 'apps/web', () => {});
+    expect(tiers(dir)['api-lib/index.js']).toEqual({ patch: true, ret: false });
+    build(dir, 'apps/web', () => {}, true);
+    expect(tiers(dir)['api-lib/index.js']).toEqual({ patch: true, ret: true });
+    build(dir, 'apps/api', () => {}, true);
+    expect(tiers(dir)['api-lib/index.js']).toEqual({ patch: true, ret: true });
   });
 
   it('leaves no journal or record file anywhere but the root node_modules', () => {

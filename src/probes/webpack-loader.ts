@@ -4,9 +4,10 @@
 // probe map needs is left in the module's build info, which webpack caches with the module. Used without
 // the plugin, the loader inlines the registry stub and the probe names in each module.
 import { join } from 'node:path';
-import { carriedProbeMap, ProbeBuildSession, probesDisabled } from './build.js';
+import { advisoryListFor, carriedProbeMap, ProbeBuildSession, probesDisabled } from './build.js';
 import { isInstrumented } from './transform.js';
 import { browserOriginal } from './disk.js';
+import { advisoryListDigest, advisoryStampFor } from './advisory-list.js';
 import { writeWhole } from './write-whole.js';
 import type { ProbeLoaderOptions } from './webpack.js';
 
@@ -22,9 +23,14 @@ interface LoaderContext {
   /** webpack 4: the options object, where `getOptions` does not exist. */
   query?: unknown;
   callback(error: Error | null, content?: string, map?: unknown): void;
+  /** webpack, and Turbopack where it offers it: a file whose change rebuilds this module. */
+  addDependency?(file: string): void;
+  /** Present in every webpack version and in Turbopack: the loader answers later through what it returns. */
+  async?(): (error: Error | null, content?: string, map?: unknown) => void;
 }
 
 const sessions = new Map<string, ProbeBuildSession>();
+const keys = new WeakMap<object, string>();
 
 export default function patchstackProbesLoader(this: LoaderContext, source: string, map?: unknown): void {
   const options: Partial<ProbeLoaderOptions> =
@@ -35,6 +41,31 @@ export default function patchstackProbesLoader(this: LoaderContext, source: stri
     return original === null ? this.callback(null, source, map) : this.callback(null, original);
   }
   if (probesDisabled()) return this.callback(null, source, map);
+  // The advisory list, where no plugin hook gave it: looked up once per build before the first module.
+  if (options.advisoryRoot !== undefined && options.advisoryList === undefined && typeof this.async === 'function') {
+    const done = this.async();
+    const root = options.advisoryRoot;
+    void advisoryListFor(options, root).then((advisoryList) => {
+      const advisoryStamp = advisoryStampFor(root, advisoryList);
+      instrument(this, done, source, map, { ...options, advisoryList, ...(advisoryStamp !== null ? { advisoryStamp } : {}) });
+    });
+    return;
+  }
+  instrument(this, this.callback, source, map, options);
+}
+
+type Reply = (error: Error | null, content?: string, map?: unknown) => void;
+
+function instrument(context: LoaderContext, reply: Reply, source: string, map: unknown, options: Partial<ProbeLoaderOptions>): void {
+  // A throw here, after an asynchronous lookup, would reach no one: it fails the module instead.
+  try {
+    instrumentModule(context, reply, source, map, options);
+  } catch (error) {
+    reply(error instanceof Error ? error : new Error(String(error)));
+  }
+}
+
+function instrumentModule(context: LoaderContext, reply: Reply, source: string, map: unknown, options: Partial<ProbeLoaderOptions>): void {
   // Without the plugin (no options), and where no plugin adds a banner (Turbopack, webpack 4), each module
   // carries the registry stub and its probe names itself. With `shared` (Turbopack production builds on
   // Node), each module imports one shared stub instead, and its probe names go to a record the build
@@ -42,30 +73,43 @@ export default function patchstackProbesLoader(this: LoaderContext, source: stri
   const shared = options.shared;
   const standalone = !shared && (options.standalone === true || options.target === undefined);
   const target = options.target ?? 'node';
-  const { standalone: _standalone, shared: _shared, ...rest } = options;
+  const { standalone: _standalone, shared: _shared, advisoryRoot: _root, advisoryStamp, ...rest } = options;
+  // A changed advisory list rebuilds the module in a bundler's cache.
+  if (advisoryStamp !== undefined && typeof context.addDependency === 'function') context.addDependency(advisoryStamp);
   const settings = { ...rest, ...(standalone ? { names: 'inline' as const } : shared ? { names: 'manifest' as const } : {}) };
-  const id = JSON.stringify(settings);
+  // webpack hands every module of a rule the same options object: its key is worked out once.
+  let id = keys.get(options);
+  if (id === undefined) keys.set(options, (id = sessionKey(settings)));
   let session = sessions.get(id);
   if (!session) {
     session = new ProbeBuildSession(settings, target);
     sessions.set(id, session);
   }
-  const file = session.wants(this.resourcePath);
+  const file = session.wants(context.resourcePath);
   if (!file) {
     // Another build's output carries its own probes; its probe map travels with this module. Most files
     // this build leaves alone carry none, and cost one string search.
-    if (!isInstrumented(source)) return this.callback(null, source, map);
-    const adopted = Object.fromEntries(carriedProbeMap(this.resourcePath, source));
-    if (this._module?.buildInfo && Object.keys(adopted).length > 0) this._module.buildInfo[ADOPTED_KEY] = adopted;
-    return this.callback(null, source, map);
+    if (!isInstrumented(source)) return reply(null, source, map);
+    const adopted = Object.fromEntries(carriedProbeMap(context.resourcePath, source));
+    if (context._module?.buildInfo && Object.keys(adopted).length > 0) context._module.buildInfo[ADOPTED_KEY] = adopted;
+    return reply(null, source, map);
   }
   // A map only where webpack asks for one: building it costs more than the transform on long lines.
   const prelude = shared ? 'shared' : standalone ? 'inline' : 'register';
-  const out = session.transform(source, file, prelude, this.sourceMap === true && settings.sourceMap !== false, shared?.module);
-  if (!out) return this.callback(null, source, map);
-  if (out.record && this._module?.buildInfo) this._module.buildInfo[BUILD_INFO_KEY] = out.record;
+  const out = session.transform(source, file, prelude, context.sourceMap === true && settings.sourceMap !== false, shared?.module);
+  if (!out) return reply(null, source, map);
+  if (out.record && context._module?.buildInfo) context._module.buildInfo[BUILD_INFO_KEY] = out.record;
   if (out.record && shared) writeRecord(shared.records, out.record);
-  this.callback(null, out.code, this.sourceMap ? out.map : undefined);
+  reply(null, out.code, context.sourceMap ? out.map : undefined);
+}
+
+/**
+ * The key of a build's session: its settings, with the advisory list (thousands of names) as its hash,
+ * which is worked out once per list rather than per module.
+ */
+function sessionKey(settings: Partial<ProbeLoaderOptions>): string {
+  const { advisoryList, ...small } = settings;
+  return `${JSON.stringify(small)}\n${advisoryList ? advisoryListDigest(advisoryList) : ''}`;
 }
 
 /**
