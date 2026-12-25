@@ -1,0 +1,13 @@
+{
+  "name": "synthetic-servers-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "form-nest": "*",
+    "pipe-gate": "*",
+    "payload-kit": "*",
+    "handler-chain": "*",
+    "field-tree": "*",
+    "line-frames": "*"
+  }
+}
