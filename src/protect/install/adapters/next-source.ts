@@ -59,8 +59,14 @@ export function standardNextRouting(ts: Compiler, file: string, source: string):
   if (!sf) return false;
   const objects = new Map<string, tsType.Expression>();
   let target: tsType.Expression | undefined;
+  // The dormant-probe wrapper the installer adds keeps every key of the config it is given, routing included.
+  let probesWrapper = false;
   for (const s of sf.statements) {
     if (ts.isImportDeclaration(s) && s.importClause?.isTypeOnly) continue;
+    if (ts.isImportDeclaration(s) && probesWrapperImport(ts, s)) {
+      probesWrapper = true;
+      continue;
+    }
     if (ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.Const)) {
       for (const d of s.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || !d.initializer) return false;
@@ -75,6 +81,8 @@ export function standardNextRouting(ts: Compiler, file: string, source: string):
   };
   if (!target) return false;
   target = unwrap(target);
+  if (probesWrapper && ts.isCallExpression(target) && ts.isIdentifier(target.expression)
+      && target.expression.text === PROBES_WRAPPER && target.arguments.length === 1) target = unwrap(target.arguments[0]!);
   if (ts.isIdentifier(target)) target = objects.get(target.text);
   if (!target) return false;
   target = unwrap(target);
@@ -92,6 +100,17 @@ export function standardNextRouting(ts: Compiler, file: string, source: string):
   return target.properties.every(p => p.name && !['basePath', 'i18n', 'skipMiddlewareUrlNormalize', 'skipProxyUrlNormalize', 'pageExtensions', '__proto__'].includes(
     ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : '',
   ));
+}
+
+const PROBES_WRAPPER = 'withPatchstackProbes';
+
+/** `import { withPatchstackProbes } from '@patchstack/connect/probes'`, that name alone. */
+function probesWrapperImport(ts: Compiler, s: tsType.ImportDeclaration): boolean {
+  const clause = s.importClause;
+  if (!ts.isStringLiteral(s.moduleSpecifier) || s.moduleSpecifier.text !== '@patchstack/connect/probes') return false;
+  if (!clause || clause.name || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) return false;
+  const [only, ...rest] = clause.namedBindings.elements;
+  return rest.length === 0 && !!only && !only.isTypeOnly && !only.propertyName && only.name.text === PROBES_WRAPPER;
 }
 
 /** Only literal paths and a terminal catch-all are widened automatically. */
@@ -158,6 +177,73 @@ function prelude(request: string, marker: string, route: boolean): string {
   return `\n  ${marker}\n  const psProtection = await getPatchstackProtection();\n  const psBlocked = psProtection && await ${guardCall(request, route)};\n  if (psBlocked) return psBlocked;\n  // #endregion\n`;
 }
 
+// The handler's own code runs as a probe request, so a probe rule that blocks inside it (in a dependency it
+// calls, before or after an await) answers 403. Without one, an edge route or middleware, which has no
+// Node server seam around it, would only report.
+const PROBE_OPEN = '  const psHandle = async () => {\n';
+function probeClose(request: string): string {
+  return `  };\n  return psProtection ? psProtection.probeRequest(${request}, psHandle) : psHandle();\n`;
+}
+const compact = (text: string) => text.replace(/\s+/g, '');
+
+/** The `psHandle` function a wired handler runs its body in, as a probe request. */
+function isProbeHandle(ts: Compiler, sf: tsType.SourceFile, node: tsType.Node): boolean {
+  return ts.isArrowFunction(node) && ts.isVariableDeclaration(node.parent) && node.parent.name.getText(sf) === 'psHandle';
+}
+
+function isProbeReturn(sf: tsType.SourceFile, node: tsType.ReturnStatement, request: string): boolean {
+  return compact(node.getText(sf)) === compact(`return psProtection ? psProtection.probeRequest(${request}, psHandle) : psHandle();`);
+}
+
+/** Whether a wired handler already runs its body as a probe request. */
+function probeScoped(ts: Compiler, sf: tsType.SourceFile, fn: tsType.FunctionLikeDeclaration): boolean {
+  const body = fn.body;
+  const request = requestName(ts, fn);
+  if (!request || !body || !ts.isBlock(body)) return false;
+  const statements = body.statements;
+  const last = statements[statements.length - 1];
+  return statements.length >= 5 && !!last && ts.isReturnStatement(last) && isProbeReturn(sf, last, request)
+    && statements.slice(3, -1).filter(s => ts.isVariableStatement(s)
+      && s.declarationList.declarations.some(d => d.initializer && isProbeHandle(ts, sf, d.initializer))).length === 1;
+}
+
+/** Edits that run an already wired handler's body, after its prelude, as a probe request. */
+function probeScopeEdits(ts: Compiler, sf: tsType.SourceFile, fn: tsType.FunctionLikeDeclaration, request: string, source: string): Edit[] {
+  const body = fn.body as tsType.Block;
+  const prelude = body.statements[2]!;
+  const region = source.indexOf('// #endregion', prelude.end);
+  const next = body.statements[3];
+  const lineEnd = region === -1 ? -1 : source.indexOf('\n', region);
+  const start = region !== -1 && lineEnd !== -1 && (!next || region < next.getStart(sf)) ? lineEnd + 1 : prelude.end;
+  const closing = body.end - 1;
+  return [{ start, end: start, text: (start === prelude.end ? '\n' : '') + PROBE_OPEN }, { start: closing, end: closing, text: probeClose(request) }];
+}
+
+/** A handler `protect` wired before its body ran as a probe request, now run as one; null when there is none. */
+export function scopeNextProbes(ts: Compiler, file: string, source: string, guardImport: string, route: boolean): string | null {
+  if (!nextSourceWired(ts, file, source, guardImport, route)) return null;
+  const sf = parse(ts, file, source);
+  if (!sf) return null;
+  const found = handlers(ts, sf, route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
+  const edits: Edit[] = [];
+  for (const fn of found) {
+    if (probeScoped(ts, sf, fn)) continue;
+    const request = requestName(ts, fn);
+    // A name the wrapping would shadow, or a partly wrapped handler: left for a person to wire.
+    if (!request || /\bpsHandle\b/.test(fn.getText(sf))) return null;
+    edits.push(...probeScopeEdits(ts, sf, fn, request, source));
+  }
+  return edits.length ? apply(source, edits) : null;
+}
+
+/** Whether every handler in the file runs its body as a probe request. */
+export function nextProbesScoped(ts: Compiler, file: string, source: string, route: boolean): boolean {
+  const sf = parse(ts, file, source);
+  if (!sf) return false;
+  const found = handlers(ts, sf, route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
+  return found.length > 0 && found.every(fn => probeScoped(ts, sf, fn));
+}
+
 function forward(expr: string, request: string): string {
   return `forwardPatchstackScreened(${expr}, ${request}, psProtection)`;
 }
@@ -175,7 +261,7 @@ function fallsThrough(ts: Compiler, statement: tsType.Statement | undefined): bo
 /** `marked`: the helper exports the screened-marker functions; a customised older helper may not. */
 export function composeNextMiddleware(ts: Compiler, file: string, source: string, guardImport: string, marked = true): string | null {
   const sf = parse(ts, file, source);
-  if (!sf || /\b(?:psProtection|psBlocked|psRequest|getPatchstackProtection|forwardPatchstackScreened)\b/.test(source)) return null;
+  if (!sf || /\b(?:psProtection|psBlocked|psRequest|psHandle|getPatchstackProtection|forwardPatchstackScreened)\b/.test(source)) return null;
   const found = handlers(ts, sf, new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
   if (found.length !== 1 || sf.statements.some(s => ts.isExportAssignment(s) || ts.isExportDeclaration(s))) return null;
   const fn = found[0]!;
@@ -193,7 +279,7 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
   const scopeCheck = scope.tests.length
     ? `  if (!${JSON.stringify(scope.tests)}.some(pattern => new RegExp(pattern).test(new URL(${request}.url).pathname))) return${marked ? ` ${forward('undefined', request)}` : ''};\n`
     : '';
-  edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, NEXT_MARKER, false) + scopeCheck });
+  edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, NEXT_MARKER, false) + scopeCheck + PROBE_OPEN });
   // Every way out of the middleware passes on the screened marker, so the route handler does not screen again.
   const visit = (node: tsType.Node) => {
     if (ts.isFunctionLike(node)) return;
@@ -206,6 +292,7 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
   };
   if (marked) visit(fn.body);
   if (marked && fallsThrough(ts, fn.body)) edits.push({ start: fn.body.end - 1, end: fn.body.end - 1, text: `  return ${forward('undefined', request)};\n` });
+  edits.push({ start: fn.body.end - 1, end: fn.body.end - 1, text: probeClose(request) });
   const position = importPosition(ts, sf);
   edits.push({ start: position, end: position, text: `\nimport { ${marked ? 'forwardPatchstackScreened, ' : ''}getPatchstackProtection } from ${JSON.stringify(guardImport)};\n` });
   return apply(source, edits);
@@ -214,7 +301,7 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
 /** Keep exported handlers and their input/sink expressions in place for source mapping. */
 export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true): string | null {
   const sf = parse(ts, file, source);
-  if (!sf || /\b(?:psProtection|psBlocked|psRequest|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse)\b/.test(source)) return null;
+  if (!sf || /\b(?:psProtection|psBlocked|psRequest|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse)\b/.test(source)) return null;
   const found = handlers(ts, sf, METHODS);
   if (!found.length || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return null;
   // Unrecognized method exports must remain visible as a coverage gap, not a partial success.
@@ -238,7 +325,8 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
         text: `screenPatchstackResponse((${expr.getText(sf)}), ${request}, psProtection)` });
     }
     edits.push(...requestParameter(fn, file));
-    edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, ROUTE_MARKER, marked) });
+    edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, ROUTE_MARKER, marked) + PROBE_OPEN });
+    edits.push({ start: fn.body.end - 1, end: fn.body.end - 1, text: probeClose(request) });
   }
   const position = importPosition(ts, sf);
   edits.push({ start: position, end: position, text: `\nimport { getPatchstackProtection, ${marked ? 'screenPatchstackRequest, ' : ''}screenPatchstackResponse } from ${JSON.stringify(guardImport)};\n` });
@@ -258,7 +346,6 @@ export function nextSourceWired(ts: Compiler, file: string, source: string, guar
   const found = handlers(ts, sf, route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
   if (!found.length || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return false;
   if (route && methodExportCount(ts, sf) !== found.length) return false;
-  const compact = (text: string) => text.replace(/\s+/g, '');
   for (const fn of found) {
     const request = requestName(ts, fn);
     if (!request || !fn.body || !ts.isBlock(fn.body)) return false;
@@ -271,8 +358,12 @@ export function nextSourceWired(ts: Compiler, file: string, source: string, guar
     if (route) {
       let covered = true;
       const visit = (node: tsType.Node) => {
-        if (ts.isFunctionLike(node)) return;
-        if (ts.isReturnStatement(node) && node.expression?.getText(sf) !== 'psBlocked') {
+        // The body a wired handler runs as a probe request is the handler's own code.
+        if (ts.isFunctionLike(node)) {
+          if (isProbeHandle(ts, sf, node)) ts.forEachChild(node, visit);
+          return;
+        }
+        if (ts.isReturnStatement(node) && node.expression?.getText(sf) !== 'psBlocked' && !isProbeReturn(sf, node, request)) {
           const expr = node.expression;
           if (!expr || !ts.isCallExpression(expr) || expr.expression.getText(sf) !== 'screenPatchstackResponse'
               || expr.arguments[1]?.getText(sf) !== request || expr.arguments[2]?.getText(sf) !== 'psProtection') covered = false;

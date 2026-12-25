@@ -40,7 +40,7 @@ import {
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
-import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
+import { DEFAULT_PATCH_SITES, FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
 import { compiler, planProbes, renderPlan } from './transform.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
@@ -53,6 +53,9 @@ const SETTINGS_FILE = 'settings.json';
 // The lock sits beside the journal's folder, not in it: `restore` removes that folder while it still
 // holds the lock, so no other run can start in between and lose its journal.
 const LOCK_FILE = `${DISK_JOURNAL_DIR}.lock`;
+// What each application that instruments a folder asked for, beside the journal's folder too: `restore`
+// removes the journal, and a later run for any of them still knows what the others need.
+const APPS_FILE = `${DISK_JOURNAL_DIR}-apps.json`;
 const ORIGINALS = 'originals';
 const SCRIPT = /\.(c|m)?js$/;
 const MARKER = '__patchstack_probes';
@@ -216,6 +219,184 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   }
   result.patchSitesMissing = [...named];
   return result;
+}
+
+/** What one application's `probes instrument` asks for: the settings that decide what carries which probes. */
+export interface AppProbeSettings {
+  include?: string[] | '*';
+  exclude?: string[];
+  returnProbes?: boolean | string[];
+  patchSites?: boolean | string[];
+}
+
+const unique = (lists: readonly (readonly string[])[]): string[] => [...new Set(lists.flat())];
+
+/**
+ * The settings that give every application what its own settings would, where one `node_modules` serves
+ * them all (a workspace root's): every package or profile any of them includes (`*` for one that sets
+ * none, its default set), every exclude (a file shared by all must not carry what one of them leaves
+ * out), return probes and patch sites wherever any of them asks for them. Patch sites left to their
+ * default stay so: with the Next.js profile among the includes, that keeps the two tiers Next.js needs.
+ */
+export function unionProbeSettings(all: readonly AppProbeSettings[]): AppProbeSettings {
+  if (all.length === 1) return all[0]!;
+  const out: AppProbeSettings = {};
+  if (all.some((one) => one.include === '*')) out.include = '*';
+  else if (all.some((one) => one.include !== undefined)) out.include = unique(all.map((one) => (one.include as string[] | undefined) ?? ['*']));
+  if (all.some((one) => one.exclude !== undefined)) out.exclude = unique(all.map((one) => one.exclude ?? []));
+  const lists = <T extends boolean | string[] | undefined>(values: T[], unset: readonly string[] | null): boolean | string[] | undefined => {
+    if (values.some((v) => v === true)) return true;
+    const named = values.filter((v): v is T & string[] => Array.isArray(v));
+    // An explicit false is that application's own: another's setting still applies to the files it needs.
+    if (named.length > 0) return unique([...named, ...(unset !== null && values.some((v) => v === undefined) ? [unset] : [])]);
+    if (values.some((v) => v === undefined)) return undefined;
+    return values.length > 0 ? false : undefined;
+  };
+  // Unset return probes are the default packages, which a list adds anyway.
+  const returnProbes = lists(all.map((one) => one.returnProbes), []);
+  if (returnProbes !== undefined) out.returnProbes = returnProbes;
+  // Some put patch sites everywhere (an `--all` or `*` include, or `--patch-sites` everywhere), others keep
+  // tiers (Next.js, whose bundles read these files, or a named set): a shared package keeps the tiers, and
+  // the workspace reconcile gives patch sites everywhere only to the packages only the first ones use. An
+  // explicit false is that application's own, as above, and narrows nothing.
+  const wide = all.map(patchSitesEverywhere);
+  const tiered = all.filter((one, i) => !wide[i] && one.patchSites !== false);
+  if (wide.some(Boolean) && tiered.length > 0) {
+    out.patchSites = unique(tiered.map((one) => (Array.isArray(one.patchSites) ? one.patchSites : DEFAULT_PATCH_SITES)));
+    return out;
+  }
+  const patchSites = lists(all.map((one) => one.patchSites), DEFAULT_PATCH_SITES);
+  if (patchSites !== undefined) out.patchSites = patchSites;
+  return out;
+}
+
+/**
+ * Whether one application's settings put patch sites in every file they instrument, as `instrumentOnDisk`
+ * decides where they name none: where every dependency is instrumented and the Next.js profile is not
+ * among the includes.
+ */
+export function patchSitesEverywhere(settings: AppProbeSettings): boolean {
+  if (Array.isArray(settings.patchSites)) return settings.patchSites.includes('*');
+  if (settings.patchSites !== undefined) return settings.patchSites === true;
+  const include = settings.include;
+  const nextjs = Array.isArray(include) && include.some((e) => e === 'profile:nextjs' || e === 'profile:next-externals');
+  return include === undefined || (include.includes('*') && !nextjs);
+}
+
+/**
+ * The production dependencies of the application at `app` (its dependencies and theirs), as the default set
+ * reads them in the `node_modules` at `dir`; null where that is every package (no package.json, Deno).
+ */
+export function appProductionPackages(dir: string, app: string): Set<string> | null {
+  const root = nodeModulesRoots(dir)[0];
+  return root === undefined ? null : productionPackages(root, resolve(app));
+}
+
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((e) => typeof e === 'string');
+
+/** A record's entry as settings, only in the shapes a run writes; null for anything else. */
+function recorded(one: unknown): AppProbeSettings | null {
+  if (one === null || typeof one !== 'object' || Array.isArray(one)) return null;
+  const { include, exclude, returnProbes, patchSites } = one as Record<string, unknown>;
+  if (include !== undefined && include !== '*' && !strings(include)) return null;
+  if (exclude !== undefined && !strings(exclude)) return null;
+  if (returnProbes !== undefined && typeof returnProbes !== 'boolean' && !strings(returnProbes)) return null;
+  if (patchSites !== undefined && typeof patchSites !== 'boolean' && !strings(patchSites)) return null;
+  return {
+    ...(include !== undefined ? { include } : {}),
+    ...(exclude !== undefined ? { exclude } : {}),
+    ...(returnProbes !== undefined ? { returnProbes } : {}),
+    ...(patchSites !== undefined ? { patchSites } : {}),
+  };
+}
+
+/**
+ * One application's entry in the record: the `probes instrument` step its scripts held when it ran, and
+ * the settings that run used. An entry whose step has changed since (the installer rewrote it, or it was
+ * taken out) no longer says what the application asks for.
+ */
+export interface AppRecord {
+  step: string | null;
+  settings: AppProbeSettings;
+}
+
+type AppsRecord = { version: 2; apps: Record<string, unknown> };
+
+function readApps(root: string): AppsRecord {
+  try {
+    const parsed = JSON.parse(readFileSync(join(root, APPS_FILE), 'utf8')) as AppsRecord;
+    if (parsed?.version === 2 && parsed.apps !== null && typeof parsed.apps === 'object' && !Array.isArray(parsed.apps)) return parsed;
+  } catch {
+    // None yet, or one this version does not read: start again.
+  }
+  return { version: 2, apps: {} };
+}
+
+/** A record's entry, only in the shape a run writes; null for anything else. */
+function recordedEntry(one: unknown): AppRecord | null {
+  if (one === null || typeof one !== 'object' || Array.isArray(one)) return null;
+  const { step, settings } = one as Record<string, unknown>;
+  if (step !== null && typeof step !== 'string') return null;
+  const kept = recorded(settings);
+  return kept === null ? null : { step, settings: kept };
+}
+
+/** An application's folder as the record names it: relative to the folder that holds `node_modules` (`.` for that folder). */
+const appKey = (root: string, app: string) => relative(dirname(root), resolve(app)).split(sep).join('/') || '.';
+
+/** Change the record of every `node_modules` at `dir`, under its lock, replacing the file whole. */
+function changeApps(dir: string, change: (apps: Record<string, unknown>, root: string) => boolean): void {
+  for (const root of nodeModulesRoots(dir)) {
+    const release = lock(root);
+    try {
+      const record = readApps(root);
+      if (!change(record.apps, root)) continue;
+      const temp = join(root, `${APPS_FILE}.${process.pid}.tmp`);
+      writeFileSync(temp, `${JSON.stringify(record)}\n`);
+      renameSync(temp, join(root, APPS_FILE));
+    } finally {
+      release();
+    }
+  }
+}
+
+/**
+ * Keep what `app`'s `probes instrument` asked for in the `node_modules` at `dir`, for every later run there:
+ * a build of another application that shares the folder instruments it with these settings too, and so
+ * does a run after `probes restore`, which leaves the record in place (it is beside the journal folder,
+ * not in it).
+ */
+export function recordProbeSettings(dir: string, app: string, entry: AppRecord): void {
+  changeApps(dir, (apps, root) => {
+    apps[appKey(root, app)] = entry;
+    return true;
+  });
+}
+
+/** Take the entries of `apps` out of the record at `dir`: their steps are gone, and what they asked for with them. */
+export function forgetProbeSettings(dir: string, apps: readonly string[]): void {
+  changeApps(dir, (record, root) => {
+    let changed = false;
+    for (const app of apps) {
+      const key = appKey(root, app);
+      if (Object.prototype.hasOwnProperty.call(record, key)) {
+        delete record[key];
+        changed = true;
+      }
+    }
+    return changed;
+  });
+}
+
+/** What `app` last asked for in the `node_modules` at `dir` (see `recordProbeSettings`); null where nothing usable is recorded. */
+export function recordedProbeSettings(dir: string, app: string): AppRecord | null {
+  for (const root of nodeModulesRoots(dir)) {
+    const record = readApps(root);
+    const key = appKey(root, app);
+    const entry = Object.prototype.hasOwnProperty.call(record.apps, key) ? recordedEntry(record.apps[key]) : null;
+    if (entry !== null) return entry;
+  }
+  return null;
 }
 
 /** Put back every file `instrumentOnDisk` changed under `dir`, and remove the journal. Returns how many. */
@@ -418,6 +599,30 @@ function workspaceMembers(root: string): Set<string> {
   for (const member of workspacePackageDirs(root)) {
     const real = realDir(member);
     if (inside(real)) out.add(real);
+  }
+  return out;
+}
+
+/**
+ * Put back what `probes instrument` changed wherever it works for `dir` (see `instrumentTargets`): in a
+ * workspace package, the root's node_modules too, where hoisted dependencies live. Every target is tried;
+ * a target that cannot be restored (its lock held, a file that cannot be written) is named in `errors`.
+ * Several directories (an app and its workspace packages) put back every target of each, once.
+ */
+export function restoreTargetsOnDisk(dir: string | readonly string[]): { restored: number; failed: string[]; errors: string[] } {
+  const out = { restored: 0, failed: [] as string[], errors: [] as string[] };
+  const targets = new Map<string, string>();
+  for (const one of typeof dir === 'string' ? [dir] : dir) {
+    for (const target of instrumentTargets(one)) if (!targets.has(realDir(target))) targets.set(realDir(target), target);
+  }
+  for (const target of targets.values()) {
+    try {
+      const one = restoreOnDisk(target);
+      out.restored += one.restored;
+      out.failed.push(...one.failed);
+    } catch (error) {
+      out.errors.push(error instanceof Error ? error.message : String(error));
+    }
   }
   return out;
 }

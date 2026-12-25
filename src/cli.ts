@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { BuildMarker, Config, Environment } from './types.js';
 import type { GuideState } from './guide.js';
 import type { PackageSummary } from './client.js';
+import type { AppProbeSettings } from './probes/disk.js';
 import { createRequire } from 'node:module';
 import { ensureProjectDirectorySync, writeProjectFileSync } from './safe-file.js';
 
@@ -181,6 +182,8 @@ Usage:
                                                      manage the widget, install + verify runtime
                                                      protection, upload the attack-surface map, pull
                                                      live rules, and wire dependency/build scans.
+                                                     Adds dormant probes as protect does
+                                                     (--no-probes leaves them out).
                                                      Never runs the project build
   patchstack-connect map    [--dir <p>] [--out <f>] [--upload]
                                                      Map the app's attack surface: entry points, the
@@ -199,6 +202,38 @@ Usage:
                                                      (or --url), using the deployment metadata.
                                                      --timeout <seconds> defaults to 60. --require-block
                                                      also requires blocking mode
+  patchstack-connect probes instrument [dir]         Experimental: write dormant probes into dir's
+                                                     node_modules (default: here), for runtimes with no
+                                                     build plugin or load-time hooks. Safe to run again.
+                                                     --include a,b  --exclude a,b  --return-probes
+                                                     (--no-return-probes: none, not even the
+                                                     advisory defaults)
+                                                     --check: instrument nothing; exit 1 where no
+                                                     usable TypeScript compiler is found
+                                                     --patch-sites a,b|*|0 (default: every package
+                                                     when every dependency is instrumented; with a
+                                                     narrower --include, packages with advisories
+                                                     and the framework profiles, the rest block and
+                                                     report only)
+                                                     --dry-run. Entries: package names, file
+                                                     patterns (next/dist/server/**), profiles:
+                                                     profile:advisories, nextjs, express, fastify,
+                                                     hono, nitro, astro, sveltekit, react-router,
+                                                     realtime. --best-effort: warn and exit 0
+                                                     where it cannot instrument (what the installer
+                                                     writes, so it never fails a build or install)
+  patchstack-connect probes restore [dir]            Put back every file probes instrument changed
+                                                     --best-effort: warn and exit 0 where it cannot
+                                                     (what the installer writes before a build)
+  patchstack-connect probes start-line <bin> [-- a] For a server that is itself an installed package:
+                                                     print the start line that runs its bin with the
+                                                     preload (node --import), no wrapper process
+  patchstack-connect probes lint <rules.json>        Check probe rules: what the runtime would reject,
+                                                     targets that break with the next release (a
+                                                     hashed chunk named in probe.file), and rules not
+                                                     to deliver as they are (a patch on nearly every
+                                                     call, in_place, a fixed return; --allow-risky
+                                                     after a review)
   patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstackrc.json
                                                      with an existing site UUID
   patchstack-connect status [options]                Show current configuration and whether the
@@ -263,6 +298,12 @@ Usage:
                                                      generic guard + prints a wiring plan.
                                                      --demo seeds a broad sample rule set (for
                                                      demonstrations, not production).
+                                                     It also adds dormant probes to the app's
+                                                     build, with nothing to set at start-up: a
+                                                     build plugin, or 'probes instrument' in the
+                                                     build or postinstall script; for Next.js also
+                                                     instrumentation.ts. --no-probes leaves them
+                                                     out; --remove-probes undoes them.
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -383,7 +424,7 @@ Examples:
   npx @patchstack/connect demo-guide node-serialize
 `;
 
-const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url']);
+const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url', 'include', 'exclude', 'patch-sites']);
 
 /** Set from `--verbose`. The default output is a plain status report; this adds the technical lines. */
 let verbose = false;
@@ -424,6 +465,11 @@ function parseArgs(argv: string[]): ParsedArgs {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    // Everything after `--` is passed on as it is (`probes start-line <bin> -- --port 8080`).
+    if (arg === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
     if (!arg.startsWith('--')) {
       positional.push(arg);
       continue;
@@ -1359,8 +1405,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       // Three states, not two. A check this machine cannot answer is marked `?` and always prints its
       // note: shown as a tick it would claim something nobody established, and as a cross it would fail a
       // correctly configured deployment.
-      const mark = c.unverifiable ? '?' : c.ok ? '✓' : c.optional ? '!' : '✗';
-      const note = c.unverifiable || !c.ok ? c.hint : undefined;
+      const mark = c.unverifiable ? '?' : c.info ? '-' : c.ok ? '✓' : c.optional ? '!' : '✗';
+      const note = c.unverifiable || c.info || !c.ok ? c.hint : undefined;
       console.log(`  ${mark} ${c.label}${note ? ` — ${note}` : ''}`);
     };
 
@@ -1379,6 +1425,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     if (reporting.length > 0) {
       console.log('reporting to Patchstack (does not affect the verdict above):');
       for (const c of reporting) line(c);
+    }
+    // Dormant probes: what makes probe rules able to apply. Printed apart; none decides the verdict.
+    if (report.applicable) {
+      const { probeChecks } = await import('./protect/install/probes.js');
+      const { instrumentedOnDisk } = await import('./probes/disk.js');
+      console.log('dormant probes (does not affect the verdict above):');
+      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1402,10 +1455,41 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
 
     return runtimeExitCode(runtimeReport);
   }
+  if (args.flags.get('remove-probes') === true) {
+    const { probeWiringDirs, unwireProbes } = await import('./protect/install/probes.js');
+    const result = unwireProbes(process.cwd());
+    if (result.changed.length === 0 && !result.hint) console.log('No dormant probe wiring found.');
+    // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
+    // the files until the next install. Wherever it works for every directory unwired here: the app's,
+    // each workspace package's own, and, in a workspace, the root's, where hoisted dependencies live, each
+    // once. Where other workspace packages still run the step there, what they need is instrumented again.
+    const { reconcileAfterRemoval } = await import('./probes/workspace.js');
+    const restored = reconcileAfterRemoval(probeWiringDirs(process.cwd()));
+    if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
+    if (restored.reinstrumented > 0) console.log(`Instrumented again ${restored.reinstrumented} file${restored.reinstrumented === 1 ? '' : 's'} the workspace packages that still run \`probes instrument\` need (${restored.apps.map((app) => path.relative(process.cwd(), app) || '.').join(', ')}).`);
+    if (restored.reinstrumentFailed.length > 0) console.warn(`patchstack protect --remove-probes: ${restored.reinstrumentFailed.length} file(s) could not be instrumented again; the next build of the packages that still run \`probes instrument\` does it.`);
+    if (restored.errors.length > 0 || restored.failed.length > 0) {
+      // The wiring is gone; the files are not all back yet.
+      const what = [...restored.errors, ...(restored.failed.length > 0 ? [`${restored.failed.length} file(s) could not be put back, first: ${restored.failed[0]}`] : [])];
+      console.error(`patchstack protect --remove-probes: node_modules not put back: ${what.join('; ')}. Run \`npx @patchstack/connect probes restore\` once that is resolved, or reinstall.`);
+      return 1;
+    }
+    return 0;
+  }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;
+  // On by default; `--probes` is still accepted and changes nothing.
+  const probes = args.flags.get('no-probes') !== true;
   try {
-    runProtect(process.cwd(), { demo });
+    const result = runProtect(process.cwd(), { demo, probes });
+    // What is still to happen for probe rules to apply, on this run and on every run after it.
+    if (probes && result.status !== 'not-applicable' && result.status !== 'unsupported') {
+      const { probeChecks } = await import('./protect/install/probes.js');
+      const { instrumentedOnDisk } = await import('./probes/disk.js');
+      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd())).filter((c) => !c.ok)) {
+        console.log(`dormant probes, not yet: ${c.label} — ${c.hint}`);
+      }
+    }
   } catch (err) {
     console.warn(`patchstack protect: skipped (${(err as Error).message}).`);
   }
@@ -1725,7 +1809,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     return scanCode;
   }
 
-  const noServer = reportProtection(setupProtection(process.cwd()), report);
+  const noServer = reportProtection(setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true }), report);
 
   const wired = wireBuildScripts(process.cwd(), before.packageManager);
   report.done.push(buildStepsLine(wired));
@@ -1750,7 +1834,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   }
 
   const config = await resolveCliConfig(args);
-  const synced = await syncSetupProtection(process.cwd(), config);
+  const synced = await syncSetupProtection(process.cwd(), config, { probes: args.flags.get('no-probes') !== true });
   for (const line of synced.notices) detail(line);
   for (const [index, warning] of synced.warnings.entries()) {
     report.missing.push({ key: `setup-sync-${index}`, text: warning });
@@ -2522,6 +2606,7 @@ async function main(): Promise<number> {
     }
     return prepareDeploy(out);
   }
+  if (args.command === 'probes') return runProbesCommand(args);
   if (args.command === 'verify-deploy') {
     const url = getStringFlag(args.flags, 'url');
     const rawTimeout = getStringFlag(args.flags, 'timeout');
@@ -2546,6 +2631,220 @@ async function main(): Promise<number> {
   } finally {
     await noticeUnloggedRun(args, code);
   }
+}
+
+/** Whether `dir`, or the project above it, installs with Yarn Plug'n'Play (a `.pnp.cjs` beside its package.json). */
+function yarnPnp(dir: string): boolean {
+  for (let at = path.resolve(dir), i = 0; i < 8; at = path.dirname(at), i++) {
+    if (existsSync(path.join(at, '.pnp.cjs')) || existsSync(path.join(at, '.pnp.js'))) return true;
+    if (at === path.dirname(at)) break;
+  }
+  return false;
+}
+
+/**
+ * `probes instrument|restore [dir]`: dormant probes on disk. Local only: it reads and writes the
+ * dependency folder and sends nothing. `probes lint <file>` checks a probe rule file.
+ */
+async function runProbesCommand(args: ParsedArgs): Promise<number> {
+  const [action, dir = '.'] = args.positional;
+  const list = (name: string) => {
+    const value = getStringFlag(args.flags, name);
+    return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  };
+  const { instrumentTargets } = await import('./probes/disk.js');
+  const { reconcileTargets, reconcileWorkspace } = await import('./probes/workspace.js');
+  if (action === 'instrument') {
+    // From a build or install script the installer wrote: a problem is said, and never fails the script.
+    const bestEffort = args.flags.has('best-effort');
+    const failed = (message: string) => {
+      if (bestEffort) {
+        console.warn(`patchstack probes instrument: ${message}; nothing instrumented, and the script goes on (--best-effort).`);
+        return 0;
+      }
+      console.error(message);
+      return 1;
+    };
+    const { includeEntryProblem } = await import('./probes/include.js');
+    // A step written by a newer installer may name a profile this version does not know: with
+    // `--best-effort` that entry is left out and the rest is instrumented.
+    const usable = (name: string, exclude: boolean): string[] | undefined | null => {
+      const entries = list(name);
+      if (entries === undefined) return undefined;
+      const kept: string[] = [];
+      for (const entry of entries) {
+        const problem = includeEntryProblem(entry, { exclude });
+        if (problem === null) kept.push(entry);
+        else if (bestEffort) console.warn(`patchstack probes instrument: --${name}: ${problem} (left out).`);
+        else {
+          console.error(`--include / --exclude: ${problem}`);
+          return null;
+        }
+      }
+      return kept;
+    };
+    const include = args.flags.has('all') ? undefined : usable('include', false);
+    const flagExclude = usable('exclude', true);
+    if (include === null || flagExclude === null) return 1;
+    // Probes read dependency code with a TypeScript compiler: without a usable one nothing is instrumented.
+    // `--check` only says whether there is one, and exits 1 where there is not.
+    const { compiler, NO_COMPILER } = await import('./probes/transform.js');
+    if (args.flags.has('check')) {
+      const ts = compiler();
+      if (!ts) {
+        console.error(`patchstack probes instrument --check: ${NO_COMPILER}`);
+        return 1;
+      }
+      console.log(`patchstack probes instrument --check: probes can be added (TypeScript ${ts.version}).`);
+      return 0;
+    }
+    // Switched off where it runs: nothing is instrumented, and the build or install goes on.
+    const { probesSwitchedOffByEnvironment } = await import('./protect/probes/switch.js');
+    if (probesSwitchedOffByEnvironment()) {
+      console.log('patchstack probes instrument: PATCHSTACK_PROBES is off; nothing instrumented.');
+      return 0;
+    }
+    if (!compiler()) return failed(NO_COMPILER);
+    // Which files get patch sites: the flag, else the project's settings, else the default set.
+    const { patchSitesSetting, probeSettings } = await import('./probes/settings.js');
+    // What never to instrument: the flag's, and the project's (PATCHSTACK_PROBES_EXCLUDE, else the
+    // `probes.exclude` of .patchstackrc.json), together.
+    const configured = probeSettings(process.env, dir);
+    for (const problem of configured.problems) if (problem.startsWith('exclude')) console.warn(`patchstack probes instrument: ${problem}.`);
+    const exclude = flagExclude === undefined && configured.exclude === undefined ? undefined : [...(flagExclude ?? []), ...(configured.exclude ?? [])];
+    const patchProblems: string[] = [];
+    const patchFlag = getStringFlag(args.flags, 'patch-sites');
+    let patchSites;
+    if (patchFlag !== undefined) {
+      patchSites = patchSitesSetting(patchFlag, patchProblems);
+    } else {
+      const settings = probeSettings(process.env, dir);
+      patchSites = settings.patchSites;
+      for (const problem of settings.problems) if (problem.startsWith('patchSites')) patchProblems.push(problem);
+    }
+    for (const problem of patchProblems) console.warn(`patchstack probes instrument: patch sites: ${problem.replace(/^patchSites: /, '')}.`);
+    if (include !== undefined && include.length === 0) return failed('--include: no usable entry');
+    // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
+    const targets = instrumentTargets(dir);
+    // What this run asks for, kept for the runs of the other packages that share a node_modules.
+    const own: AppProbeSettings = {
+      ...(args.flags.has('all') ? { include: '*' as const } : include !== undefined ? { include } : {}),
+      ...(exclude !== undefined ? { exclude } : {}),
+      // Unset keeps the default: return probes for the packages whose fixes need them.
+      ...(args.flags.has('return-probes') ? { returnProbes: true } : args.flags.has('no-return-probes') ? { returnProbes: false } : {}),
+      ...(patchSites !== undefined ? { patchSites } : {}),
+    };
+    let code = 0;
+    let totalInstrumented = 0;
+    for (const target of targets) {
+      if (target !== dir) console.log(`Workspace: instrumenting the root's node_modules too, in ${path.resolve(target)}.`);
+      // At a workspace root, for every application whose scripts run this step there, this one and the
+      // root's own among them: the default set is their production dependencies, with what each asked for
+      // in its own run (its profiles, packages, excludes and tiers) recorded there, so a build of one keeps
+      // what the others need, and a build after `probes restore` instruments for them all.
+      let result;
+      try {
+        const reconciled = reconcileWorkspace(target, { run: { app: dir, settings: own }, dryRun: args.flags.has('dry-run') });
+        result = reconciled.result!;
+      } catch (error) {
+        code = Math.max(code, failed(error instanceof Error ? error.message : String(error)));
+        continue;
+      }
+      if (result.roots.length === 0) {
+        // Yarn Plug'n'Play keeps packages in zip archives, which this cannot change: say what can.
+        code = Math.max(code, failed(yarnPnp(target)
+          ? `No node_modules folder in ${target}: Yarn Plug'n'Play keeps packages in zip archives, which probes instrument cannot change. Use a Connect build plugin, or \`nodeLinker: node-modules\` in .yarnrc.yml.`
+          : `No node_modules folder in ${target}.`));
+        continue;
+      }
+      totalInstrumented += args.flags.has('dry-run') ? 0 : result.instrumented;
+      const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
+      console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+      if (result.settingsChanged) {
+        console.warn('patchstack probes instrument: the files instrumented earlier used other settings and keep the probes they had; run `npx @patchstack/connect probes restore`, then this again, for the new settings to apply to them.');
+      }
+      if (result.patchSitesMissing.length > 0) {
+        console.warn(`patchstack probes instrument: patch sites named for packages not installed here: ${result.patchSitesMissing.slice(0, 5).join(', ')}${result.patchSitesMissing.length > 5 ? ', …' : ''}.`);
+      }
+      if (result.failed.length > 0) code = Math.max(code, failed(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`));
+    }
+    // Said where it matters: something was instrumented, and the project has a build a bundler may run.
+    if (totalInstrumented > 0 && existsSync(path.join(dir, 'package.json')) && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8'))) {
+      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build.');
+    }
+    return code;
+  }
+  if (action === 'restore') {
+    // From a build script the installer wrote (`--best-effort`): a problem is said, and never fails the build.
+    const bestEffort = args.flags.has('best-effort');
+    const failed = (message: string) => {
+      if (bestEffort) {
+        console.warn(`patchstack probes restore: ${message}; the script goes on (--best-effort).`);
+        return 0;
+      }
+      console.error(message);
+      return 1;
+    };
+    // Wherever `instrument` works for `dir`: in a workspace package, the root's node_modules too. The
+    // originals only: the build that runs next reads them, and its own step instruments again after it.
+    const done = reconcileTargets(dir, { restore: true, instrument: false });
+    const result = { restored: 0, failed: [] as string[] };
+    for (const one of done.results) {
+      result.restored += one.restored?.restored ?? 0;
+      result.failed.push(...(one.restored?.failed ?? []));
+    }
+    console.log(`Restored ${result.restored} files.`);
+    let code = done.errors.length > 0 ? failed(done.errors.join('; ')) : 0;
+    if (result.failed.length > 0) code = Math.max(code, failed(`Could not restore ${result.failed.length} files, first: ${result.failed[0]}`));
+    return code;
+  }
+  if (action === 'start-line') {
+    // A server that is itself a package: the start line that runs its bin with the preload.
+    const { serverStartLine } = await import('./probes/start-line.js');
+    const [, bin = '', ...rest] = args.positional;
+    const result = serverStartLine(process.cwd(), bin, rest);
+    if ('problem' in result) {
+      console.error(`patchstack probes start-line: ${result.problem}.`);
+      return 1;
+    }
+    console.log(result.line);
+    console.error('Put this in the start script, with PATCHSTACK_SITE_UUID, PATCHSTACK_API_KEY and PATCHSTACK_PROBES=1 in the environment.');
+    return 0;
+  }
+  if (action === 'lint') {
+    // A probe rule file: a list of rules, or a rule bundle carrying them in `probes`.
+    const { readFileSync } = await import('node:fs');
+    const { probeRuleLintProblems, probeRuleWarnings, validateProbeRules } = await import('./protect/probes/rules.js');
+    let rules: unknown;
+    try {
+      const parsed = JSON.parse(readFileSync(args.positional[1] ?? '', 'utf8')) as unknown;
+      rules = Array.isArray(parsed) ? parsed : (parsed as { probes?: unknown } | null)?.probes;
+    } catch (error) {
+      console.error(`Could not read probe rules: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+    const { accepted, rejected } = validateProbeRules(rules);
+    for (const entry of rejected) console.error(`rejected ${entry.id}: ${entry.reason}`);
+    let warnings = 0;
+    let errors = 0;
+    const allowRisky = args.flags.has('allow-risky');
+    for (const rule of accepted) {
+      const id = String((rule as { id: unknown }).id);
+      const lint = probeRuleLintProblems(rule, { allowRisky, rules: accepted });
+      for (const error of lint.errors) {
+        errors++;
+        console.error(`error ${id}: ${error}`);
+      }
+      for (const warning of [...probeRuleWarnings(rule), ...lint.warnings]) {
+        warnings++;
+        console.warn(`warning ${id}: ${warning}`);
+      }
+    }
+    console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
+    return rejected.length > 0 || errors > 0 ? 1 : 0;
+  }
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
+  return 1;
 }
 
 /** Commands `runCommand` dispatches; anything else is an unknown command and sends no notice. */

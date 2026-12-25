@@ -63,7 +63,19 @@ export interface GenericGuardTarget {
   specifier: string;
 }
 
+/**
+ * A Deno project (a `deno.json` or `deno.jsonc`). Deno runs TypeScript, but imports a JSON file only with an
+ * import attribute, which the TypeScript guard's `import ... from "./rules.json"` lacks; it loads the ES
+ * module guard, which reads its rules through `node:fs`, and resolves only a specifier with its extension.
+ */
+export function denoProject(cwd: string): boolean {
+  return existsSync(join(cwd, 'deno.json')) || existsSync(join(cwd, 'deno.jsonc'));
+}
+
 export function genericGuardTarget(cwd: string): GenericGuardTarget {
+  if (denoProject(cwd)) {
+    return { template: 'generic-guard.js', file: 'guard.js', specifier: 'guard.js' };
+  }
   if (hasTypeScript(cwd)) {
     return { template: 'generic-guard.ts', file: 'guard.ts', specifier: 'guard' };
   }
@@ -122,7 +134,7 @@ export function scaffoldGeneric(
 function candidateEntries(cwd: string): string[] {
   const names = [
     'src/server.ts', 'src/server.js', 'src/index.ts', 'src/index.js', 'src/app.ts', 'src/app.js',
-    'src/main.ts', 'server.ts', 'server.js', 'index.ts', 'index.js', 'app.ts', 'app.js',
+    'src/main.ts', 'server.ts', 'server.js', 'index.ts', 'index.js', 'app.ts', 'app.js', 'main.ts', 'main.js',
   ];
   const hits = names.filter((n) => existsSync(join(cwd, n)));
   try {
@@ -144,6 +156,12 @@ export function wiringPlan(cwd: string, dir: string): string {
     // The specifier is the one this project's loader resolves — a bare path is right for a compiler and
     // wrong for `require()`, which never guesses `.cjs`.
     `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "${dir}/${target.specifier}"`,
+    ...(denoProject(cwd)
+      ? [
+        `  • Deno.serve:       Deno.serve(protectFetch(yourHandler))                  // import from "./${dir}/${target.specifier}"`,
+        '    Deno resolves the guard\'s "@patchstack/connect/protect" from deno.json or package.json: `deno add npm:@patchstack/connect` if neither lists it',
+      ]
+      : []),
     `  • Node / Connect:   app.use(patchstackMiddleware)                          // before any body parser`,
     `  • Node http:        http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res)))`,
     entries.length

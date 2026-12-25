@@ -59,7 +59,13 @@ async function throughFastifyHooks(api: Record<string, any>, reply: unknown = RE
   const hooks: Array<(request: unknown, reply: unknown) => unknown> = [];
   await api.patchstackFastify({ addHook: (_event: string, hook: never) => hooks.push(hook) });
   expect(hooks.length, 'registration adds the hook').toBeGreaterThan(0);
-  for (const hook of hooks) await hook(NODE_REQUEST, reply);
+  for (const hook of hooks) await runHook(hook, NODE_REQUEST, reply);
+}
+
+/** A Fastify hook: async, or callback-style (it takes `done`). */
+function runHook(hook: (...args: any[]) => unknown, request: unknown, reply: unknown): Promise<unknown> {
+  if (hook.constructor.name === 'AsyncFunction' || hook.length < 3) return Promise.resolve(hook(request, reply));
+  return new Promise((resolve) => hook(request, reply, resolve));
 }
 
 /** How to drive one seam, and what it hands back when it has no protection. */
@@ -103,6 +109,8 @@ const SEAMS: Record<string, Seam> = {
   'guard.ts#guardRequest': async (api, _served, ran) => (ran(), api.guardRequest(REQUEST())),
   // The response goes out as it came in.
   'guard.ts#screenResponse': async (api, served, ran) => (ran(), api.screenResponse(served)),
+  // Without a protection the route runs as it is.
+  'guard.ts#probeRequest': async (api, served, ran) => api.probeRequest(REQUEST(), async () => (ran(), served)),
 };
 
 /**
@@ -126,6 +134,8 @@ function seamsIn(source: string): string[] {
     const named = /^(?:export )?(?:async )?function (\w+)/.exec(line) ?? /^export const (\w+)/.exec(line);
     if (named) current = named[1];
     else if (/^export default/.test(line)) current = 'default';
+    // Any other statement at the top level ends the function before it: a call there belongs to no seam.
+    else if (/^[A-Za-z_$]/.test(line)) current = null;
     if (/getProtection\(/.test(line) && current && current !== 'getProtection') seams.add(current);
   }
 
@@ -153,8 +163,8 @@ async function seamWith(name: string, factory = REJECTS): Promise<Record<string,
   writeFileSync(
     join(dir, commonjs ? 'stub.cjs' : 'stub.mjs'),
     commonjs
-      ? `module.exports = { createProtection: ${factory}, createSupabaseGuard: () => {}, createServerFnGuard: () => {}, GUARD_PATH: "/x", sentinelAnswer: async () => null, VERIFY_HEADER: "x-patchstack-verify" };\n`
-      : `export const createProtection = ${factory};\nexport const createSupabaseGuard = () => {};\nexport const createServerFnGuard = () => {};\nexport const GUARD_PATH = "/x";\nexport const sentinelAnswer = async () => null;\nexport const VERIFY_HEADER = "x-patchstack-verify";\n`,
+      ? `module.exports = { createProtection: ${factory}, createSupabaseGuard: () => {}, createServerFnGuard: () => {}, GUARD_PATH: "/x", sentinelAnswer: async () => null, VERIFY_HEADER: "x-patchstack-verify", startGuardProbeRules: () => false };\n`
+      : `export const createProtection = ${factory};\nexport const createSupabaseGuard = () => {};\nexport const createServerFnGuard = () => {};\nexport const GUARD_PATH = "/x";\nexport const sentinelAnswer = async () => null;\nexport const VERIFY_HEADER = "x-patchstack-verify";\nexport const startGuardProbeRules = () => false;\n`,
   );
   // The runtime templates READ the file beside them; the TypeScript ones IMPORT it, and a JSON import
   // needs an attribute Node would demand of the compiled output. So both are provided.
@@ -186,6 +196,14 @@ async function seamWith(name: string, factory = REJECTS): Promise<Record<string,
 
   return loaded.default && commonjs ? loaded.default : loaded;
 }
+
+describe('the Express guard', () => {
+  it.each(['express-guard.ts', 'express-guard.js', 'express-guard.cjs'])('%s starts building its protection as it loads, before any request', async (name) => {
+    await seamWith(name);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(attempts()).toBe(1);
+  });
+});
 
 describe('a seam that cannot get a protection', () => {
   it('has a case for every seam in every template, or a stated reason', () => {

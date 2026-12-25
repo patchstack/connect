@@ -8,6 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readBuildStamp } from '../src/build-id.js';
+import { recordedProbeSettings } from '../src/probes/disk.js';
+import { stepSettings } from '../src/probes/workspace.js';
 import { activationResponse } from '../src/protect/activation.js';
 import { BUILDER_SAVED_CHECK, SUMMARY_INTRO } from '../src/report.js';
 
@@ -100,6 +102,369 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     expect(result.status).toBe(1);
     expect(result.stdout).toBe('');
     expect(result.stderr).toMatch(/--runtime-url|--dev-sync/);
+  });
+
+  it('protect adds dormant probes by default, and leaves them out with --no-probes', () => {
+    for (const [flags, expected] of [[[], true], [['--probes'], true], [['--no-probes'], false]] as const) {
+      const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-probes-'));
+      try {
+        writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5.0.0' }, scripts: { build: 'tsc' } }));
+        writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n");
+        spawnSync(process.execPath, [bin, 'protect', ...flags], { cwd: project, encoding: 'utf8' });
+        const build = JSON.parse(readFileSync(path.join(project, 'package.json'), 'utf8')).scripts.build;
+        expect(build.includes('probes instrument --include "*,profile:advisories,profile:express"'), flags.join(' ') || 'no flag').toBe(expected);
+      } finally {
+        rmSync(project, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('probes instrument with no flags gives nodemailer and node-forge their return probes', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-return-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { nodemailer: '6.9.0', 'node-forge': '1.3.0', qs: '6.10.2' } }));
+      const lib = 'exports.parse = function parse(s) { return { s: String(s) }; };\n';
+      for (const [name, version] of [['nodemailer', '6.9.0'], ['node-forge', '1.3.0'], ['qs', '6.10.2']]) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version }));
+        writeFileSync(path.join(project, 'node_modules', name, 'index.js'), lib);
+      }
+      const run = spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: project, encoding: 'utf8' });
+      expect(run.status, run.stderr).toBe(0);
+      const read = (name: string) => readFileSync(path.join(project, 'node_modules', name, 'index.js'), 'utf8');
+      expect(read('nodemailer')).toContain('__psf.r(');
+      expect(read('node-forge')).toContain('__psf.r(');
+      expect(read('qs')).not.toContain('__psf.r(');
+      // --no-return-probes turns them off, the default ones included.
+      expect(spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+      const off = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--no-return-probes'], { cwd: project, encoding: 'utf8' });
+      expect(off.status, off.stderr).toBe(0);
+      expect(read('nodemailer')).not.toContain('__psf.r(');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('protect says what is still to happen for probes, and --remove-probes puts node_modules back', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5.0.0', qs: '6.10.2' }, scripts: { build: 'tsc' } }));
+      writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n");
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      mkdirSync(path.join(project, 'node_modules', 'qs'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'package.json'), JSON.stringify({ name: 'qs', version: '6.10.2' }));
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), lib);
+      const wired = spawnSync(process.execPath, [bin, 'protect'], { cwd: project, encoding: 'utf8' });
+      expect(wired.stdout).toContain('dormant probes, not yet: node_modules carries probes now');
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).not.toBe(lib);
+      expect(spawnSync(process.execPath, [bin, 'protect'], { cwd: project, encoding: 'utf8' }).stdout).not.toContain('dormant probes, not yet');
+      // Another run holds the lock: said, with exit 1, and no stack trace.
+      const lockFile = path.join(project, 'node_modules', '.patchstack-probes.lock');
+      writeFileSync(lockFile, String(process.pid));
+      const held = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(held.status).toBe(1);
+      expect(held.stderr).toContain('node_modules not put back');
+      expect(held.stderr).not.toMatch(/\n\s+at /);
+      rmSync(lockFile);
+      const removed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(removed.stdout).toContain('Put back 1 file');
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('probes instrument does nothing with PATCHSTACK_PROBES off, and leaves out what the project excludes', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-settings-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', dependencies: { qs: '6.10.2', lib: '1.0.0' } }));
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      for (const name of ['qs', 'lib']) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: name === 'qs' ? '6.10.2' : '1.0.0' }));
+        writeFileSync(path.join(project, 'node_modules', name, 'index.js'), lib);
+      }
+      const run = (env: Record<string, string>) => spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'qs,lib'], { cwd: project, encoding: 'utf8', env: { ...process.env, ...env } });
+      const off = run({ PATCHSTACK_PROBES: 'Off' });
+      expect(off.status).toBe(0);
+      expect(off.stdout).toContain('PATCHSTACK_PROBES is off; nothing instrumented');
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);
+      writeFileSync(path.join(project, '.patchstackrc.json'), JSON.stringify({ probes: { exclude: ['lib'] } }));
+      expect(run({ PATCHSTACK_PROBES_EXCLUDE: 'qs' }).status).toBe(0);
+      // The environment's list wins over the file's, as for the load-time hooks.
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toBe(lib);
+      expect(readFileSync(path.join(project, 'node_modules', 'lib', 'index.js'), 'utf8')).not.toBe(lib);
+      expect(spawnSync(process.execPath, [bin, 'probes', 'restore'], { cwd: project, encoding: 'utf8' }).status).toBe(0);
+      expect(run({}).status).toBe(0);
+      expect(readFileSync(path.join(project, 'node_modules', 'lib', 'index.js'), 'utf8')).toBe(lib);
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).not.toBe(lib);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('probes instrument says, and --check exits 1, where no usable TypeScript compiler is found', () => {
+    // A copy of the package with no typescript beside it, in a project whose own is TypeScript 7 (no
+    // JavaScript compiler API): neither copy is usable.
+    const where = mkdtempSync(path.join(tmpdir(), 'ps-bin-nots-'));
+    try {
+      const pkg = path.join(where, 'connect');
+      mkdirSync(path.join(pkg, 'dist'), { recursive: true });
+      copyFileSync(path.join(root, 'package.json'), path.join(pkg, 'package.json'));
+      for (const name of readdirSync(path.join(root, 'dist'))) {
+        if (name.endsWith('.js')) copyFileSync(path.join(root, 'dist', name), path.join(pkg, 'dist', name));
+      }
+      const project = path.join(where, 'app');
+      mkdirSync(path.join(project, 'node_modules', 'typescript'), { recursive: true });
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app' }));
+      writeFileSync(path.join(project, 'node_modules', 'typescript', 'package.json'), JSON.stringify({ name: 'typescript', version: '7.0.2', main: 'index.js' }));
+      writeFileSync(path.join(project, 'node_modules', 'typescript', 'index.js'), 'module.exports = { version: "7.0.2" };\n');
+      const run = (...args: string[]) => spawnSync(process.execPath, [path.join(pkg, 'dist', 'cli.js'), 'probes', 'instrument', ...args], { cwd: project, encoding: 'utf8' });
+      const check = run('--check');
+      expect(check.status).toBe(1);
+      expect(check.stderr).toContain('dormant probes are off: no usable TypeScript compiler was found');
+      expect(run().status).toBe(1);
+      const best = run('--best-effort');
+      expect(best.status).toBe(0);
+      expect(best.stderr).toContain('no usable TypeScript compiler was found');
+      // With Connect's own copy resolvable, the check passes.
+      const ok = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--check'], { cwd: project, encoding: 'utf8' });
+      expect(ok.status).toBe(0);
+      expect(ok.stdout).toContain('probes can be added (TypeScript 5.');
+    } finally {
+      rmSync(where, { recursive: true, force: true });
+    }
+  });
+
+  it('probes instrument --best-effort never fails the script it runs in, and finds a workspace root\'s node_modules', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-best-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app' }));
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: project, encoding: 'utf8' }).status).toBe(1);
+      const best = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--best-effort'], { cwd: project, encoding: 'utf8' });
+      expect(best.status).toBe(0);
+      expect(best.stderr).toContain('nothing instrumented, and the script goes on (--best-effort)');
+      // A workspace package without node_modules of its own instruments the root's.
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      mkdirSync(path.join(project, 'apps', 'web'), { recursive: true });
+      writeFileSync(path.join(project, 'apps', 'web', 'package.json'), JSON.stringify({ name: 'web', dependencies: { qs: '6.10.2' } }));
+      mkdirSync(path.join(project, 'node_modules', 'qs'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'package.json'), JSON.stringify({ name: 'qs', version: '6.10.2' }));
+      writeFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      // A profile this version does not know (a step a newer installer wrote) is left out, the rest instrumented.
+      const hoisted = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'profile:from-the-future,qs', '--best-effort'], { cwd: path.join(project, 'apps', 'web'), encoding: 'utf8' });
+      expect(hoisted.status).toBe(0);
+      expect(hoisted.stderr).toContain('unknown profile "from-the-future"');
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'profile:from-the-future'], { cwd: project, encoding: 'utf8' }).status).toBe(1);
+      expect(hoisted.stdout).toContain("instrumenting the root's node_modules too");
+      expect(readFileSync(path.join(project, 'node_modules', 'qs', 'index.js'), 'utf8')).toContain('__patchstack_probes');
+      // `*` at the root is the workspace package's production dependencies, which the root does not declare.
+      writeFileSync(path.join(project, 'apps', 'web', 'package.json'), JSON.stringify({ name: 'web', dependencies: { qs: '6.10.2', 'web-lib': '1.0.0' } }));
+      mkdirSync(path.join(project, 'node_modules', 'web-lib'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'web-lib', 'package.json'), JSON.stringify({ name: 'web-lib', version: '1.0.0' }));
+      writeFileSync(path.join(project, 'node_modules', 'web-lib', 'index.js'), 'exports.parse = function parse(s) { return String(s).split("&"); };\n');
+      expect(spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', '*', '--best-effort'], { cwd: path.join(project, 'apps', 'web'), encoding: 'utf8' }).status).toBe(0);
+      expect(readFileSync(path.join(project, 'node_modules', 'web-lib', 'index.js'), 'utf8')).toContain('__patchstack_probes');
+      // Removal from the workspace package puts back the root's node_modules, where its dependencies were
+      // all hoisted; a root another run holds is said, with exit 1.
+      const web = path.join(project, 'apps', 'web');
+      const rootLock = path.join(project, 'node_modules', '.patchstack-probes.lock');
+      writeFileSync(rootLock, String(process.pid));
+      const held = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: web, encoding: 'utf8' });
+      expect(held.status).toBe(1);
+      expect(held.stderr).toContain('node_modules not put back');
+      expect(spawnSync(process.execPath, [bin, 'probes', 'restore'], { cwd: web, encoding: 'utf8' }).status).toBe(1);
+      rmSync(rootLock);
+      const removed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: web, encoding: 'utf8' });
+      expect(removed.status).toBe(0);
+      expect(removed.stdout).toContain('Put back 2 files');
+      for (const name of ['qs', 'web-lib']) expect(readFileSync(path.join(project, 'node_modules', name, 'index.js'), 'utf8')).not.toContain('__patchstack_probes');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("sequential builds of two workspace apps keep each other's dependencies instrumented at the root", () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-two-apps-'));
+    try {
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      const file = (name: string) => path.join(project, 'node_modules', name, 'index.js');
+      for (const name of ['api-lib', 'worker-lib', 'shared-lib', 'site-lib']) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+        writeFileSync(file(name), lib);
+      }
+      const build = 'patchstack-connect probes restore --best-effort && node build.js && patchstack-connect probes instrument --best-effort';
+      const app = (name: string, deps: string[], scripts: Record<string, string>) => {
+        mkdirSync(path.join(project, 'apps', name), { recursive: true });
+        writeFileSync(path.join(project, 'apps', name, 'package.json'), JSON.stringify({ name, dependencies: Object.fromEntries(deps.map((d) => [d, '1.0.0'])), scripts }));
+      };
+      app('api', ['api-lib', 'shared-lib'], { build });
+      app('worker', ['worker-lib', 'shared-lib'], { build });
+      // A browser-only app with no step: its dependencies are never instrumented for it.
+      app('site', ['site-lib'], { build: 'vite build' });
+      const probes = (name: string, ...args: string[]) => {
+        const run = spawnSync(process.execPath, [bin, 'probes', ...args, '--best-effort'], { cwd: path.join(project, 'apps', name), encoding: 'utf8' });
+        expect(run.status).toBe(0);
+      };
+      const sequence = () => {
+        for (const name of ['api', 'worker']) {
+          probes(name, 'restore');
+          // What the build reads: every original, whichever app built before.
+          for (const one of ['api-lib', 'worker-lib', 'shared-lib', 'site-lib']) expect(readFileSync(file(one), 'utf8')).toBe(lib);
+          probes(name, 'instrument');
+        }
+        for (const one of ['api-lib', 'worker-lib', 'shared-lib']) expect(readFileSync(file(one), 'utf8'), one).toContain('__patchstack_probes');
+        expect(readFileSync(file('site-lib'), 'utf8')).toBe(lib);
+      };
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      sequence();
+      // The same where pnpm-workspace.yaml declares the workspace.
+      probes('api', 'restore');
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true }));
+      writeFileSync(path.join(project, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n");
+      sequence();
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("the workspace root's own app is instrumented for, its record is the step's settings, and removing a package keeps the others' files", () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-root-app-'));
+    try {
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      const file = (name: string) => path.join(project, 'node_modules', name, 'index.js');
+      for (const name of ['root-lib', 'api-lib', 'shared-lib']) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+        writeFileSync(file(name), lib);
+      }
+      const step = 'patchstack-connect probes instrument --include "*,profile:advisories" --best-effort';
+      const build = `patchstack-connect probes restore --best-effort && node build.js && ${step}`;
+      // The root is itself a server application whose build runs the step, beside a workspace package.
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'], dependencies: { 'root-lib': '1.0.0', 'shared-lib': '1.0.0' }, scripts: { build } }));
+      mkdirSync(path.join(project, 'apps', 'api'), { recursive: true });
+      writeFileSync(path.join(project, 'apps', 'api', 'package.json'), JSON.stringify({ name: 'api', dependencies: { 'api-lib': '1.0.0', 'shared-lib': '1.0.0' }, scripts: { build } }));
+      const run = (cwd: string, ...args: string[]) => {
+        const done = spawnSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8' });
+        expect(done.status, done.stderr).toBe(0);
+        return done;
+      };
+      // The package's build: the root application's dependency is instrumented too.
+      run(path.join(project, 'apps', 'api'), 'probes', 'restore', '--best-effort');
+      run(path.join(project, 'apps', 'api'), 'probes', 'instrument', '--include', '*,profile:advisories', '--best-effort');
+      for (const name of ['root-lib', 'api-lib', 'shared-lib']) expect(readFileSync(file(name), 'utf8'), name).toContain('__patchstack_probes');
+      // What the command records is what its step says.
+      expect(recordedProbeSettings(project, path.join(project, 'apps', 'api'))).toEqual({ step, settings: stepSettings(path.join(project, 'apps', 'api'), step) });
+      // Removing the package's probes: its own dependency goes back, the root application keeps its files.
+      const removed = run(path.join(project, 'apps', 'api'), 'protect', '--remove-probes');
+      expect(removed.stdout).toContain('Instrumented again');
+      expect(readFileSync(file('api-lib'), 'utf8')).toBe(lib);
+      for (const name of ['root-lib', 'shared-lib']) expect(readFileSync(file(name), 'utf8'), name).toContain('__patchstack_probes');
+      expect(recordedProbeSettings(project, path.join(project, 'apps', 'api'))).toBeNull();
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("a build of one workspace app instruments the root with what every other asked for, in either order", () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-recorded-'));
+    try {
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      // A Next.js server file (framework internals: only its profile names it), Express's `qs` (a package
+      // only its profile adds), and each app's own dependency.
+      const files: Record<string, string> = { next: 'next/dist/server/base-server.js', qs: 'qs/index.js', 'web-lib': 'web-lib/index.js', 'api-lib': 'api-lib/index.js', express: 'express/index.js' };
+      const file = (name: string) => path.join(project, 'node_modules', ...files[name]!.split('/'));
+      for (const name of Object.keys(files)) {
+        mkdirSync(path.dirname(file(name)), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+        writeFileSync(file(name), lib);
+      }
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      const step = (include: string) => `patchstack-connect probes restore --best-effort && node build.js && patchstack-connect probes instrument --include "${include}" --best-effort`;
+      const apps: Record<string, { deps: string[]; include: string }> = {
+        web: { deps: ['next', 'web-lib'], include: '*,profile:nextjs' },
+        api: { deps: ['express', 'api-lib'], include: '*,profile:express' },
+      };
+      for (const [name, { deps, include }] of Object.entries(apps)) {
+        mkdirSync(path.join(project, 'apps', name), { recursive: true });
+        writeFileSync(path.join(project, 'apps', name, 'package.json'), JSON.stringify({ name, dependencies: Object.fromEntries(deps.map((d) => [d, '1.0.0'])), scripts: { build: step(include) } }));
+      }
+      const probes = (name: string, ...args: string[]) => {
+        const run = spawnSync(process.execPath, [bin, 'probes', ...args, '--best-effort'], { cwd: path.join(project, 'apps', name), encoding: 'utf8' });
+        expect(run.status, run.stderr).toBe(0);
+      };
+      for (const order of [['web', 'api', 'web'], ['api', 'web', 'api']]) {
+        for (const name of order) {
+          probes(name, 'restore');
+          for (const one of Object.keys(files)) expect(readFileSync(file(one), 'utf8'), one).toBe(lib);
+          probes(name, 'instrument', '--include', apps[name]!.include);
+        }
+        // The Next.js server file and `qs` too, whichever app built last.
+        for (const one of Object.keys(files)) expect(readFileSync(file(one), 'utf8'), `${order.join(',')} ${one}`).toContain('__patchstack_probes');
+      }
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("--remove-probes at a workspace root puts back each workspace package's own node_modules, and fails while any is not back", () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-ws-'));
+    try {
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      const web = path.join(project, 'apps', 'web');
+      mkdirSync(web, { recursive: true });
+      writeFileSync(path.join(web, 'package.json'), JSON.stringify({ name: 'web', dependencies: { 'root-lib': '1.0.0', 'own-lib': '1.0.0' } }));
+      // One dependency hoisted to the root, one the package keeps in its own node_modules (a version clash).
+      const files = [path.join(project, 'node_modules', 'root-lib'), path.join(web, 'node_modules', 'own-lib')].map((at) => {
+        mkdirSync(at, { recursive: true });
+        writeFileSync(path.join(at, 'package.json'), JSON.stringify({ name: path.basename(at), version: '1.0.0' }));
+        writeFileSync(path.join(at, 'index.js'), lib);
+        return path.join(at, 'index.js');
+      });
+      const instrument = () => {
+        expect(spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: web, encoding: 'utf8' }).status).toBe(0);
+        for (const one of files) expect(readFileSync(one, 'utf8')).toContain('__patchstack_probes');
+      };
+      instrument();
+      // An original that no longer matches its hash: that file stays as it is, said, with exit 1.
+      const originals = path.join(web, 'node_modules', '.patchstack-probes', 'originals');
+      const kept = readdirSync(originals, { recursive: true, withFileTypes: true }).find((entry) => entry.isFile())!;
+      writeFileSync(path.join(kept.parentPath, kept.name), 'changed');
+      const failed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(failed.status).toBe(1);
+      expect(failed.stderr).toContain('node_modules not put back: 1 file(s) could not be put back');
+      expect(readFileSync(files[0]!, 'utf8')).toBe(lib);
+      rmSync(path.join(web, 'node_modules', '.patchstack-probes'), { recursive: true, force: true });
+      writeFileSync(files[1]!, lib);
+      instrument();
+      const removed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(removed.status).toBe(0);
+      expect(removed.stdout).toContain('Put back 2 files');
+      for (const one of files) expect(readFileSync(one, 'utf8')).toBe(lib);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('probes lint warns about a target named by line and column without a fingerprint', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-lint-'));
+    try {
+      const rule = (id: string, probe: object) => ({ id, kind: 'probe', probe: { package: 'jsonata', ...probe }, check: { on: 'arg:1', type: 'present' }, action: 'block', mode: 'block' });
+      writeFileSync(path.join(project, 'rules.json'), JSON.stringify([
+        rule('positional', { function: 'anon@1:323.anon@1369:19.lookup' }),
+        rule('fingerprinted', { function: 'anon@1:323.anon@1369:19.lookup', fingerprint: '1a2b3c4d' }),
+        rule('named', { function: 'Value.getFilter' }),
+      ]));
+      const result = spawnSync(process.execPath, [bin, 'probes', 'lint', 'rules.json'], { cwd: project, encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      expect(result.stderr.trim().split('\n')).toEqual([expect.stringMatching(/^warning positional: probe\.function "anon@1:323\.anon@1369:19\.lookup" names an unnamed function by its line and column/)]);
+      expect(result.stdout).toContain('3 probe rules usable, 0 rejected, 0 errors, 1 warnings.');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
   });
 
   it('runs a real command through a symlinked path', () => {

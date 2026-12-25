@@ -66,6 +66,8 @@ const fastifySeam: Drive = async (api, ranHandler) => {
   await api.patchstackFastify({ addHook: (_event: string, hook: never) => hooks.push(hook) });
   let sent: string | null = null;
   for (const hook of hooks) {
+    // The probe-request hook is callback-style and only passes the request on.
+    if (hook.constructor.name !== 'AsyncFunction') continue;
     await hook(
       { method: 'GET', url: '/', headers: { host: 'app.example.com', [VERIFY_HEADER]: CHALLENGE } },
       {
@@ -123,7 +125,7 @@ async function seamWith(name: string): Promise<Record<string, any>> {
   // A protection that answers everything, so "the seam answered" cannot be the protection answering.
   const protection =
     '{ express: () => (_req, _res, next) => next(), node: () => (_req, _res, next) => next(),' +
-    ' fetchGuard: () => async () => null, screenResponse: async (response) => response }';
+    ' fetchGuard: () => async () => null, probeRequest: async (request, fn) => fn(), screenResponse: async (response) => response }';
   writeFileSync(
     join(dir, stub),
     commonjs
@@ -134,10 +136,12 @@ async function seamWith(name: string): Promise<Record<string, any>> {
           `module.exports = {\n` +
           `  createProtection: async () => (${protection}),\n` +
           `  VERIFY_HEADER: "x-patchstack-verify",\n` +
+          `  startGuardProbeRules: () => false,\n` +
           `  sentinelAnswer: async (offered) => (await load()).sentinelAnswer(offered),\n` +
           `};\n`
       : `export { sentinelAnswer, VERIFY_HEADER } from ${JSON.stringify(sentinelPath)};\n` +
-          `export const createProtection = async () => (${protection});\n`,
+          `export const createProtection = async () => (${protection});\n` +
+          `export const startGuardProbeRules = () => false;\n`,
   );
   writeFileSync(join(dir, 'rules.json'), RULES);
   writeFileSync(join(dir, 'rules-stub.mjs'), `export default ${RULES};\n`);

@@ -18,13 +18,15 @@ const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
 /** A workspace repo with a React Router app in `apps/web` and a site UUID provisioned at the root. */
-function makeMonorepo(opts: { rc?: boolean } = {}): string {
+function makeMonorepo(opts: { rc?: boolean; pnpm?: boolean } = {}): string {
   const root = mkdtempSync(path.join(tmpdir(), 'ps-mono-'));
   dirs.push(root);
   writeFileSync(path.join(root, 'package.json'), JSON.stringify({
-    name: 'monorepo-ssr', private: true, type: 'module', workspaces: ['apps/*'],
+    name: 'monorepo-ssr', private: true, type: 'module', ...(opts.pnpm ? {} : { workspaces: ['apps/*'] }),
     devDependencies: { '@patchstack/connect': '^0.5.57' },
   }));
+  // pnpm declares its workspace in pnpm-workspace.yaml alone.
+  if (opts.pnpm) writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n");
   if (opts.rc !== false) writeFileSync(path.join(root, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID }));
   mkdirSync(path.join(root, 'apps/web/app'), { recursive: true });
   writeFileSync(path.join(root, 'apps/web/package.json'), JSON.stringify({
@@ -80,6 +82,13 @@ describe('protect in a workspace monorepo', () => {
     writeFileSync(path.join(root, 'apps/web/.patchstackrc.json'), JSON.stringify({ siteUuid: own }));
     runProtect(root);
     expect(read(root, 'apps/web/app/patchstack/guard.server.ts')).toContain(`"${own}"`);
+  });
+
+  it('wires the app of a workspace that only pnpm-workspace.yaml declares', () => {
+    const root = makeMonorepo({ pnpm: true });
+    expect(runProtect(root).status).toBe('wired');
+    expect(existsSync(path.join(root, 'apps/web/app/patchstack/guard.server.ts'))).toBe(true);
+    expect(read(root, 'apps/web/app/root.tsx')).toContain('patchstackRootMiddleware');
   });
 
   it('reports the workspace app as wired from the root (protect --check)', () => {
@@ -296,6 +305,26 @@ describe('workspacePackageDirs', () => {
     const root = makeRoot(['apps/*', 'libs/**'], ['apps/web']);
     mkdirSync(path.join(root, 'apps/empty'), { recursive: true }); // no package.json → not a package
     expect(workspacePackageDirs(root).map((d) => path.relative(root, d))).toEqual(['apps/web']);
+  });
+
+  it('reads pnpm-workspace.yaml alone, and together with package.json workspaces', () => {
+    const root = makeRoot(undefined, ['apps/web', 'tools/cli', 'libs/a/b', 'libs/c', 'other']);
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n  - tools/cli\n  - 'libs/**'\n  - '!other'\n  - '../outside'\n");
+    const rel = () => workspacePackageDirs(root).map((d) => path.relative(root, d)).sort();
+    expect(rel()).toEqual(['apps/web', 'libs/a/b', 'libs/c', 'tools/cli']);
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root', workspaces: ['other'] }));
+    expect(rel()).toEqual(['apps/web', 'libs/a/b', 'libs/c', 'other', 'tools/cli']);
+  });
+
+  it('takes out what a negation matches, in the file that declares it', () => {
+    const root = makeRoot(undefined, ['apps/web', 'apps/legacy', 'libs/a', 'libs/a/test/fixture', 'libs/b']);
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n  - 'libs/**'\n  - '!apps/legacy'\n  - '!**/test/**'\n");
+    const rel = () => workspacePackageDirs(root).map((d) => path.relative(root, d).split(path.sep).join('/')).sort();
+    expect(rel()).toEqual(['apps/web', 'libs/a', 'libs/b']);
+    // package.json's own negations apply to its own patterns.
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), '');
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root', workspaces: ['apps/*', '!apps/web'] }));
+    expect(rel()).toEqual(['apps/legacy']);
   });
 
   it('returns nothing for a project with no workspaces', () => {
