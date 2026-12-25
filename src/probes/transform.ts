@@ -1,0 +1,1273 @@
+// Dormant probes: the build- and load-time source transform.
+//
+// Every function in a dependency gets a check at the top of its body that does nothing until a rule
+// switches it on:
+//
+//   function parse(str, opts) { var __psr,__psf=typeof $ps_0k3x9q2a70=="function"&&$ps_0k3x9q2a70;
+//     if(__psf&&(__psr=__psf.p(new.target?"-11":"R11",this,str,opts))){
+//     if(__psr.r)return __psr.v;__psr=__psr.a;str=__psr[0];opts=__psr[1]} …original body… }
+//
+// Each probe reads its own global, named after the file's key and the function's index in the file. While
+// that global holds 0 the engine treats the read as a constant and drops the branch, so a dormant probe
+// costs nothing measurable once the function is optimised; writing one global only affects the code that
+// reads it. When a rule switches a probe on, the runtime writes a function into its global, and the probe
+// calls it with `this` and the call's arguments. What it answers is data: nothing, or new values for the
+// parameters, or a value to return instead of running the body (a patch rule). The quoted descriptor says
+// what the site can take: `R` where the function may return early (not a generator, a constructor, or a
+// `function` called with `new`), else `-`; then one character per parameter, `1` for one that can be given
+// a new value, `0` for one that cannot (destructured, or defaulted where `arguments` is passed), `+` for a
+// rest parameter (given back as one array), and a final `*` where the body reads `arguments`. New values
+// are read back by index, not by destructuring: no iterator, and a few bytes of bytecode.
+//
+// A file's key is a hash of its probe ID prefix (package, version, path) and its source, so the same file
+// gets the same globals in every build, every process and every worker, whatever order files are
+// transformed in. Two builds that bundle the same file share its probes; a file whose source differs gets
+// its own.
+//
+// The transform is deliberately conservative:
+//   - it only inserts text, never removes or reorders it, and never inserts a newline, so every original
+//     line keeps its number;
+//   - a file the parser reports any problem with is returned unchanged (fail open), and so is a file that
+//     already carries probes;
+//   - probes never evaluate rule-supplied code. A rule can only switch a probe on and attach one of the
+//     declarative checks implemented by the runtime.
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import type * as TS from 'typescript';
+import { probeIdPrefix, packageInfo, type PackageInfo } from './package-info.js';
+import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
+
+/** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
+export const TRANSFORM_VERSION = 8;
+
+/** Characters of the SHA-256 kept as a function's fingerprint. */
+export const FINGERPRINT_LENGTH = 8;
+
+/** Marks the key of a file whose probes are patch sites (see `fileKey`). */
+export const PATCH_KEY_MARK = '_';
+
+/** Characters of a file key after its mark: base 36, about 41 bits. */
+export const KEY_LENGTH = 10;
+
+/** A function this short whose body only returns an expression without calls is left without a probe. */
+export const TRIVIAL_FUNCTION_LENGTH = 120;
+
+export interface ProbeTransformOptions {
+  /** Absolute path of the file, used for the probe ID and the package lookup. */
+  file: string;
+  /**
+   * Also rewrite `return` statements so a rule can check a function's return value. Off by default: it
+   * touches every `return`, which makes the output larger.
+   */
+  returnProbes?: boolean;
+  /**
+   * Also instrument trivial functions: a short body that only returns an expression with no calls in it,
+   * or an empty one. Off by default. Such a function cannot reach anything an advisory is about by
+   * itself, and the inserted check would make it too large for the engine to inline into its callers.
+   */
+  trivialFunctions?: boolean;
+  /**
+   * Give the probes patch sites, which take new parameter values and early returns from a patch rule.
+   * Default true. False writes block-only sites: smaller, read by any runtime, and able to block and
+   * report but not patch (a patch rule aimed at one is reported as needing a rebuild).
+   */
+  patchSites?: boolean;
+  /** Override the package lookup (tests, or a bundler that already knows the package). */
+  package?: PackageInfo;
+}
+
+export interface ProbeRecord {
+  /** Qualified function name, e.g. `MarkdownIt.render`, or `anon@12:4` for an unnamed function. */
+  name: string;
+  /** First characters of the SHA-256 of the function's normalised tokens. */
+  fingerprint: string;
+  /** Offsets of the function's first and last character in the source, end exclusive. */
+  start: number;
+  end: number;
+  /** 1-based lines of the function's first and last character. */
+  line: number;
+  endLine: number;
+}
+
+/** How a function's entry check passes the call. */
+export interface ProbeSite {
+  /** The parameter list to pass (`...rest` for a rest parameter, `void 0` for a destructured one), or null for `arguments`. */
+  args: string[] | null;
+  /** True where `this` cannot be read: arrow functions, and derived constructors before `super()`. */
+  noThis: boolean;
+  /** The body's directive prologue ends without a semicolon, so the check starts with one. */
+  lead: boolean;
+  /**
+   * The parameters a patch may give new values: a name, `...name` for a rest parameter, or `void 0` for
+   * one that cannot be assigned (destructured).
+   */
+  params: string[];
+  /** The function may return before its body runs: not a generator, and not a constructor. */
+  canReturn: boolean;
+  /** A `function` that may be called with `new`, where it must not return early. */
+  constructible: boolean;
+}
+
+/** Insertion kinds, rendered from fixed templates. */
+export const Op = {
+  /** The entry check at the top of a block body. */
+  Entry: 0,
+  /** A concise arrow body becomes a block: `{check return (`. */
+  ConciseOpen: 1,
+  /** …and is closed again: `);}`. */
+  ConciseClose: 2,
+  /** A return value passes through the return probe: `(__psv=(`. */
+  ReturnOpen: 3,
+  /** …`),__psf?__psf.r(__psv,this):__psv)`. */
+  ReturnClose: 4,
+} as const;
+export type Op = (typeof Op)[keyof typeof Op];
+
+/** One insertion: position, `Op`, and the probe it belongs to. Inserted in list order where positions tie. */
+export type PlanOp = [pos: number, op: Op, probe: number];
+
+/**
+ * Everything needed to emit a transformed file. JSON-serialisable for caching, and data only: the
+ * inserted code is rebuilt from fixed templates, so a plan read back from a cache can place checks but
+ * cannot supply code (see `checkPlan`).
+ */
+export interface ProbePlan {
+  transform: number;
+  /** `package@version:relative/file:` */
+  prefix: string;
+  /** The file's key: probe `k` reads the global `$ps<key><k in base 36>`. */
+  key: string;
+  returnProbes: boolean;
+  /** Trivial functions got probes too. */
+  trivialFunctions: boolean;
+  /** The probes are patch sites; otherwise block-only sites. */
+  patchSites: boolean;
+  /** The file has ES module syntax (`import`, `export`, `import.meta`). */
+  esm: boolean;
+  /** Where the module prelude goes: after the file's directive prologue. */
+  preludeAt: number;
+  probes: ProbeRecord[];
+  sites: ProbeSite[];
+  ops: PlanOp[];
+  /** Names of the trivial functions left without a probe; a rule targets their caller instead. */
+  skipped: string[];
+}
+
+export type PreludeMode =
+  /** Registers the probes; the build adds the registry stub once per output chunk. */
+  | 'register'
+  /** The registry stub followed by the registration: for code evaluated without a bundler-added banner. */
+  | 'inline'
+  /** Nothing: the loader registers the probes itself (the Node load-time path). */
+  | 'none'
+  /**
+   * An import of the module named by `stubModule`, which installs the registry stub, then the
+   * registration: one copy of the stub for every module in the build, where no bundler-added banner can
+   * carry it (Turbopack).
+   */
+  | 'shared';
+
+export interface RenderOptions {
+  prelude?: PreludeMode;
+  /**
+   * Carry the probe names and fingerprints in the registration (`inline`), or leave them to the probe map
+   * written with the build (`manifest`, smaller output). Default `inline`.
+   */
+  names?: 'inline' | 'manifest';
+  /** The module a `shared` prelude imports. */
+  stubModule?: string;
+  sourceMap?: boolean;
+  /** `sources[0]` of the emitted map. Defaults to the file's base name. */
+  sourceName?: string;
+}
+
+export interface RawSourceMap {
+  version: 3;
+  sources: string[];
+  names: string[];
+  mappings: string;
+}
+
+export interface RenderResult {
+  code: string;
+  map?: RawSourceMap;
+}
+
+let tsModule: typeof TS | null | undefined;
+let tsLoader: (from: string) => unknown = (from) => createRequire(from)('typescript');
+
+/** What is said when no usable TypeScript compiler is found: probes are off until one is. */
+export const NO_COMPILER =
+  'dormant probes are off: no usable TypeScript compiler was found (the transform parses dependency code ' +
+  'with TypeScript 5 or 6). Add `typescript` to the app (`npm install -D typescript@5`) and rebuild.';
+
+/** Whether a module is a TypeScript compiler the transform can use: 5 or 6, with the JavaScript compiler API. */
+function usable(ts: unknown): ts is typeof TS {
+  const t = ts as Partial<typeof TS> | null;
+  if (!t || typeof t.createSourceFile !== 'function' || typeof t.createScanner !== 'function' || typeof t.createProgram !== 'function') return false;
+  const major = Number(String(t.version ?? '').split('.')[0]);
+  return major === 5 || major === 6;
+}
+
+/**
+ * The TypeScript compiler, loaded once and synchronously (loader hooks cannot await): the app's own copy
+ * first, then one resolvable from Connect. Null where neither is usable; `NO_COMPILER` says why.
+ */
+export function compiler(): typeof TS | null {
+  if (tsModule !== undefined) return tsModule;
+  tsModule = null;
+  for (const from of [join(process.cwd(), 'package.json'), import.meta.url]) {
+    try {
+      const loaded = tsLoader(from) as { default?: unknown } | null;
+      const ts = usable(loaded) ? loaded : usable(loaded?.default) ? loaded!.default : null;
+      if (ts) {
+        tsModule = ts as typeof TS;
+        break;
+      }
+    } catch {
+      /* the next place */
+    }
+  }
+  return tsModule;
+}
+
+/** For tests: load `typescript` with this instead, from each place in turn, and forget the one loaded. */
+export function setCompilerLoader(load: ((from: string) => unknown) | null): void {
+  tsLoader = load ?? ((from) => createRequire(from)('typescript'));
+  tsModule = undefined;
+}
+
+/** The key of a file with this prefix and source, under these options. */
+export function fileKey(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false, patchSites = true): string {
+  const hex = createHash('sha256')
+    .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}:${patchSites ? 1 : 0}\u0000${prefix}\u0000`)
+    .update(source)
+    .digest('hex');
+  // 52 bits, exact in a double, folded into ten base-36 characters (about 51.7 bits). The leading `_` says
+  // the file's probes are patch sites, which call the runtime's `p` with no fallback: a runtime from before
+  // them only accepts keys of base-36 characters, so it leaves such a file dormant rather than give its
+  // probes a hook they cannot call. No earlier key or flag contains a `_`, so none can collide. A file with
+  // block-only sites calls the hook as every runtime does, and takes no mark.
+  return (patchSites ? PATCH_KEY_MARK : '') + (parseInt(hex.slice(0, 13), 16) % 36 ** KEY_LENGTH).toString(36).padStart(KEY_LENGTH, '0');
+}
+
+/** The global a probe reads. */
+export function flagName(key: string, k: number): string {
+  return FLAG_PREFIX + key + k.toString(36);
+}
+
+/**
+ * How to parse a file, from its extension: TypeScript (`.ts`, `.mts`, `.cts`), TSX, JSX, or JavaScript,
+ * which also accepts JSX. TypeScript must be parsed as TypeScript: `<T>x` is a cast there and JSX in a
+ * `.tsx` file.
+ */
+function scriptKindOf(ts: typeof TS, file: string): TS.ScriptKind {
+  const path = file.split('?')[0]!;
+  if (/\.(c|m)?ts$/.test(path)) return ts.ScriptKind.TS;
+  if (/\.tsx$/.test(path)) return ts.ScriptKind.TSX;
+  if (/\.jsx$/.test(path)) return ts.ScriptKind.JSX;
+  return ts.ScriptKind.JS;
+}
+
+/**
+ * Whether a file is an ES module: `.mjs` and `.mts` always are and `.cjs` and `.cts` never are, whatever
+ * they contain; any other file is one where it imports, exports or reads `import.meta`.
+ */
+function moduleKind(file: string, sf: TS.SourceFile): boolean {
+  const path = file.split('?')[0]!;
+  if (/\.m[jt]s$/.test(path)) return true;
+  if (/\.c[jt]s$/.test(path)) return false;
+  return (sf as TS.SourceFile & { externalModuleIndicator?: unknown }).externalModuleIndicator !== undefined;
+}
+
+/** Whether source already carries probes (a build's own output, read back in by a second build). */
+export function isInstrumented(source: string): boolean {
+  return source.includes(REGISTRY);
+}
+
+/**
+ * Plan the probes for one file. Null when the file has no functions to probe, already carries probes, or
+ * does not parse cleanly — in which case the caller must leave it untouched.
+ */
+export function planProbes(source: string, options: ProbeTransformOptions): ProbePlan | null {
+  if (isInstrumented(source)) return null;
+  // The names a probe declares in the functions it enters (`__psr`, `__psf`, `__psv`): a file that uses one
+  // of its own is left as it is, as a probe's would hide it.
+  if (/(?<![\w$])__ps[rfv](?![\w$])/.test(source)) return null;
+  const ts = compiler();
+  if (!ts) return null;
+  let sf: TS.SourceFile;
+  try {
+    sf = ts.createSourceFile(options.file, source, ts.ScriptTarget.Latest, false, scriptKindOf(ts, options.file));
+  } catch {
+    return null;
+  }
+  const diagnostics = (sf as TS.SourceFile & { parseDiagnostics?: unknown[] }).parseDiagnostics;
+  if (!Array.isArray(diagnostics) || diagnostics.length > 0) return null;
+
+  const pkg = options.package ?? packageInfo(options.file);
+  const prefix = probeIdPrefix(pkg, options.file);
+  const returnProbes = options.returnProbes === true;
+  const planner = new Planner(ts, sf, source, returnProbes, options.trivialFunctions === true);
+  try {
+    planner.visit(sf);
+  } catch {
+    return null;
+  }
+  if (planner.probes.length === 0) return null;
+
+  return {
+    transform: TRANSFORM_VERSION,
+    prefix,
+    key: fileKey(prefix, source, returnProbes, options.trivialFunctions === true, options.patchSites !== false),
+    returnProbes,
+    trivialFunctions: options.trivialFunctions === true,
+    patchSites: options.patchSites !== false,
+    esm: moduleKind(options.file, sf),
+    preludeAt: preludePosition(ts, sf),
+    probes: planner.probes,
+    sites: planner.sites,
+    // In source order, as `checkPlan` requires: a function's own probe is planned before the functions in
+    // its parameter defaults, which come earlier in the text. The sort is stable, so insertions at one
+    // position keep their order.
+    ops: planner.ops.sort((a, b) => a[0] - b[0]),
+    skipped: planner.skipped,
+  };
+}
+
+const IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;
+const PARAMETER = /^(?:\.\.\.)?[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$|^void 0$/u;
+const KEY = new RegExp(`^${PATCH_KEY_MARK}?[0-9a-z]{${KEY_LENGTH}}$`);
+const FINGERPRINT = new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`);
+
+/**
+ * Why a plan cannot be rendered against this source, or null. Run on any plan that did not come straight
+ * from `planProbes` in this process: every position must fall inside the source, in order, and every
+ * value that reaches the output must be an identifier or come from a fixed set.
+ */
+export function checkPlan(
+  plan: unknown,
+  source: string,
+  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean; patchSites?: boolean },
+): string | null {
+  if (!plan || typeof plan !== 'object') return 'not a plan';
+  const p = plan as ProbePlan;
+  if (p.transform !== TRANSFORM_VERSION) return 'another transform version';
+  if (p.prefix !== expected.prefix) return 'prefix differs';
+  if (p.returnProbes !== expected.returnProbes) return 'return probes differ';
+  if (typeof p.trivialFunctions !== 'boolean') return 'trivial functions flag missing';
+  if (expected.trivialFunctions !== undefined && p.trivialFunctions !== expected.trivialFunctions) return 'trivial functions differ';
+  if (typeof p.patchSites !== 'boolean') return 'patch sites flag missing';
+  if (p.patchSites !== (expected.patchSites ?? true)) return 'patch sites differ';
+  if (p.key !== fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions, p.patchSites) || !KEY.test(p.key)) return 'key differs';
+  if (typeof p.esm !== 'boolean') return 'esm flag missing';
+  const inRange = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= source.length;
+  if (!inRange(p.preludeAt)) return 'prelude position out of range';
+  if (!Array.isArray(p.probes) || !Array.isArray(p.sites) || !Array.isArray(p.ops) || !Array.isArray(p.skipped)) return 'lists missing';
+  if (p.probes.length === 0 || p.probes.length !== p.sites.length) return 'probe and site counts differ';
+  for (const probe of p.probes) {
+    if (!probe || typeof probe.name !== 'string' || probe.name.length > 4096 || !FINGERPRINT.test(probe.fingerprint)) return 'bad probe record';
+    if (!inRange(probe.start) || !inRange(probe.end) || probe.start > probe.end) return 'probe position out of range';
+    if (!Number.isSafeInteger(probe.line) || !Number.isSafeInteger(probe.endLine)) return 'probe line missing';
+  }
+  for (const site of p.sites) {
+    if (!site || typeof site.noThis !== 'boolean' || typeof site.lead !== 'boolean' || typeof site.canReturn !== 'boolean' || typeof site.constructible !== 'boolean') return 'bad site';
+    if (!Array.isArray(site.params) || site.params.length > MAX_SITE_PARAMS || site.params.some((a) => typeof a !== 'string' || !PARAMETER.test(a))) {
+      return 'bad parameter list';
+    }
+    if (site.args !== null && (!Array.isArray(site.args) || site.args.some((a) => typeof a !== 'string' || !PARAMETER.test(a)))) {
+      return 'bad parameter list';
+    }
+  }
+  let last = -1;
+  for (const op of p.ops) {
+    if (!Array.isArray(op) || op.length !== 3) return 'bad insertion';
+    const [pos, kind, k] = op;
+    if (!inRange(pos) || pos < last) return 'insertions out of order';
+    if (!Number.isInteger(kind) || kind < Op.Entry || kind > Op.ReturnClose) return 'bad insertion kind';
+    if (!Number.isInteger(k) || k < 0 || k >= p.probes.length) return 'insertion names no probe';
+    if ((kind === Op.ReturnOpen || kind === Op.ReturnClose) && !p.returnProbes) return 'return insertion without return probes';
+    last = pos;
+  }
+  if (p.skipped.some((name) => typeof name !== 'string')) return 'bad skipped list';
+  return null;
+}
+
+/** Emit the transformed code for a plan. */
+export function renderPlan(source: string, plan: ProbePlan, options: RenderOptions = {}): RenderResult {
+  const edits: Edit[] = plan.ops.map(([pos, kind, k], seq) => ({
+    pos,
+    // A closing insertion belongs to the text before it, so it goes before an opening one at the same place.
+    side: kind === Op.ConciseClose || kind === Op.ReturnClose ? 0 : 1,
+    seq,
+    text: opText(plan, kind, k),
+  }));
+  const prelude = preludeText(plan, options.prelude ?? 'register', options.names ?? 'inline', options.stubModule);
+  if (prelude) edits.push({ pos: plan.preludeAt, side: 1, seq: -1, text: prelude });
+  edits.sort((a, b) => a.pos - b.pos || a.side - b.side || a.seq - b.seq);
+
+  const parts: string[] = [];
+  let last = 0;
+  for (const edit of edits) {
+    parts.push(source.slice(last, edit.pos), edit.text);
+    last = edit.pos;
+  }
+  parts.push(source.slice(last));
+  const code = parts.join('');
+  if (!options.sourceMap) return { code };
+  return { code, map: sourceMapFor(source, edits, options.sourceName ?? baseName(plan.prefix)) };
+}
+
+/** Plan and render in one step. Null means: leave the file as it is. */
+export function transformProbes(
+  source: string,
+  options: ProbeTransformOptions & RenderOptions,
+): (RenderResult & { plan: ProbePlan }) | null {
+  const plan = planProbes(source, options);
+  if (!plan) return null;
+  return { ...renderPlan(source, plan, options), plan };
+}
+
+/** The probe IDs a plan defines, in probe order. */
+export function probeIds(plan: ProbePlan): string[] {
+  return plan.probes.map((probe) => plan.prefix + probe.name);
+}
+
+/**
+ * The probes whose function contains a position — an offset, or a 1-based `{ line }` — innermost first.
+ * For mapping a line of an upstream fix to the function a rule should target.
+ */
+export function probesAt(plan: ProbePlan, at: number | { line: number }): Array<ProbeRecord & { id: string }> {
+  const hit = (p: ProbeRecord) => (typeof at === 'number' ? p.start <= at && at < p.end : p.line <= at.line && at.line <= p.endLine);
+  return plan.probes
+    .filter(hit)
+    .sort((a, b) => a.end - a.start - (b.end - b.start))
+    .map((p) => ({ ...p, id: plan.prefix + p.name }));
+}
+
+interface Edit {
+  pos: number;
+  /** 0: attaches to the text before `pos` (a closing insertion); 1: to the text after it. */
+  side: 0 | 1;
+  seq: number;
+  text: string;
+}
+
+function opText(plan: ProbePlan, kind: Op, k: number): string {
+  const site = plan.sites[k]!;
+  const self = site.noThis ? 'void 0' : 'this';
+  switch (kind) {
+    case Op.Entry:
+      return entryText(plan, k, site);
+    case Op.ConciseOpen:
+      return `{${entryText(plan, k, site)}return (${plan.returnProbes ? '__psv=(' : ''}`;
+    case Op.ConciseClose:
+      return plan.returnProbes ? `),__psf?__psf.r(__psv,${self}):__psv);}` : ');}';
+    case Op.ReturnOpen:
+      return '(__psv=(';
+    case Op.ReturnClose:
+      return `),__psf?__psf.r(__psv,${self}):__psv)`;
+  }
+}
+
+/**
+ * `typeof` keeps a function that is stringified and evaluated elsewhere, where the flag does not exist,
+ * running as if it had no probe, and ignores anything but a function the runtime put there. It costs
+ * nothing once the function is optimised: the flag's global is a constant until a rule flips it.
+ */
+function entryText(plan: ProbePlan, k: number, site: ProbeSite): string {
+  const flag = flagName(plan.key, k);
+  const self = site.noThis ? 'void 0' : 'this';
+  const lead = site.lead ? ';' : '';
+  if (!plan.patchSites) {
+    // A block-only site: the hook checks and may throw, and answers nothing. Every runtime calls it so.
+    const plain = site.args === null ? `.a(${self},arguments)` : `(${[self, ...site.args].join(',')})`;
+    if (!plan.returnProbes) return `${lead}if(typeof ${flag}=="function")${flag}${plain};`;
+    return `${lead}var __psv,__psf=typeof ${flag}=="function"&&${flag};if(__psf)__psf${plain};`;
+  }
+  const described = siteDescriptor(site);
+  const descriptor = site.constructible && site.canReturn ? `new.target?${JSON.stringify(`-${described.slice(1)}`)}:${JSON.stringify(described)}` : JSON.stringify(described);
+  // Only a runtime that knows patch sites registers this file (see `fileKey`), so `p` is always there.
+  const call = site.args === null ? `__psf.q(${descriptor},${self},arguments)` : `__psf.p(${[descriptor, self, ...site.args].join(',')})`;
+  const assign = assignmentText(site.params);
+  const answer = (site.canReturn ? 'if(__psr.r)return __psr.v;' : '') + assign;
+  const declare = `${lead}var ${plan.returnProbes ? '__psv,' : ''}__psr,__psf=typeof ${flag}=="function"&&${flag};`;
+  if (answer === '') return `${declare}if(__psf)${call};`;
+  return `${declare}if(__psf&&(__psr=${call})){${answer}}`;
+}
+
+/** At most this many parameters are described to the runtime; a later one keeps its value. */
+const MAX_SITE_PARAMS = 32;
+
+/** What a probe site can take from a patch rule, as the runtime reads it (see the header). */
+export function siteDescriptor(site: ProbeSite): string {
+  let text = site.canReturn ? 'R' : '-';
+  for (const p of site.params) {
+    if (p.startsWith('...')) {
+      text += '+';
+      break;
+    }
+    text += p === 'void 0' ? '0' : '1';
+  }
+  return site.args === null ? `${text}*` : text;
+}
+
+/** `__psr=__psr.a;a=__psr[0];rest=__psr[2]`: the parameters given new values, or '' when none can be. */
+function assignmentText(params: string[]): string {
+  const parts: string[] = [];
+  params.forEach((p, i) => {
+    if (p === 'void 0') return;
+    parts.push(`${p.startsWith('...') ? p.slice(3) : p}=__psr[${i}]`);
+  });
+  return parts.length === 0 ? '' : `__psr=__psr.a;${parts.join(';')}`;
+}
+
+/**
+ * A module's registration flags: 1, return probes are compiled in; 2, its probes are patch sites; 4, its
+ * probes are block-only by choice (the build left its package out of the patch set), not by age.
+ */
+export function registrationFlags(plan: ProbePlan): number {
+  return (plan.returnProbes ? 1 : 0) | (plan.patchSites ? 2 : 4);
+}
+
+/**
+ * The per-module registration: key, probe count, ID prefix, its flags, and —
+ * when the names travel inline — the names as a JSON array and the fingerprints as one string.
+ */
+function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'manifest', stubModule?: string): string {
+  if (mode === 'none') return '';
+  if (mode === 'shared' && stubModule === undefined) throw new Error('a shared prelude needs the stub module');
+  const fields = [JSON.stringify(plan.key), String(plan.probes.length), JSON.stringify(plan.prefix), String(registrationFlags(plan))];
+  if (names === 'inline') {
+    fields.push(JSON.stringify(plan.probes.map((p) => p.name)), JSON.stringify(plan.probes.map((p) => p.fingerprint).join('')));
+  }
+  // The leading semicolon keeps a directive written without one (`'use strict'`) a separate statement.
+  // The registry is checked before use: a global scope that could not take it (frozen) leaves probes dormant.
+  const call = `;typeof ${REGISTRY}=="object"&&${REGISTRY}&&${REGISTRY}.v===2&&${REGISTRY}.r(${fields.join(',')});`;
+  if (mode === 'shared') {
+    // An ES module imports it (imports run first, wherever they stand); CommonJS requires it in place,
+    // before its own registration.
+    const name = JSON.stringify(stubModule);
+    return `${plan.esm ? `;import ${name};` : `;require(${name});`}${call}`;
+  }
+  return mode === 'inline' ? `;${STUB_SOURCE}${call}` : call;
+}
+
+function preludePosition(ts: typeof TS, sf: TS.SourceFile): number {
+  let pos = -1;
+  for (const statement of sf.statements) {
+    if (!isDirective(ts, statement)) break;
+    pos = statement.end;
+  }
+  if (pos === -1) return sf.statements.length > 0 ? sf.statements[0]!.getStart(sf) : sf.end;
+  return pos;
+}
+
+function isDirective(ts: typeof TS, statement: TS.Statement): boolean {
+  return ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression);
+}
+
+/** Past whitespace and comments. */
+/**
+ * The functions of the CommonJS export forms that Node reads as text to give an ES module importing the
+ * file its named exports (cjs-module-lexer): the callback of a star re-export,
+ * `Object.keys(m).forEach(function (k) { ... exports[k] = m[k] ... })`, and the getter of
+ * `Object.defineProperty(exports, 'name', { enumerable: true, get: function () { return m.name; } })`, as
+ * Babel and TypeScript write them, each as a statement of the module. Any code added inside one hides the
+ * names it exports.
+ */
+function exportForms(ts: typeof TS, sf: TS.SourceFile): Set<TS.Node> {
+  const found = new Set<TS.Node>();
+  const isFn = (n: TS.Node | undefined): n is TS.FunctionExpression | TS.ArrowFunction => !!n && (ts.isFunctionExpression(n) || ts.isArrowFunction(n));
+  const member = (n: TS.Expression, object: string, name: string) =>
+    ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === object && n.name.text === name;
+  const isExports = (n: TS.Expression) => (ts.isIdentifier(n) && n.text === 'exports') || member(n, 'module', 'exports');
+  // A star re-export's callback writes each key to the exports: `exports[k] = …` or
+  // `Object.defineProperty(exports, k, …)`. Any other `Object.keys(x).forEach(fn)` is probed as usual.
+  const writesExports = (fn: TS.FunctionExpression | TS.ArrowFunction): boolean => {
+    let writes = false;
+    const visit = (n: TS.Node): void => {
+      if (writes) return;
+      if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isElementAccessExpression(n.left) && isExports(n.left.expression)) writes = true;
+      else if (ts.isCallExpression(n) && member(n.expression, 'Object', 'defineProperty') && n.arguments.length === 3 && isExports(n.arguments[0]!)) writes = true;
+      else ts.forEachChild(n, visit);
+    };
+    visit(fn.body);
+    return writes;
+  };
+  for (const statement of sf.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) continue;
+    const call = statement.expression;
+    const callee = call.expression;
+    if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'forEach' && call.arguments.length === 1 && isFn(call.arguments[0])
+        && ts.isCallExpression(callee.expression) && member(callee.expression.expression, 'Object', 'keys') && writesExports(call.arguments[0])) {
+      found.add(call.arguments[0]!);
+      continue;
+    }
+    if (member(callee, 'Object', 'defineProperty') && call.arguments.length === 3) {
+      const [target, name, descriptor] = call.arguments as unknown as [TS.Expression, TS.Expression, TS.Expression];
+      const exportsObject = isExports(target);
+      if (!exportsObject || !ts.isStringLiteral(name) || !ts.isObjectLiteralExpression(descriptor)) continue;
+      for (const property of descriptor.properties) {
+        if (!property.name || !ts.isIdentifier(property.name) || property.name.text !== 'get') continue;
+        if (ts.isMethodDeclaration(property)) found.add(property);
+        else if (ts.isPropertyAssignment(property) && isFn(property.initializer)) found.add(property.initializer);
+      }
+    }
+  }
+  return found;
+}
+
+function skipTrivia(text: string, i: number): number {
+  for (;;) {
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 0xfeff || c === 0xa0) i++;
+    else if (c === 47 && text.charCodeAt(i + 1) === 47) {
+      const nl = text.indexOf('\n', i);
+      i = nl === -1 ? text.length : nl + 1;
+    } else if (c === 47 && text.charCodeAt(i + 1) === 42) {
+      const close = text.indexOf('*/', i + 2);
+      i = close === -1 ? text.length : close + 2;
+    } else return i;
+  }
+}
+
+function baseName(prefix: string): string {
+  const file = prefix.slice(0, -1).split(':').slice(1).join(':');
+  return file.split('/').pop() || 'input.js';
+}
+
+type FnKind = 'function' | 'method' | 'accessor' | 'constructor';
+
+interface FnFrame {
+  /** Probe index, or -1 for a trivial function left without one. */
+  k: number;
+  arrow: boolean;
+  derivedCtor: boolean;
+  outer: FnFrame | null;
+  /** The body reads `arguments`, or calls `eval` directly, which can. */
+  usesArguments: boolean;
+}
+
+class Planner {
+  readonly probes: ProbeRecord[] = [];
+  readonly sites: ProbeSite[] = [];
+  readonly ops: PlanOp[] = [];
+  readonly skipped: string[] = [];
+  private readonly names: string[] = [];
+  private readonly derived: boolean[] = [];
+  private readonly used = new Map<string, number>();
+  private frame: FnFrame | null = null;
+  private tokens: TokenIndex | null = null;
+
+  private readonly ts: typeof TS;
+  private readonly sf: TS.SourceFile;
+  private readonly text: string;
+  private readonly returnProbes: boolean;
+  private readonly trivialFunctions: boolean;
+
+  /** Functions of the CommonJS export forms Node reads as text, left as written (`exportForms`). */
+  private readonly asWritten: Set<TS.Node>;
+
+  constructor(ts: typeof TS, sf: TS.SourceFile, text: string, returnProbes: boolean, trivialFunctions: boolean) {
+    this.ts = ts;
+    this.sf = sf;
+    this.text = text;
+    this.returnProbes = returnProbes;
+    this.trivialFunctions = trivialFunctions;
+    this.asWritten = exportForms(ts, sf);
+  }
+
+  visit(node: TS.Node, hint?: string): void {
+    const ts = this.ts;
+    switch (node.kind) {
+      case ts.SyntaxKind.Identifier: {
+        const text = (node as TS.Identifier).text;
+        if (text === 'arguments' || text === 'eval') this.noteArguments();
+        return;
+      }
+      case ts.SyntaxKind.FunctionDeclaration: {
+        const fn = node as TS.FunctionDeclaration;
+        const isDefault = fn.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+        return this.instrument(fn, fn.name?.text ?? (isDefault ? 'default' : undefined), 'function');
+      }
+      case ts.SyntaxKind.FunctionExpression: {
+        const fn = node as TS.FunctionExpression;
+        return this.instrument(fn, hint ?? fn.name?.text, 'function');
+      }
+      case ts.SyntaxKind.ArrowFunction:
+        return this.instrument(node as TS.ArrowFunction, hint, 'function');
+      case ts.SyntaxKind.MethodDeclaration: {
+        const m = node as TS.MethodDeclaration;
+        this.visitComputedName(m.name);
+        return this.instrument(m, this.staticPrefix(m) + this.keyName(m.name), 'method');
+      }
+      case ts.SyntaxKind.GetAccessor:
+      case ts.SyntaxKind.SetAccessor: {
+        const a = node as TS.AccessorDeclaration;
+        this.visitComputedName(a.name);
+        const prefix = node.kind === ts.SyntaxKind.GetAccessor ? 'get ' : 'set ';
+        return this.instrument(a, this.staticPrefix(a) + prefix + this.keyName(a.name), 'accessor');
+      }
+      case ts.SyntaxKind.Constructor:
+        return this.instrument(node as TS.ConstructorDeclaration, 'constructor', 'constructor');
+      case ts.SyntaxKind.ClassDeclaration:
+      case ts.SyntaxKind.ClassExpression: {
+        const c = node as TS.ClassLikeDeclaration;
+        const heritage = c.heritageClauses ?? [];
+        for (const clause of heritage) this.visit(clause);
+        c.modifiers?.forEach((m) => this.visit(m));
+        const isDefault = c.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+        const name = c.name?.text ?? hint ?? (isDefault ? 'default' : this.anonymous('class', c));
+        this.names.push(name);
+        this.derived.push(heritage.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword));
+        for (const member of c.members) this.visit(member);
+        this.derived.pop();
+        this.names.pop();
+        return;
+      }
+      case ts.SyntaxKind.PropertyDeclaration: {
+        const p = node as TS.PropertyDeclaration;
+        this.visitComputedName(p.name);
+        p.modifiers?.forEach((m) => this.visit(m));
+        if (p.initializer) this.visit(p.initializer, this.keyName(p.name));
+        return;
+      }
+      case ts.SyntaxKind.PropertyAssignment: {
+        const p = node as TS.PropertyAssignment;
+        this.visitComputedName(p.name);
+        return this.visit(p.initializer, this.keyName(p.name));
+      }
+      case ts.SyntaxKind.VariableDeclaration: {
+        const v = node as TS.VariableDeclaration;
+        this.visit(v.name);
+        if (v.initializer) this.visit(v.initializer, ts.isIdentifier(v.name) ? v.name.text : undefined);
+        return;
+      }
+      case ts.SyntaxKind.BinaryExpression: {
+        const b = node as TS.BinaryExpression;
+        const op = b.operatorToken.kind;
+        if (
+          op === ts.SyntaxKind.EqualsToken ||
+          op === ts.SyntaxKind.BarBarEqualsToken ||
+          op === ts.SyntaxKind.QuestionQuestionEqualsToken ||
+          op === ts.SyntaxKind.AmpersandAmpersandEqualsToken
+        ) {
+          this.visit(b.left);
+          return this.visit(b.right, this.memberName(b.left) ?? undefined);
+        }
+        break;
+      }
+      case ts.SyntaxKind.ObjectLiteralExpression: {
+        const o = node as TS.ObjectLiteralExpression;
+        if (hint) this.names.push(hint);
+        for (const property of o.properties) this.visit(property);
+        if (hint) this.names.pop();
+        return;
+      }
+      case ts.SyntaxKind.ExportAssignment:
+        return this.visit((node as TS.ExportAssignment).expression, 'default');
+      case ts.SyntaxKind.ParenthesizedExpression:
+        return this.visit((node as TS.ParenthesizedExpression).expression, hint);
+      case ts.SyntaxKind.ReturnStatement: {
+        const r = node as TS.ReturnStatement;
+        if (this.returnProbes && this.frame && this.frame.k >= 0 && r.expression) {
+          const k = this.frame.k;
+          this.ops.push([r.expression.getStart(this.sf), Op.ReturnOpen, k]);
+          this.visit(r.expression);
+          this.ops.push([r.expression.end, Op.ReturnClose, k]);
+          return;
+        }
+        break;
+      }
+    }
+    this.ts.forEachChild(node, (child) => this.visit(child));
+  }
+
+  private instrument(fn: TS.FunctionLikeDeclaration, hint: string | undefined, kind: FnKind): void {
+    const ts = this.ts;
+    const body = fn.body;
+    if (!body) {
+      this.ts.forEachChild(fn, (child) => this.visit(child));
+      return;
+    }
+    const base = hint ?? this.anonymous('anon', fn);
+    // Named the same whether or not the function gets a probe, so skipping one never renames another.
+    let name = [...this.names, base].join('.').replace(/\.prototype(?=\.|$)/g, '');
+    const seen = this.used.get(name) ?? 0;
+    this.used.set(name, seen + 1);
+    if (seen > 0) name += `#${seen + 1}`;
+
+    const arrow = fn.kind === ts.SyntaxKind.ArrowFunction;
+    const outer = this.frame;
+    const derivedCtor = kind === 'constructor' && this.derived[this.derived.length - 1] === true;
+    // An asm.js module (`"use asm"`) is left as it is, with the functions inside it: any code added there
+    // makes the engine drop its asm.js compilation.
+    // A function of a CommonJS export form is left as it is too, with the functions inside it: Node finds
+    // the names an ES module may import from the file by reading those forms as text.
+    const asm = this.asWritten.has(fn) || (ts.isBlock(body) && body.statements.some((st) => isDirective(ts, st) && ((st as TS.ExpressionStatement).expression as TS.StringLiteral).text === 'use asm'));
+    const trivial = asm || (!this.trivialFunctions && this.isTrivial(fn));
+    const k = trivial ? -1 : this.probes.length;
+    const frame: FnFrame = { k, arrow, derivedCtor, outer, usesArguments: false };
+
+    this.frame = frame;
+    this.names.push(base);
+    if (trivial) {
+      this.skipped.push(name);
+      if (!asm) ts.forEachChild(fn, (child) => this.visit(child));
+    } else {
+      const start = this.functionStart(fn);
+      this.probes.push({
+        name,
+        fingerprint: this.fingerprint(fn, start),
+        start,
+        end: fn.end,
+        line: this.sf.getLineAndCharacterOfPosition(start).line + 1,
+        endLine: this.sf.getLineAndCharacterOfPosition(Math.max(start, fn.end - 1)).line + 1,
+      });
+      const generator = (fn as { asteriskToken?: TS.AsteriskToken }).asteriskToken !== undefined;
+      const site: ProbeSite = {
+        args: null,
+        noThis: arrow || derivedCtor,
+        lead: this.needsSemicolon(fn),
+        params: this.parameterList(fn),
+        canReturn: !generator && kind !== 'constructor',
+        constructible: kind === 'function' && !arrow && !generator && !isAsyncFunction(ts, fn),
+      };
+      this.sites.push(site);
+      if (ts.isBlock(body)) {
+        this.ops.push([this.bodyStart(body), Op.Entry, k]);
+        for (const parameter of fn.parameters) this.visit(parameter);
+        this.visit(body);
+      } else {
+        // A concise arrow body becomes a block. Brackets keep the expression's precedence and an object
+        // literal body stays an expression; nothing is added after the expression on its own line.
+        this.ops.push([body.getStart(this.sf), Op.ConciseOpen, k]);
+        for (const parameter of fn.parameters) this.visit(parameter);
+        this.visit(body);
+        this.ops.push([body.end, Op.ConciseClose, k]);
+      }
+      // Decided once the body has been read: what the probe passes depends on whether it uses `arguments`.
+      site.args = this.argumentsList(fn, frame);
+      // Where the probe passes `arguments`, a parameter with a default holds a value `arguments` does not:
+      // a patch's answer, built from `arguments`, would overwrite it.
+      if (site.args === null) site.params = site.params.map((p, i) => (this.parameterInitialized(fn, i) ? 'void 0' : p));
+    }
+    this.names.pop();
+    this.frame = outer;
+  }
+
+  /**
+   * A body that is empty, or only returns an expression without calls, assignments, functions, templates
+   * or reads under a computed key, in a short function with plain parameters. It cannot reach anything by
+   * itself, and its caller has a probe of its own.
+   */
+  private isTrivial(fn: TS.FunctionLikeDeclaration): boolean {
+    const ts = this.ts;
+    const body = fn.body!;
+    if (fn.end - fn.getStart(this.sf) > TRIVIAL_FUNCTION_LENGTH) return false;
+    if (!fn.parameters.every((p) => ts.isIdentifier(p.name) && !p.initializer)) return false;
+    if (fn.kind === ts.SyntaxKind.Constructor) return false;
+    let expression: TS.Expression | undefined;
+    if (ts.isBlock(body)) {
+      if (body.statements.length === 0) return true;
+      const only = body.statements[0]!;
+      if (body.statements.length !== 1 || !ts.isReturnStatement(only)) return false;
+      if (!only.expression) return true;
+      expression = only.expression;
+    } else {
+      expression = body;
+    }
+    return this.isSimple(expression);
+  }
+
+  private isSimple(node: TS.Node): boolean {
+    const ts = this.ts;
+    const K = ts.SyntaxKind;
+    switch (node.kind) {
+      case K.Identifier:
+        return (node as TS.Identifier).text !== 'arguments' && (node as TS.Identifier).text !== 'eval';
+      case K.ThisKeyword:
+      case K.NullKeyword:
+      case K.TrueKeyword:
+      case K.FalseKeyword:
+      case K.NumericLiteral:
+      case K.BigIntLiteral:
+      case K.StringLiteral:
+      case K.NoSubstitutionTemplateLiteral:
+      case K.RegularExpressionLiteral:
+        return true;
+      case K.PropertyAccessExpression:
+        return this.isSimple((node as TS.PropertyAccessExpression).expression);
+      case K.ElementAccessExpression: {
+        // A read under a computed key (`object[key]`) is where a prototype pollution fix usually goes, so a
+        // function doing one keeps its probe. A literal key is an ordinary property read.
+        const e = node as TS.ElementAccessExpression;
+        return this.isSimple(e.expression) && (ts.isStringLiteral(e.argumentExpression) || ts.isNumericLiteral(e.argumentExpression));
+      }
+      case K.ParenthesizedExpression:
+        return this.isSimple((node as TS.ParenthesizedExpression).expression);
+      case K.PrefixUnaryExpression: {
+        const u = node as TS.PrefixUnaryExpression;
+        return u.operator !== K.PlusPlusToken && u.operator !== K.MinusMinusToken && this.isSimple(u.operand);
+      }
+      case K.TypeOfExpression:
+        return this.isSimple((node as TS.TypeOfExpression).expression);
+      case K.VoidExpression:
+        return this.isSimple((node as TS.VoidExpression).expression);
+      case K.ConditionalExpression: {
+        const c = node as TS.ConditionalExpression;
+        return this.isSimple(c.condition) && this.isSimple(c.whenTrue) && this.isSimple(c.whenFalse);
+      }
+      case K.BinaryExpression: {
+        const b = node as TS.BinaryExpression;
+        const op = b.operatorToken.kind;
+        if (op >= K.FirstAssignment && op <= K.LastAssignment) return false;
+        if (op === K.CommaToken || op === K.InKeyword || op === K.InstanceOfKeyword) return false;
+        return this.isSimple(b.left) && this.isSimple(b.right);
+      }
+      default:
+        return false;
+    }
+  }
+
+  /** From the function's own first token: `export` and `default` belong to the module, not the function. */
+  private functionStart(fn: TS.Node): number {
+    let start = fn.getStart(this.sf);
+    for (const modifier of (fn as { modifiers?: TS.NodeArray<TS.ModifierLike> }).modifiers ?? []) {
+      if (modifier.kind === this.ts.SyntaxKind.ExportKeyword || modifier.kind === this.ts.SyntaxKind.DefaultKeyword) start = modifier.end;
+    }
+    return skipTrivia(this.text, start);
+  }
+
+  /** Just inside the opening brace, after any directive prologue so `'use strict'` keeps its meaning. */
+  private bodyStart(body: TS.Block): number {
+    let pos = body.getStart(this.sf) + 1;
+    for (const statement of body.statements) {
+      if (!isDirective(this.ts, statement)) break;
+      pos = statement.end;
+    }
+    return pos;
+  }
+
+  private needsSemicolon(fn: TS.FunctionLikeDeclaration): boolean {
+    const body = fn.body;
+    if (!body || !this.ts.isBlock(body)) return false;
+    let last: TS.Statement | null = null;
+    for (const statement of body.statements) {
+      if (!isDirective(this.ts, statement)) break;
+      last = statement;
+    }
+    return last !== null && this.text.charCodeAt(last.end - 1) !== 59; /* ; */
+  }
+
+  /**
+   * What the probe passes as the call's arguments: the parameter list, wherever that sees what the caller
+   * passed — a rest parameter is spread back out, and a parameter with a default passes the value the
+   * function will use. Only a function that reads `arguments` itself (or calls `eval`, which can), or that
+   * destructures a parameter, passes `arguments` — the runtime only reads it. Naming `arguments` elsewhere
+   * would make the engine create it on every call, dormant or not. Arrow functions, and functions that
+   * bind a name `arguments` of their own, always pass the parameter list, with `void 0` standing in for a
+   * destructured parameter.
+   */
+  private argumentsList(fn: TS.FunctionLikeDeclaration, frame: FnFrame): string[] | null {
+    const ts = this.ts;
+    // A TypeScript `this` parameter only types `this`; it is not passed.
+    const parameters = fn.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'));
+    const destructures = parameters.some((p) => !ts.isIdentifier(p.name));
+    if (!frame.arrow && !this.shadowsArguments(fn) && (frame.usesArguments || destructures)) return null;
+    return parameters.map((p) => {
+      if (!ts.isIdentifier(p.name) || !IDENTIFIER.test(p.name.text)) return 'void 0';
+      return (p.dotDotDotToken ? '...' : '') + p.name.text;
+    });
+  }
+
+  /** The parameters by name, for a patch's new values: `void 0` for one that cannot be assigned. */
+  private parameterList(fn: TS.FunctionLikeDeclaration): string[] {
+    const ts = this.ts;
+    const out: string[] = [];
+    for (const p of fn.parameters) {
+      if (ts.isIdentifier(p.name) && p.name.text === 'this') continue;
+      if (out.length === MAX_SITE_PARAMS) break;
+      const named = ts.isIdentifier(p.name) && IDENTIFIER.test(p.name.text) && p.name.text !== 'arguments' && p.name.text !== 'eval';
+      out.push(!named ? 'void 0' : (p.dotDotDotToken ? '...' : '') + (p.name as TS.Identifier).text);
+    }
+    return out;
+  }
+
+  private parameterInitialized(fn: TS.FunctionLikeDeclaration, i: number): boolean {
+    const ts = this.ts;
+    const parameters = fn.parameters.filter((p) => !(ts.isIdentifier(p.name) && p.name.text === 'this'));
+    return parameters[i]?.initializer !== undefined;
+  }
+
+  private shadowsArguments(fn: TS.FunctionLikeDeclaration): boolean {
+    const ts = this.ts;
+    if (fn.parameters.some((p) => ts.isIdentifier(p.name) && p.name.text === 'arguments')) return true;
+    const body = fn.body;
+    if (!body || !ts.isBlock(body)) return false;
+    return body.statements.some((s) => {
+      if (ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0) {
+        return s.declarationList.declarations.some((d) => ts.isIdentifier(d.name) && d.name.text === 'arguments');
+      }
+      return (ts.isClassDeclaration(s) || ts.isFunctionDeclaration(s)) && s.name?.text === 'arguments';
+    });
+  }
+
+  /** `arguments` belongs to the nearest enclosing function that is not an arrow. */
+  private noteArguments(): void {
+    let frame = this.frame;
+    while (frame?.arrow) frame = frame.outer;
+    if (frame) frame.usesArguments = true;
+  }
+
+  private staticPrefix(node: TS.ClassElement | TS.ObjectLiteralElement): string {
+    const modifiers = (node as { modifiers?: TS.NodeArray<TS.ModifierLike> }).modifiers;
+    return modifiers?.some((m) => m.kind === this.ts.SyntaxKind.StaticKeyword) ? 'static ' : '';
+  }
+
+  private visitComputedName(name: TS.PropertyName): void {
+    if (this.ts.isComputedPropertyName(name)) this.visit(name.expression);
+  }
+
+  private keyName(name: TS.PropertyName): string {
+    const ts = this.ts;
+    if (ts.isIdentifier(name)) return name.text;
+    if (ts.isPrivateIdentifier(name)) return name.text;
+    if (ts.isStringLiteral(name) || ts.isNumericLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+    if (ts.isComputedPropertyName(name)) {
+      const e = name.expression;
+      if (ts.isStringLiteral(e) || ts.isNumericLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+      // A key held in a variable or a well-known symbol (`[CHECKPATH]`, `[Symbol.iterator]`) keeps its source text.
+      const dotted = (n: TS.Expression): string | null => {
+        if (ts.isIdentifier(n)) return n.text;
+        if (!ts.isPropertyAccessExpression(n) || !ts.isIdentifier(n.name)) return null;
+        const left = dotted(n.expression);
+        return left === null ? null : `${left}.${n.name.text}`;
+      };
+      const text = dotted(e);
+      return text ? `[${text}]` : '[computed]';
+    }
+    return '[key]';
+  }
+
+  private memberName(node: TS.Expression): string | null {
+    const ts = this.ts;
+    if (ts.isIdentifier(node)) return node.text;
+    if (node.kind === ts.SyntaxKind.ThisKeyword) return 'this';
+    if (ts.isParenthesizedExpression(node)) return this.memberName(node.expression);
+    if (ts.isPropertyAccessExpression(node)) {
+      const object = this.memberName(node.expression);
+      return object === null ? null : `${object}.${node.name.text}`;
+    }
+    if (ts.isElementAccessExpression(node)) {
+      const object = this.memberName(node.expression);
+      const arg = node.argumentExpression;
+      if (object !== null && (ts.isStringLiteral(arg) || ts.isNumericLiteral(arg))) return `${object}[${arg.text}]`;
+    }
+    return null;
+  }
+
+  private anonymous(label: string, node: TS.Node): string {
+    const { line, character } = this.sf.getLineAndCharacterOfPosition(node.getStart(this.sf));
+    return `${label}@${line + 1}:${character}`;
+  }
+
+  private fingerprint(fn: TS.Node, start: number): string {
+    this.tokens ??= tokenIndex(this.ts, this.text, regexStarts(this.ts, this.sf));
+    return fingerprintOf(this.tokens, start, fn.end);
+  }
+}
+
+interface TokenIndex {
+  starts: number[];
+  norm: string[];
+}
+
+/**
+ * The file as a list of normalised tokens, for fingerprints. Comments, whitespace and semicolons are
+ * dropped, identifiers other than property names become `$`, and string literals are compared by value.
+ * So the same function fingerprints the same in a package's CommonJS and ESM builds, and after a
+ * minifier renames its local variables. It does not survive rewrites of the code itself.
+ */
+function tokenIndex(ts: typeof TS, text: string, regexes: Set<number> | null): TokenIndex {
+  const K = ts.SyntaxKind;
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  const starts: number[] = [];
+  const norm: string[] = [];
+  const braces: boolean[] = []; // true: the brace closes a template substitution
+  let prev: TS.SyntaxKind | undefined;
+  for (let guard = 0; guard < text.length + 2; guard++) {
+    let kind = scanner.scan();
+    if (kind === K.EndOfFileToken) break;
+    const slash = kind === K.SlashToken || kind === K.SlashEqualsToken;
+    if (slash && (regexes ? regexes.has(scanner.getTokenStart()) : regexMayFollow(ts, prev))) {
+      kind = scanner.reScanSlashToken();
+    } else if (kind === K.CloseBraceToken) {
+      if (braces.pop() === true) kind = scanner.reScanTemplateToken(false);
+    } else if (kind === K.OpenBraceToken) {
+      braces.push(false);
+    }
+    if (kind === K.TemplateHead || kind === K.TemplateMiddle) braces.push(true);
+    starts.push(scanner.getTokenStart());
+    norm.push(normaliseToken(ts, scanner, kind, prev));
+    prev = kind;
+  }
+  return { starts, norm };
+}
+
+/**
+ * Where the parser found regular expression literals. A slash can start a regex or divide, and only the
+ * grammar knows which (`if (ok) /x/.test(s)` against `(a) / b`), so a parsed file takes the parser's word.
+ */
+function regexStarts(ts: typeof TS, sf: TS.SourceFile): Set<number> {
+  const out = new Set<number>();
+  const visit = (node: TS.Node): void => {
+    if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) out.add(node.getStart(sf));
+    else ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return out;
+}
+
+/** The guess for text that does not parse on its own, such as a method copied out of its class. */
+function regexMayFollow(ts: typeof TS, prev: TS.SyntaxKind | undefined): boolean {
+  const K = ts.SyntaxKind;
+  if (prev === undefined) return true;
+  if (prev === K.Identifier || prev === K.PrivateIdentifier || prev === K.NumericLiteral || prev === K.BigIntLiteral
+    || prev === K.StringLiteral || prev === K.CloseParenToken || prev === K.CloseBracketToken
+    || prev === K.CloseBraceToken || prev === K.ThisKeyword || prev === K.SuperKeyword
+    || prev === K.NoSubstitutionTemplateLiteral || prev === K.TemplateTail || prev === K.RegularExpressionLiteral
+    || prev === K.PlusPlusToken || prev === K.MinusMinusToken || prev === K.TrueKeyword || prev === K.FalseKeyword
+    || prev === K.NullKeyword) {
+    return false;
+  }
+  return true;
+}
+
+function normaliseToken(ts: typeof TS, scanner: TS.Scanner, kind: TS.SyntaxKind, prev: TS.SyntaxKind | undefined): string {
+  const K = ts.SyntaxKind;
+  switch (kind) {
+    case K.Identifier:
+      return prev === K.DotToken || prev === K.QuestionDotToken ? scanner.getTokenText() : '$';
+    case K.SemicolonToken:
+      return '';
+    case K.StringLiteral:
+    case K.NoSubstitutionTemplateLiteral:
+    case K.TemplateHead:
+    case K.TemplateMiddle:
+    case K.TemplateTail:
+      return kind + JSON.stringify(scanner.getTokenValue());
+    case K.NumericLiteral:
+      return String(Number(scanner.getTokenValue()));
+    default:
+      return scanner.getTokenText();
+  }
+}
+
+function fingerprintOf(tokens: TokenIndex, start: number, end: number): string {
+  const { starts, norm } = tokens;
+  let lo = 0;
+  let hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid]! < start) lo = mid + 1;
+    else hi = mid;
+  }
+  // One string hashed once: the same digest as updating per token, without a call per token.
+  let text = '';
+  for (let i = lo; i < starts.length && starts[i]! < end; i++) {
+    if (norm[i] !== '') text += norm[i]! + '\u0001';
+  }
+  return createHash('sha256').update(text).digest('hex').slice(0, FINGERPRINT_LENGTH);
+}
+
+/** Fingerprint a standalone function source, the way a rule author computes one for a target. */
+export function fingerprintSource(source: string): string | null {
+  const ts = compiler();
+  if (!ts) return null;
+  const sf = ts.createSourceFile('fingerprint.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const parsed = (sf as TS.SourceFile & { parseDiagnostics?: unknown[] }).parseDiagnostics?.length === 0;
+  return fingerprintOf(tokenIndex(ts, source, parsed ? regexStarts(ts, sf) : null), 0, source.length);
+}
+
+// ---- source maps ----
+
+const VLQ_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function vlq(value: number): string {
+  let v = value < 0 ? (-value << 1) | 1 : value << 1;
+  let out = '';
+  do {
+    let digit = v & 31;
+    v >>>= 5;
+    if (v > 0) digit |= 32;
+    out += VLQ_CHARS[digit];
+  } while (v > 0);
+  return out;
+}
+
+/**
+ * A map from the transformed file back to the original. Insertions never contain a newline, so lines
+ * correspond one to one; within a line there is a segment at every word start and at every insertion, so
+ * a stack frame resolves to the original column.
+ */
+function sourceMapFor(source: string, edits: Edit[], sourceName: string): RawSourceMap {
+  const lines: string[] = [];
+  let segments: string[] = [];
+  let lastGenCol = 0;
+  let lastOrigLine = 0;
+  let lastOrigCol = 0;
+  let line = 0;
+  let lineStart = 0;
+  let shift = 0;
+  let prevGen = -1;
+  const emit = (genCol: number, origCol: number) => {
+    if (genCol === prevGen) return;
+    prevGen = genCol;
+    segments.push(vlq(genCol - lastGenCol) + 'A' + vlq(line - lastOrigLine) + vlq(origCol - lastOrigCol));
+    lastGenCol = genCol;
+    lastOrigLine = line;
+    lastOrigCol = origCol;
+  };
+  // The next line break at or after `lineStart`, found once per line rather than once per word: on a
+  // minified file of one long line, searching again for every word would be quadratic.
+  let nextBreak = source.indexOf('\n', lineStart);
+  const advanceTo = (pos: number) => {
+    while (nextBreak !== -1 && nextBreak < pos) {
+      lines.push(segments.join(','));
+      segments = [];
+      line++;
+      lineStart = nextBreak + 1;
+      shift = 0;
+      lastGenCol = 0;
+      prevGen = -1;
+      nextBreak = source.indexOf('\n', lineStart);
+    }
+  };
+  const words = /[\w$]+/g;
+  let e = 0;
+  let match = words.exec(source);
+  while (e < edits.length || match) {
+    const editPos = e < edits.length ? edits[e]!.pos : Infinity;
+    const wordPos = match ? match.index : Infinity;
+    if (editPos <= wordPos) {
+      advanceTo(editPos);
+      emit(editPos - lineStart + shift, editPos - lineStart);
+      shift += edits[e]!.text.length;
+      e++;
+    } else {
+      advanceTo(wordPos);
+      emit(wordPos - lineStart + shift, wordPos - lineStart);
+      match = words.exec(source);
+    }
+  }
+  advanceTo(source.length + 1);
+  lines.push(segments.join(','));
+  return { version: 3, sources: [sourceName], names: [], mappings: lines.join(';') };
+}
+
+function isAsyncFunction(ts: typeof TS, fn: TS.FunctionLikeDeclaration): boolean {
+  return ts.canHaveModifiers(fn) ? (ts.getModifiers(fn) ?? []).some((m) => m.kind === ts.SyntaxKind.AsyncKeyword) : false;
+}
