@@ -2233,6 +2233,9 @@ export async function createProtection(options = {}) {
         'are not followed by the guard and the setting has no effect. Pass { egress: true } to apply it.',
     );
   }
+  if (!options.egress && options.egressCredentialOrigins !== undefined) {
+    warnEgress('[patchstack] egressCredentialOrigins needs { egress: true } to screen outbound requests.');
+  }
 
   // Egress interception is opt-in (it wraps the global fetch, and node:http/https on Node).
   if (options.egress) {
@@ -2246,6 +2249,7 @@ export async function createProtection(options = {}) {
       dnsScreen: options.screenDns !== false,
       allowHosts,
       redirectSensitiveHeaders: options.redirectSensitiveHeaders,
+      egressCredentialOrigins: options.egressCredentialOrigins,
     });
   }
 
