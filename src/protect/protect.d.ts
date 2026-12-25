@@ -685,6 +685,38 @@ export function readBoundedJsonBody(
   limits: JsonBodyLimits,
 ): Promise<string>;
 
+export interface JsonValidationBudgetLimits {
+  /** Maximum container nesting. A root array or object is depth 1. */
+  maxDepth: number;
+  /** Total array elements and object fields across the input. */
+  maxEntries: number;
+  /** Maximum array elements or object fields in one container. */
+  maxCollectionEntries: number;
+}
+
+export interface FormFieldBudgetLimits {
+  /** Maximum submitted fields, including repeated names. */
+  maxFields: number;
+  /** Maximum dot-separated segments in one field name. */
+  maxDepth: number;
+  /** Total segments across all submitted field names. */
+  maxPathSegments: number;
+}
+
+export type ValidationBudgetReason = 'depth' | 'entries' | 'collection-entries' | 'fields' | 'path-segments';
+
+export class ValidationBudgetError extends Error {
+  constructor(reason: ValidationBudgetReason);
+  readonly reason: ValidationBudgetReason;
+  readonly status: 413;
+}
+
+/** Checks a parsed JSON value before validation. Throws ValidationBudgetError when a limit is exceeded. */
+export function assertJsonValidationBudget(value: unknown, limits: JsonValidationBudgetLimits): void;
+
+/** Checks decoded field names before dot expansion. Throws ValidationBudgetError when a limit is exceeded. */
+export function assertFormFieldBudget(fieldNames: Iterable<string>, limits: FormFieldBudgetLimits): void;
+
 export interface GraphQLBudgetOptions {
   /** Total estimated cost across all operations in a request. */
   maxCost: number;

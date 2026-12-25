@@ -521,6 +521,46 @@ up to about twice `maxBytes`. On a native Node HTTP route, adapt the untouched r
 `request.socket` is already `null` by then). Otherwise Node keeps reading the rest of the body until its
 request timeout. HTTP/2 drops the header, and Bun keeps the connection open either way.
 
+### Bound collection and form validation work
+
+Use application limits before calling a schema validator or expanding form field names.
+The helpers reject over-budget input with a `ValidationBudgetError` carrying status 413.
+
+For JSON, let a bounded reader enforce byte and token limits on the original stream, then check
+the parsed value before calling Zod or another schema validator:
+
+```js
+import { assertJsonValidationBudget, readBoundedJsonBody } from '@patchstack/connect/protect';
+
+async function validateSignup(request, schema) {
+  const text = await readBoundedJsonBody(request.body, { maxBytes: 8_192, maxDepth: 12, maxTokens: 2_000 });
+  const value = JSON.parse(text);
+  assertJsonValidationBudget(value, { maxDepth: 8, maxEntries: 200, maxCollectionEntries: 40 });
+  return schema.safeParse(value);
+}
+```
+
+A root array or object is depth 1. The entry budget counts array elements and object fields
+throughout the input. The collection limit applies separately to each array and object.
+The schema still controls which values the application accepts.
+
+On a Hono form route with a byte limit before form parsing, check the decoded names before
+`parseBody({ dot: true })`. Hono reuses the parsed form data on the same request:
+
+```js
+import { assertFormFieldBudget } from '@patchstack/connect/protect';
+
+async function readProfileForm(c) {
+  const form = await c.req.formData();
+  assertFormFieldBudget(form.keys(), { maxFields: 24, maxDepth: 4, maxPathSegments: 80 });
+  return c.req.parseBody({ dot: true });
+}
+```
+
+Repeated names count as separate fields. Each segment of a decoded name contributes to the total
+path budget. Set limits from the individual route's expected input and handle budget errors at
+that route or in the application's error handler.
+
 ### Budget GraphQL work before execution
 
 Create a budget for one schema or endpoint. After the server parses and validates the documents,
