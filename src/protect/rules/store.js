@@ -1,5 +1,5 @@
-// Rule cache as a TIERED store of a `{ bundle, etag, variant, fetchedAt, buildId, matchedBuildId, source }`
-// envelope:
+// Rule cache as a TIERED store of a `{ bundle, etag, variant, fetchedAt, buildId, matchedBuildId, source,
+// probeState }` envelope:
 //   1. memory     — always present; last-known-good within the process. Survives refreshes and is
 //                   the fallback when the disk isn't writable (read-only FS, sandbox).
 //   2. durable    — filesystem (default, via `cacheDir`) OR a pluggable adapter (`ruleCache`, e.g.
@@ -20,25 +20,37 @@ async function loadFs() {
   if (fsMod !== undefined) return fsMod;
   try {
     const [fs, path] = await Promise.all([import('node:fs'), import('node:path')]);
-    fsMod = {
-      chmodSync: fs.chmodSync,
-      closeSync: fs.closeSync,
-      constants: fs.constants,
-      fstatSync: fs.fstatSync,
-      fsyncSync: fs.fsyncSync,
-      lstatSync: fs.lstatSync,
-      openSync: fs.openSync,
-      readFileSync: fs.readFileSync,
-      mkdirSync: fs.mkdirSync,
-      renameSync: fs.renameSync,
-      unlinkSync: fs.unlinkSync,
-      writeFileSync: fs.writeFileSync,
-      join: path.join,
-    };
+    fsMod = fsOperations(fs, path);
   } catch {
     fsMod = null; // no filesystem here (edge runtime) — memory/adapter tiers still work
   }
   return fsMod;
+}
+
+/** The filesystem operations, now: Node's own (see `nodeBuiltin`), or null where there are none. */
+function fsNow() {
+  if (fsMod) return fsMod;
+  const fs = nodeBuiltin('node:fs');
+  const path = nodeBuiltin('node:path');
+  return fs && path ? fsOperations(fs, path) : null;
+}
+
+function fsOperations(fs, path) {
+  return {
+    chmodSync: fs.chmodSync,
+    closeSync: fs.closeSync,
+    constants: fs.constants,
+    fstatSync: fs.fstatSync,
+    fsyncSync: fs.fsyncSync,
+    lstatSync: fs.lstatSync,
+    openSync: fs.openSync,
+    readFileSync: fs.readFileSync,
+    mkdirSync: fs.mkdirSync,
+    renameSync: fs.renameSync,
+    unlinkSync: fs.unlinkSync,
+    writeFileSync: fs.writeFileSync,
+    join: path.join,
+  };
 }
 
 /**
@@ -54,17 +66,38 @@ async function loadFs() {
  * runtime cannot compute a digest, and a null identity reads nothing.
  */
 export async function sourceIdentity(options = {}) {
-  if (typeof options.siteUuid === 'string' && options.siteUuid.trim() !== '') {
+  return identityOf(options, tokenToDigest(options) ? await sha256Hex(options.token) : null);
+}
+
+/**
+ * `sourceIdentity`, computed without waiting, for a guard reading its cache as its module loads. The token's
+ * digest needs Node's own crypto here; where there is none it is null, and a null identity reads nothing.
+ */
+export function sourceIdentitySync(options = {}) {
+  return identityOf(options, tokenToDigest(options) ? sha256HexSync(options.token) : null);
+}
+
+function hasSiteUuid(options) {
+  return typeof options.siteUuid === 'string' && options.siteUuid.trim() !== '';
+}
+
+/** Whether the identity is the token's: no site UUID, and a token. */
+function tokenToDigest(options) {
+  return !hasSiteUuid(options) && typeof options.token === 'string' && options.token !== '';
+}
+
+/** The identity text, given the token's SHA-256 (hex) where the source is the token. */
+function identityOf(options, tokenDigest) {
+  if (hasSiteUuid(options)) {
     const endpoint = typeof options.pulseRulesUrl === 'string' ? options.pulseRulesUrl : '';
 
     return `site:${options.siteUuid.trim().toLowerCase()}@${endpoint}`;
   }
-  if (typeof options.token === 'string' && options.token !== '') {
-    const digest = await sha256Hex(options.token);
-    if (digest === null) return null;
+  if (tokenToDigest(options)) {
+    if (tokenDigest === null) return null;
     const endpoint = typeof options.baseUrl === 'string' ? options.baseUrl : '';
 
-    return `token:${digest}@${endpoint}`;
+    return `token:${tokenDigest}@${endpoint}`;
   }
 
   return null;
@@ -77,6 +110,26 @@ async function sha256Hex(text) {
     const digest = await subtle.digest('SHA-256', new TextEncoder().encode(text));
 
     return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
+function sha256HexSync(text) {
+  try {
+    const crypto = nodeBuiltin('node:crypto');
+    return crypto ? crypto.createHash('sha256').update(text, 'utf8').digest('hex') : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A Node built-in module without an import (`process.getBuiltinModule`), or null where there is none. */
+export function nodeBuiltin(name) {
+  try {
+    // `process` taken whole first: edge bundlers warn on `process.getBuiltinModule`.
+    const node = typeof process === 'undefined' ? null : process;
+    return typeof node?.getBuiltinModule === 'function' ? node.getBuiltinModule(name) ?? null : null;
   } catch {
     return null;
   }
@@ -98,18 +151,20 @@ export function makeStore(options = {}) {
   // re-downloading the same refused bundle on every check, and a restart asking once more costs one download.
   let refused = null;
 
-  return {
-    async read() {
-      if (mem) return mem;
-      const source = await identityOf();
-      if (source === null) return null;
-      const env = await durable.read();
-      if (!env || env.source !== source) return null;
-      mem = env;
-      persistedFetchedAt = env.fetchedAt;
+  const read = async () => {
+    if (mem) return mem;
+    const source = await identityOf();
+    if (source === null) return null;
+    const env = await durable.read();
+    if (!env || env.source !== source) return null;
+    mem = env;
+    persistedFetchedAt = env.fetchedAt;
 
-      return env;
-    },
+    return env;
+  };
+
+  return {
+    read,
     /**
      * @param {object} env
      * @param {{ revalidated?: boolean }} [how] `revalidated`: the source answered that `env` is unchanged
@@ -118,9 +173,14 @@ export function makeStore(options = {}) {
     async write(env, { revalidated = false } = {}) {
       if (!env) return;
       const stamped = { ...env, source: await identityOf() };
+      // A write replaces the probe state kept beside the rules (see `keepProbeState`): the durable copy
+      // must lose it at once, or a restart would bring back a switch or probe rules the source has since
+      // replaced.
+      const dropsProbeState = (mem?.probeState ?? null) !== null && (stamped.probeState ?? null) === null;
       mem = stamped;
       if (
-        revalidated
+        !dropsProbeState
+        && revalidated
         && persistedFetchedAt !== null
         && typeof stamped.fetchedAt === 'number'
         && stamped.fetchedAt - persistedFetchedAt < REVALIDATION_PERSIST_MS
@@ -128,6 +188,22 @@ export function makeStore(options = {}) {
         return;
       }
       persistedFetchedAt = typeof stamped.fetchedAt === 'number' ? stamped.fetchedAt : null;
+      await durable.write(stamped);
+    },
+    /**
+     * Keeps the probe state of an update refused for its request rules (`{ probes_off: true }`, or its
+     * probe rules, their refusals and site values) beside the last usable rules, apart from their ETag,
+     * variant and verdict: those still describe the rules kept, and are what the next request revalidates.
+     * Durable, so a restart while the source cannot be reached runs the newest switch and probe rules the
+     * guard accepted, not the ones the kept rules carry. Null clears it. Written only when it changes.
+     */
+    async keepProbeState(delivered) {
+      const current = await read();
+      const next = delivered && typeof delivered === 'object' ? { delivered, at: Date.now() } : null;
+      if (JSON.stringify(current?.probeState?.delivered ?? null) === JSON.stringify(next?.delivered ?? null)) return;
+      const base = current ?? { bundle: null, etag: null, variant: null, fetchedAt: null, buildId: null, matchedBuildId: null };
+      const stamped = { ...base, probeState: next, source: await identityOf() };
+      mem = stamped;
       await durable.write(stamped);
     },
     /** The update last refused: `{ etag, variant, buildId }`, or null. */
@@ -221,7 +297,30 @@ async function cacheWrite(dir, env) {
 async function cacheRead(dir) {
   if (!dir) return null;
   const fs = await loadFs();
-  if (!fs) return null;
+  return fs ? envelopeFile(fs, dir) : null;
+}
+
+/**
+ * The envelope a guard's store reads for this source, read now rather than awaited: for a guard reading
+ * its cache as its module loads, before a protection exists (see `startGuardProbeRules`). The same file,
+ * checks and identity as `makeStore().read()`: an envelope for another source, or for none, reads as no
+ * cache. The disk tier only (a `ruleCache` adapter answers asynchronously), and Node only. Never throws.
+ */
+export function readEnvelopeNow(options = {}) {
+  try {
+    if (!options.cacheDir) return null;
+    const source = sourceIdentitySync(options);
+    if (source === null) return null;
+    const fs = fsNow();
+    const env = fs ? envelopeFile(fs, options.cacheDir) : null;
+    return env && env.source === source ? env : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The envelope in `dir`, read and checked as the disk tier reads it, or null. */
+function envelopeFile(fs, dir) {
   const target = fs.join(dir, 'patchstack-rules.json');
   let descriptor = null;
   try {
@@ -265,6 +364,7 @@ function randomSuffix() {
 // no confirmation, and scoped rules detect only.
 export function toEnvelope(value) {
   if (!value || typeof value !== 'object') return null;
+  const probeState = probeStateOf(value.probeState);
   if (value.bundle && typeof value.bundle === 'object') {
     const buildId = canonicalBuildId(value.buildId);
     const matched = canonicalBuildId(value.matchedBuildId);
@@ -283,6 +383,16 @@ export function toEnvelope(value) {
       // envelope confirms nothing, even when one of its fields happens to name the current map.
       matchedBuildId: buildId !== null && matched === buildId ? matched : null,
       source: typeof value.source === 'string' ? value.source : null,
+      ...(probeState ? { probeState } : {}),
+    };
+  }
+  // The probe state of a refused update kept where no usable rules had been fetched yet: the switch and
+  // probe rules hold over the bundled or empty fallback too.
+  if (value.bundle === null && probeState) {
+    return {
+      bundle: null, etag: null, variant: null, fetchedAt: null, buildId: null, matchedBuildId: null,
+      source: typeof value.source === 'string' ? value.source : null,
+      probeState,
     };
   }
   if (Array.isArray(value.firewall) || Array.isArray(value.whitelists)) {
@@ -290,6 +400,16 @@ export function toEnvelope(value) {
     return { bundle: value, etag: null, variant: null, fetchedAt: null, buildId: null, matchedBuildId: null, source: null };
   }
   return null;
+}
+
+// `{ delivered, at }`, as `keepProbeState` writes it: the switch, or a list of probe rules. Anything else is
+// no probe state. The probe rules in it are validated again where they are read, as every cached rule is.
+function probeStateOf(value) {
+  if (!value || typeof value !== 'object') return null;
+  const delivered = value.delivered;
+  if (!delivered || typeof delivered !== 'object' || Array.isArray(delivered)) return null;
+  if (delivered.probes_off !== true && !Array.isArray(delivered.probes)) return null;
+  return { delivered, at: epochMs(value.at) };
 }
 
 function epochMs(value) {

@@ -166,6 +166,9 @@ function startupRules(bundles) {
  * They apply at once where the probe runtime is loaded or can be loaded without waiting (an installed
  * runtime, the CommonJS build, the ES module build on Node); otherwise as soon as it has loaded, unless a
  * protection has taken over by then. Never throws; false where nothing applies.
+ *
+ * `options.site`, the merged site (`mergeSite`), is configured before any of them applies, so a check on
+ * `$site.hosts` or `$site.<name>` reads it from the start.
  */
 export function startProbeRules(bundles, options = {}) {
   try {
@@ -176,10 +179,11 @@ export function startProbeRules(bundles, options = {}) {
     // bundle that has one, then the caller's mode, else block, as the scaffolded guards pass it (a
     // `createProtection` given no mode runs in dry-run, where its probe rules only report).
     const env = environmentValue('PATCHSTACK_MODE');
-    const set = [...(Array.isArray(bundles) ? bundles : [])].reverse().find((b) => b?.enforcement === 'block' || b?.enforcement === 'dry-run')?.enforcement;
+    const set = [...(Array.isArray(bundles) ? bundles : [bundles])].reverse().find((b) => b?.enforcement === 'block' || b?.enforcement === 'dry-run')?.enforcement;
     const mode = env === 'block' || env === 'dry-run' ? env : set ?? (options?.mode === 'dry-run' ? 'dry-run' : 'block');
+    const site = startupSite(options?.site);
     const ps = probeRuntime();
-    if (ps) return applyStartupRules(ps, rules, mode);
+    if (ps) return applyStartupRules(ps, rules, mode, site);
     const pending = {};
     startupPending = pending;
     afterProbeRuntimeLoads(() => {
@@ -187,7 +191,7 @@ export function startProbeRules(bundles, options = {}) {
       startupPending = null;
       if (links.size > 0 || linkedProbeOwners() > 0) return;
       const loaded = probeRuntime({ load: false });
-      if (loaded) applyStartupRules(loaded, rules, mode);
+      if (loaded) applyStartupRules(loaded, rules, mode, site);
     });
     return true;
   } catch {
@@ -195,7 +199,45 @@ export function startProbeRules(bundles, options = {}) {
   }
 }
 
-function applyStartupRules(ps, rules, mode) {
+/**
+ * Start the startup probe rules `read()` gives once `ready` settles, as `startProbeRules` does, unless a
+ * protection has taken over or ended them by then (`endStartupProbes`). For a guard whose rules can only be
+ * read once something has loaded. Never throws.
+ */
+export function startProbeRulesAfter(ready, read, options = {}) {
+  try {
+    if (links.size > 0 || linkedProbeOwners() > 0) return false;
+    const pending = {};
+    startupPending = pending;
+    Promise.resolve(ready).then(
+      () => {
+        if (startupPending !== pending) return;
+        startupPending = null;
+        try {
+          const later = read();
+          if (later) startProbeRules(later.bundles, later.options);
+        } catch {
+          // Nothing to start.
+        }
+      },
+      () => {
+        if (startupPending === pending) startupPending = null;
+      },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The merged site as `configure` takes it, or null. */
+function startupSite(site) {
+  return site && typeof site === 'object' && Array.isArray(site.hosts) && site.values && typeof site.values === 'object'
+    ? { hosts: site.hosts, values: site.values, sources: Array.isArray(site.sources) ? site.sources : [] }
+    : null;
+}
+
+function applyStartupRules(ps, rules, mode, site = null) {
   try {
     if (ps.status()?.disabled) return false;
     const said = new Set();
@@ -215,7 +257,8 @@ function applyStartupRules(ps, rules, mode) {
     };
     links.set(STARTUP_OWNER, startupLink);
     links.set(STARTUP_PATCH_OWNER, startupLink);
-    ps.configure({ reportWithOwner: dispatchReport, onError: dispatchError });
+    // The site's hostnames and values come before the rules that read them.
+    ps.configure({ reportWithOwner: dispatchReport, onError: dispatchError, ...(site ? { site } : {}) });
     ps.activate(rules.filter((rule) => rule.action === 'configuration'), { owner: STARTUP_OWNER, forceMonitor: true, reportEveryMs: 0 });
     ps.activate(rules.filter((rule) => rule.action === 'patch'), { owner: STARTUP_PATCH_OWNER, forceMonitor: mode !== 'block', reportEveryMs: 0 });
     return true;
@@ -339,7 +382,7 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
   }
 
   return {
-    apply(rules, mode, { site, trustProxy } = {}) {
+    apply(rules, mode, { site, trustProxy, rejected } = {}) {
       if (!ps) return last;
       // The site's values and the proxy trust come before the rules that read them.
       try {
@@ -370,6 +413,10 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
       for (const entry of [...last.rejected, ...last.unsupported]) {
         notify(onError, new Error(`Patchstack probe rule ${entry.id} is not active: ${entry.reason}`), 'onError');
       }
+      // Rules refused before they reached the runtime (as the bundle was read), already reported there,
+      // are listed with the runtime's own, so the rule-state header names every rule that is not running.
+      const before = Array.isArray(rejected) ? rejected.filter((e) => e && typeof e === 'object' && typeof e.id === 'string') : [];
+      if (before.length > 0) last = { ...last, rejected: [...before, ...last.rejected] };
       return last;
     },
     /** Run part of a request — a downstream handler — where a blocking probe rule may throw. */

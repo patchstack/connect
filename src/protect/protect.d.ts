@@ -759,6 +759,18 @@ export declare function deactivateProbeRules(options?: ProbeActivateOptions): Pr
  * applied. Never throws.
  */
 export declare function startProbeRules(bundles: unknown[] | unknown): boolean;
+/**
+ * What a generated guard calls as its module loads, with the options it builds its protection with: apply
+ * the `configuration` and `patch` probe rules the protection would hold with the rules source out of reach.
+ * That is the cached rules (`cacheDir`) fetched for this same source (`siteUuid` or `token`, and its
+ * endpoint), with the newest probe state the guard accepted, `probes_off` included, over them; else the
+ * bundled `rules`, whose patch rules only report. A cache fetched for another source, or for none, is not
+ * read. The site's hostnames and values (delivered with the rules, the platform's, and `siteHosts`,
+ * `siteValues`, `PATCHSTACK_SITE_HOSTS` and `.patchstackrc.json`) are set before any rule applies. Reads
+ * synchronously, on Node only; elsewhere the bundled rules alone apply. False where nothing was applied.
+ * Never throws.
+ */
+export declare function startGuardProbeRules(options?: CreateProtectionOptions): boolean;
 export declare function probeStatus(): ProbeStatus | null;
 export declare function configureProbes(options: {
   report?: ((event: ProbeEvent) => void) | null;
