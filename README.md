@@ -1326,6 +1326,49 @@ callback settles, so it should honor the signal and enforce its own dependency
 deadline. Admission ends at handoff. The WebSocket transport and application own
 message processing, control frames, and connection idle policy.
 
+## Dormant probes (experimental)
+
+Request rules see what arrives at the server. Dormant probes let a rule look at a call inside a dependency
+(a query parser's input, a template engine's filter lookup) and refuse it when it matches an advisory. A build
+plugin, the Node load-time hooks or `npx @patchstack/connect probes instrument` give the functions of
+your dependencies a dormant check that costs nothing measurable until a rule for that function arrives;
+`protect` wires the step that fits the project. Rules travel in the bundle field `probes`,
+separate from the rule contract, and start in monitor mode.
+
+```bash
+npx @patchstack/connect probes instrument        # instrument node_modules on disk
+npx @patchstack/connect probes restore           # put the original files back
+npx @patchstack/connect probes lint rules.json   # check probe rules before delivering them
+npx @patchstack/connect protect --check          # includes a section on the probes
+```
+
+`PATCHSTACK_PROBES=off` switches everything off; `--remove-probes` on `protect` undoes the wiring and
+restores the files. A block throws only inside a request, where the guard answers it with 403; outside one
+it is reported. Each rule has a CPU budget per request, and a rule that does not block pauses when it uses
+too much. The service can switch every probe rule off at once (`probes_off`).
+
+The cost on Node 22: while at least one probe rule that can block is active, the guard keeps a request
+context (`AsyncLocalStorage`) so that a block is thrown only where the request's handler can answer it with
+403 (`scope: "request"`, the default, and the setting to keep). On Node 22 that context adds about 50 ns to
+every `await` inside a request, roughly three times the cost of a bare `await`; a handler that does real
+work between its awaits sees much less. The cost lasts exactly as long as the rule: when the last blocking
+rule is withdrawn the context switches off and the cost is gone. With no blocking rule there is no cost,
+and Node 24 shows none either way:
+
+<!-- als:start -->
+| Node | no probe rule | a blocking rule active | after it is withdrawn |
+|---|---:|---:|---:|
+| 22.12.0 | 14.6 ms | 46.2 ms | 14.6 ms |
+| 22.22.1 | 14.8 ms | 46.4 ms | 14.7 ms |
+| 24.21.0 | 14.8 ms | 16.2 ms | 15.2 ms |
+
+300 requests of 2,000 `await`s each, median of 7, darwin/arm64. With every probe dormant, real workloads run
+within about 3% of the uninstrumented build on Node 22 and 24; a probe that is on adds about 15 ns per call in
+its own function. A Node server bundle grows about 8% gzip (Express, yaml, ws, semver, qs) and 7% (React SSR).
+<!-- als:end -->
+
+How it works, the rule format, the limits and the full benchmarks: [docs/dormant-probes.md](docs/dormant-probes.md).
+
 ## Programmatic API
 
 ```ts
