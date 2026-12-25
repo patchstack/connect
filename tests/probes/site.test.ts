@@ -9,6 +9,7 @@ import { normalizeBundle } from '../../src/protect/rules/source.js';
 import { createProtection } from '../../src/protect/runtime.js';
 import { transformProbes } from '../../src/probes/transform.js';
 import { deactivateProbeRules, probeStatus } from '../../src/protect/probes/runtime.js';
+import { withPatchstackProbes } from '../../src/probes/webpack.js';
 import { resetProbeGlobals } from './helpers.js';
 
 describe('site hostnames', () => {
@@ -88,6 +89,15 @@ describe('the site field in a rules bundle', () => {
   });
 });
 
+describe('the Next.js config wrapper', () => {
+  it('passes the Server Action allowed origins on to the server', () => {
+    const config = withPatchstackProbes({ serverActions: { allowedOrigins: ['site.test', '*.site.test'] }, env: { A: '1' } } as never) as any;
+    expect(config.env).toEqual({ A: '1', PATCHSTACK_NEXT_ALLOWED_ORIGINS: 'site.test,*.site.test' });
+    expect((withPatchstackProbes({ experimental: { serverActions: { allowedOrigins: ['a.test'] } } } as never) as any).env).toEqual({ PATCHSTACK_NEXT_ALLOWED_ORIGINS: 'a.test' });
+    expect((withPatchstackProbes({} as never) as any).env).toBeUndefined();
+  });
+});
+
 describe('a protection\'s site', () => {
   beforeEach(() => {
     resetProbeGlobals();
@@ -127,11 +137,14 @@ describe('a protection\'s site', () => {
         probes: true,
         siteHosts: ['option.site.test'],
       } as never);
+      // The first fetch already says what the guard knows of the site; the bundle's joins once applied.
+      expect(headers[0]!['X-Patchstack-Probe-Coverage']).toMatch(/;site=vercel\+local\+values:local$/);
       expect(probeStatus()!.site).toEqual({
         hosts: ['site.test', 'app-abc.vercel.app', 'option.site.test', 'env.site.test', 'rc.site.test'],
         sources: ['bundle', 'vercel', 'local', 'values:local'],
       });
       await protection.refresh!();
+      expect(headers[1]!['X-Patchstack-Probe-Coverage']).toMatch(/;site=bundle\+vercel\+local\+values:local$/);
       await protection.stop!();
     } finally {
       vi.unstubAllEnvs();

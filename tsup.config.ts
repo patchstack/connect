@@ -1,5 +1,13 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { defineConfig } from 'tsup';
+
+/**
+ * The output folder is emptied here, once, before any entry builds, and no entry sets `clean`. The entries
+ * build at the same time, and `clean` on an entry with `dts` also deletes every declaration in the folder
+ * when that entry's declaration build starts: after a faster entry may have written its own, which then
+ * ships without its types.
+ */
+rmSync(new URL('./dist/', import.meta.url), { recursive: true, force: true });
 
 /**
  * The package version, baked into the runtime so the rules request can name it without reading a manifest
@@ -34,7 +42,7 @@ export default defineConfig([
     entry: { index: 'src/index.ts' },
     format: ['esm', 'cjs'],
     dts: true,
-    clean: true,
+    clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
     define,
@@ -66,6 +74,74 @@ export default defineConfig([
     define,
     target: 'node22',
     external: ['@patchstack/connect/protect'],
+  },
+  {
+    // Dormant probes, build and load time (`@patchstack/connect/probes`). Node-only: it parses dependency
+    // source with Connect's TypeScript dependency, which stays external. `shims` gives the CommonJS build an
+    // `import.meta.url`, which it uses to find the compiler and the webpack loader beside it.
+    entry: { probes: 'src/probes/index.ts' },
+    format: ['esm', 'cjs'],
+    dts: true,
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // The webpack loader the probes plugin installs, as CommonJS so every webpack version can load it.
+    entry: { 'probes-webpack-loader': 'src/probes/webpack-loader.ts' },
+    format: ['cjs'],
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
+    // the Next.js server's request seam.
+    entry: { 'probes-next': 'src/probes/next.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // `@patchstack/connect/probes/next-server`: the Next.js server's request seam alone, to install from
+    // `instrumentation.ts` where no preload can be set.
+    entry: { 'probes-next-server': 'src/probes/next-server.ts' },
+    format: ['esm'],
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+  },
+  {
+    // `@patchstack/connect/probes/nitro-runtime`: the Nitro runtime plugin `patchstackProbesNitro()` adds,
+    // bundled into the server output on every preset, edge included.
+    entry: { 'probes-nitro-runtime': 'src/probes/nitro-runtime.ts' },
+    format: ['esm'],
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'es2022',
+  },
+  {
+    // The off-thread loader the load-time path registers before Node 24, for ES modules.
+    entry: { 'probes-loader': 'src/probes/loader.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
   },
   {
     // Vendored runtime protection engine (node-waf + createProtection + Supabase guard),
