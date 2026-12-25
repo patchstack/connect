@@ -46,6 +46,29 @@
     "./register/fastify": {
       "import": "./dist/hosted/register-fastify.mjs"
     },
+    "./probes": {
+      "import": {
+        "types": "./dist/probes.d.ts",
+        "default": "./dist/probes.js"
+      },
+      "require": {
+        "types": "./dist/probes.d.cts",
+        "default": "./dist/probes.cjs"
+      }
+    },
+    "./probes/next": {
+      "import": "./dist/probes-next.js"
+    },
+    "./probes/nitro-runtime": {
+      "types": "./dist/probes-nitro-runtime.d.ts",
+      "import": "./dist/probes-nitro-runtime.js",
+      "default": "./dist/probes-nitro-runtime.js"
+    },
+    "./probes/next-server": {
+      "types": "./dist/probes-next-server.d.ts",
+      "import": "./dist/probes-next-server.js",
+      "default": "./dist/probes-next-server.js"
+    },
     "./protect": {
       "workerd": "./dist/protect.edge.js",
       "worker": "./dist/protect.edge.js",
@@ -67,6 +90,15 @@
     "*": {
       "protect": [
         "dist/protect.d.ts"
+      ],
+      "probes": [
+        "dist/probes.d.ts"
+      ],
+      "probes/nitro-runtime": [
+        "dist/probes-nitro-runtime.d.ts"
+      ],
+      "probes/next-server": [
+        "dist/probes-next-server.d.ts"
       ]
     }
   },
@@ -101,7 +133,9 @@
     "capabilities": "node scripts/emit-capabilities.mjs",
     "capabilities:check": "node scripts/emit-capabilities.mjs --check && node scripts/check-capability-version.mjs",
     "rule-contract": "node scripts/emit-rule-contract.mjs",
-    "rule-contract:check": "node scripts/emit-rule-contract.mjs --check"
+    "rule-contract:check": "node scripts/emit-rule-contract.mjs --check",
+    "probe-contract": "node scripts/emit-probe-contract.mjs",
+    "probe-contract:check": "node scripts/emit-probe-contract.mjs --check"
   },
   "engines": {
     "node": ">=22.12.0"
@@ -118,11 +152,13 @@
     "@types/ws": "8.18.2",
     "eventsource": "4.1.1",
     "express": "^5.3.0",
+    "express4": "npm:express@^4.21.2",
     "fastify": "^5.12.1",
     "graphql": "16.15.0",
     "tsup": "^8.0.0",
     "vite": "8.3.8",
     "vitest": "^4.1.11",
+    "webpack": "^5.114.1",
     "ws": "8.23.2",
     "yaml": "^2.9.0"
   },

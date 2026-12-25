@@ -1048,12 +1048,16 @@ and redirect handler (`maxRedirections`, the redirect interceptor), and a `fetch
 wrapped the global one, follow a redirect inside undici: the guard reads those requests on undici's
 diagnostics channels (undici 5.x to 7.x, and Node's own) and takes the same credentials off a request
 undici's redirect handler makes as it reads the redirect's end, or that fetch's redirect step makes,
-which it tells by the step's function name. A bundle that renames undici's functions (minified without
-esbuild's `keepNames` or terser's `keep_fnames`) is not covered: there nothing else tells fetch's redirect
-step from the application's own request after `redirect: 'manual'`, which the guard must leave alone. Both
-are made from a promise continuation in the same turn, with the same headers and context, and no
-diagnostics channel says which redirects fetch follows. Keep the names, or leave `undici` out of the
-bundle. Node's own `fetch` is covered either way. A
+which it tells by the step's function name. A bundle minified so that undici's functions lose their
+names is covered where it is built with the probes build plugins (esbuild, Bun, webpack, Next.js,
+Turbopack, Vite, Rollup, Nitro): for a Node build they mark fetch's redirect step in undici's source
+before any minifier runs, whatever the build instruments (`exclude: ['undici']` leaves it unmarked). A
+bundle that renames them and was built without the plugins is not covered: there nothing else tells
+fetch's redirect step from the application's own request after `redirect: 'manual'`, which the guard must
+leave alone. Both are made from a promise continuation in the same turn, with the same headers and
+context, and no diagnostics channel says which redirects fetch follows. Build with the plugins, keep the
+names (esbuild's `keepNames`, terser's `keep_fnames`), or leave `undici` out of the bundle. Node's own
+`fetch` is covered either way. A
 request the application makes itself, after `redirect: 'manual'` say, is left as it is. The Location is read as each client's parser reads it, the WHATWG URL parser and the legacy
 `url.resolve` alike (`HTTP:host/x`, with no slashes, is another host to the second), and where it cannot be
 read, any request made in the listeners is judged by where it goes. A redirect answer is any 3xx with a Location: follow-redirects, and so axios, follows them all, 304 included, and undici follows every one but 304. While a redirect answer to a request that carried a credential is handed to the

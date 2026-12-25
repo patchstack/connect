@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,11 +17,18 @@ it.each([ts.ModuleResolutionKind.Node10, ts.ModuleResolutionKind.Bundler])(
     for (const [specifier, declaration] of [
       ['@patchstack/connect/protect', 'protect.d.ts'],
       ['@patchstack/connect', 'index.d.ts'],
+      // The installer writes imports of these into an app (Next.js's instrumentation.ts, Nitro's plugins).
+      ['@patchstack/connect/probes/next-server', 'probes-next-server.d.ts'],
+      ['@patchstack/connect/probes/nitro-runtime', 'probes-nitro-runtime.d.ts'],
     ]) {
+      // The resolution's own trace goes into the failure message, with whether the declaration was there.
+      const trace: string[] = [];
       const found = ts.resolveModuleName(specifier!, join(dir, 'consumer.ts'), {
-        module: ts.ModuleKind.ESNext, moduleResolution: resolution,
-      }, ts.sys).resolvedModule;
-      expect(found?.resolvedFileName.replace(/\\/g, '/')).toMatch(new RegExp(`/dist/${declaration!.replaceAll('.', '\\.')}$`));
+        module: ts.ModuleKind.ESNext, moduleResolution: resolution, traceResolution: true,
+      }, { ...ts.sys, trace: (line: string) => trace.push(line) }).resolvedModule;
+      const expected = fileURLToPath(new URL(`../../dist/${declaration}`, import.meta.url));
+      expect(found?.resolvedFileName.replace(/\\/g, '/'), `${specifier}: ${expected} ${existsSync(expected) ? 'exists' : 'is missing'}\n${trace.join('\n')}`)
+        .toMatch(new RegExp(`/dist/${declaration!.replaceAll('.', '\\.')}$`));
     }
   },
 );

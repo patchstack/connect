@@ -1,8 +1,10 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import * as http from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { runInThisContext } from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { transformProbes } from '../../src/probes/transform.js';
 import { installNodeServerSeam } from '../../src/probes/next-server.js';
 import { activateProbeRules, configureProbes, probeStatus } from '../../src/protect/probes/runtime.js';
@@ -202,5 +204,21 @@ describe('Node server seam', () => {
     expect(await upgrade('/ws?q=ok')).toMatch(/^HTTP\/1\.1 101/);
     expect(await upgrade('/ws?q=too-long')).toMatch(/^HTTP\/1\.1 403/);
     expect(await upgrade('/ws?q=ok')).toMatch(/^HTTP\/1\.1 101/);
+  });
+});
+
+// A block nothing catches must never end the process, whatever the rule says about its caller. Run in a
+// child process: the test runner itself listens for uncaught exceptions.
+describe('a block nothing catches', () => {
+  const script = fileURLToPath(new URL('./uncaught-block.mjs', import.meta.url));
+
+  it('is contained and reported, with no seam and outside any request', () => {
+    const run = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 20_000 });
+    expect(run.status, run.stderr).toBe(0);
+    const result = JSON.parse(run.stdout.trim().split('\n').pop()!);
+    expect(result).toMatchObject({ alive: true, contained: 2, timerBlocked: true, otherErrorEndsProcess: true });
+    expect(result.errors.join(' ')).toMatch(/did not handle the error/);
+    // Where no request was answered, it is said on stderr whatever handles errors.
+    expect(run.stderr).toMatch(/probe rule R1 blocked a call outside any request/);
   });
 });

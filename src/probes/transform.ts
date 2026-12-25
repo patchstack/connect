@@ -180,6 +180,16 @@ export interface RenderOptions {
   sourceMap?: boolean;
   /** `sources[0]` of the emitted map. Defaults to the file's base name. */
   sourceName?: string;
+  /** Other text to insert into the source with the probes (see `undici-mark.ts`). */
+  insert?: readonly Insertion[];
+}
+
+/** Text inserted at `pos` in the source: after what precedes it, or (`before`) before what follows it. */
+export interface Insertion {
+  pos: number;
+  text: string;
+  /** Attach to the text before `pos` rather than after it. */
+  before?: boolean;
 }
 
 export interface RawSourceMap {
@@ -240,10 +250,19 @@ export function setCompilerLoader(load: ((from: string) => unknown) | null): voi
 
 /** The key of a file with this prefix and source, under these options. */
 export function fileKey(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false, patchSites = true): string {
-  const hex = createHash('sha256')
+  return keyOfHash(fileHash(prefix, source, returnProbes, trivialFunctions, patchSites), patchSites);
+}
+
+/** The SHA-256 (hex) a file's key is taken from: its identity, the options and its source. */
+export function fileHash(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false, patchSites = true): string {
+  return createHash('sha256')
     .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}:${patchSites ? 1 : 0}\u0000${prefix}\u0000`)
     .update(source)
     .digest('hex');
+}
+
+/** A file's key from its `fileHash`. */
+export function keyOfHash(hex: string, patchSites: boolean): string {
   // 52 bits, exact in a double, folded into ten base-36 characters (about 51.7 bits). The leading `_` says
   // the file's probes are patch sites, which call the runtime's `p` with no fallback: a runtime from before
   // them only accepts keys of base-36 characters, so it leaves such a file dormant rather than give its
@@ -349,7 +368,7 @@ const FINGERPRINT = new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`);
 export function checkPlan(
   plan: unknown,
   source: string,
-  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean; patchSites?: boolean },
+  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean; patchSites?: boolean; hash?: string },
 ): string | null {
   if (!plan || typeof plan !== 'object') return 'not a plan';
   const p = plan as ProbePlan;
@@ -360,7 +379,11 @@ export function checkPlan(
   if (expected.trivialFunctions !== undefined && p.trivialFunctions !== expected.trivialFunctions) return 'trivial functions differ';
   if (typeof p.patchSites !== 'boolean') return 'patch sites flag missing';
   if (p.patchSites !== (expected.patchSites ?? true)) return 'patch sites differ';
-  if (p.key !== fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions, p.patchSites) || !KEY.test(p.key)) return 'key differs';
+  // `hash`, the file's `fileHash` for the options above, where the caller has it already.
+  const key = expected.hash !== undefined && expected.trivialFunctions !== undefined
+    ? keyOfHash(expected.hash, p.patchSites)
+    : fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions, p.patchSites);
+  if (p.key !== key || !KEY.test(p.key)) return 'key differs';
   if (typeof p.esm !== 'boolean') return 'esm flag missing';
   const inRange = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= source.length;
   if (!inRange(p.preludeAt)) return 'prelude position out of range';
@@ -405,6 +428,20 @@ export function renderPlan(source: string, plan: ProbePlan, options: RenderOptio
   }));
   const prelude = preludeText(plan, options.prelude ?? 'register', options.names ?? 'inline', options.stubModule);
   if (prelude) edits.push({ pos: plan.preludeAt, side: 1, seq: -1, text: prelude });
+  return applyEdits(source, edits, options.insert, options.sourceMap === true, options.sourceName ?? baseName(plan.prefix));
+}
+
+/** Insert text into a file no probe is planned for, with a source map where asked for. */
+export function renderInsertions(source: string, insert: readonly Insertion[], options: { sourceMap?: boolean; sourceName?: string } = {}): RenderResult {
+  return applyEdits(source, [], insert, options.sourceMap === true, options.sourceName ?? 'source.js');
+}
+
+function applyEdits(source: string, edits: Edit[], insert: readonly Insertion[] | undefined, sourceMap: boolean, sourceName: string): RenderResult {
+  for (const [i, extra] of (insert ?? []).entries()) {
+    if (Number.isSafeInteger(extra.pos) && extra.pos >= 0 && extra.pos <= source.length) {
+      edits.push({ pos: extra.pos, side: extra.before === true ? 0 : 1, seq: edits.length + i, text: extra.text });
+    }
+  }
   edits.sort((a, b) => a.pos - b.pos || a.side - b.side || a.seq - b.seq);
 
   const parts: string[] = [];
@@ -415,8 +452,8 @@ export function renderPlan(source: string, plan: ProbePlan, options: RenderOptio
   }
   parts.push(source.slice(last));
   const code = parts.join('');
-  if (!options.sourceMap) return { code };
-  return { code, map: sourceMapFor(source, edits, options.sourceName ?? baseName(plan.prefix)) };
+  if (!sourceMap) return { code };
+  return { code, map: sourceMapFor(source, edits, sourceName) };
 }
 
 /** Plan and render in one step. Null means: leave the file as it is. */

@@ -7,7 +7,12 @@
 // channels, whose shape differs between major versions, so each version is installed and run here in a
 // process of its own (a process shares one global dispatcher across every undici copy it loads).
 //
-// Run: node scripts/undici-redirects.mjs [--versions 5.0.0,6.29.2,...] [--keep]
+// fetch's follow is known by the name of its redirect step. A bundle minified after the build renames it,
+// so the probes build plugins mark the step in undici's source first: each version is also bundled and
+// minified with esbuild and with webpack (terser), with and without the plugins, and run the same way.
+// Needs `npm run build` first (the plugins are taken from dist/).
+//
+// Run: node scripts/undici-redirects.mjs [--versions 5.0.0,6.29.2,...] [--keep] [--no-bundles]
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +21,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const VERSIONS = ['5.0.0', '5.28.5', '5.29.0', '6.0.0', '6.21.3', '6.29.2', '7.0.0', '7.30.5'];
 const GUARD = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/protect/egress.js');
+const PROBES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../dist/probes.js');
+const BUNDLES = !process.argv.includes('--no-bundles');
 
 if (process.argv[2] === '--child') {
   await child(process.argv[3], process.argv[4]);
@@ -34,6 +41,7 @@ if (process.argv[2] === '--child') {
     });
     for (const version of versions) {
       try {
+        if (BUNDLES) await bundle(dir, version);
         const out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), '--child', dir, version], { encoding: 'utf8' });
         process.stdout.write(out);
       } catch (error) {
@@ -59,6 +67,11 @@ async function child(dir, version) {
   const { installEgressGuard } = await import(pathToFileURL(GUARD).href);
   const uninstall = await installEgressGuard({ shouldBlock: () => false, dnsScreen: false, redirectSensitiveHeaders: ['x-api-key'] });
   const undici = require(`undici-${version}`);
+  // The same version's fetch from each minified bundle: [label, fetch, marked by the plugins].
+  const bundled = BUNDLES
+    ? [['esbuild, minified', 'esbuild-plain.cjs', false], ['esbuild, minified, with the plugin', 'esbuild-probes.cjs', true], ['webpack, minified', 'webpack-plain/main.js', false], ['webpack, minified, with the plugin', 'webpack-probes/main.js', true]]
+      .map(([label, file, marked]) => [label, require(path.join(dir, `b-${version}`, 'out', file)), marked])
+    : [];
 
   const seen = [];
   const server = () => new Promise((resolve) => {
@@ -141,6 +154,19 @@ async function child(dir, version) {
     expect('fetch: a concurrent request to the same origin', own?.key === 'B-KEY' && land?.key === undefined, seen);
   });
 
+  // fetch from a minified bundle: its redirect step keeps no name, so only a marked one is known.
+  for (const [label, bundledFetch, marked] of bundled) {
+    await run(`${label}: another origin`, () => fetchText(bundledFetch, redirect(A, `${B}/land`), { headers }), (got) =>
+      expect(`${label}: another origin`, marked ? got.key === undefined : got.key === 'K', got));
+    await run(`${label}: same origin`, () => fetchText(bundledFetch, redirect(A, `${A}/land`), { headers }), (got) =>
+      expect(`${label}: same origin`, got.key === 'K', got));
+    await run(`${label}: manual, followed by the application`, async () => {
+      const res = await bundledFetch(redirect(A, `${B}/land`), { headers, redirect: 'manual' });
+      await res.text();
+      await fetchText(bundledFetch, res.headers.get('location'), { headers });
+    }, (got) => expect(`${label}: manual, followed by the application`, got.key === 'K', got));
+  }
+
   // Node's own fetch, saved before the guard wrapped the global one.
   if (typeof nativeFetch === 'function') {
     await run('saved global fetch: another origin', () => fetchText(nativeFetch, redirect(A, `${B}/land`), { headers }), (got) =>
@@ -158,4 +184,41 @@ async function child(dir, version) {
   }
   console.log(`undici ${version}: ok`);
   process.exit(0);
+}
+
+/**
+ * Bundle one version's fetch four ways, minified: esbuild and webpack (terser), each with and without
+ * the probes plugins. The bundles are built from a copy installed under its own name, as an application
+ * has it.
+ */
+async function bundle(dir, version) {
+  const { cpSync, mkdirSync } = await import('node:fs');
+  const root = path.join(dir, `b-${version}`);
+  mkdirSync(path.join(root, 'node_modules'), { recursive: true });
+  cpSync(path.join(dir, 'node_modules', `undici-${version}`), path.join(root, 'node_modules', 'undici'), { recursive: true });
+  writeFileSync(path.join(root, 'package.json'), '{"private":true}');
+  writeFileSync(path.join(root, 'entry.cjs'), "module.exports = require('undici').fetch;\n");
+  const probes = await import(pathToFileURL(PROBES).href);
+  const { build } = await import('esbuild');
+  const esbuildOptions = { entryPoints: [path.join(root, 'entry.cjs')], bundle: true, minify: true, platform: 'node', format: 'cjs', target: 'node18', logLevel: 'silent', absWorkingDir: root };
+  await build({ ...esbuildOptions, outfile: path.join(root, 'out', 'esbuild-plain.cjs') });
+  await build({ ...esbuildOptions, outfile: path.join(root, 'out', 'esbuild-probes.cjs'), plugins: [probes.patchstackProbesEsbuild({ cacheDir: false })] });
+  const { default: webpack } = await import('webpack');
+  for (const [name, plugins] of [['webpack-plain', []], ['webpack-probes', [new probes.PatchstackProbesWebpackPlugin({ cacheDir: false })]]]) {
+    const compiler = webpack({
+      mode: 'production',
+      context: root,
+      entry: './entry.cjs',
+      target: 'node',
+      output: { path: path.join(root, 'out', name), filename: 'main.js', library: { type: 'commonjs2' } },
+      externalsPresets: { node: true },
+      ignoreWarnings: [() => true],
+      plugins,
+    });
+    await new Promise((resolve, reject) => compiler.run((error, stats) => {
+      compiler.close(() => {});
+      if (error || stats.hasErrors()) reject(error ?? new Error(stats.toString('errors-only')));
+      else resolve();
+    }));
+  }
 }

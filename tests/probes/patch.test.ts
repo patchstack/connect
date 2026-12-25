@@ -5,7 +5,10 @@ import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus,
 import { linkProbes, probeCoverage } from '../../src/protect/probes/link.js';
 import { probeRuleProblem } from '../../src/protect/probes/rules.js';
 import { summarise } from '../../src/protect/probes/patch.js';
-import { resetProbeGlobals } from './helpers.js';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { resetProbeGlobals, scratchDir } from './helpers.js';
+import { runIn } from './environments.js';
 
 /** Instrument a CommonJS module of package `lib` and evaluate it in this realm. */
 function load(source: string, opts: { name?: string; returnProbes?: boolean } = {}): any {
@@ -436,4 +439,34 @@ describe('patch rules', () => {
     expect(summarise([1, 2, 3])).toBe('array(3)');
     expect(summarise(Buffer.from('ab'))).toBe('bytes(2)');
   });
+
+  it('patch on an edge runtime: no Node globals, no code generation', async () => {
+    const { dir: fixture, remove } = scratchDir('patch-edge');
+    try {
+      const lib = join(fixture, 'node_modules', 'lib');
+      mkdirSync(lib, { recursive: true });
+      writeFileSync(join(lib, 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0', main: 'index.js' }));
+      writeFileSync(join(lib, 'index.js'), [
+        'exports.path = function path(p) { return String(p); };',
+        'exports.bytes = function bytes(b) { return Object.prototype.toString.call(b) + b.length; };',
+        'exports.Form = class Form { boundary() { this._b = "x"; return this._b; } };',
+      ].join('\n'));
+      writeFileSync(join(fixture, 'entry.mjs'), `
+        import { activateProbeRules, configureProbes, probeStatus } from './runtime.mjs';
+        const events = [];
+        configureProbes({ report: (e) => events.push(e) });
+        activateProbeRules(${JSON.stringify([
+          { id: 'a', probe: { package: 'lib', function: 'exports.path' }, check: { on: 'arg:0', type: 'regex', value: '/[A-Z]/' }, action: 'patch', mode: 'block', patch: [{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'lower' }, { fn: 'collapse', char: '/' }] }] },
+          { id: 'b', probe: { package: 'lib', function: 'exports.bytes' }, check: { not: { on: 'arg:0', type: 'typeof', value: 'array' } }, action: 'patch', mode: 'block', patch: [{ op: 'coerce', at: 'arg:0', to: 'bytes' }] },
+          { id: 'c', probe: { package: 'lib', function: 'Form.boundary' }, check: { on: 'this', type: 'present' }, action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'this._b', generator: 'random_hex', length: 8, in_place: true }, { op: 'return', from: 'this._b' }] },
+        ])});
+        import('lib').then(({ default: lib }) => console.log(JSON.stringify({ path: lib.path('//ADMIN//x'), bytes: lib.bytes([1, 2]), boundary: new lib.Form().boundary(), patched: probeStatus().stats.patched, errors: events.filter((e) => e.patchError) })));
+      `);
+      const out = JSON.parse((await runIn('edge', { fixture, entry: 'entry.mjs', include: ['lib'] })).trim().split('\n').pop()!);
+      expect(out).toMatchObject({ path: '/admin/x', bytes: '[object Uint8Array]2', patched: 3, errors: [] });
+      expect(out.boundary).toMatch(/^[0-9a-f]{8}$/);
+    } finally {
+      remove();
+    }
+  }, 60_000);
 });
