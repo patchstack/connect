@@ -15,7 +15,7 @@ import { PatchstackError, type Config } from '../src/types.js';
  */
 describe('isInstallOrBuildHook', () => {
   it('recognises the install and build lifecycle names', () => {
-    for (const event of ['preinstall', 'install', 'postinstall', 'prepare', 'prebuild', 'build', 'postbuild']) {
+    for (const event of ['preinstall', 'install', 'postinstall', 'prepare', 'dependencies', 'prebuild', 'build', 'postbuild']) {
       expect(isInstallOrBuildHook({ npm_lifecycle_event: event })).toBe(true);
     }
   });

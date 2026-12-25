@@ -5,6 +5,7 @@ import { resolveConfig } from './config.js';
 import { syncSetupProtection } from './setup-sync.js';
 import { reportManifest } from './protect/refresh-manifest.js';
 import { isComponentFile } from './map/sources.js';
+import { LOCKFILE_NAMES } from './parsers/index.js';
 
 const ignored = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', 'vendor']);
 
@@ -29,6 +30,14 @@ export function sourceSnapshot(cwd: string): string {
   return hash.digest('hex');
 }
 
+/** Metadata of the files that change when a package is added, updated or removed. */
+export function packageSnapshot(cwd: string): string {
+  return ['package.json', ...LOCKFILE_NAMES].map((name) => {
+    const stat = statSync(join(cwd, name), { throwIfNoEntry: false });
+    return stat === undefined ? '' : `${name}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+  }).join('\n');
+}
+
 export interface SyncAttempt { current: () => boolean; previousBuildId?: string }
 /** buildId acknowledges an accepted map, even when the package report still needs a retry. */
 export interface SyncOutcome { ok: boolean; buildId?: string }
@@ -37,16 +46,22 @@ export interface SyncOutcome { ok: boolean; buildId?: string }
 export function startDevelopmentSync(cwd: string, options: {
   snapshot?: () => string;
   sync?: (attempt: SyncAttempt) => Promise<SyncOutcome>;
+  packages?: () => string;
+  reportPackages?: () => Promise<void>;
   pollMs?: number;
   debounceMs?: number;
   minIntervalMs?: number;
+  packageIntervalMs?: number;
   log?: (message: string) => void;
 } = {}): { stop(): void; tick(): Promise<void> } {
   const snapshot = options.snapshot ?? (() => sourceSnapshot(cwd));
   const log = options.log ?? console.error;
+  const readPackages = options.packages ?? (() => packageSnapshot(cwd));
+  const packages = (): string | undefined => { try { return readPackages(); } catch { return undefined; } };
+  const reportPackages = options.reportPackages ?? (() => reportManifest(cwd));
   const sync = options.sync ?? (async (attempt: SyncAttempt): Promise<SyncOutcome> => {
     let manifestOk = true;
-    await reportManifest(cwd).catch(() => {
+    await reportPackages().catch(() => {
       manifestOk = false;
       log('patchstack: package sync unavailable; continuing with map sync and retrying packages after the sync interval.');
     });
@@ -66,11 +81,35 @@ export function startDevelopmentSync(cwd: string, options: {
   let nextAttempt = 0;
   let previousBuildId: string | undefined;
   let warned = false;
+  let observedPackages: string | undefined;
+  let attemptedPackages: string | undefined;
+  let packagesChangedAt = 0;
+  let nextPackages = 0;
   const debounce = options.debounceMs ?? 1000;
   // The default map-ingest budget is build-oriented. Coalesce active editing rather than uploading
   // every save; failures use the same minimum interval, so an outage cannot create a retry storm.
   const interval = options.minIntervalMs ?? 180_000;
+  // An added package is reported without waiting for the map interval. Each package state gets one attempt
+  // here; a failed one is retried by the full synchronization, whose snapshot covers the same files.
+  const packageInterval = options.packageIntervalMs ?? 10_000;
+  async function syncPackages(): Promise<void> {
+    const current = packages();
+    const now = Date.now();
+    if (current !== observedPackages) { observedPackages = current; packagesChangedAt = now; }
+    if (current === undefined || current === attemptedPackages || now - packagesChangedAt < debounce || now < nextPackages) return;
+    attemptedPackages = current;
+    nextPackages = now + packageInterval;
+    running = true;
+    try {
+      await reportPackages();
+      log('patchstack: package list reported.');
+    } catch {
+      log('patchstack: package list not reported; retrying after the sync interval.');
+    } finally { running = false; }
+  }
   async function tick(): Promise<void> {
+    if (stopped || running) return;
+    if (Date.now() < nextAttempt) await syncPackages();
     if (stopped || running) return;
     if (warned && Date.now() < nextAttempt) return;
     try {
@@ -80,6 +119,7 @@ export function startDevelopmentSync(cwd: string, options: {
       if (current === completed || now - changedAt < debounce || now < nextAttempt) return;
       running = true;
       nextAttempt = now + interval;
+      attemptedPackages = packages();
       const isCurrent = () => !stopped && snapshot() === current;
       const result = await sync({ current: isCurrent, previousBuildId });
       if (isCurrent()) {

@@ -160,6 +160,28 @@ describe('wireBuildScripts', () => {
     );
   });
 
+  it('scans after npm package changes, after any command already there', () => {
+    writePackage({ scripts: { build: 'vite build', dependencies: 'node sync.js' } });
+    wireBuildScripts(cwd, 'npm');
+    expect(readPackage().scripts.dependencies).toBe('node sync.js && (patchstack-connect scan || exit 0)');
+    expect(wireBuildScripts(cwd, 'npm').changed).toBe(false);
+  });
+
+  it('adds the package-change scan to a project whose other hooks are already wired', () => {
+    writePackage({ scripts: { postinstall: 'patchstack-connect scan' } });
+    expect(wireBuildScripts(cwd, 'npm').changed).toBe(true);
+    expect(readPackage().scripts).toEqual({
+      postinstall: 'patchstack-connect scan',
+      dependencies: '(patchstack-connect scan || exit 0)',
+    });
+  });
+
+  it.each(['bun', 'yarn', 'pnpm'] as const)('leaves out the npm-only package-change script for %s', manager => {
+    writePackage({ scripts: { build: 'vite build' } });
+    wireBuildScripts(cwd, manager);
+    expect(readPackage().scripts.dependencies).toBeUndefined();
+  });
+
   it('maps after prebuild code generation even if an earlier map hook already exists', () => {
     writePackage({scripts:{build:'vite build',prebuild:'patchstack-connect map --upload && node generate.js'}});
     wireBuildScripts(cwd,'npm');
