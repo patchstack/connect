@@ -23,6 +23,7 @@ import { PROBE_CONTRACT } from './probe-contract.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
 import { instrumentedCodePresent, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
 import { PROVIDED_RUNTIME } from './stub.js';
+import { activationHeader, describeProbeEvent } from './state.js';
 
 export { instrumentedCodePresent, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff };
 
@@ -1665,6 +1666,10 @@ export function installProbeRuntime() {
     syncModules();
     return summary(owner, state.owners.get(owner)?.rejected ?? []);
   });
+  // The rule-state header a guard's rule fetch carries, and the line a probe event is logged as: written
+  // here, so a guard whose probes never load carries neither (see `state.js`).
+  define('activationHeader', activationHeader);
+  define('describeEvent', describeProbeEvent);
   // The instrumented packages loaded in this process, as `name@version`, sorted.
   define('coverage', function coverage() {
     syncModules();

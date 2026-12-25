@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import { runInThisContext } from 'node:vm';
 import { transformProbes } from '../../src/probes/transform.js';
 import { deactivateProbeRules } from '../../src/protect/probes/runtime.js';
-import { linkProbes, stateHeader } from '../../src/protect/probes/link.js';
+import { linkProbes } from '../../src/protect/probes/link.js';
+import { stateHeader } from '../../src/protect/probes/state.js';
 import { resetProbeGlobals } from './helpers.js';
 
 /** Instrument a CommonJS file of a package and evaluate it in this realm. */
