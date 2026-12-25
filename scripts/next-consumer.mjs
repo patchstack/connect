@@ -43,10 +43,15 @@ function run(command, args, cwd = app, includeStderr = false) {
   return result.stdout + (includeStderr ? result.stderr : '');
 }
 // What the application's own outbound calls reach. It answers with the method and body it was sent, so a
-// probe can tell that a call arrived whole. `/moved` redirects with the body kept, and `/held` never answers.
+// probe can tell that a call arrived whole. `/moved` redirects with the body kept, `/held` never answers,
+// and `/away` redirects to another origin, which answers with the Authorization header it was sent.
+const elsewhere = createServer((request, response) => response.end(`authorization: ${request.headers.authorization ?? 'none'}`));
+elsewhere.listen(0, '127.0.0.1');
+await once(elsewhere, 'listening');
 const upstream = createServer((request, response) => {
   if (request.url.startsWith('/held')) return;
   if (request.url.startsWith('/moved')) return response.writeHead(307, { location: '/echo' }).end();
+  if (request.url.startsWith('/away')) return response.writeHead(302, { location: `http://127.0.0.1:${elsewhere.address().port}/land` }).end();
   const chunks = [];
   request.on('data', chunk => chunks.push(chunk));
   request.on('end', () => response.end(`${request.method} ${Buffer.concat(chunks)}`));
@@ -91,7 +96,10 @@ function build() {
   const output = run(process.execPath, ['node_modules/next/dist/bin/next', 'build', ...(major === '16' && bundler === 'webpack' ? ['--webpack'] : [])], app, true);
   assert.doesNotMatch(output, /Failed to compile/);
   for (const warning of output.split('\n\n')) {
-    if (warning.includes('@patchstack/connect')) assert.doesNotMatch(warning, /not supported in the Edge Runtime/);
+    if (!warning.includes('@patchstack/connect')) continue;
+    assert.doesNotMatch(warning, /not supported in the Edge Runtime/);
+    // The guard loads node:http, node:https and node:diagnostics_channel by a name held in a variable.
+    assert.doesNotMatch(warning, /Critical dependency/);
   }
 }
 const middleware = `import { NextResponse, type NextRequest } from 'next/server';
@@ -116,8 +124,19 @@ const rules = { _patchstack:{build_id:fixtureBuildId}, firewall: [
 
 // Each case is one outbound call made inside a route handler, through whatever `fetch` the server has at
 // that point: the framework's own, and the outbound guard over it once the app is protected.
-const outboundRoute = `export const dynamic = 'force-dynamic';
+const outboundRoute = `import http from 'node:http';
+export const dynamic = 'force-dynamic';
 const sent = '{"a":1}';
+let self = '';
+// A call back into this server over node:http, by the loopback name, as a framework's own proxy makes it.
+const selfCall = () => new Promise<Response>((resolve, reject) => {
+  const port = new URL(self).port;
+  http.get({ host: 'localhost', port, path: '/api/cookies', headers: { 'x-call': call } }, (res) => {
+    let body = '';
+    res.on('data', (chunk) => (body += chunk));
+    res.on('end', () => resolve(new Response(res.statusCode + ' ' + body)));
+  }).on('error', reject);
+});
 // Each probe names its call, so no two share an address and none is answered from the framework's cache.
 let call = '';
 const to = (path: string) => process.env.SYNTHETIC_UPSTREAM + path + '?call=' + call;
@@ -131,9 +150,17 @@ const cases: Record<string, () => Promise<Response>> = {
   moved: () => fetch(to('/moved'), { method: 'POST', body: sent }),
   unfollowed: () => fetch(new Request(to('/echo'), { method: 'POST', body: sent, redirect: 'manual' })),
   held: () => fetch(to('/held'), { method: 'POST', body: sent, signal: AbortSignal.timeout(300) }),
+  credentials: () => fetch(to('/away'), { headers: { authorization: 'Bearer synthetic' } }),
+  self: selfCall,
+  // The upstream over node:http: another server on loopback, which the guard refuses while it enforces.
+  httpUpstream: () => new Promise<Response>((resolve, reject) => {
+    http.get(to('/echo'), (res) => { res.resume(); res.on('end', () => resolve(new Response(String(res.statusCode)))); }).on('error', reject);
+  }),
+  selfFetch: () => fetch(new URL('/api/cookies?call=' + call, self.replace('127.0.0.1', 'localhost')), { cache: 'no-store' }),
 };
 export async function GET(request: Request) {
   const asked = new URL(request.url).searchParams;
+  self = new URL(request.url).origin;
   call = asked.get('call') as string;
   try {
     const response = await cases[asked.get('case') as string]();
@@ -156,6 +183,13 @@ async function outboundProbes(base) {
   assert.deepEqual(await outbound(base, 'bytes'), { answer: 'PUT {"a":1}' });
   // The caller's own time limit ends a call the far side never answers.
   assert.match((await outbound(base, 'held')).error, /^(TimeoutError|AbortError)/);
+  // A redirect to another origin arrives without the credentials the first request carried.
+  assert.deepEqual(await outbound(base, 'credentials'), { answer: 'authorization: none' });
+}
+// The application calling its own server, over node:http and fetch, by the loopback name: never refused.
+async function selfCalls(base) {
+  assert.deepEqual(await outbound(base, 'self'), { answer: '200 {"forwarded":"preserved"}' });
+  assert.deepEqual(await outbound(base, 'selfFetch'), { answer: '{"forwarded":"preserved"}' });
 }
 // The upstream is a loopback address, which the guard refuses while it enforces. So the same calls are made
 // again with the guard only observing: it still stands between the handler and the framework's fetch, and
@@ -232,8 +266,17 @@ async function probes(base, protectedApp) {
   assert.equal(deny.status, protectedApp ? 403 : 201);
   // A page has no edited route handler: this assertion isolates the middleware guard.
   if (protectedApp) assert.equal((await request('/', { method: 'POST', body: 'synthetic-deny' })).status, 403);
-  if (protectedApp) assert.match((await outbound(base, 'text')).error, /Patchstack blocked an outbound request/);
-  else await outboundProbes(base);
+  if (protectedApp) {
+    assert.match((await outbound(base, 'text')).error, /Patchstack blocked an outbound request/);
+    // The node:http guard is loaded inside the server bundle, not only the fetch one.
+    assert.match((await outbound(base, 'httpUpstream')).error, /Patchstack blocked an outbound request/);
+  } else {
+    await outboundProbes(base);
+    assert.deepEqual(await outbound(base, 'httpUpstream'), { answer: '200' });
+  }
+  await selfCalls(base);
+  // Next's own proxy of the /tenant rewrite to its port reached the server.
+  assert.doesNotMatch(serverOutput, /Failed to proxy/);
   console.log(`PASS Next ${version.next}: ${protectedApp ? 'protected' : 'baseline'} auth, rewrites, cookies, JSON, signed bytes, uploads, SSE, methods, errors and outbound calls`);
 }
 
@@ -337,5 +380,7 @@ try {
   await stop();
   upstream.closeAllConnections();
   upstream.close();
+  elsewhere.closeAllConnections();
+  elsewhere.close();
   rmSync(scratch, { recursive: true, force: true });
 }

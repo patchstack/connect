@@ -121,3 +121,51 @@ it('honours all active scopes and rejects an invalid origin before installing', 
     fetch.mockRestore();
   }
 });
+
+it('judges Proxy-Authorization against the proxy connected to and other headers against the target', async () => {
+  const listen = async (calls: IncomingHttpHeaders[]) => {
+    const server = http.createServer((request, response) => {
+      calls.push(request.headers);
+      response.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return { server, origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+  };
+  const listedCalls: IncomingHttpHeaders[] = [];
+  const otherCalls: IncomingHttpHeaders[] = [];
+  const listed = await listen(listedCalls);
+  const other = await listen(otherCalls);
+  const release = await installEgressGuard({ ...policy, egressCredentialOrigins: {
+    'Proxy-Authorization': [listed.origin], Authorization: [listed.origin],
+  } });
+  const credentials = { 'Proxy-Authorization': 'synthetic proxy', Authorization: 'synthetic target' };
+  const throughProxy = (proxy: string) => {
+    const { hostname, port } = new URL(proxy);
+    return { host: hostname, port, path: 'http://service.test/resource', headers: { ...credentials } };
+  };
+  try {
+    await finish(() => http.get(throughProxy(listed.origin)));
+    await finish(() => {
+      const request = http.request({ ...throughProxy(listed.origin), headers: {} });
+      request.setHeader('Proxy-Authorization', 'synthetic late proxy');
+      request.end();
+      return request;
+    });
+    await finish(() => http.get(throughProxy(other.origin)));
+    await finish(() => http.get(listed.origin, { headers: { ...credentials } }));
+    await finish(() => http.get(other.origin, { headers: { ...credentials } }));
+    const seen = (calls: IncomingHttpHeaders[]) => calls.map((entry) => [entry['proxy-authorization'], entry.authorization]);
+    expect(seen(listedCalls)).toEqual([
+      ['synthetic proxy', undefined],
+      ['synthetic late proxy', undefined],
+      ['synthetic proxy', 'synthetic target'],
+    ]);
+    expect(seen(otherCalls)).toEqual([[undefined, undefined], [undefined, undefined]]);
+  } finally {
+    release();
+    for (const { server } of [listed, other]) {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  }
+});

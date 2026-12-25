@@ -13,6 +13,8 @@ const REQUEST_PATH_HEADER = 'X-Patchstack-Request-Path';
 const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 const DEEP_KEY_HEADER = 'X-Patchstack-Deep-Key';
 const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
+// This guard runs the egress rules the service delivers with its `egress_enabled` opt-in.
+const EGRESS_HEADER = 'X-Patchstack-Egress';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
@@ -45,8 +47,9 @@ export class PulseRuleClient {
   #detectionState;
   #buildId;
   #etagVariant;
+  #egress;
 
-  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl } = {}) {
+  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl, egress } = {}) {
     // Bounded so app STARTUP can't hang on a slow API: hosted platforms fail a deploy whose health
     // check is slow, and we always have a cache/bundled fallback to boot from.
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
@@ -78,6 +81,8 @@ export class PulseRuleClient {
     // `buildVerdictOf`), and only an explicit confirmation lets a build-scoped rule enforce. A guard
     // that read its own claim as an answer would enforce a coordinate from a build it is not.
     this.#buildId = canonicalBuildId(buildId);
+    // Whether this guard reads the service's egress opt-in: not where egress is switched off.
+    this.#egress = egress === true;
     if (!this.#siteUuid) {
       throw new Error('Patchstack site UUID is required. Pass { siteUuid } or set PATCHSTACK_SITE_UUID.');
     }
@@ -167,6 +172,7 @@ export class PulseRuleClient {
       headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
       headers[DEEP_KEY_HEADER] = '1';
       headers[RAW_REQUEST_HEADER] = '1';
+      if (this.#egress) headers[EGRESS_HEADER] = '1';
     }
     // Which rules this request asks for. A bundle is only revalidated against the same variant: a 304
     // answers "unchanged since the bundle you hold", and a bundle served for other capabilities or another
@@ -223,6 +229,8 @@ export class PulseRuleClient {
       whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
       whitelist_keys: data.whitelist_keys ?? {},
       ...enforcementField(data),
+      // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
+      ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
       // rather than bundle content, because it varies with the build asking and is also present on 304.
       build: buildVerdictOf(response.headers),

@@ -101,7 +101,9 @@ export class PatchstackRuleClient {
         variant,
         firewall: data.firewall,
         whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
-        whitelist_keys: data.whitelist_keys ?? {}
+        whitelist_keys: data.whitelist_keys ?? {},
+        // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
+        ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
       };
 
       this.#cache = result;

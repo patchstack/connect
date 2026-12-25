@@ -228,6 +228,11 @@ jobs:
       - name: Test
         run: npm test
 
+      # The undici package follows redirects itself; its request shape differs between release lines,
+      # so each is installed and checked against the guard.
+      - name: Redirect credentials stay with their origin on each undici release line
+        run: node scripts/undici-redirects.mjs
+
       # After the build, because it drives the built bin. npm installs a bin as a SYMLINK, so this is the
       # only invocation shape that catches an entry point which runs when called directly and does nothing
       # when installed — silently, with exit 0.

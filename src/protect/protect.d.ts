@@ -500,13 +500,30 @@ export interface CreateProtectionOptions {
    * vendors a rule against a fixed fixture, or a build that generates both together.
    */
   trustLocalRuleScope?: boolean;
-  /** Opt in to wrapping global fetch to screen the app's outbound calls (SSRF). */
+  /**
+   * Screen the app's outbound calls (SSRF): wraps the global fetch and, on Node, node:http/https and the
+   * connections they open. `true` installs it now with the configured egress rules. Left unset, it is
+   * installed while the rules the live rules service delivered carry egress rules and its explicit opt-in
+   * (`egress_enabled`), with those rules alone, and released when they stop; bundled rules
+   * never install it. Installed that way, the built-in internal-address rules do not apply: they refuse
+   * loopback, private, link-local and metadata addresses a site may call on purpose (cloud credential
+   * lookups at 169.254.169.254 and 169.254.170.2, internal services). Set `true`, with `allowHosts` for
+   * the internal hosts the app calls, to screen with them. `false` keeps it off, and
+   * `PATCHSTACK_EGRESS=0` keeps it off whatever this says.
+   */
   egress?: boolean;
+  /**
+   * Screen every TCP and TLS connection the process opens with the egress rules (database and cache
+   * clients included), not only those of the outbound calls the egress guard wraps. Such a connection is
+   * screened on the addresses it resolves to, as `tcp://host:port` with method `CONNECT`. Default false.
+   */
+  egressSockets?: boolean;
   /** Additional credentials to strip from cross-origin redirects followed by the egress Fetch guard.
    * Header names are case-insensitive. Active guards combine their configured names. */
   redirectSensitiveHeaders?: readonly string[];
   /** Exact destination origins allowed to receive a configured header on guarded Fetch or Node HTTP requests.
    * Header names are case-insensitive. An empty origin list suppresses that header on every guarded call.
+   * On Node HTTP, `proxy-authorization` is checked against the origin of the proxy connected to.
    * Custom Fetch dispatchers and Node HTTP/HTTPS agents are trusted to honor the checked origin.
    * Node Unix sockets and per-request socket factories receive no scoped headers. */
   egressCredentialOrigins?: Readonly<Record<string, readonly string[]>>;

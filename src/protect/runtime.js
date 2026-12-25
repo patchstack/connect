@@ -184,9 +184,18 @@ export async function createProtection(options = {}) {
   // request-phase check both want `allowHosts`, and the rules are rebuilt on every refresh — and a
   // configuration mistake does not change while the process lives, so reading it per use would report
   // the same immutable mistake for as long as the guard runs.
-  const allowHosts = listOption(options.allowHosts, [], 'allowHosts', onError);
+  // Hosts the egress guard lets through whatever the rules say: the option's, and `PATCHSTACK_EGRESS_ALLOW`
+  // (comma-separated) for a deployment whose options cannot change.
+  const envAllow = typeof process !== 'undefined' && typeof process.env?.PATCHSTACK_EGRESS_ALLOW === 'string'
+    ? process.env.PATCHSTACK_EGRESS_ALLOW.split(',').map((h) => h.trim()).filter(Boolean)
+    : [];
+  const allowHosts = [...listOption(options.allowHosts, [], 'allowHosts', onError), ...envAllow];
   const configuredResponseRules = listOption(options.responseRules, DEFAULT_RESPONSE_RULES, 'responseRules', onError);
   const configuredEgressRules = listOption(options.egressRules, DEFAULT_EGRESS_RULES, 'egressRules', onError);
+  // The guard's own egress rules apply where it was asked to screen egress, or given egress rules.
+  const localEgressApplies = options.egress !== undefined || options.egressRules !== undefined;
+  // `PATCHSTACK_EGRESS=0` keeps the egress guard off whatever the options say, `egress: true` included.
+  const egressOff = options.egress === false || egressSwitchedOff();
   const userOnDetect = options.onDetect ?? defaultOnDetect;
 
   // Report enforced blocks via existing connector POST /api/logs/log (WP path).
@@ -345,6 +354,7 @@ export async function createProtection(options = {}) {
   let bundle = await resolveRules(options, store, {
     timeoutMs: bootBudget(),
     pulseAuth: rulesAuth,
+    egress: !egressOff,
     detectionState: preFetchState,
   });
   // A key that this site refuses can never fetch its rules or report for it: a revoked key, or one made for
@@ -365,6 +375,7 @@ export async function createProtection(options = {}) {
     bundle = await resolveRules(options, store, {
       timeoutMs: bootBudget(),
       pulseAuth: rulesAuth,
+      egress: !egressOff,
       detectionState: stateFor(await cachedOrigin()).state,
     });
   }
@@ -563,13 +574,23 @@ export async function createProtection(options = {}) {
 
   // Split the delivered ruleset by phase (default "request"), merging phase defaults +
   // per-call overrides. Detection is fully rule-driven — nothing hardcoded.
+  // How many egress rules the last bundle delivered from the live rules service with its opt-in
+  // (`egress_enabled`); with `egress` unset, the guard is installed while there are any (see
+  // `syncLiveEgress`). Bundled rules, and live ones without the opt-in, never install it.
+  let deliveredEgressCount = 0;
+  let syncLiveEgress = () => {};
   const applyBundle = (delivered) => {
     const incoming = delivered.firewall ?? [];
     deliveredRuleCount = incoming.length;
     requestRules = byPhase(incoming, 'request');
     responseRules = [...configuredResponseRules, ...byPhase(incoming, 'response')];
     screenCap = responseScreenCap(responseRules);
-    egressRules = [...configuredEgressRules, ...byPhase(incoming, 'egress')];
+    // With `egress` left unset, only delivered egress rules apply: the guard is there for them alone.
+    const deliveredEgress = byPhase(incoming, 'egress');
+    egressRules = egressOff ? [] : [...(localEgressApplies ? configuredEgressRules : []), ...deliveredEgress];
+    const liveOptIn = delivered.egress_enabled === true
+      && (delivered.source?.origin === 'api' || delivered.source?.origin === 'cache');
+    deliveredEgressCount = liveOptIn ? deliveredEgress.length : 0;
     engine = new RuleEngine({
       firewall: requestRules,
       whitelists: delivered.whitelists,
@@ -638,6 +659,7 @@ export async function createProtection(options = {}) {
       rule,
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
+    syncLiveEgress();
   };
 
   applyBundle(bundle);
@@ -1881,7 +1903,7 @@ export async function createProtection(options = {}) {
     mode,
     devSync: typeof process !== 'undefined' && process.env.PATCHSTACK_DEV_SYNC === '1',
     rules: {request:requestRules.length, response:responseRules.length, egress:egressRules.length,
-      delivered: deliveredRuleCount, local: configuredResponseRules.length + configuredEgressRules.length,
+      delivered: deliveredRuleCount, local: configuredResponseRules.length + (localEgressApplies ? configuredEgressRules.length : 0),
       scoped: [...requestRules, ...responseRules, ...egressRules].filter(rule => 'build_scope' in rule).length,
       scopedBlocking: [...requestRules, ...responseRules, ...egressRules].filter(rule => 'build_scope' in rule && ruleMode(rule) === 'block').length},
   });
@@ -2237,20 +2259,70 @@ export async function createProtection(options = {}) {
     warnEgress('[patchstack] egressCredentialOrigins needs { egress: true } to screen outbound requests.');
   }
 
-  // Egress interception is opt-in (it wraps the global fetch, and node:http/https on Node).
-  if (options.egress) {
-    protection.uninstallEgress = await installEgressGuard({
-      shouldBlock: egressShouldBlock,
-      onBlock: options.onEgressBlock,
-      // Route egress coverage gaps (a DNS resolver failure / no resolver on this runtime) into the
-      // same skip accounting as the request/response phases.
-      onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
-      onWarning: warnEgress,
-      dnsScreen: options.screenDns !== false,
-      allowHosts,
-      redirectSensitiveHeaders: options.redirectSensitiveHeaders,
-      egressCredentialOrigins: options.egressCredentialOrigins,
-    });
+  const egressGuardOptions = () => ({
+    shouldBlock: egressShouldBlock,
+    onBlock: options.onEgressBlock,
+    // Route egress coverage gaps (a DNS resolver failure / no resolver on this runtime) into the
+    // same skip accounting as the request/response phases.
+    onSkip: ({ reason, detail }) => recordSkip('egress', reason, detail),
+    onWarning: warnEgress,
+    dnsScreen: options.screenDns !== false,
+    allowHosts,
+    redirectSensitiveHeaders: options.redirectSensitiveHeaders,
+    egressCredentialOrigins: options.egressCredentialOrigins,
+    sockets: options.egressSockets === true,
+  });
+
+  // Egress interception wraps the global fetch, node:http/https and node:net. `egress: true` installs it
+  // now. Left unset, it is installed while the rules the live service delivered (fetched now, or cached
+  // from a fetch) carry egress rules and its opt-in, and released when they stop, so a site turns it on
+  // from its rules without a restart and pays nothing for it until then. Bundled rules never turn it on.
+  // `egress: false` (or `PATCHSTACK_EGRESS=0`) keeps it off.
+  if (egressOff) {
+    // Nothing is installed.
+  } else if (options.egress) {
+    protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
+  } else if (options.egress === undefined) {
+    let installing = null;
+    let uninstall = null;
+    let stopped = false;
+    let announced = false;
+    syncLiveEgress = () => {
+      const wanted = deliveredEgressCount > 0 && !stopped;
+      if (wanted && !installing) {
+        if (!announced) {
+          announced = true;
+          // eslint-disable-next-line no-console
+          console.warn('[patchstack] outbound calls are now screened: the delivered rules turned on the egress guard (egress: false or PATCHSTACK_EGRESS=0 keeps it off)');
+        }
+        installing = installEgressGuard(egressGuardOptions()).then((release) => {
+          if (stopped || deliveredEgressCount === 0) {
+            release();
+            installing = null;
+            return;
+          }
+          uninstall = release;
+        }, (err) => {
+          installing = null;
+          notify(onError, err, 'onError');
+        });
+      } else if (!wanted && uninstall) {
+        const release = uninstall;
+        uninstall = null;
+        installing = null;
+        release();
+      }
+    };
+    // Returns the pending install, if there is one, which releases the guard as it lands.
+    protection.uninstallEgress = () => {
+      stopped = true;
+      const pending = installing;
+      syncLiveEgress();
+      return pending ?? undefined;
+    };
+    syncLiveEgress();
+    // The guard installs asynchronously: a protection is returned once it is in place.
+    if (installing) await installing;
   }
 
   // Live rule refresh. The guard otherwise reads its rules once, at process start — so a rule that
@@ -2314,6 +2386,7 @@ export async function createProtection(options = {}) {
     const next = await resolveRules(options, store, {
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
       pulseAuth: rulesAuth,
+      egress: !egressOff,
       detectionState: declaredState,
     });
     if (refreshStopped) return {ok:false};
@@ -2397,12 +2470,13 @@ export async function createProtection(options = {}) {
     requestRefresher.stop();
     loop?.stop();
     recovery?.stop();
-    // This protection's outbound screen leaves the shared guard; other protections keep theirs.
-    protection.uninstallEgress?.();
+    // This protection's outbound screen leaves the shared guard; other protections keep theirs. A guard
+    // still being installed is released as it lands, which the returned promise waits for.
+    const egressLeaving = protection.uninstallEgress?.();
     // Both reporters, because the promise says every buffer this reaches is finished with. Waiting only
     // for one would resolve while the other still had records outstanding — and resolve immediately in a
     // configuration where the one being waited for was never built.
-    const outstanding = [firewallLog?.stop(), detections?.stop()].filter(
+    const outstanding = [firewallLog?.stop(), detections?.stop(), egressLeaving].filter(
       (wait) => wait && typeof wait.then === 'function',
     );
 
@@ -2523,6 +2597,12 @@ async function readCredentialField(options, field) {
   }
 
   return undefined;
+}
+
+/** Whether `PATCHSTACK_EGRESS=0` (or `false`, `off`) keeps the egress guard off. */
+function egressSwitchedOff() {
+  const value = typeof process !== 'undefined' ? process.env?.PATCHSTACK_EGRESS : undefined;
+  return typeof value === 'string' && ['0', 'false', 'off', 'no'].includes(value.trim().toLowerCase());
 }
 
 /** WP-format api_key for connector /api/logs/log. Never use the public site UUID. */

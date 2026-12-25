@@ -1037,9 +1037,51 @@ the Fetch guard first, the configured names and the Host drop are not applied, a
 once when names are configured. The setting
 also needs `egress: true`; without it the guard warns once and the setting has no effect. The initial request
 and same-origin redirects retain their headers. Once stripped, credentials stay out of
-later hops in that chain. This applies when the Fetch guard follows the redirect. Code
-that selects the next request itself, including SDKs with their own redirect handler,
-must apply its own credential policy at that point.
+later hops in that chain. This applies when the Fetch guard follows the redirect.
+
+Clients built on `node:http` that follow redirects themselves from inside their response listener
+(node-fetch 2, follow-redirects and so axios, needle, superagent, got) are covered too, with the guard on
+`node:http`. got takes `Authorization` and `Cookie` off another host itself; other credential headers
+(`x-api-key` and the names configured) are taken off by the guard. A client that follows a redirect later,
+after its response listener has returned (request 2.88), is not covered. The `undici` package's `fetch`
+and redirect handler (`maxRedirections`, the redirect interceptor), and a `fetch` saved before the guard
+wrapped the global one, follow a redirect inside undici: the guard reads those requests on undici's
+diagnostics channels (undici 5.x to 7.x, and Node's own) and takes the same credentials off a request
+undici's redirect handler makes as it reads the redirect's end, or that fetch's redirect step makes,
+which it tells by the step's function name. A bundle that renames undici's functions (minified without
+esbuild's `keepNames` or terser's `keep_fnames`) is not covered: there nothing else tells fetch's redirect
+step from the application's own request after `redirect: 'manual'`, which the guard must leave alone. Both
+are made from a promise continuation in the same turn, with the same headers and context, and no
+diagnostics channel says which redirects fetch follows. Keep the names, or leave `undici` out of the
+bundle. Node's own `fetch` is covered either way. A
+request the application makes itself, after `redirect: 'manual'` say, is left as it is. The Location is read as each client's parser reads it, the WHATWG URL parser and the legacy
+`url.resolve` alike (`HTTP:host/x`, with no slashes, is another host to the second), and where it cannot be
+read, any request made in the listeners is judged by where it goes. A redirect answer is any 3xx with a Location: follow-redirects, and so axios, follows them all, 304 included, and undici follows every one but 304. While a redirect answer to a request that carried a credential is handed to the
+client's listeners, the first request they make to the Location's origin that sends one of those
+credential headers again is the redirect followed, whether the header is given in the request's options
+or set on it with `setHeader`, `setHeaders` or `appendHeader` before it is sent. A credential is taken
+off by name, whatever its value; a cookie by its own name. There:
+- Nothing an earlier request sent goes from https to http.
+- `Authorization` and configured headers leave unless the request goes to the same origin: the same
+  scheme, host and port. The same host moved from http to https, or on another port, is another origin,
+  as for Fetch.
+- A cookie leaves unless the request goes to the same host, on any port. The `Cookie` header is read
+  pair by pair: a pair is taken off when an earlier request of the chain sent a cookie of that name
+  (compared exactly) to a host it may not follow from, whatever its value now. A pair with any other
+  name, one a cookie jar holds for the new host, stays, on a move from https to http too. A `Cookie`
+  left with no pair is not sent.
+- No credential goes to another host, a host under the first one's included: a subdomain may be another
+  tenant of a shared domain, which only the public suffix list tells apart.
+- `Proxy-Authorization` is the proxy's: it stays while the next request goes through the same proxy.
+- A credential taken off stays off for the rest of the chain, back at its first origin too.
+
+A request through a forward proxy is read by the URL in its path. A request made anywhere else, including
+later from a timer the listener set or after an `await`, is never taken as the redirect followed; a client
+that follows that way must apply its own credential policy. Headers Node has already written cannot be
+taken off: a credential an agent adds while it builds a request whose headers are written at once (one
+sent with `http.get`, one with an `Expect` header, or one with its headers given as a list) goes out as
+it came. A cookie a client's jar holds for the new host is sent there unless it shares a name with a
+cookie an earlier request of the chain sent that may not follow there.
 
 Use `egressCredentialOrigins` to restrict a header on every guarded Fetch or Node HTTP request.
 This also applies when an SDK issues each redirect hop as a separate guarded request.
@@ -1057,11 +1099,63 @@ List exact origins, including a non-default port when needed. Header names are c
 An empty list strips that header from every guarded request. When several active guards configure
 the same header, every policy for that header must permit the destination. Fetch's cross-origin
 redirect stripping still applies. Connect checks the request origin and any explicit Host header
-at the global Fetch and Node HTTP/HTTPS entry points it wraps.
+at the global Fetch and Node HTTP/HTTPS entry points it wraps. On Node HTTP, a configured
+`Proxy-Authorization` is checked against the origin of the proxy the request connects to, so it
+reaches a listed proxy on a forward-proxy request; every other header is checked against the destination.
 
 Connect strips scoped headers when a Node request uses a custom agent, Unix socket or per-request
 `createConnection` callback because it cannot confirm the destination. A custom Fetch dispatcher and
 clients that bypass the wrapped entry points need to enforce the credential policy in their transport.
+
+On a redirect a `node:http` client follows itself, both apply and a header either one removes is not
+sent: a `Cookie` listed for one origin does not follow to the same host on another port, where the
+redirect rules alone would let it go. `egressCredentialOrigins` removes a listed `Cookie` whole, the
+pairs a cookie jar added included.
+
+## Screen outbound calls
+
+The egress guard refuses outbound calls to internal, loopback, link-local and cloud metadata addresses
+(SSRF), checked after the name is resolved. It wraps the global `fetch` and, on Node, `node:http`,
+`node:https` and the TCP and TLS connections those calls open.
+
+- **On and off.** `egress: true` installs it at start with the guard's own rules. Left unset, it is
+  installed while the rules Patchstack delivers live for the site carry egress rules together with the
+  service's explicit opt-in, and released when they stop: a site turns it on without a restart, and an
+  application without such rules runs with `fetch` and `node:http` untouched. Rules bundled with the app
+  never turn it on. The first time it turns on, the guard logs one line. `egress: false` keeps it off,
+  and `PATCHSTACK_EGRESS=0` keeps it off over every option, `egress: true` included. Unless it is switched
+  off, the rules fetch says `X-Patchstack-Egress: 1`, so the service sends its opt-in only to a guard that
+  reads it.
+- **Delivered rules alone.** Turned on by the live opt-in, the guard runs the delivered egress rules
+  alone, without its own rules for internal addresses. Those refuse loopback, private networks,
+  link-local and metadata addresses, which a site may call on purpose: cloud credential lookups (the AWS
+  SDK reads 169.254.169.254 and 169.254.170.2) and internal services. A site that wants them sets
+  `egress: true` locally, with `allowHosts` for the internal hosts it does call.
+- **The application itself.** A call to a port this process listens on is never refused when it goes to
+  loopback (`localhost`, `127.0.0.1`, `::1`), to the address that server is bound to, to the machine's own
+  addresses for a server on every interface, or to its hostname (`HOSTNAME`): Next.js proxying a rewrite
+  to its own port, a route fetching another route. Loopback on any other port is refused as before, and
+  credentials still come off a redirect to another origin. Where the runtime cannot list its servers (edge
+  runtimes), the rules alone decide.
+- **Allowlist.** `allowHosts`, and `PATCHSTACK_EGRESS_ALLOW` (comma-separated), name hosts the guard lets
+  through whatever they resolve to: an internal service the application is meant to call.
+- **Resolve once, and connect to what was checked.** A name can resolve to a public address when it is
+  checked and to an internal one when the socket connects (DNS rebinding). The guard screens the
+  resolution the connection itself uses and hands the socket the addresses it checked, for `node:http`
+  calls and, through `Socket.prototype.connect`, for Node's `fetch`. A redirect is followed by the guard,
+  each hop screened and pinned the same way, and credentials stripped when the origin changes.
+- **Every connection.** `egressSockets: true` screens every TCP and TLS connection the process opens,
+  database and cache clients included, not only those of the calls above.
+- **Limits.** A connection reused from a keep-alive pool was screened when it was opened. A client with
+  its own resolver is screened on what that resolver answered. A call through a forward proxy is
+  screened by its destination's name and address, and the proxy resolves the name itself, so it is not
+  pinned. A `fetch` a library saved before the guard was installed, and undici's own `request`, `fetch`
+  and custom dispatchers, are not wrapped: their destinations are not screened, though the credentials
+  on their redirects are taken off. On edge runtimes (no `node:dns`), names are checked as names,
+  and an address cannot be pinned. WebSocket connections are not screened. With `egressSockets`, a
+  connection that is not one of the calls above is screened on its addresses only, as
+  `tcp://host:port` with method `CONNECT`. A connection the guard cannot hand its screening resolver
+  (options it cannot copy) goes ahead unscreened and is reported through `onSkip` (`screen-failed`).
 
 ## Host-managed Node applications
 
@@ -1079,7 +1173,8 @@ If the host configures startup through environment variables, add
 values, waits for the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable
-outbound screening. Connect defaults to block mode for this integration.
+outbound screening now (left unset, egress rules delivered live for the site with the service's opt-in turn it
+on; `PATCHSTACK_EGRESS=0` keeps it off). Connect defaults to block mode for this integration.
 
 Import `protection` from the same entry point to inspect its `synchronization`
 and `coverage()` or to mount a request adapter. Preloading alone does not attach

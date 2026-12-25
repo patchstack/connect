@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ACTIVATION_HEADER, activationChallenge, activationResponse, verifyActivationResponse } from '../../src/protect/activation.js';
 import { createProtection } from '../../src/protect/runtime.js';
 import { checkActivation } from '../../src/activation-check.js';
-import { DEFAULT_EGRESS_RULES, DEFAULT_RESPONSE_RULES } from '../../src/protect/defaults.js';
+import { DEFAULT_RESPONSE_RULES } from '../../src/protect/defaults.js';
 import type { Config } from '../../src/types.js';
 
 const secret='synthetic-activation-secret-1234';
@@ -83,7 +83,8 @@ it('counts rules from Patchstack apart from the guard\'s own, and the two add up
   try {
     const { rules } = p.synchronization;
     expect(rules.delivered).toBe(2);
-    expect(rules.local).toBe(DEFAULT_RESPONSE_RULES.length + DEFAULT_EGRESS_RULES.length);
+    // Egress is not switched on, so the guard's own egress rules do not apply.
+    expect(rules.local).toBe(DEFAULT_RESPONSE_RULES.length);
     expect(rules.request + rules.response + rules.egress).toBe(rules.delivered + rules.local);
   } finally { await p.stop(); }
 });

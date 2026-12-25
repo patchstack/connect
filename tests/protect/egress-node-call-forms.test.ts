@@ -1,8 +1,24 @@
 import http, { request as namedRequest, get as namedGet } from 'node:http';
 import * as httpNamespace from 'node:http';
 import https, { request as namedHttpsRequest } from 'node:https';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createProtection } from '../../src/protect/runtime.js';
+import { listeningServerRegistry } from '../../src/protect/egress.js';
+
+// The servers in this file stand in for other machines (an internal service, a metadata endpoint), so the
+// guard must not take them for this process's own server, which it never refuses (see selfCallTest).
+const listHandles = (process as any)._getActiveHandles;
+const listening = listeningServerRegistry();
+const recorded = listening.servers;
+beforeAll(() => {
+  (process as any)._getActiveHandles = () => [];
+  // Servers started here are not recorded as this process's own either.
+  listening.servers = new (class extends Set<unknown> { add() { return this; } })();
+});
+afterAll(() => {
+  (process as any)._getActiveHandles = listHandles;
+  listening.servers = recorded;
+});
 
 /**
  * Outbound screening on `node:http` / `node:https` has to judge the destination Node will actually

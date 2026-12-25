@@ -34,11 +34,16 @@ export function parseCredentialOrigins(value) {
   return policy;
 }
 
-export function restrictedCredentials(policies, origin) {
+/**
+ * The configured headers a request may not send. Each is judged against the request's target origin,
+ * except Proxy-Authorization, which is for the proxy: it is judged against the origin the request connects
+ * to (`connected`, the same as the target's when no proxy is in between).
+ */
+export function restrictedCredentials(policies, origin, connected = origin) {
   const restricted = new Set();
   for (const policy of policies) {
     for (const [name, origins] of policy) {
-      if (!origins.has(origin)) restricted.add(name);
+      if (!origins.has(name === 'proxy-authorization' ? connected : origin)) restricted.add(name);
     }
   }
   return restricted;
