@@ -22,7 +22,8 @@
 // those its `where` check (on `item`, `item.key`, `item.value`) holds for; `*` reads the values of the same
 // collections. State leaves keep what they see, per request or per `this`: `calls` counts calls, `total`
 // sums a number, `remember` keeps a value for a later `$request.<key>` or `$instance.<key>`, `mark` keeps a
-// value by identity for a later `marked`; they count only when reached, so they go first in an `any`.
+// value by identity for a later `marked`, `reset` drops what they kept under a key; they count only when
+// reached, so they go first in an `any`.
 // `lookup` reads the value at `on` as a key into the collection at another target (a `Map` entry, or an own
 // data property) and applies the leaf to the entry found: a decoder's table of the values it built, by id.
 //
@@ -56,13 +57,15 @@ const BRAND_VALUES = new Set(PROBE_CONTRACT.brand_values);
 const COMPARE_TYPES = new Set(['lessThan', 'lessThanOrEqual', 'greaterThan', 'greaterThanOrEqual']);
 // Leaves whose second operand is `value` or `ref`.
 const OPERAND_TYPES = new Set(['equals', 'notEquals', 'startsWith', 'within', 'in', 'hostIn', 'noProxy', ...COMPARE_TYPES]);
-const STATE_TYPES = new Set(['calls', 'total', 'bytes', 'remember', 'mark']);
+const STATE_TYPES = new Set(['calls', 'total', 'bytes', 'remember', 'mark', 'reset']);
 // A state scope keyed on an argument object: `arg:0`, the parser state a helper is handed.
 const SCOPE_ARG = /^arg:(\d{1,2})$/;
 // Leaves that name what state leaves kept, under `key` and `scope`.
 const KEYED_TYPES = new Set([...STATE_TYPES, 'marked']);
 // Leaves that read something other than the value at `on`, which `lookup` cannot stand in for.
-const NO_LOOKUP_TYPES = new Set([...STATE_TYPES, 'callDepth', 'fromRequest', 'inherited']);
+const NO_LOOKUP_TYPES = new Set([...STATE_TYPES, 'callDepth', 'calledFrom', 'fromRequest', 'inherited']);
+// A function name as the platform's stack gives it: a method by its own name, a private one with its `#`.
+const FUNCTION_NAME = /^#?[A-Za-z_$][\w$]{0,127}$/;
 // A field of binary data read where the leaf compares: unsigned, its width and byte order, at an offset.
 const BINARY_FIELD = /^(uint8|uint16le|uint16be|uint32le|uint32be)@(\d{1,9})$/;
 // The deepest callDepth counts: each call reads up to 16 stack frames per level.
@@ -75,6 +78,8 @@ const KEPT_ON = /^\$(request|instance)\.([A-Za-z][A-Za-z0-9_]{0,63})$/;
 // What a leaf on a kept value may ask: its kind, and comparisons with the rule's own values.
 const KEPT_ON_TYPES = new Set(['typeof', 'absent', 'present', 'falsy', 'truthy', 'equals', 'notEquals', 'in', 'startsWith', ...COMPARE_TYPES]);
 const STATE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+// `on` may name the keys added to a built-in prototype since the runtime loaded: `$addedKeys.Object`.
+const ADDED_KEYS_ON = /^\$addedKeys\.(Object|Array)$/;
 // A request input, addressed as request rules and the input map address it: a query or body field (a
 // dotted path, `*` for every element), a cookie, or the whole query string or body.
 export const REQUEST_COORDINATE = /^(?:(?:get|post)\.[^\s]{1,256}|cookie\.[^\s.]{1,128}|query|body)$/;
@@ -152,6 +157,7 @@ export function checkProblem(check, phase = { entry: false, exit: false }, depth
   for (const key of Object.keys(check)) {
     if (!['on', 'type', 'value', 'match', 'ref', 'factor', 'where', 'key', 'scope', 'sum', 'read', 'lookup', 'view'].includes(key)) return `unknown check field "${key}"`;
   }
+  if (typeof check.on === 'string' && ADDED_KEYS_ON.test(check.on)) return addedKeysProblem(check, phase, depth, count, item);
   if (typeof check.on === 'string' && check.on.startsWith('$')) return keptOnProblem(check, phase, depth, count, item);
   const target = parseTarget(check.on, item);
   if (typeof target === 'string') return target;
@@ -167,6 +173,7 @@ export function checkProblem(check, phase = { entry: false, exit: false }, depth
     if (target.path.includes('*') || target.path.includes('**')) return `${check.type} reads one value: no * or **`;
   }
   if (check.type === 'callDepth' && (check.on !== 'args' || item)) return 'callDepth counts the calls running: on is args, outside a where';
+  if (check.type === 'calledFrom' && (check.on !== 'args' || item)) return 'calledFrom reads who called the function: on is args, outside a where';
   if (check.type === 'callDepth' && Number.isInteger(check.value) && check.value > MAX_CALL_DEPTH) return `callDepth counts up to ${MAX_CALL_DEPTH}`;
   if (hasOwn(check, 'read')) {
     if (typeof check.read !== 'string' || !BINARY_FIELD.test(check.read)) return 'read names a field of binary data: uint8, uint16le, uint16be, uint32le or uint32be, then @ and a byte offset';
@@ -191,6 +198,15 @@ function keptOnProblem(check, phase, depth, count, item) {
   const extra = extraProblem(check, phase, depth, count, item);
   if (extra) return extra;
   if (hasOwn(check, 'ref')) return null;
+  return leafProblem(check.type, check.value);
+}
+
+/** Why a leaf on `$addedKeys.Object` or `$addedKeys.Array` is not one: it counts the keys, with a `where` on each. */
+function addedKeysProblem(check, phase, depth, count, item) {
+  if (check.type !== 'count') return `a leaf on ${check.on} is a count (with where on item, each key)`;
+  for (const key of Object.keys(check)) if (!['on', 'type', 'value', 'where'].includes(key)) return `a leaf on ${check.on} takes no ${key}`;
+  const extra = extraProblem(check, phase, depth, count, item);
+  if (extra) return extra;
   return leafProblem(check.type, check.value);
 }
 
@@ -255,7 +271,7 @@ function extraProblem(check, phase, depth, count, item) {
       if (marked) return marked;
     }
   } else if (hasOwn(check, 'key') || hasOwn(check, 'scope')) {
-    return 'only calls, total, bytes, remember, mark and marked take key and scope';
+    return 'only calls, total, bytes, remember, mark, marked and reset take key and scope';
   }
   if (hasOwn(check, 'view')) {
     if (NO_LOOKUP_TYPES.has(type)) return `${type} takes no view`;
@@ -292,7 +308,7 @@ function parseRef(ref, item) {
     if (!ENV_VARIABLES.has(env[1])) return `$env reads only ${[...ENV_VARIABLES].join(', ')}`;
     return { variable: 'env', name: env[1] };
   }
-  if (ref.startsWith('$')) return `unknown variable "${ref.slice(0, 64)}" (known: $site.hosts, $site.<name>, $request.host, $request.method, $request.query.<name>, $request.<key>, $instance.<key>, $env.<NAME>, $now)`;
+  if (ref.startsWith('$')) return `unknown variable "${ref.slice(0, 64)}" (known: $site.hosts, $site.<name>, $request.host, $request.method, $request.query.<name>, $request.<key>, $instance.<key>, $env.<NAME>, $now; $addedKeys.<Object|Array> only as on)`;
   return parseTarget(ref, item);
 }
 
@@ -327,6 +343,11 @@ function leafProblem(type, value) {
     return why === null ? null : `regex value ${why}`;
   }
   if (type === 'textDepth') return textDepthProblem(value);
+  if (type === 'calledFrom') {
+    const names = Array.isArray(value) ? value : [value];
+    const ok = names.length >= 1 && names.length <= 16 && names.every((n) => typeof n === 'string' && FUNCTION_NAME.test(n));
+    return ok ? null : 'calledFrom needs a function name, or a list of 1 to 16 (#name for a private method)';
+  }
   if (type === 'countMatches') {
     const ok = value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every((k) => k === 'pattern' || k === 'max');
     if (!ok || !Number.isInteger(value.max) || value.max < 0) return 'countMatches needs { "pattern": "/…/", "max": a non-negative integer }';
@@ -379,7 +400,7 @@ function leafProblem(type, value) {
     return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0) ? null : `${type} takes a non-negative limit or none`;
   }
   if (type === 'remember') return value === undefined ? null : 'remember takes no value';
-  if (type === 'mark' || type === 'marked') return value === undefined ? null : `${type} takes no value`;
+  if (type === 'mark' || type === 'marked' || type === 'reset') return value === undefined ? null : `${type} takes no value`;
   if (type === 'fromRequest') {
     if (value === undefined) return null;
     return Array.isArray(value) && value.length > 0 && value.length <= CHECK_LIMITS.maxListItems && value.every((c) => typeof c === 'string' && REQUEST_COORDINATE.test(c))
@@ -432,6 +453,51 @@ function parseTarget(on, item = false) {
  * that its `mark` leaves kept nothing, so a `marked` that finds no value is unknown. Call `checkProblem`
  * first; this assumes a well-formed check.
  */
+/**
+ * Why `check` cannot be a patch's check on each element (`item`) of a value, or null: as a count's
+ * `where`, run by the patch with only the call's values. `phase` is the patch's: before the body runs
+ * (`exit` false) there is no return value to read. A leaf that needs what only a rule's check is given
+ * (the request's inputs, kept state, a `$request`, `$instance` or `$site` value) is refused, since a patch
+ * never has it and the check could never finish.
+ */
+export function itemCheckProblem(check, phase = { entry: false, exit: false }) {
+  const reads = { entry: false, exit: false };
+  const problem = checkProblem(check, reads, 1, { leaves: 0 }, true, false);
+  if (problem) return problem;
+  if (reads.exit && !phase.exit) return 'it reads the return value, which a patch on a check of the arguments has not got';
+  return contextProblem(check, 0);
+}
+
+// A variable a patch's check cannot resolve: it is the request's, the object's or the site's.
+const CONTEXT_VARIABLE = /^\$(?:request|instance|site)\./;
+
+/** Why a validated check needs what only a rule's check is given, or null. */
+function contextProblem(node, depth) {
+  if (node === null || typeof node !== 'object' || depth > CHECK_LIMITS.maxNesting + 1) return null;
+  for (const key of ['all', 'any']) {
+    if (!Array.isArray(node[key])) continue;
+    for (const entry of node[key]) {
+      const problem = contextProblem(entry, depth + 1);
+      if (problem) return problem;
+    }
+    return null;
+  }
+  if (hasOwn(node, 'not')) return contextProblem(node.not, depth + 1);
+  if (node.type === 'fromRequest' || KEYED_TYPES.has(node.type)) return `${node.type} needs the request or kept state, which a patch has not got`;
+  if (typeof node.on === 'string' && CONTEXT_VARIABLE.test(node.on)) return `${node.on.split('.')[0]} is not known to a patch`;
+  if (typeof node.ref === 'string' && CONTEXT_VARIABLE.test(node.ref)) return `${node.ref.split('.')[0]} is not known to a patch`;
+  return hasOwn(node, 'where') ? contextProblem(node.where, depth + 1) : null;
+}
+
+/**
+ * A validated check on one element: `(item, args, self, ret, budget)` gives true, false or undefined, as
+ * a count's `where` does for each element it counts.
+ */
+export function compileItemCheck(check) {
+  const node = compileNode(check, { entry: false, exit: false }, { request: false, instance: false, site: false, marks: new Set(), markLeaves: [] });
+  return (item, args, self, ret, budget) => node({ args, self, ret, item }, budget);
+}
+
 export function compileCheck(check, { shareWalks = true } = {}) {
   const phase = { entry: false, exit: false };
   // `marks`: the keys its `mark` leaves keep values under, which a `marked` leaf can rely on being kept.
@@ -439,8 +505,30 @@ export function compileCheck(check, { shareWalks = true } = {}) {
   // The leaves that read the same target, by target: they share one walk of it (see `sharedLeaf`). Without
   // `shareWalks`, each leaf walks alone, as a check with one leaf does.
   const node = compileNode(check, phase, uses, shareWalks ? new Map() : null);
-  const test = (args, self, ret, budget) => node({ args, self, ret, item: undefined }, budget);
   const markLeaves = uses.markLeaves;
+  // Reads before the marks this call keeps: a `mark` leaf's value is kept once the whole check has been
+  // evaluated, in the order its leaves were reached, so a `marked` leaf of the same check finds only what
+  // earlier calls kept. Every other state leaf changes its key as it is reached (see `later`).
+  const test = markLeaves.length === 0
+    ? (args, self, ret, budget) => node({ args, self, ret, item: undefined }, budget)
+    : (args, self, ret, budget) => {
+      if (budget === null || typeof budget !== 'object') return node({ args, self, ret, item: undefined }, budget);
+      const pending = [];
+      const outer = budget.pending;
+      budget.pending = pending;
+      try {
+        return node({ args, self, ret, item: undefined }, budget);
+      } finally {
+        budget.pending = outer;
+        for (const keep of pending) {
+          try {
+            keep();
+          } catch {
+            // Keeping state never changes what the call does.
+          }
+        }
+      }
+    };
   const skipMarks = (args, self, ret, context) => {
     for (const leaf of markLeaves) markSkipped(leaf, { args, self, ret, item: undefined }, context);
   };
@@ -510,14 +598,14 @@ function compileNode(check, phase, uses, shared = null) {
         const v = parts[i](ctx, b);
         if (v === true) {
           // The rest is not run: a `mark` leaf there keeps nothing this call.
-          if (skips.length > 0) for (let j = i + 1; j < parts.length; j++) parts[j].skip?.(ctx, b?.context);
+          if (skips.length > 0) for (let j = i + 1; j < parts.length; j++) parts[j].skip?.(ctx, b);
           return true;
         }
         if (v !== false) unknown = true;
       }
       return unknown ? undefined : false;
     };
-    if (skips.length > 0) node.skip = (ctx, context) => { for (const skip of skips) skip(ctx, context); };
+    if (skips.length > 0) node.skip = (ctx, b) => { for (const skip of skips) skip(ctx, b); };
     return node;
   }
   if (hasOwn(check, 'not')) {
@@ -525,6 +613,14 @@ function compileNode(check, phase, uses, shared = null) {
     return (ctx, b) => {
       const v = inner(ctx, b);
       return v === true ? false : v === false ? true : undefined;
+    };
+  }
+  if (ADDED_KEYS_ON.test(check.on)) {
+    const proto = check.on.endsWith('.Array') ? Array.prototype : Object.prototype;
+    const leaf = nativeLeaf(check, phase, uses);
+    return (ctx, budget) => {
+      const keys = addedKeys(proto, budget);
+      return keys === UNREADABLE ? undefined : leaf(keys, budget, ctx);
     };
   }
   if (check.on.startsWith('$')) return keptLeaf(check, phase, uses);
@@ -581,10 +677,10 @@ function compileNode(check, phase, uses, shared = null) {
     const node = (ctx, budget) => {
       reached = false;
       const v = anyAt(rootOf(target, ctx), path, 0, leaf, budget, ctx);
-      if (!reached) markSkipped(check, ctx, budget?.context);
+      if (!reached) later(budget, () => markSkipped(check, ctx, budget?.context));
       return v;
     };
-    node.skip = (ctx, context) => markSkipped(check, ctx, context);
+    node.skip = (ctx, b) => later(b, () => markSkipped(check, ctx, b?.context));
     return node;
   }
   // A leaf that keeps state counts every value it reaches, in the order the check reaches it: it walks alone.
@@ -2123,6 +2219,47 @@ function inheritedData(value, key, budget, functions = false) {
   return false;
 }
 
+// The platform methods the reads below call, taken when this module loads, so one an application
+// replaced later is never the one called.
+const apply = Reflect.apply;
+const setHas = Set.prototype.has;
+const ownHas = Object.prototype.hasOwnProperty;
+// The enumerable keys `Object.prototype` and `Array.prototype` had when this module loaded (normally none),
+// listed by the platform's own `Object.keys`, taken then too.
+const OBJECT_KEYS = Object.keys;
+const LOADED_KEYS = new Map([Object.prototype, Array.prototype].map((proto) => [proto, new Set(apply(OBJECT_KEYS, null, [proto]))]));
+/**
+ * Most enumerable keys a prototype may have for `$addedKeys` to list them; past it the leaf stops at a
+ * bound (a prototype carrying that many keys was filled from input).
+ */
+const MAX_PROTOTYPE_KEYS = 1024;
+
+/**
+ * The own enumerable string keys `proto` has now and did not have when this module loaded: what an
+ * assignment or a merge through `__proto__` adds, which every object then inherits. No getter runs (the
+ * keys are listed, not read); a step of budget each. UNREADABLE, stopped at a bound, past
+ * `MAX_PROTOTYPE_KEYS` or the budget.
+ */
+function addedKeys(proto, budget) {
+  let keys;
+  try {
+    keys = apply(OBJECT_KEYS, null, [proto]);
+  } catch {
+    return UNREADABLE;
+  }
+  if (keys.length > MAX_PROTOTYPE_KEYS) {
+    limited(budget);
+    return UNREADABLE;
+  }
+  const loaded = LOADED_KEYS.get(proto);
+  const added = [];
+  for (const key of keys) {
+    if (!spend(budget)) return UNREADABLE;
+    if (!apply(setHas, loaded, [key])) added.push(key);
+  }
+  return added;
+}
+
 /** Whether `key` is an accessor somewhere on the value's prototype chain, `Object.prototype` aside. */
 function inheritedAccessor(value, key) {
   let proto = Object.getPrototypeOf(value);
@@ -2174,7 +2311,7 @@ export function chainReaches(value, proto) {
   if (proto === null) return false;
   let p = value;
   for (let depth = 0; depth < 64; depth++) {
-    p = Reflect.apply(protoOf, null, [p]);
+    p = apply(protoOf, null, [p]);
     if (p === proto) return true;
     if (p === null) return false;
     if (isProxyValue(p)) return null;
@@ -2184,12 +2321,12 @@ export function chainReaches(value, proto) {
 
 /**
  * The shapes of a built-in type the platform writes in JavaScript and whose getters read the state it
- * keeps on each value under symbol keys (Node's `Blob` reads `this[kLength]`): by prototype, the type's own
- * and those of the platform's subclasses, the symbol keys a real value made at load carries. With `nested`,
- * the getters also read fields of a state object kept under one of those keys (Node's `ReadableStream` reads
- * `this[kState].reader`): for each key whose value is an object in the real one, that object's prototype
- * and own keys are kept too. Null where the platform cannot tell a proxy or no value could be made: then
- * nothing is read.
+ * keeps on each value under symbol keys (Node's `AbortSignal` reads `this[kAborted]`): by prototype, the
+ * type's own and those of the platform's subclasses, the symbol keys a real value made at load carries.
+ * With `nested`, the getters also read fields of a state object kept under one of those keys (Node's
+ * `ReadableStream` reads `this[kState].reader`): for each key whose value is an object in the real one,
+ * that object's prototype and own keys are kept too. Null where the platform cannot tell a proxy or no
+ * value could be made: then nothing is read.
  */
 function platformShapes(samples, nested = false) {
   if (!proxiesTold) return null;
@@ -2197,15 +2334,15 @@ function platformShapes(samples, nested = false) {
   for (const make of samples) {
     try {
       const sample = make();
-      const symbols = Reflect.apply(ownSymbols, null, [sample]);
+      const symbols = apply(ownSymbols, null, [sample]);
       const states = new Map();
       if (nested) {
         for (const symbol of symbols) {
-          const state = Reflect.apply(ownDescriptor, null, [sample, symbol])?.value;
-          if (state !== null && typeof state === 'object') states.set(symbol, { proto: Reflect.apply(protoOf, null, [state]), keys: Reflect.apply(ownKeys, null, [state]) });
+          const state = apply(ownDescriptor, null, [sample, symbol])?.value;
+          if (state !== null && typeof state === 'object') states.set(symbol, { proto: apply(protoOf, null, [state]), keys: apply(ownKeys, null, [state]) });
         }
       }
-      shapes.set(Reflect.apply(protoOf, null, [sample]), { symbols, states });
+      shapes.set(apply(protoOf, null, [sample]), { symbols, states });
     } catch {
       // Not on this platform.
     }
@@ -2214,7 +2351,7 @@ function platformShapes(samples, nested = false) {
 }
 
 /** Whether `descriptor` is of an own data property. */
-const isDataDescriptor = (descriptor) => descriptor !== undefined && hasOwn(descriptor, 'value');
+const isDataDescriptor = (descriptor) => descriptor !== undefined && apply(ownHas, descriptor, ['value']);
 
 /**
  * Whether `value` is shaped as the platform makes a value of the type: no proxy, its prototype exactly one
@@ -2225,18 +2362,18 @@ const isDataDescriptor = (descriptor) => descriptor !== undefined && hasOwn(desc
  */
 function platformShaped(value, shapes) {
   if (shapes === null || isProxyValue(value)) return false;
-  const shape = shapes.get(Reflect.apply(protoOf, null, [value]));
+  const shape = shapes.get(apply(protoOf, null, [value]));
   if (shape === undefined) return false;
   for (const symbol of shape.symbols) {
-    const descriptor = Reflect.apply(ownDescriptor, null, [value, symbol]);
+    const descriptor = apply(ownDescriptor, null, [value, symbol]);
     if (!isDataDescriptor(descriptor)) return false;
     const expected = shape.states.get(symbol);
     if (expected === undefined) continue;
     const state = descriptor.value;
     if (state === null || typeof state !== 'object' || isProxyValue(state)) return false;
-    if (Reflect.apply(protoOf, null, [state]) !== expected.proto) return false;
+    if (apply(protoOf, null, [state]) !== expected.proto) return false;
     for (const key of expected.keys) {
-      if (!isDataDescriptor(Reflect.apply(ownDescriptor, null, [state, key]))) return false;
+      if (!isDataDescriptor(apply(ownDescriptor, null, [state, key]))) return false;
     }
   }
   return true;
@@ -2273,9 +2410,9 @@ addGetters(DataView, ['byteLength', 'byteOffset', 'buffer']);
 // such a getter is called only while every member it reaches is still the one taken then.
 const ABSENT = Symbol('absent');
 function memberOf(proto, key) {
-  const descriptor = Reflect.apply(ownDescriptor, null, [proto, key]);
+  const descriptor = apply(ownDescriptor, null, [proto, key]);
   if (descriptor === undefined) return ABSENT;
-  return hasOwn(descriptor, 'get') ? descriptor.get : descriptor.value;
+  return apply(ownHas, descriptor, ['get']) ? descriptor.get : descriptor.value;
 }
 /** A test that each of `members` (prototype and keys) is as it was now, at load; it calls no method. */
 function membersKept(members) {
@@ -2301,7 +2438,7 @@ const URL_PROTO = globalThis.URL?.prototype ?? null;
 // A URL's origin reads `this.host`, and for a blob: URL `this.pathname` and the protocol and host of the URL
 // it names: read only on a URL with nothing of its own over those, the prototype exactly the platform's.
 const ORIGIN_KEPT = membersKept([[URL_PROTO, ['host', 'pathname', 'protocol']]]);
-guardGetter(globalThis.URL, 'origin', (v) => Reflect.apply(protoOf, null, [v]) === URL_PROTO && Reflect.apply(ownKeys, null, [v]).length === 0 && ORIGIN_KEPT());
+guardGetter(globalThis.URL, 'origin', (v) => apply(protoOf, null, [v]) === URL_PROTO && apply(ownKeys, null, [v]).length === 0 && ORIGIN_KEPT());
 // A Request's url and referrer are serialized through the URL kept inside it: its href, or its toString.
 guardGetter(globalThis.Request, 'url', membersKept([[URL_PROTO, ['href']]]));
 guardGetter(globalThis.Request, 'referrer', membersKept([[URL_PROTO, ['toString']]]));
@@ -2310,8 +2447,10 @@ guardGetter(globalThis.Request, 'referrer', membersKept([[URL_PROTO, ['toString'
 // string methods.
 guardGetter(globalThis.Response, 'url', membersKept([[Object.prototype, ['-1']], [Array.prototype, ['-1']], [URL_PROTO, ['href', 'hash']],
   [String.prototype, ['substring', 'endsWith', 'slice']]]));
-// A Blob's (and a File's) size and type: Node keeps them under symbol keys on the value.
+// A Blob's (and a File's) size and type: Node keeps them under symbol keys on the value too.
 const BLOB_SHAPES = addShapedGetters(globalThis.Blob, ['size', 'type'], [() => new globalThis.Blob([]), () => new globalThis.File([], 'f')]);
+// An AbortSignal's state, as the platform keeps it: a signal a library was handed says whether to stop.
+addShapedGetters(globalThis.AbortSignal, ['aborted', 'reason'], [() => new globalThis.AbortController().signal]);
 // A ReadableStream's, for its brand: Node's `locked` reads the state object the stream keeps under a symbol
 // key, and that object's `reader`, so the state object is held to the platform's shape too.
 const STREAM_SHAPES = platformShapes([() => new globalThis.ReadableStream()], true);
@@ -2417,7 +2556,7 @@ function builtinRead(value, key, budget) {
       // A getter that reaches other members through a prototype: only while they are the platform's.
       if (guard !== undefined && !guard(value)) return UNREADABLE;
       try {
-        return Reflect.apply(get, value, []);
+        return apply(get, value, []);
       } catch {
         // Not a value of that built-in type.
       }
@@ -3119,6 +3258,15 @@ function nativeLeaf(check, phase, uses) {
         const depth = context.callDepth(value + 1, budget);
         return typeof depth === 'number' ? depth > value : undefined;
       };
+    case 'calledFrom': {
+      // The function that called the probed one is one of these, in the same package.
+      const names = new Set(Array.isArray(value) ? value : [value]);
+      return (v, budget) => {
+        const context = budget?.context;
+        if (!context || typeof context.calledFrom !== 'function') return undefined;
+        return context.calledFrom(names, budget);
+      };
+    }
     case 'maxNodes':
       return wholeValue((v, budget) => totalExceeds(v, value, budget, () => 1), 'nodes', value);
     case 'maxBytes':
@@ -3501,6 +3649,21 @@ function stateLeaf(check, phase, uses) {
   if (type === 'mark') uses.marks.add(key);
   const operand = hasOwn(check, 'ref') ? compileRef(check.ref, phase, uses) : null;
   const factor = typeof check.factor === 'number' ? check.factor : 1;
+  if (type === 'reset') {
+    // Drops what the state leaves kept under `key` in this scope (a count, a sum, a kept value or the
+    // marks), so the next one starts again: a parser's count per message, cleared where a message ends.
+    // Decides nothing, and never makes a store where there is none.
+    return (v, budget, ctx) => {
+      const context = budget?.context;
+      try {
+        const store = context && typeof context.store === 'function' ? context.store(storeScope(scope), scope === 'request' ? undefined : scopeOwner(scope, ctx), false) : null;
+        if (store) store.delete(key);
+      } catch {
+        // Keeping state never changes what the call does.
+      }
+      return false;
+    };
+  }
   return (v, budget, ctx) => {
     const store = stateStore(scope, ctx, budget?.context);
     // No request around this call, or no object to keep state on: nothing is counted. A mark decides
@@ -3508,11 +3671,14 @@ function stateLeaf(check, phase, uses) {
     if (store === null) return type === 'mark' ? false : undefined;
     if (type === 'mark') {
       if (v === undefined || v === null) return false;
-      const marks = marksIn(store, key);
-      if (!spend(budget)) {
-        marks.incomplete = true;
-        marks.capped = true;
-      } else addMark(marks, v, budget);
+      const paid = spend(budget);
+      later(budget, () => {
+        const marks = marksIn(store, key);
+        if (!paid) {
+          marks.incomplete = true;
+          marks.capped = true;
+        } else addMark(marks, v, budget);
+      });
       return false;
     }
     if (!store.has(key) && store.size >= MAX_STATE_KEYS) return limited(budget);
@@ -3739,6 +3905,16 @@ function marksIn(store, key) {
   }
   store.set(key, marks);
   return marks;
+}
+
+/**
+ * Runs `keep` once the check being evaluated is done, where `compileCheck` collects such writes, else now:
+ * what a `mark` leaf keeps, or records it could not keep.
+ */
+function later(budget, keep) {
+  const pending = budget?.pending;
+  if (Array.isArray(pending)) pending.push(keep);
+  else keep();
 }
 
 /** Records that a `mark` leaf kept nothing this call (not run, or nothing it could read). */

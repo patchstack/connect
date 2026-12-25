@@ -672,8 +672,16 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   name) and `trailers`, read from `rawHeaders` without running Node's getter, or the object that getter
   made, changes included; a fetch `Request`'s, `Response`'s and `URL`'s fields (`method`, `url`,
   `headers`, `status`, `pathname`, `searchParams`, ...); a `Headers` or `URLSearchParams` entry by name,
-  and all their values with `*`; a regular expression's `source`; a `Map`'s or `Set`'s `size` (and a
-  `URLSearchParams`'s: its `size` is the count, not a parameter named `size`). A server's
+  and all their values with `*`; a regular expression's `source`; an `AbortSignal`'s `aborted` and `reason` (`this.signal.aborted` on a
+  poller handed a signal; only a signal the platform made, its prototype the platform's and the state it
+  keeps under symbol keys plain data, since Node's getters read that state through the value: anything
+  else with that prototype is unreadable); a `Map`'s or `Set`'s `size` (and a
+  `URLSearchParams`'s: its `size` is the count, not a parameter named `size`). A `URL`'s `origin`, a
+  `Response`'s `url` and a `Request`'s `url` and `referrer` reach other members through a prototype (a
+  URL's `host`, `pathname`, `protocol`, `href`, `hash` or `toString`, string methods, a `'-1'` key on
+  `Array.prototype` or `Object.prototype`), so they are read only while each of those is as it was when the
+  runtime loaded, and `origin` only on a URL whose prototype is exactly the platform's and that has no own
+  property; otherwise they are unreadable. A `Request`'s or `Response`'s `bodyUsed` is unreadable. A server's
   `joinDuplicateHeaders` is honoured. Any other accessor is unreadable: a check that reaches one is
   inconclusive, never "absent" or "falsy". So a rule on a framework's own getters (Express 5's
   `req.query` and `req.path`, Fastify's `request.headers`) never blocks: target the Node request's
@@ -726,6 +734,16 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   function there holds too (a polluted `handler` or `beforeSend`), except one the prototype had
   when the runtime loaded (`toString`, `push`), compared by identity, so a built-in replaced later holds.
   Pollution that happened before Connect loaded is part of what it takes as built in.
+- `$addedKeys.Object` and `$addedKeys.Array` as `on` are the own enumerable string keys `Object.prototype`
+  (`Array.prototype`) has and did not have when the runtime loaded: the keys a polluted prototype gives
+  every object, which code that copies inherited keys (a `for…in` merge) takes as its
+  own. They are listed, never read, so no getter runs, a step of budget each; a leaf on them is a `count`,
+  with a `where` on `item` (each key): `{on: "$addedKeys.Object", type: "count", value: 0, where: {on:
+  "item", type: "regex", value: "/[()=,{}\\[\\]\\/\\s]/"}}` on a query builder that turns option keys
+  into column names holds once a key that is not a name has been added. A prototype with more than
+  1,024 enumerable keys, or a list the budget cannot finish, leaves the leaf inconclusive. A key a
+  polyfill or another library legitimately adds to the prototype after the runtime loaded counts too,
+  enumerable keys only, so a `where` that picks out the keys that matter is recommended over a bare count.
 - `noProxy` (a NO_PROXY list as `value`, or a ref such as `$env.NO_PROXY`) holds where `on`, a host,
   `host:port`, origin or URL, is one the list sends direct, read in one canonical form: names
   compared lowercase, without a trailing dot or brackets, IDN as punycode, IPv6 in canonical form and an
@@ -757,6 +775,21 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   first, stopped at a bound, so a block rule blocks; a runtime without it (or with `Error` frozen) is
   inconclusive. At most 256. A decoder's nesting limit,
   at the decoder itself.
+- `calledFrom` (`on: "args"`, a function name or a list of up to 16) holds where the function that
+  called the probed one has that name, as V8's stack gives it, and is in the same package (the same
+  directory under the last `node_modules`, or the same file outside one). A name matches the function's
+  own (a method by its own name, `add`; a private one with its `#`, `#record`), the part after the
+  last `.` of the name V8 gives a function assigned to a property (`Indexer.prototype.notify = function ()
+  {}` is `Indexer.notify`, `exports.parse = function () {}` is `exports.parse`: `notify`, `parse`), or the
+  property it was called through. A helper many callers share, checked only where one of
+  them hands it a value it built itself, a local the probe cannot otherwise reach: `{"all": [{"on":
+  "args", "type": "calledFrom", "value": "#record"}, {"on": "arg:0", "type": "regex", ...}]}` on a
+  pattern list's `add`. Three frames are read, a step of budget each; a runtime without V8's structured
+  stack, one whose frames carry no function names (Bun), or one with `Error` frozen leaves it
+  inconclusive. A caller that is itself an anonymous function, called as no property, has no name to
+  match. A bundled app has every package in the one bundle file, so there the same-package test holds for
+  any caller in that file; and a minified bundle renames functions, so a name taken from the published
+  source does not match.
 - `textDepth` (`{"open": "[{", "close": "]}", "max": n, "quotes"?: "\"", "escape"?: "\\"}`) holds where a
   string nests deeper than `max`: outside quoted strings each character of `open` goes one level down and
   each of `close` one back up; a string runs from a character of `quotes` to the same character, and
@@ -868,7 +901,12 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   from one that is it. Typed arrays' `length`, `byteLength`, `byteOffset` and `buffer`, a `DataView`'s and
   an `ArrayBuffer`'s, a `Blob`'s `size` and `type`, a `KeyObject`'s `type`, `asymmetricKeyType`,
   `asymmetricKeyDetails` and `symmetricKeySize` (never key material), and a `FormData` or `Map` entry by
-  name are read as built-ins.
+  name are read as built-ins. A `Blob`'s (or `File`'s) `size` and `type`, and its `brand`, are read only on
+  one the platform made, as an `AbortSignal`'s are: Node keeps them under symbol keys on the value, so a
+  look-alike with that prototype is unreadable and is no `Blob`. The `ReadableStream` brand is tested the same way, and since Node's
+  `locked` getter also reads a field of the state object the stream keeps under a symbol key, that object
+  must be no proxy, have the prototype a real stream's has, and hold that field and its siblings as own
+  data; a look-alike that does not is no `ReadableStream`.
 - Counting. `count` holds when more than `value` elements of an array, a typed array, a `Map`, `Set`,
   `Headers`, `URLSearchParams`, `FormData` or an object's own keys pass its `where` (every element without
   one). `where` is a check on `item`: the element, or `item.key` and `item.value` for a keyed collection or
@@ -898,7 +936,21 @@ They travel in the bundle field `probes`, which a guard on an earlier contract i
   makes a value not found inconclusive. `{on: "return", type: "mark", key: "decoderSource", scope:
   "request"}` on a decoder's stream factory, and `{not: {on: "arg:0", type: "marked", key: "decoderSource",
   scope: "request"}}` where it consumes one, refuse a stream the decoder did not build, whatever it looks
-  like. Outside a request a `mark` keeps nothing. `bytes` on a stream's write or transform with `scope: "instance"` counts what has
+  like. Within one check, a group with a state leaf in it runs its leaves in the order they are written
+  (other groups run in an order of their own, above; `all` stops at its first leaf that does not
+  hold, `any` at its first that holds); `calls`, `total`, `bytes`, `remember` and `reset` change their key
+  as they are reached, so a later leaf of the same check reads the new value, but a `mark` keeps its value
+  only once the whole check has been evaluated, so a `marked` leaf of the same check finds only what
+  earlier calls kept. That makes a value usable once at one site: `{any: [{on: "arg:0", type: "mark",
+  key: "claimed", scope: "request"}, {on: "arg:0", type: "marked", key: "claimed", scope: "request"}]}`
+  lets the first call with a value through and holds for every later call with the same value (an object
+  by identity, a short scalar by value), so a decoder can claim each value once. Outside a request a `mark` keeps nothing. `reset` (with `key` and `scope`, no `value`) drops what the state leaves kept under
+  that key in that scope (a count, a sum, a kept value or the marks), so the next call starts again from
+  nothing, and never holds: `{on: "this", type: "reset", key: "fragments", scope: "instance"}` where a
+  parser finishes a message, with a `calls` count of fragments under that key where it takes one, is a
+  limit per message rather than per connection. Like every state key, a `reset` key is shared by every
+  rule (a `reset` clears what another rule's leaf counts under the same key and scope), and with `scope:
+  "instance"` by every request using that object at the same time. `bytes` on a stream's write or transform with `scope: "instance"` counts what has
   passed through that one stream: `{on: "arg:0", type: "bytes", key: "body", scope: "instance", ref:
   "this.maxBodyLength"}` on a client's request-body write holds once a string body passes the limit in
   bytes, where the client counted UTF-16 units. A sum only grows: negative numbers are not added. Keys are shared by every rule, so
@@ -1107,9 +1159,13 @@ A patch rule:
 
 | op | does | fields |
 |---|---|---|
-| `delete` | removes own keys of the object at `at`; `keys_from` names a field holding a comma list of more (matched without case) | `keys`, `keys_from` |
+| `delete` | removes own keys of the object at `at`; `keys_from` names a field holding a comma list of more (matched without case). On a fetch `Headers` (in place), removes the entries so named | `keys`, `keys_from` |
+| `append` | adds an entry `name` to the fetch `Headers` at `at` (in place), with a `value` or the string at `from` (a header value: tab, printable ASCII and bytes 0x80-0xFF only, no space at either end, at most 1,024 characters; checked when the rule is applied and again on each call) | `name`, `value`, `from` |
 | `set` | writes a JSON `value`, another value of the call (`from`, e.g. `arg:0.buffer`), or a generated one (`generator`: `undefined`, `random_hex` with `length`; `random_words`, signed 32-bit words, and `random_bytes`, from the platform's secure random source, with `length` up to 4096 or, without one, as many as the array or binary value replaced, a Buffer for a Buffer) | `if_absent`, `type` |
 | `rename` | moves an own key: `from` and `to` are keys of the object at `at`, not paths | `from`, `to` |
+| `copy` | replaces the plain object at `at` with a shallow copy, so what the function then writes into it stays out of an object the caller shares with other calls (`{ ...opts.headers }`). Own enumerable string keys, read as data: an accessor or a proxy fails the patch. A copy of an object without a prototype (`Object.create(null)`) has none either | |
+| `merge` | replaces the plain object at `at` with a new one holding its own keys and those of the plain object at `from`: keys already at `at` win (`{ ...from, ...at }`), or with `keep: "from"` the other side's do (`{ ...at, ...from }`). Absent at `at`, the result is a copy of `from`; nothing at `from` leaves it as it is. Several in a row merge three objects in a fixed order. The new object has no prototype where the one at `at` (or, absent there, at `from`) has none | `from`, `keep` |
+| `filter` | replaces the array at `at` with a new one without the elements `where` holds for: a check on `item`, as a `count`'s `where`, which may read the call's other values too (`arg:2`), `$env` and `$now`; not the return value in a patch made before the body runs, and none of what only a rule's check is given (`fromRequest`, `marked`, a state leaf, a `$request`, `$instance` or `$site` value), refused when the rule is applied. Elements are read as data (an accessor fails the patch), up to 65,536; an element the check cannot decide fails the patch, so nothing is kept or dropped on a guess. Holes are skipped, as `Array.prototype.filter` skips them | `where` |
 | `rewrite` | a string through `steps`: `lower`, `upper`, `trim`, `percent_decode`, `percent_encode`, `strip` (`pattern`), `collapse` (`char`), `cut_at` (`char`), `truncate` (`length`), `replace` (`pattern`, `with`: a literal with `$1`-`$9`, and `$$` for a `$`) | `steps` |
 | `clamp` | a number into `min`/`max` or through a bit `mask`; a string or array to `max_length` | |
 | `coerce` | an exact conversion `to` `string`, `number` (a decimal string), `boolean` (`"true"`/`"false"`/`"1"`/`"0"`), `bytes` (an array of byte values) | `to` |
@@ -1140,6 +1196,14 @@ A patch rule:
   secret, or its text carries a named credential, a bearer credential or a JSON Web Token), and changes
   nothing.
   `mode: "block"` makes the change, under the protection's block mode; a dry-run guard only reports.
+- **A fetch `Headers`** (the platform's own: its prototype chain reaches `Headers.prototype` with no proxy
+  on the way, then its `has` runs on it, so a look-alike or a proxy is not one, and no proxy is asked)
+  changes in place only, through `Headers.prototype.delete` and `append` as they were when the runtime
+  loaded, never a method an application put there later. Names go without case; `keys_from` takes the
+  header names in a comma list (a `Connection` value) and skips anything that is not one. A `Headers` the
+  platform keeps immutable (a fetched response's) fails the patch before anything changes. At commit
+  every `Headers` change is made first on a new, empty `Headers` of the patch's own: one the platform
+  refuses fails the patch, reported, and none of its changes is made.
 - With a check on the return value (return probes compiled in), every operation targets the return value.
 - The first patch rule that applies to a call decides it; others matching the same call report
   `patchError`. A blocking rule matching the same call still throws. Patches apply inside and outside

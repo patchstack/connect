@@ -443,12 +443,70 @@ const overrides: Case[] = [
     call: (m, [data, mime]) => m.convertDocument({ data, mime }),
     inputs: [['doc-bytes', 'application/x-legacy-doc'], ['notes', 'text/plain']],
   },
+  {
+    id: 'listed headers',
+    title: 'a webhook forwarder: entries an X-Omit value names are removed from the Headers it forwards',
+    fn: 'exports.forwardHeaders',
+    vulnerable: `
+      exports.forwardHeaders = function forwardHeaders(headers) { headers.delete('x-omit'); return headers; };
+      exports.forward = (init) => [...exports.forwardHeaders(new Headers(init)).entries()];`,
+    fixed: `
+      const token = /^[!#$%&'*+\\-.0-9A-Z^_\`a-z|~]+$/;
+      exports.forwardHeaders = function forwardHeaders(headers) {
+        const listed = headers.get('x-omit');
+        if (listed) listed.split(',').map((h) => h.trim()).filter((h) => token.test(h)).forEach((h) => headers.delete(h));
+        headers.delete('x-omit');
+        return headers;
+      };
+      exports.forward = (init) => [...exports.forwardHeaders(new Headers(init)).entries()];`,
+    rule: {
+      check: { on: 'arg:0.x-omit', type: 'present' },
+      patch: [{ op: 'delete', at: 'arg:0', keys: ['x-omit'], keys_from: 'arg:0.x-omit', in_place: true }],
+    },
+    call: (m, init) => m.forward(init),
+    inputs: [{ 'x-omit': 'X-Draft, X-Internal', 'x-internal': '1', 'x-draft': 'y', accept: '*/*' }, { accept: '*/*', 'x-internal': '1' }, { 'x-omit': 'not a name, x-draft', 'x-draft': '5' }],
+  },
+  {
+    id: 'robots tag',
+    title: 'a preview response: X-Robots-Tag gains noindex unless it already lists it or none',
+    fn: 'exports.finish',
+    vulnerable: `
+      exports.finish = function finish(res) { return res; };
+      exports.respond = (tag) => [...exports.finish(new Response('x', { headers: tag ? { 'x-robots-tag': tag } : {} })).headers.entries()];`,
+    fixed: `
+      exports.finish = function finish(res) { const v = res.headers.get('x-robots-tag')?.split(',').map((x) => x.trim().toLowerCase()); if (!(v?.includes('noindex') || v?.includes('none'))) res.headers.append('X-Robots-Tag', 'noindex'); return res; };
+      exports.respond = (tag) => [...exports.finish(new Response('x', { headers: tag ? { 'x-robots-tag': tag } : {} })).headers.entries()];`,
+    rule: {
+      check: { not: { on: 'return.headers.x-robots-tag', type: 'regex', value: '/(?:^|,)\\s*(?:noindex|none)\\s*(?:,|$)/i' } },
+      patch: [{ op: 'append', at: 'return.headers', name: 'X-Robots-Tag', value: 'noindex', in_place: true }],
+    },
+    call: (m, tag) => m.respond(tag),
+    inputs: [null, 'nofollow', 'nofollow, NoIndex', 'none', 'noindex-later'],
+    returnProbes: true,
+  },
+  {
+    id: 'private pairs',
+    title: 'an export: private fields given as [name, value] pairs are dropped from a shared record',
+    fn: 'exports.share',
+    vulnerable: `
+      exports.share = function share(entries, outside) { return entries.filter((e) => Array.isArray(e) || !(outside && /^(?:ssn|pin)$/i.test(e.name))); };
+      exports.names = (entries, outside) => exports.share(entries, outside).map((e) => (Array.isArray(e) ? e[0] : e.name));`,
+    fixed: `
+      exports.share = function share(entries, outside) { return entries.filter((e) => !(outside && /^(?:ssn|pin)$/i.test(Array.isArray(e) ? e[0] : e.name))); };
+      exports.names = (entries, outside) => exports.share(entries, outside).map((e) => (Array.isArray(e) ? e[0] : e.name));`,
+    rule: {
+      check: { all: [{ on: 'arg:1', type: 'truthy' }, { on: 'arg:0', type: 'count', value: 0, where: { not: { on: 'item', type: 'typeof', value: 'array' } } }] },
+      patch: [{ op: 'filter', at: 'arg:0', where: { all: [{ not: { on: 'item', type: 'typeof', value: 'array' } }, { on: 'item.0', type: 'regex', value: '/^(?:ssn|pin)$/i' }] } }],
+    },
+    call: (m, [entries, outside]) => m.names(entries, outside),
+    inputs: [[[['ssn', '1'], ['city', 'x'], ['PIN', '2'], ['zip', '9']], true], [[['ssn', '1'], ['city', 'x']], false], [[{ name: 'ssn' }, { name: 'city' }], true]],
+  },
 ];
 
-function load(source: string, name: string, instrument: boolean): any {
+function load(source: string, name: string, instrument: boolean, returnProbes = false): any {
   const dir = `/app/node_modules/${name}`;
   const code = instrument
-    ? transformProbes(source, { file: `${dir}/index.js`, package: { name, version: '1.0.0', dir }, prelude: 'inline', trivialFunctions: true })!.code
+    ? transformProbes(source, { file: `${dir}/index.js`, package: { name, version: '1.0.0', dir }, prelude: 'inline', trivialFunctions: true, returnProbes })!.code
     : source;
   const module = { exports: {} as any };
   runInThisContext(`(function (module, exports, require) {${code}\n})`)(module, module.exports, require);
@@ -469,7 +527,7 @@ describe('patch rules reproduce the fixed versions', () => {
   for (const c of [...cases, ...overrides]) {
     it(`${c.id}: ${c.title}`, async () => {
       const name = `mock-${c.id.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-$/, '')}`;
-      const vulnerable = load(c.vulnerable, name, true);
+      const vulnerable = load(c.vulnerable, name, true, c.returnProbes === true);
       const fixed = load(c.fixed, `${name}-fixed`, false);
       const rule = { id: c.id, probe: { package: name, function: c.fn }, action: 'patch', mode: 'block', ...c.rule };
       const results = async (mod: any) => Promise.all(c.inputs.map(async (input) => settle(c.call(mod, structuredClone(input)))));
