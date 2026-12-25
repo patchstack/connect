@@ -15,9 +15,15 @@ import { repoRoot } from './helpers.js';
  * `rule-contract.json` publishes it under `probes`, versioned with the rest of the contract.
  */
 describe('the probe contract', () => {
-  it('is what the runtime reads, generated from the JSON file', () => {
+  it('is what the runtime reads, generated from the JSON file without its prose', () => {
     const json = JSON.parse(readFileSync(`${repoRoot}src/protect/probes/probe-contract.json`, 'utf8'));
-    expect(PROBE_CONTRACT).toEqual(json);
+    const machine = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(machine);
+      if (!value || typeof value !== 'object') return value;
+      return Object.fromEntries(Object.entries(value).filter(([k]) => k !== '$comment' && k !== 'description' && !k.endsWith('_description')).map(([k, v]) => [k, machine(v)]));
+    };
+    expect(PROBE_CONTRACT).toEqual(machine(json));
+    expect(JSON.stringify(PROBE_CONTRACT)).not.toMatch(/description/);
     const output = execFileSync(process.execPath, ['scripts/emit-probe-contract.mjs', '--check'], { cwd: repoRoot, encoding: 'utf8' });
     expect(output).toContain('up to date');
   });
@@ -31,7 +37,8 @@ describe('the probe contract', () => {
 
   it('is published in the rule contract under `probes`, without a version of its own', () => {
     const published = JSON.parse(readFileSync(`${repoRoot}rule-contract.json`, 'utf8'));
-    const { $comment: _comment, version: _version, ...schema } = PROBE_CONTRACT;
+    const json = JSON.parse(readFileSync(`${repoRoot}src/protect/probes/probe-contract.json`, 'utf8'));
+    const { $comment: _comment, version: _version, ...schema } = json;
     expect(published.probes).toEqual(schema);
     expect(publishedRuleContract().probes).toEqual(schema);
     expect(published.probes).not.toHaveProperty('version');

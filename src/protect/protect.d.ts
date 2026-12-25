@@ -7,6 +7,8 @@ export interface RuleBundle {
   whitelist_keys: Record<string, unknown>;
   /** From the Patchstack for JavaScript rules API when present (`block` = enforce, `dry-run` = detect only). */
   enforcement?: "block" | "dry-run";
+  /** Probe rules for instrumented dependencies (rule contract 2.15 and later). */
+  probes?: ProbeRule[];
 }
 
 export type Phase = "request" | "response" | "egress";
@@ -38,6 +40,15 @@ export interface Protection {
   /** (request, ...hostArgs) => Response (403 when blocked) | null (allow / dry-run). Request phase only.
    *  Any further arguments are the host's handler arguments, passed on to `peerAddress`. */
   fetchGuard(): (request: Request, ...hostArgs: unknown[]) => Promise<Response | null>;
+  /**
+   * EXPERIMENTAL. Run the rest of a request — a framework's `next()` or `resolve(event)`, after
+   * `fetchGuard()` — as a probe request, so a blocking probe rule may block inside it on any runtime. For a
+   * fetch `Request`, a block becomes a 403 response, even where the framework catches the error itself.
+   * With a Node `response` (a Fastify hook's `reply.raw`), a block answers that response with 403 at once
+   * and `fn`'s own result is returned. Without probes, `fn` runs as it is.
+   */
+  probeRequest<T>(request: Request, fn: () => T | Promise<T>): Promise<T | Response>;
+  probeRequest<T>(request: { method?: string; url?: string }, fn: () => T, response: object): T | undefined;
   /** Screens the request, then the response (secret-leak redaction / withhold). */
   fetch<This, Args extends unknown[]>(handler: (this: This, request: Request, ...rest: Args) => Response | Promise<Response>): (this: This, request: Request, ...rest: Args) => Promise<Response>;
   /**
@@ -142,6 +153,8 @@ export interface Protection {
    * nothing the guard could see was bypassed, not that nothing was.
    */
   coverage(): { skipped: Record<string, number> };
+  /** Dormant-probe counts, active probe rules and hit statistics, or null without the `probes` option. */
+  probeStatus(): ProbeStatus | null;
   /** Stops the rule refresh only — the poll loop and its recovery retries. The reporters and this
    *  protection's outbound screening keep running; use `stop()` to end those too. */
   stopRefresh: () => Promise<void>;
@@ -241,6 +254,20 @@ export interface CreateProtectionOptions {
    * Default "dry-run". Scaffolded guards pass "block" when env is unset.
    */
   mode?: "block" | "dry-run";
+  /**
+   * EXPERIMENTAL. Apply the probe rules delivered with each rule bundle to dependencies instrumented by
+   * `@patchstack/connect/probes`. Unset, probe rules apply when instrumented code has already loaded and
+   * no other protection in the process applies them; `false` keeps them off. In dry-run no probe rule
+   * blocks. A blocking rule blocks a call made while a request is being handled: inside this protection's
+   * seams (`express()`, `node()`, `fetch(handler)`, `probeRequest()`) and, on Node, inside any request or
+   * upgrade a Node HTTP server receives, which this protection runs as a probe request (`serverSeam`, on
+   * by default); elsewhere it reports. `onProbe` receives every violation (default: one console warning per
+   * rule and function). `manifest` is a build's probe map, for a runtime that cannot read it from beside
+   * the build (an edge build with names left out of the bundle). `log` writes each probe event to the
+   * application's log, at most 60 lines a minute; `PATCHSTACK_PROBES_LOG=1` does the same for a guard
+   * whose options cannot be changed. A `configuration` rule's match is logged once per rule either way.
+   */
+  probes?: boolean | { onProbe?: (event: ProbeEvent) => void; manifest?: object; serverSeam?: boolean; log?: boolean };
   /** Explicit rule bundle (used as the token-less fallback). */
   rules?: unknown;
   /** Patchstack WAF token — pull live per-site rules from the API. */
@@ -571,6 +598,187 @@ export interface CreateProtectionOptions {
 }
 
 export function createProtection(options?: CreateProtectionOptions): Promise<Protection>;
+
+// Dormant probes (EXPERIMENTAL, opt-in). The runtime that switches probes in instrumented dependencies on
+// and off; the instrumentation itself is `@patchstack/connect/probes`.
+export type ProbeCheck =
+  | { all: ProbeCheck[] }
+  | { any: ProbeCheck[] }
+  | { not: ProbeCheck }
+  | { on: string; type: string; value?: unknown }
+  | { on: string; match: { type: string; value?: unknown; [key: string]: unknown } };
+
+/** One operation of a patch rule; see the docs for each. `at`, `from` and `keys_from` are check targets. */
+export type ProbePatchOp =
+  | { op: 'delete'; at: string; keys?: string[]; keys_from?: string; in_place?: boolean }
+  | { op: 'set'; at: string; value?: unknown; from?: string; generator?: 'undefined' | 'random_hex'; length?: number; if_absent?: boolean; type?: 'string' | 'number' | 'boolean' | 'null' | 'undefined' | 'object' | 'array' | 'bytes'; in_place?: boolean }
+  | { op: 'rename'; at: string; from: string; to: string; in_place?: boolean }
+  | { op: 'rewrite'; at: string; steps: Array<{ fn: 'lower' | 'upper' | 'trim' | 'percent_decode' | 'percent_encode' | 'strip' | 'collapse' | 'cut_at' | 'truncate' | 'replace'; pattern?: string; with?: string; char?: string; length?: number }>; in_place?: boolean }
+  | { op: 'clamp'; at: string; min?: number; max?: number; mask?: number; max_length?: number; in_place?: boolean }
+  | { op: 'coerce'; at: string; to: 'string' | 'number' | 'boolean' | 'bytes'; in_place?: boolean }
+  | { op: 'return'; value?: unknown; from?: string; generator?: 'undefined' | 'random_hex'; length?: number }
+  | { op: 'callback_error'; callback: string; message: string; code?: string };
+
+/** A probe rule, as rule contract 2.15 describes it under `probes`. */
+export interface ProbeRule {
+  id: string | number;
+  kind?: 'probe';
+  title?: string;
+  probe: { package: string; versions?: string; file?: string; function?: string; fingerprint?: string };
+  check: ProbeCheck;
+  /**
+   * `block` throws where `scope` allows and reports; `log` only reports; `configuration` reports a match as
+   * an unsafe configuration of the application (a trusted proxy range, a key it loads) and never blocks;
+   * `patch` changes a matching call with the operations in `patch` instead of stopping it.
+   */
+  action?: 'block' | 'log' | 'configuration' | 'patch';
+  /** With `action: "patch"`: at most four operations, applied in order. */
+  patch?: ProbePatchOp[];
+  /** `monitor` only reports (for a patch: what it would change); `block` enforces (for a patch: makes the change). */
+  mode?: 'monitor' | 'block';
+  /**
+   * Where a block may throw. `request` (default): only where the request handler receives the error.
+   * `caller`: also outside a request, for a target whose callers are known to catch what it throws.
+   */
+  scope?: 'request' | 'caller';
+  /** Where the check cannot finish: `report` (default) or `block`, for a block rule. */
+  inconclusive?: 'report' | 'block';
+  /** Where no request is running (startup, a timer, a job): `report` (default) or `block`. */
+  outsideRequest?: 'report' | 'block';
+  /** The generic class the rule belongs to (`prototype-pollution`, `shell-metacharacters`, `path-traversal-write`). */
+  class?: string;
+}
+
+export interface ProbeEvent {
+  type: 'probe';
+  ruleId: string;
+  /** The rule's `class`, when it has one. */
+  ruleClass?: string;
+  probe: string;
+  phase: 'entry' | 'return';
+  action: 'block' | 'log' | 'configuration' | 'patch';
+  mode: 'monitor' | 'block';
+  blocked: boolean;
+  /** A patch rule changed the call. */
+  patched?: boolean;
+  /** What a patch rule changed, or would have in monitor mode: values summarised, secrets hidden. */
+  changes?: Array<{ op: string; at: string; before: string; after: string }>;
+  /** Why a patch rule's change could not be made; the call ran unchanged. */
+  patchError?: string;
+  /** The check ran out of budget or met text past its size cap: neither a pass nor a violation. Never blocks. */
+  inconclusive?: true;
+  /** A blocking rule matched outside a request, where a throw would reach no handler, so it only reported. */
+  outsideRequest?: true;
+  /** A `configuration` rule matched: the application passed an unsafe setting to the target. Never blocks. */
+  unsafeConfiguration?: true;
+  /** The request the call was part of. */
+  request?: { method: string | null; path: string | null };
+}
+
+export interface ProbeActivation {
+  active: Array<{ id: string; probes: string[] }>;
+  /**
+   * Active rules that some loaded copies of their package, in range, run without (block-only or older
+   * probes, no names), or that matched more functions than a rule may probe (64): each with why.
+   */
+  partial?: Array<{ id: string; reason: string }>;
+  /** No probe yet, and a later load may still give it one (a rule without a file). */
+  pending: string[];
+  /** No instrumented code of the rule's package has loaded: not instrumented, or not loaded yet. */
+  uninstrumented: string[];
+  /** The package is loaded at a version outside the rule's range. */
+  unaffected: string[];
+  /** The file the rule names is loaded and has no such function. */
+  missing: string[];
+  rejected: Array<{ id: string; reason: string }>;
+  /** `rebuild`: the rule needs probes this build did not write (patch sites, return probes); a rebuild adds them. */
+  unsupported: Array<{ id: string; reason: string; rebuild?: true }>;
+}
+
+export interface ProbeStatus {
+  runtime: number;
+  disabled: boolean;
+  /** Whether blocks can be tied to requests here (an `AsyncLocalStorage` is available). */
+  requestContext: boolean;
+  modules: number;
+  probes: number;
+  /** Files whose keys collided; their probes stay off. */
+  conflicts: number;
+  rules: Array<{ id: string; class?: string; action: string; mode: string; phase: string; probes: number }>;
+  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number; /** Calls a paused rule (one whose checks used too much CPU) did not check. */ paused: number };
+}
+
+export interface ProbeActivateOptions {
+  /** Whose rules these are; each owner's rules are replaced separately and all apply together. Default `default`. */
+  owner?: string;
+  /** Hold these rules to reporting. */
+  forceMonitor?: boolean;
+}
+
+export interface ProbeRegistry {
+  r(key: string, count: number, prefix: string, flags: number, names?: string[], fingerprints?: string): void;
+  activate(rules: unknown, options?: ProbeActivateOptions): ProbeActivation;
+  deactivate(options?: ProbeActivateOptions): ProbeActivation;
+  status(): ProbeStatus;
+  runInRequest<T>(request: object | null, fn: (...args: any[]) => T, ...args: unknown[]): T;
+  /** The probe request running now, opaque, for `resumeRequest`; null outside one. */
+  requestFrame?(): object | null;
+  /** Run `fn` inside a request that began earlier; the caller catches what a block throws in it. */
+  resumeRequest?<T>(frame: object | null, fn: (...args: any[]) => T, ...args: unknown[]): T;
+}
+
+export declare const PROBE_BLOCKED_CODE: 'PATCHSTACK_PROBE_BLOCKED';
+export declare class ProbeBlockedError extends Error {
+  code: 'PATCHSTACK_PROBE_BLOCKED';
+  status: 403;
+  statusCode: 403;
+  expose: true;
+  /** Non-enumerable: not serialised with the error. */
+  readonly ruleId: string;
+  /** Non-enumerable: not serialised with the error. */
+  readonly probe: string;
+}
+export declare function installProbeRuntime(): ProbeRegistry | null;
+export declare function activateProbeRules(rules: unknown, options?: ProbeActivateOptions): ProbeActivation;
+export declare function deactivateProbeRules(options?: ProbeActivateOptions): ProbeActivation;
+/**
+ * Apply the `configuration` and `patch` probe rules of the newest bundle given (the last that is a rules
+ * bundle) as a guard's module loads, so rules about settings or objects an application makes at startup see
+ * them. Configuration rules only report. The first bundle of a list is the one shipped with the build: its
+ * patch rules only report too, until the protection fetches; a lone bundle applies as given. The first
+ * protection that applies probe rules takes them over and reports what they found. False where nothing was
+ * applied. Never throws.
+ */
+export declare function startProbeRules(bundles: unknown[] | unknown): boolean;
+export declare function probeStatus(): ProbeStatus | null;
+export declare function configureProbes(options: {
+  report?: ((event: ProbeEvent) => void) | null;
+  onError?: ((error: Error) => void) | null;
+  forceMonitor?: boolean;
+  /** Let a blocking rule throw outside a request too (direct use without a protection). Default false. */
+  blockOutsideRequests?: boolean;
+  /** A build's probe map (`patchstack-probes.json`). */
+  manifest?: object;
+}): void;
+/** What `runInProbeRequest` takes about the request, beside what it reports (`method`, `path`). */
+export interface ProbeRequestOptions {
+  method?: string | null;
+  path?: string | null;
+  /** A Node response (or upgrade socket): the request stays open until it finishes or closes. */
+  response?: object;
+  /**
+   * The caller handles what `fn` returns, so a block may reject in `fn`'s promise chain. Default true
+   * without a `response`, false with one.
+   */
+  awaited?: boolean;
+  /** Called with the error when a block throws inside this request, before it is thrown. */
+  onBlock?: (error: ProbeBlockedError) => void;
+  [key: string]: unknown;
+}
+export declare function runInProbeRequest<T>(request: ProbeRequestOptions | null, fn: (...args: any[]) => T, ...args: unknown[]): T;
+export declare function findProbes(text: string, limit?: number): Array<{ probe: string; id: string; fingerprint: string }>;
+/** The name of a build's probe map file. */
+export declare const PROBE_MAP_FILE: 'patchstack-probes.json';
 
 /**
  * A Vite plugin for the dev server (`vite`) and the preview server (`vite preview`). Each server gets a

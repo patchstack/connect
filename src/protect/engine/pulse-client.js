@@ -229,6 +229,8 @@ export class PulseRuleClient {
       whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
       whitelist_keys: data.whitelist_keys ?? {},
       ...enforcementField(data),
+      // Experimental probe rules, carried only when the API sends them; validated with the bundle.
+      ...(data.probes !== undefined ? { probes: data.probes } : {}),
       // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
       ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,

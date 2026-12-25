@@ -33,7 +33,7 @@ import { renderBlockPage } from './block-page.js';
 // composing the engine + guards and running the three screening phases.
 import { parameterProblem } from './rules/contract.js';
 import { makeStore } from './rules/store.js';
-import { resolveRules } from './rules/source.js';
+import { HOLD_PROBE_RULES, resolveRules } from './rules/source.js';
 import { startRefresh, startRecovery, makeRefreshHandler, serialise } from './rules/refresh.js';
 import { createDetectionReporter } from './detections.js';
 import { createLiveReporter, publicOriginOf } from './live-report.js';
@@ -47,6 +47,11 @@ import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
+import { endStartupProbes, linkedProbeOwners, linkProbes } from './probes/link.js';
+import { instrumentedCodePresent, instrumentedCodeRegistered, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
+import { noteHostEnvironment } from './probes/switch.js';
+import { loadProbeRuntime, probeRuntime } from './probes/load.js';
+import { refuseResponse } from './probes/refuse.js';
 
 // Supabase-tunnel guard for AI-builder apps (Lovable / TanStack Start + Supabase).
 export { createSupabaseGuard, GUARD_PATH } from './supabase-guard.js';
@@ -64,6 +69,20 @@ export { sentinelAnswer, VERIFY_HEADER } from './verify-sentinel.js';
 // Per-site live rule client (Patchstack for JavaScript). Re-exported for callers/tests that want to use it directly.
 export { PulseRuleClient };
 export { createSseSerializer } from './sse-serializer.js';
+// Dormant probes (experimental, opt-in): the runtime that switches probes inside instrumented dependencies
+// on and off. See `probes/runtime.js`; the instrumentation itself is `@patchstack/connect/probes`. The
+// runtime is loaded when it is used (see `probes/load.js`), so a guard without probes does not carry it.
+export {
+  activateProbeRules,
+  configureProbes,
+  deactivateProbeRules,
+  findProbes,
+  installProbeRuntime,
+  probeStatus,
+  runInProbeRequest,
+} from './probes/api.js';
+export { ProbeBlockedError, PROBE_BLOCKED_CODE, PROBE_MAP_FILE } from './probes/core.js';
+export { startProbeRules } from './probes/link.js';
 
 // Server-function guard. Modern Lovable apps mutate data through TanStack server functions
 // (browser → server fn → server-side Supabase client), which bypass the browser-side tunnel the
@@ -179,6 +198,22 @@ export async function createProtection(options = {}) {
   options = { ...options, ...(localBuildId ? {buildId:localBuildId} : {}),
     ...(options.rules && !Array.isArray(options.rules) ? {rules:{...options.rules,_patchstack:{...options.rules._patchstack}}} : {}),
   };
+  // Probe rules apply by default where instrumented code has already loaded: instrumenting dependencies (a
+  // build plugin, the load-time hooks, `probes instrument`) is the opt-in. `probes: false` keeps them off,
+  // and a protection created while another one in the process applies probe rules leaves them to it.
+  const autoProbes = options.probes === undefined && instrumentedCodePresent() && linkedProbeOwners() === 0;
+  // Not decided once for good: where no instrumented code has loaded yet, delivered probe rules are held
+  // (validated, never run) and the guard links when instrumented code appears, on a later refresh.
+  let probesAwaited = options.probes === undefined && !probesSwitchedOff() && !instrumentedCodePresent();
+  if (autoProbes) options = { ...options, probes: true };
+  else if (probesAwaited) options = { ...options, [HOLD_PROBE_RULES]: true };
+  // The probe runtime, loaded only for a guard that links probes (instrumented code, or `probes` set); a
+  // guard holding probe rules loads it when rules arrive (see `resolveRules`). Awaited before the first
+  // rule fetch, which reports the instrumented code it finds.
+  const probeRuntimeLoad = options.probes ? loadProbeRuntime().then(() => true, (error) => {
+    notify(options.onError, new Error(`Patchstack: the probe runtime could not be loaded, so probe rules do not run (${error?.message ?? error})`), 'onError');
+    return false;
+  }) : null;
   const onError = options.onError;
   // Every list option is read here, once. Their readers run more than once — the egress guard and the
   // request-phase check both want `allowHosts`, and the rules are rebuilt on every refresh — and a
@@ -217,6 +252,38 @@ export async function createProtection(options = {}) {
   // WOULD have stopped, which is otherwise unobservable for a rule carrying `enforcement: dry-run`.
   // Minimal payload by design; see `detections.js`.
   let detections = null;
+  // Dormant probes, when `probes` is set (linked once the first bundle is in). A downstream handler runs as
+  // part of its request, so a blocking probe rule throws only where a request handler can answer it.
+  let probes = null;
+  //
+  // `fetch(handler)` awaits the handler (`awaited`). On the Node and Express path the caller may not:
+  // there a block that comes back out of `next` is answered with the 403 here rather than thrown on.
+  const probeRequest = (method, url, fn, response, awaited = false, onBlock = null, req = null) => {
+    if (!probes) return fn();
+    let path = null;
+    try {
+      path = typeof url === 'string' ? (url.startsWith('/') ? url : new URL(url).pathname).split('?')[0].slice(0, 512) : null;
+    } catch {
+      path = null;
+    }
+    const described = { method: typeof method === 'string' ? method : null, path };
+    if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}) }, fn);
+    const answered = (err) => {
+      if (err?.code !== PROBE_BLOCKED_CODE) throw err;
+      answerProbeBlock(response);
+      return undefined;
+    };
+    // The 403 goes out when the probe blocks, before Express or the app can answer the error with a page
+    // of its own. A block in a promise continuation throws only where the router awaits the handler
+    // (`awaited`: Express 5), so its rejection reaches the router rather than the process.
+    let result;
+    try {
+      result = probes.run({ ...described, response, awaited, onBlock: () => refuseResponse(response) }, fn);
+    } catch (err) {
+      return answered(err);
+    }
+    return result && typeof result.then === 'function' ? Promise.resolve(result).then(undefined, answered) : result;
+  };
   // How long a detect-only detection may sit on the request seam before a request delivers it rather than
   // the background flush (see DETECTION_STALE_MS). Configurable so a test need not wait out the real window.
   const detectionStaleMs = Number.isFinite(options.detectionStaleMs) ? Math.max(0, options.detectionStaleMs) : DETECTION_STALE_MS;
@@ -351,6 +418,7 @@ export async function createProtection(options = {}) {
   // Read once and reused below, so the state reported on the fetch and the state compared against the
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
+  const probeRuntimeLoaded = probeRuntimeLoad ? await probeRuntimeLoad : false;
   let bundle = await resolveRules(options, store, {
     timeoutMs: bootBudget(),
     pulseAuth: rulesAuth,
@@ -543,6 +611,44 @@ export async function createProtection(options = {}) {
   // Mode is mutable so a Patchstack for JavaScript refresh can flip dry-run ↔ block when SaaS enables production.
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
+  // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
+  probes = options.probes && probeRuntimeLoaded && !(autoProbes && linkedProbeOwners() > 0) ? linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection) }) : null;
+  // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
+  // rules (on its first bundle), and end here where this one applies none.
+  if (!probes && !probesAwaited) endStartupProbes();
+  // On Node, every request and upgrade the process's HTTP servers receive runs as a probe request, from
+  // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
+  // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
+  const installSeam = async () => {
+    if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
+      const runtime = await loadProbeRuntime().catch(() => null);
+      if (runtime && !refreshStopped) runtime.installNodeServerSeam();
+    }
+  };
+  await installSeam();
+  // Instrumented code that loaded after this guard was built (a route imported lazily, a worker that
+  // requires its dependencies on first use) links probes at the next refresh, with the rules held so far.
+  const linkAwaitedProbes = async () => {
+    if (!probesAwaited || probes || refreshStopped) return;
+    if (!instrumentedCodePresent()) return;
+    probesAwaited = false;
+    if (linkedProbeOwners() > 0) {
+      // Another protection in this process runs probe rules: this one stops claiming and holding them.
+      options = { ...options, [HOLD_PROBE_RULES]: false };
+      endStartupProbes();
+      return;
+    }
+    try {
+      await loadProbeRuntime();
+    } catch (error) {
+      notify(onError, new Error(`Patchstack: the probe runtime could not be loaded, so probe rules do not run (${error?.message ?? error})`), 'onError');
+      return;
+    }
+    if (probes || refreshStopped) return;
+    options = { ...options, probes: true };
+    probes = linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
+    await installSeam();
+  };
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -659,10 +765,16 @@ export async function createProtection(options = {}) {
       rule,
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
+    if (probes) {
+      probes.apply(delivered.probes, mode);
+      announceProbes();
+    }
     syncLiveEgress();
   };
 
   applyBundle(bundle);
+  // Where instrumented code loaded with probe rules switched off, nothing links them: said here instead.
+  if (probesSwitchedOff() && instrumentedCodeRegistered() && await loadProbeRuntime().then(() => true, () => false)) announceProbes();
 
   // Fail-open COVERAGE, for the bypasses the guard can OBSERVE. It deliberately passes traffic through
   // rather than risk breaking the app: an oversized request body, a response past the screening cap, a
@@ -1973,6 +2085,26 @@ export async function createProtection(options = {}) {
     }).catch(err => { notify(onError, err, 'onError'); proceed(); });
   };
 
+  // `probeRequest(request, fn)` on the fetch path.
+  const fetchProbeRequest = async (request, fn) => {
+    if (!probes) return fn();
+    let probeBlocked = false;
+    const refused = async () => {
+      await deliverInRequest(true);
+      return probeBlockedResponse();
+    };
+    let result;
+    try {
+      result = await probeRequest(request?.method, request?.url, fn, undefined, true, () => {
+        probeBlocked = true;
+      }, request);
+    } catch (err) {
+      if (err?.code !== PROBE_BLOCKED_CODE && !probeBlocked) throw err;
+      return refused();
+    }
+    return probeBlocked ? refused() : result;
+  };
+
   /**
    * Deliver this request's detections before it is answered, for a seam whose host offers no `waitUntil`.
    *
@@ -2024,6 +2156,10 @@ export async function createProtection(options = {}) {
   const protection = {
     get mode() {
       return mode;
+    },
+    /** Dormant-probe state, or null when the guard was created without `probes`. */
+    probeStatus() {
+      return probes ? probes.status() : null;
     },
     get rules() {
       return { request: requestRules, response: responseRules, egress: egressRules };
@@ -2080,6 +2216,17 @@ export async function createProtection(options = {}) {
       };
     },
 
+    // Run the rest of a request — a framework's `next()` or `resolve(event)`, after `fetchGuard()` — as a
+    // probe request, so a probe rule blocks inside it on any runtime, edge and serverless included. For a
+    // fetch `Request` it resolves to what `fn` returns, or to a 403 response after a block, even where the
+    // framework caught the error and rendered a page of its own. With a Node `response` (a Fastify hook's
+    // `reply.raw`) it returns what `fn` returns, and a block answers that response with 403 at once.
+    // Without probes, `fn` runs as it is.
+    probeRequest(request, fn, response) {
+      if (response) return probeRequest(request?.method, request?.originalUrl || request?.url, fn, response, true, null, request);
+      return fetchProbeRequest(request, fn);
+    },
+
     // Wrap a fetch handler: screens the request, then the response (redact/block).
     fetch(handler) {
       return async function (request, ...rest) {
@@ -2089,6 +2236,9 @@ export async function createProtection(options = {}) {
         // `waitUntil` (see hostWaitUntil) the report rides past the response; where it offers none, the
         // report is delivered within the request, as fetchGuard does.
         const keep = hostWaitUntil(request, rest);
+        // A Worker's settings come with each request (`fetch(request, env)`) where process.env lacks them:
+        // PATCHSTACK_PROBES there switches the probe rules off from this request on.
+        if (noteHostEnvironment(rest[0])) applyBundle(bundle);
         // With `waitUntil` the report rides past the response; without it, it is delivered in the request.
         const deliver = (blocked) => {
           if (!detections) return undefined;
@@ -2109,7 +2259,24 @@ export async function createProtection(options = {}) {
 
           return blocked;
         }
-        const response = await handler.call(this, request, ...rest);
+        let response;
+        // A framework that catches what its routes throw (Hono answers 500) still answers a block with 403:
+        // the block is noted when it happens, and whatever the handler returns afterwards is replaced.
+        let probeBlocked = false;
+        const refused = async () => {
+          await deliver(true);
+          return probeBlockedResponse();
+        };
+        try {
+          response = await probeRequest(request.method, request.url, () => handler.call(this, request, ...rest), undefined, true, () => {
+            probeBlocked = true;
+          }, request);
+        } catch (err) {
+          // A probe rule blocked a call the handler made: answered as any other block, with no detail.
+          if (err?.code !== PROBE_BLOCKED_CODE && !probeBlocked) throw err;
+          return refused();
+        }
+        if (probeBlocked) return refused();
         const screened = await screenResp(response, reqContextFromFetch(request, client));
         await deliver(false);
 
@@ -2132,7 +2299,7 @@ export async function createProtection(options = {}) {
         } catch (err) {
           notify(onError, err, 'onError');
           if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-          return next();
+          return probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req), null, req);
         }
         decide(
           'request',
@@ -2146,7 +2313,7 @@ export async function createProtection(options = {}) {
           },
           () => {
             if (exprOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, client));
-            next();
+            probeRequest(req.method, req.originalUrl || req.url, next, res, routerAwaitsHandlers(req), null, req);
           },
           () => nodeRequestMeta(req, client),
         );
@@ -2180,7 +2347,7 @@ export async function createProtection(options = {}) {
         readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
             notify(onError, err, 'onError');
-            next();
+            probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
@@ -2202,7 +2369,7 @@ export async function createProtection(options = {}) {
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
-          return next();
+          return probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
         }
         decide(
           'request',
@@ -2226,7 +2393,7 @@ export async function createProtection(options = {}) {
             if (!inspectBody && result?.blocked) recordMetadataReport(req, result.rule, ruleMode(result.rule));
             // The resolution the shaping already made, carried into the response phase and the record.
             if (nodeOptions.screenResponses) wrapNodeResponse(res, reqContextFromNode(req, shaped?._clientIp));
-            next();
+            probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
           },
           () => nodeRequestMeta(req, shaped?._clientIp),
         );
@@ -2383,6 +2550,7 @@ export async function createProtection(options = {}) {
     // reported value: an opt-out that appeared since the previous request has to travel on THIS one. Held
     // in a binding because the acknowledgement below compares against exactly what this request carried.
     const declaredState = stateFor(currentOrigin).state;
+    await linkAwaitedProbes();
     const next = await resolveRules(options, store, {
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
       pulseAuth: rulesAuth,
@@ -2467,12 +2635,15 @@ export async function createProtection(options = {}) {
   // that terminates regardless still wins — and ignoring the return behaves exactly as before.
   protection.stop = () => {
     refreshStopped = true;
+    probesAwaited = false;
     requestRefresher.stop();
     loop?.stop();
     recovery?.stop();
     // This protection's outbound screen leaves the shared guard; other protections keep theirs. A guard
     // still being installed is released as it lands, which the returned promise waits for.
     const egressLeaving = protection.uninstallEgress?.();
+    // This protection's probe rules leave the runtime; other protections keep theirs.
+    probes?.detach();
     // Both reporters, because the promise says every buffer this reaches is finished with. Waiting only
     // for one would resolve while the other still had records outstanding — and resolve immediately in a
     // configuration where the one being waited for was never built.
@@ -3533,6 +3704,77 @@ function leakResponse() {
 // Client-facing block text — deliberately generic: no WAF narrative, no rule title. The reason
 // detail stays in the server-side log via onDetect.
 const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
+
+const PROBES_ANNOUNCED = Symbol.for('@patchstack/connect.probesAnnounced');
+
+/**
+ * One line in the app's log, once per process, the first time probe rules are active on instrumented code
+ * that has loaded, or where instrumented code has loaded with probe rules switched off: either is
+ * otherwise visible nowhere in the app. Nothing where no instrumented code has loaded, and nothing during a
+ * Next.js build.
+ */
+function announceProbes() {
+  const g = globalThis;
+  if (g[PROBES_ANNOUNCED]) return;
+  if (typeof process !== 'undefined' && process.env?.NEXT_PHASE === 'phase-production-build') return;
+  let status;
+  try {
+    status = probeRuntime({ load: false })?.status() ?? null;
+  } catch {
+    return;
+  }
+  const modules = status?.modules ?? 0;
+  if (modules > 0 && status?.disabled === true) {
+    try {
+      Object.defineProperty(g, PROBES_ANNOUNCED, { value: true, configurable: true });
+    } catch {
+      // Said again by the next guard: still rare.
+    }
+    console.info(`[patchstack] probe rules switched off (PATCHSTACK_PROBES); ${modules} instrumented module${modules === 1 ? '' : 's'} run unchecked`);
+    return;
+  }
+  if (modules === 0 || !(status?.rules?.length > 0)) return;
+  try {
+    Object.defineProperty(g, PROBES_ANNOUNCED, { value: true, configurable: true });
+  } catch {
+    // A global scope that takes no new property says it each time a guard is created: still rare.
+  }
+  console.info(`[patchstack] probe rules active (${modules} instrumented module${modules === 1 ? '' : 's'})`);
+}
+
+/** The answer to a request a probe rule blocked, with no detail. */
+function probeBlockedResponse() {
+  return new Response(JSON.stringify({ error: BLOCK_MESSAGE, message: BLOCK_MESSAGE }), {
+    status: 403,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
+
+/** A probe block that came back out of a Node or Express handler: the usual 403, unless already answered. */
+/**
+ * Whether the Express app handling `req` awaits its route handlers: Express 5's router passes a rejected
+ * handler promise to `next(err)`; Express 4's ignores it. Express 4 keeps an `app.router` getter that
+ * throws, Express 5 returns the router there.
+ */
+function routerAwaitsHandlers(req) {
+  try {
+    const router = req?.app?.router;
+    return Boolean(router) && typeof router.handle === 'function';
+  } catch {
+    return false;
+  }
+}
+
+function answerProbeBlock(res) {
+  try {
+    if (res.headersSent || res.writableEnded) return;
+    res.statusCode = 403;
+    res.setHeader?.('content-type', 'application/json');
+    res.end(JSON.stringify({ error: BLOCK_MESSAGE, message: BLOCK_MESSAGE }));
+  } catch {
+    // A response that cannot be written to is left as it is.
+  }
+}
 
 function blockBody(result) {
   // Human text is masked (no WAF narrative, no rule title). The opaque rule id stays for machine

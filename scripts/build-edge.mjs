@@ -17,7 +17,7 @@ import * as esbuild from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 
-const NODE_ONLY = /^(node:)?(fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
+const NODE_ONLY = /^(node:)?(async_hooks|fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
 // `refresh-manifest` pulls in the lockfile scanner (node:fs/promises) — Node-only by nature.
 const NODE_ONLY_LOCAL = /refresh-manifest(\.js)?$/;
 // `node-servers` screens Node HTTP servers (WebSocket upgrades, the Vite plugin). It is imported
@@ -25,19 +25,21 @@ const NODE_ONLY_LOCAL = /refresh-manifest(\.js)?$/;
 // which has the same exports and throws only when one of them is used.
 const NODE_SERVERS = /^\.\/node-servers(\.js)?$/;
 const NODE_SERVERS_EDGE = fileURLToPath(new URL('../src/protect/node-servers.edge.js', import.meta.url));
+// The probe runtime's Node HTTP server seam, likewise: the edge build takes `server-seam.edge.js`.
+const SERVER_SEAM = /^\.\/(?:probes\/)?server-seam(\.js)?$/;
+const SERVER_SEAM_EDGE = fileURLToPath(new URL('../src/protect/probes/server-seam.edge.js', import.meta.url));
+// The module every Node-only import resolves to: it throws as it is imported.
+const NODE_ONLY_EDGE = fileURLToPath(new URL('../src/protect/node-only.edge.js', import.meta.url));
 
 const stubNodeOnly = {
   name: 'ps-stub-node-only',
   setup(build) {
-    const toStub = () => ({ path: 'ps-edge-stub', namespace: 'ps-edge' });
+    // Throwing on import is exactly what the runtime's try/catch fallbacks expect.
+    const toStub = () => ({ path: NODE_ONLY_EDGE });
     build.onResolve({ filter: NODE_ONLY }, toStub);
     build.onResolve({ filter: NODE_ONLY_LOCAL }, toStub);
     build.onResolve({ filter: NODE_SERVERS }, () => ({ path: NODE_SERVERS_EDGE }));
-    build.onLoad({ filter: /.*/, namespace: 'ps-edge' }, () => ({
-      // Throwing on import is exactly what the runtime's try/catch fallbacks expect.
-      contents: 'throw new Error("[patchstack] this module is Node-only and unavailable on an edge runtime");',
-      loader: 'js',
-    }));
+    build.onResolve({ filter: SERVER_SEAM }, () => ({ path: SERVER_SEAM_EDGE }));
   },
 };
 
@@ -53,6 +55,8 @@ const result = await esbuild.build({
   define: {
     'process.cwd': 'undefined',
     'process.platform': 'undefined',
+    // The probe runtime arrives with its dynamic import only: there is no file to require beside it.
+    __PATCHSTACK_PROBES_LOAD__: JSON.stringify('edge'),
     // The package version the rules request names; `tsup.config.ts` defines the same constant.
     __PATCHSTACK_CONNECT_VERSION__: JSON.stringify(
       JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version,
@@ -64,9 +68,12 @@ const result = await esbuild.build({
   // `tests/source-maps.test.ts` checks every one of them — the setting living in two places is the reason
   // that test exists.
   sourcesContent: false,
-  // Keep the stub inline so the artifact is a single self-contained file (an edge bundler should not
-  // have to chase a chunk that only ever throws).
-  splitting: false,
+  // The dormant-probe runtime is imported dynamically, only where it is used (see
+  // `src/protect/probes/load.js`), and goes into a chunk of its own beside the artifact; code it shares with
+  // the guard goes into another, and the Node-only stub, imported dynamically too, into a third. Edge
+  // bundlers follow all of them.
+  splitting: true,
+  chunkNames: 'protect-edge-chunk-[hash]',
   plugins: [stubNodeOnly],
   logLevel: 'warning',
 });
@@ -75,4 +82,4 @@ if (result.errors.length) {
   console.error('[patchstack] edge build failed');
   process.exit(1);
 }
-console.log('built dist/protect.edge.js (edge-safe: no Node modules in the graph)');
+console.log('built dist/protect.edge.js and its chunks (edge-safe: no Node modules in the graph)');
