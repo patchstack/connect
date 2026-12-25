@@ -272,10 +272,11 @@ describe('the advisory lookup answer', () => {
     const list = await resolveAdvisoryList({ cwd: project, log });
     expect(list).toEqual({ source: 'api', packages: ['kept', 'left-pad'], returnProbes: ['kept'] });
     const file = (name: string) => join(project, 'node_modules', name, 'index.js');
-    // Edge targets instrument the advisory packages by default: now these too.
-    expect(new ProbeBuildSession({}, 'edge').wants(file('left-pad'))).toBeNull();
-    expect(new ProbeBuildSession({ advisoryList: list }, 'edge').wants(file('left-pad'))).not.toBeNull();
-    expect(new ProbeBuildSession({ advisoryList: list }, 'edge').wants(file('qs'))).not.toBeNull();
+    // An edge target narrowed to the advisory packages takes these in too.
+    const narrow = { edgeAllDependencies: false } as const;
+    expect(new ProbeBuildSession(narrow, 'edge').wants(file('left-pad'))).toBeNull();
+    expect(new ProbeBuildSession({ ...narrow, advisoryList: list }, 'edge').wants(file('left-pad'))).not.toBeNull();
+    expect(new ProbeBuildSession({ ...narrow, advisoryList: list }, 'edge').wants(file('qs'))).not.toBeNull();
     // Patch sites by default, and return probes for the `return` tier.
     const plan = (options: object, name: string) => new ProbeBuildSession(options, 'node').plan(readFileSync(file(name), 'utf8'), file(name))!;
     expect(plan({}, 'left-pad').patchSites).toBe(false);
@@ -500,7 +501,7 @@ describe('the build integrations', () => {
   it('webpack loader and Turbopack: a loader with no list looks it up itself, once per process', async () => {
     answer = leftPad;
     const { default: load } = await import('../../src/probes/webpack-loader.js');
-    const wrapped = withPatchstackProbes({}, { turbopack: true, target: 'edge' }) as any;
+    const wrapped = withPatchstackProbes({}, { turbopack: true, target: 'edge', edgeAllDependencies: false }) as any;
     const options = wrapped.turbopack.rules['*.js'][0].loaders[0].options;
     expect(options.advisoryRoot).toBe(process.cwd());
     const run = (name: string) => new Promise<string>((done, fail) => {

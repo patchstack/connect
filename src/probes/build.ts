@@ -6,7 +6,7 @@
 // map is assembled from whatever modules end up in the build, transformed now or taken from a cache.
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
+import { probesSwitchedOffByEnvironment, switchSetting } from '../protect/probes/switch.js';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/core.js';
 import { returnProbesFor } from './advisory-packages.js';
@@ -29,11 +29,21 @@ export interface ProbeBuildOptions {
   /**
    * What to instrument: package names, file patterns inside a package (`next/dist/server/**`), profiles
    * (`profile:nextjs`) and `'*'` for every package; see `include.ts`. The string `'*'` takes framework
-   * internals too. Default: every dependency but framework internals, except on edge targets, where it is
-   * the packages with known advisories (`ADVISORY_PACKAGES`) and the edge frameworks' profiles
-   * (`EDGE_FRAMEWORK_PROFILES`).
+   * internals too. Default: every dependency but framework internals, on every target; on edge targets
+   * with `edgeAllDependencies: false`, only the packages with known advisories (`ADVISORY_PACKAGES`) and
+   * the edge frameworks' profiles (`EDGE_FRAMEWORK_PROFILES`).
    */
   include?: string[] | '*';
+  /**
+   * Whether an edge target's default set (no `include`, or a `*` entry in it) is every dependency but
+   * framework internals, as on Node. Default true, or `PATCHSTACK_PROBES_EDGE_ALL_DEPENDENCIES` (`0`,
+   * `off`, `false`, `no` turn it off) when this is unset; the default is false instead where the edge
+   * target was inferred only from webpack's `webworker`, esbuild's `neutral` or a bare `worker`
+   * condition, which browser worker builds share. `false` instruments only the packages with
+   * advisories and the edge frameworks' profiles, for the smallest bundle. Packages outside the patch
+   * set (`patchSites`) get block-only sites either way. No effect on Node and browser targets.
+   */
+  edgeAllDependencies?: boolean;
   /** Package names or file patterns never to instrument, in addition to Connect itself and its compiler. */
   exclude?: string[];
   /**
@@ -215,7 +225,12 @@ export class ProbeBuildSession {
     this.options = options;
     this.target = target;
     const advisories = options.advisoryList?.packages ?? [];
-    this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? ['profile:advisories', ...EDGE_FRAMEWORK_PROFILES] : ['*'], advisories);
+    this.selects = fileFilter(
+      options.include,
+      options.exclude,
+      target === 'edge' && !edgeAllDependencies(options) ? ['profile:advisories', ...EDGE_FRAMEWORK_PROFILES] : ['*'],
+      advisories,
+    );
     this.patches = patchSiteFilter(options.patchSites, advisories);
   }
 
@@ -341,6 +356,22 @@ export function mapEntry(plan: ProbePlan): [string, ProbeMapModule] {
     },
   ];
 }
+
+/** The environment variable that sets `edgeAllDependencies` where the options leave it unset. */
+export const EDGE_ALL_DEPENDENCIES_ENV = 'PATCHSTACK_PROBES_EDGE_ALL_DEPENDENCIES';
+
+/**
+ * Whether an edge build's default set is every dependency: the option, else the environment, else
+ * `fallback`. The fallback is false where the edge target was inferred only from a signal that browser
+ * worker builds share (webpack's `webworker`, esbuild's `neutral` platform or a bare `worker` condition).
+ */
+export function edgeAllDependencies(options: Pick<ProbeBuildOptions, 'edgeAllDependencies'>, fallback = true): boolean {
+  if (typeof options.edgeAllDependencies === 'boolean') return options.edgeAllDependencies;
+  return switchSetting(EDGE_ALL_DEPENDENCIES_ENV, process.env[EDGE_ALL_DEPENDENCIES_ENV], fallback);
+}
+
+/** Conditions only a server-side edge runtime resolves: a build that sets one is an edge build. */
+export const EDGE_RUNTIME_CONDITIONS: readonly string[] = Object.freeze(['workerd', 'edge-light']);
 
 /** Whether `PATCHSTACK_PROBES` switches build-time instrumentation off. */
 export function probesDisabled(): boolean {
