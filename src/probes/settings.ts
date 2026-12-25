@@ -6,6 +6,9 @@
 //   PATCHSTACK_PROBES_RETURN=1                      also compile return-value probes in
 //   PATCHSTACK_PROBES_PATCH_SITES=qs,profile:nextjs which files get patch sites: `*` (or `1`) every
 //                                                   instrumented file, `0` none; default DEFAULT_PATCH_SITES
+//   PATCHSTACK_PROBES_ADVISORY_LOOKUP=0             the build integrations and `probes instrument` keep to
+//                                                   the bundled advisory list (advisory-list.ts reads it,
+//                                                   with `probes.advisoryLookup` of the config file)
 //
 //   .patchstackrc.json: { "probes": { "include": ["profile:nextjs"], "exclude": [], "returnProbes": false,
 //                                     "patchSites": ["profile:advisories", "my-parser"] } }

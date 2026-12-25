@@ -24,7 +24,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
-import { ProbeBuildSession, probesDisabled, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
+import { advisoryListDigest, type AdvisoryList } from './advisory-list.js';
+import { ProbeBuildSession, advisoryListFor, probesDisabled, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { browserOriginal, onDiskOriginal } from './disk.js';
 import { includedPackageNames } from './include.js';
 
@@ -41,6 +42,8 @@ export interface ViteProbeOptions extends ProbeBuildOptions {
    * lose them), so it is the app's choice. External packages get probes from `probes instrument`.
    */
   bundleDependencies?: boolean;
+  /** The project folder the advisory list is looked up for. Default: Vite's `root`, else the working directory. */
+  advisoryRoot?: string;
 }
 
 /**
@@ -52,6 +55,7 @@ export interface ViteProbeOptions extends ProbeBuildOptions {
 const KEEP_EXTERNAL = new Set(['mongoose', 'sequelize', '@mikro-orm/core', '@payloadcms/drizzle', 'protobufjs', 'jspdf', 'next-auth', '@adonisjs/bodyparser', 'sharp', 'mysql2']);
 
 interface UserConfigLike {
+  root?: string;
   ssr?: { noExternal?: unknown };
 }
 
@@ -71,12 +75,15 @@ interface ResolvedConfigLike {
   root?: string;
   /** `serve` under `vite dev`. */
   command?: string;
+  /** Vite: `build.ssr` is set for a server build before the environment API. */
+  build?: { ssr?: unknown };
   ssr?: { target?: string };
   resolve?: { conditions?: string[] };
-  build?: { ssr?: unknown };
 }
 
 const META = 'patchstackProbes';
+/** The digest of the advisory list a module was transformed under. */
+const META_LIST = 'patchstackProbesList';
 // What a module's transform was made for: a build that reuses a cached module (Rollup's `cache`, a
 // server build's cache handed to the browser build) transforms it again unless it was made the same way.
 const BUILD_META = 'patchstackProbesBuild';
@@ -94,17 +101,17 @@ export interface ProbePlugin {
     this: { meta?: { rolldownVersion?: string } } | void,
     config: UserConfigLike,
     env: { command?: string },
-  ): { ssr: { noExternal: string[] } } | DevConfig | null;
+  ): Promise<{ ssr: { noExternal: string[] } } | DevConfig | null>;
   buildEnd(error?: unknown): void;
   configResolved(config: ResolvedConfigLike): void;
-  buildStart(this: PluginContextLike): void;
+  buildStart(this: PluginContextLike): Promise<void>;
+  shouldTransformCachedModule(this: PluginContextLike, module: { id: string; meta?: Record<string, unknown> }): boolean;
   transform(
     this: PluginContextLike,
     code: string,
     id: string,
     options?: { ssr?: boolean },
   ): { code?: string; map?: unknown; meta: Record<string, unknown> } | null;
-  shouldTransformCachedModule(this: PluginContextLike, module: { id: string; meta?: Record<string, unknown> }): boolean;
   intro(this: PluginContextLike): string;
   renderStart(this: PluginContextLike, output: { format?: string }): void;
   generateBundle(this: PluginContextLike): void;
@@ -172,12 +179,25 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
     if (config.build !== undefined) return Boolean(config.build.ssr);
     return true;
   };
-  // The options that change what a transform makes. Functions are left out: they cannot be compared.
-  const settings = JSON.stringify(options, (key, value) => (typeof value === 'function' ? undefined : value));
+  // The options that change what a transform makes. Functions are left out: they cannot be compared. An
+  // explicit advisory list goes in as its digest: every module's metadata carries this, and a list of
+  // thousands of packages would make each one megabytes.
+  const settings = JSON.stringify(options, (key, value) =>
+    typeof value === 'function' ? undefined : key === 'advisoryList' && value !== null && typeof value === 'object' && options.advisoryList === value ? { digest: advisoryListDigest(value as AdvisoryList) } : value,
+  );
+  // One key per environment kind, target and on/off: worked out once, not for every module.
+  const buildKeys = new Map<string, string>();
   /** What a transform in this build, for this module's environment, is made for. */
   const buildKey = (ctx: PluginContextLike, transformOptions?: { ssr?: boolean }) => {
     const server = isServer(ctx, transformOptions);
-    return JSON.stringify([server ? 'server' : 'browser', server ? targetOf(ctx) : null, probesDisabled(), settings]);
+    const parts = [server ? 'server' : 'browser', server ? targetOf(ctx) : null, probesDisabled()] as const;
+    const memo = parts.join('|');
+    let key = buildKeys.get(memo);
+    if (key === undefined) {
+      key = JSON.stringify([...parts, settings]);
+      buildKeys.set(memo, key);
+    }
+    return key;
   };
   const targetOf = (ctx: PluginContextLike): ProbeTarget => {
     if (options.target) return options.target;
@@ -187,10 +207,24 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
     if (conditions.some((c) => EDGE_CONDITIONS.includes(c)) || config.ssr?.target === 'webworker') return 'edge';
     return 'node';
   };
+  // The advisory list, looked up at each build start through the lookup's own memo, so a watch-mode
+  // rebuild after the lockfile or the answer changed uses the new one. Its digest goes into each module's
+  // metadata: a module Rollup cached under another list is transformed again.
+  let advisoryList: AdvisoryList | undefined = options.advisoryList;
+  let digest: string | null = advisoryList ? advisoryListDigest(advisoryList) : null;
+  // The environments whose build found the list changed since their last one.
+  const listChanged = new Set<string>();
+  const list = async (root: string | undefined) => {
+    if (options.advisoryList) return options.advisoryList;
+    const found = await advisoryListFor(options, options.advisoryRoot ?? root ?? process.cwd());
+    advisoryList = found;
+    digest = advisoryListDigest(found);
+    return found;
+  };
   const session = (ctx: PluginContextLike) => {
     let s = sessions.get(envKey(ctx));
     if (!s) {
-      s = new ProbeBuildSession(options, targetOf(ctx));
+      s = new ProbeBuildSession(advisoryList ? { ...options, advisoryList } : options, targetOf(ctx));
       sessions.set(envKey(ctx), s);
     }
     return s;
@@ -199,7 +233,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
   return {
     name: 'patchstack:probes',
     enforce: 'pre',
-    config(user, env) {
+    async config(user, env) {
       serving = env?.command === 'serve';
       if (serving) {
         if (options.client === true) return null;
@@ -208,9 +242,11 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       }
       if (probesDisabled() || options.bundleDependencies !== true || env?.command !== 'build') return null;
       if (user?.ssr?.noExternal !== undefined) return null;
-      // Package names only: a file pattern or profile bundles its package. `*` keeps the default list.
+      // Package names only: a file pattern or profile bundles its package. `*` keeps the default list,
+      // with the packages the advisory lookup added.
       const include = Array.isArray(options.include) ? options.include : ['*'];
-      bundling = [...new Set([...includedPackageNames(include), ...(include.includes('*') ? ADVISORY_PACKAGES.filter((name) => !KEEP_EXTERNAL.has(name)) : [])])];
+      const added = include.includes('*') ? (await list(user?.root)).packages : [];
+      bundling = [...new Set([...includedPackageNames(include), ...(include.includes('*') ? [...ADVISORY_PACKAGES, ...added].filter((name) => !KEEP_EXTERNAL.has(name)) : [])])];
       return { ssr: { noExternal: [...bundling] } };
     },
     buildEnd(error) {
@@ -222,19 +258,20 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       config = resolved ?? {};
       if (config.command !== undefined) serving = config.command === 'serve';
     },
-    buildStart() {
+    async buildStart() {
       if (serving) return;
       // A fresh map per build. In watch mode Rollup reuses the transformed output of unchanged modules; the
       // map is rebuilt from the module metadata at the end, so those keep their entries.
       sessions.delete(envKey(this));
       collected.delete(envKey(this));
+      listChanged.delete(envKey(this));
+      // Only a build that gets probes looks the list up: never a client build.
+      const consumer = this.environment?.config?.consumer;
+      const server = options.client === true || (consumer !== undefined ? consumer === 'server' : config.build === undefined || Boolean(config.build.ssr));
+      const before = digest;
+      if (!probesDisabled() && server) await list(config.root);
+      if (before !== null && digest !== before) listChanged.add(envKey(this));
       session(this);
-    },
-    // A module Rollup kept from an earlier build (its `cache`) is used as it is only where it was
-    // transformed the same way: a server build's module, with probes in it, is made again for a browser
-    // build, which takes the original.
-    shouldTransformCachedModule({ meta }) {
-      return meta?.[BUILD_META] !== buildKey(this);
     },
     transform(code, id, transformOptions) {
       if (serving) {
@@ -242,8 +279,9 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
         const original = browserOriginal(id.split('?')[0]!);
         return original === null ? null : { code: original, map: null, meta: {} };
       }
-      // Every module is marked with what its transform was made for, the ones left as they are too.
-      const made = { [BUILD_META]: buildKey(this, transformOptions) };
+      // Every module is marked with what its transform was made for, the ones left as they are too: in a
+      // server build that includes the advisory list, which decides what is left out.
+      const made: Record<string, unknown> = { [BUILD_META]: buildKey(this, transformOptions) };
       if (!isServer(this, transformOptions)) {
         // A dependency `probes instrument` changed on disk goes into a browser bundle as it was, with
         // probes on or off: the files stay changed until `probes instrument` runs again.
@@ -252,6 +290,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
         return original === null ? { meta: made } : { code: original, map: null, meta: made };
       }
       if (probesDisabled()) return { meta: made };
+      if (digest !== null) made[META_LIST] = digest;
       const s = session(this);
       const file = s.wants(id);
       if (!file) {
@@ -260,6 +299,16 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       }
       const out = s.transform(code, file);
       return out ? { code: out.code, map: out.map ?? null, meta: { ...made, ...(out.record ? { [META]: out.record } : {}) } } : { meta: made };
+    },
+    // A module Rollup kept from an earlier build (its `cache`) is used as it is only where it was
+    // transformed the same way: a server build's module, with probes in it, is made again for a browser
+    // build, which takes the original. A server build's dependency cached under another advisory list, or
+    // under none it recorded, is transformed again: the list may now take it in, or give it another tier.
+    shouldTransformCachedModule({ id, meta }) {
+      if (meta?.[BUILD_META] !== buildKey(this)) return true;
+      if (probesDisabled() || !isServer(this) || !/[\\/]node_modules[\\/]/.test(id)) return false;
+      if (listChanged.has(envKey(this))) return true;
+      return digest !== null && meta?.[META_LIST] !== digest;
     },
     renderStart(output) {
       collected.delete(envKey(this));

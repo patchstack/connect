@@ -273,37 +273,37 @@ describe('Vite plugin', () => {
     // By default nothing changes in what Vite bundles: an external dependency stays external.
     const untouched = await build('untouched', patchstackProbes({ include: ['edgecases', 'kept'] }));
     expect(untouched).toMatch(/from ["']edgecases["']/);
-    expect(patchstackProbes().config({}, { command: 'build' })).toBeNull();
+    expect(await patchstackProbes().config({}, { command: 'build' })).toBeNull();
     const bundled = await build('default', patchstackProbes({ include: ['edgecases', 'kept'], bundleDependencies: true }), { external: ['kept'] });
     expect(bundled).toContain('edgecases@1.0.0:index.js:');
     // What the config keeps external stays external.
     expect(bundled).toMatch(/from ["']kept["']/);
     expect(await build('unlisted', patchstackProbes({ include: ['other'], bundleDependencies: true }))).toMatch(/from ["']edgecases["']/);
     // Asked to bundle, it bundles the packages with advisories, less those that load parts of themselves by name.
-    const defaults = patchstackProbes({ bundleDependencies: true }).config({}, { command: 'build' })!.ssr.noExternal as string[];
+    const defaults = (await patchstackProbes({ bundleDependencies: true }).config({}, { command: 'build' }))!.ssr.noExternal as string[];
     expect(defaults).toEqual(expect.arrayContaining(['qs', 'liquidjs', 'jsonata', 'handlebars']));
     expect(ADVISORY_PACKAGES.filter((n) => !defaults.includes(n)).sort()).toEqual(['@adonisjs/bodyparser', '@mikro-orm/core', '@payloadcms/drizzle', 'jspdf', 'mongoose', 'mysql2', 'next-auth', 'protobufjs', 'sequelize', 'sharp']);
-    expect((patchstackProbes({ include: ['*', 'mongoose'], bundleDependencies: true }).config({}, { command: 'build' })!.ssr.noExternal as string[])).toContain('mongoose');
+    expect(((await patchstackProbes({ include: ['*', 'mongoose'], bundleDependencies: true }).config({}, { command: 'build' }))!.ssr.noExternal as string[])).toContain('mongoose');
     const external = await build('external', patchstackProbes({ bundleDependencies: false }));
     expect(external).not.toContain('edgecases@1.0.0');
-    expect(patchstackProbes({ bundleDependencies: true }).config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();
+    expect(await patchstackProbes({ bundleDependencies: true }).config({ ssr: { noExternal: ['x'] } }, { command: 'build' })).toBeNull();
     // A failed build that bundled dependencies says how to keep them external.
     const warned: string[] = [];
     const warn = console.warn;
     console.warn = (message: string) => warned.push(message);
     try {
       const plugin = patchstackProbes({ bundleDependencies: true });
-      plugin.config({}, { command: 'build' });
+      await plugin.config({}, { command: 'build' });
       plugin.buildEnd(new Error('MISSING_EXPORT'));
     } finally {
       console.warn = warn;
     }
     expect(warned[0]).toContain('bundleDependencies: false');
     // Under `vite dev` it bundles nothing; it only gives the dependency prebundling the originals.
-    expect(patchstackProbes({ bundleDependencies: true }).config({}, { command: 'serve' })).not.toHaveProperty('ssr');
-    expect(patchstackProbes().config.call({ meta: { rolldownVersion: '1.0.0' } }, {}, { command: 'serve' })).toEqual({ optimizeDeps: { rolldownOptions: { plugins: [expect.objectContaining({ name: 'patchstack:probes-originals' })] } } });
-    expect(patchstackProbes().config.call({ meta: {} }, {}, { command: 'serve' })).toEqual({ optimizeDeps: { esbuildOptions: { plugins: [expect.objectContaining({ name: 'patchstack:probes-originals' })] } } });
-    expect(patchstackProbes({ client: true }).config({}, { command: 'serve' })).toBeNull();
+    expect(await patchstackProbes({ bundleDependencies: true }).config({}, { command: 'serve' })).not.toHaveProperty('ssr');
+    expect(await patchstackProbes().config.call({ meta: { rolldownVersion: '1.0.0' } }, {}, { command: 'serve' })).toEqual({ optimizeDeps: { rolldownOptions: { plugins: [expect.objectContaining({ name: 'patchstack:probes-originals' })] } } });
+    expect(await patchstackProbes().config.call({ meta: {} }, {}, { command: 'serve' })).toEqual({ optimizeDeps: { esbuildOptions: { plugins: [expect.objectContaining({ name: 'patchstack:probes-originals' })] } } });
+    expect(await patchstackProbes({ client: true }).config({}, { command: 'serve' })).toBeNull();
   }, 60_000);
 
   it('instruments the server build and leaves the client build alone', async () => {
@@ -512,7 +512,7 @@ describe('webpack and Next.js', () => {
     const [node, edge] = rules['*.mjs'];
     expect(node.condition).toEqual({ all: ['foreign', 'node'] });
     expect(edge.condition).toEqual({ all: ['foreign', 'edge-light'] });
-    expect(node.loaders[0].options).toEqual({ include: ['qs'], target: 'node', standalone: true });
+    expect(node.loaders[0].options).toEqual({ include: ['qs'], advisoryRoot: process.cwd(), target: 'node', standalone: true });
     expect(edge.loaders[0].options.target).toBe('edge');
     // Loader options must survive Next.js serialising them for its workers.
     expect(JSON.parse(JSON.stringify(rules))).toEqual(rules);
@@ -920,7 +920,7 @@ describe('Nitro and Nuxt modules', () => {
     expect(listed.nitro.options.noExternals).toBeUndefined();
   });
 
-  it("instrument the traced dependencies Nitro copies beside the output, once the build is written", () => {
+  it("instrument the traced dependencies Nitro copies beside the output, once the build is written", async () => {
     const { dir, remove } = scratchDir('nitro-output');
     try {
       const pkg = join(dir, 'server', 'node_modules', 'qs');
@@ -932,7 +932,7 @@ describe('Nitro and Nuxt modules', () => {
       const log = console.log;
       console.log = () => {};
       try {
-        hooks.compiled!(nitro);
+        await hooks.compiled!(nitro);
       } finally {
         console.log = log;
       }

@@ -394,7 +394,7 @@ function isWorkspaceEntry(value: unknown): boolean {
  * cannot tell a comma in a string from a comma in the structure, and integrity hashes are strings full of
  * characters that look structural.
  */
-function stripTrailingCommas(source: string): string {
+export function stripTrailingCommas(source: string): string {
   const out: string[] = [];
   let inString = false;
   let pendingComma = -1; // index in `out` of a comma not yet known to be trailing

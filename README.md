@@ -1342,6 +1342,15 @@ npx @patchstack/connect probes lint rules.json   # check probe rules before deli
 npx @patchstack/connect protect --check          # includes a section on the probes
 ```
 
+With a site credential, the build plugins and `probes instrument` ask the Patchstack API which of the
+app's locked package versions have advisories, sending only the names and exact versions of packages the
+lockfile records as installed from the public npm registry (never workspace, local, git or
+private-registry packages), and give those packages the full probe tier on top of the list bundled with
+the release. The
+answer is cached in `node_modules/.cache/patchstack/`; any failure keeps the bundled list and never fails
+the build. `advisoryLookup: false`, `--no-advisory-lookup` or `PATCHSTACK_PROBES_ADVISORY_LOOKUP=0` keep to
+the bundled list and send nothing (see [docs/dormant-probes.md](docs/dormant-probes.md)).
+
 `PATCHSTACK_PROBES=off` switches everything off; `--remove-probes` on `protect` undoes the wiring and
 restores the files. A block throws only inside a request, where the guard answers it with 403; outside one
 it is reported. Each rule has a CPU budget per request, and a rule that does not block pauses when it uses

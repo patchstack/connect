@@ -21,9 +21,84 @@ import {
   unionProbeSettings,
   type AppProbeSettings,
   type DiskProbeResult,
+  type RecordedAdvisories,
 } from './disk.js';
+import type { AdvisoryList } from './advisory-list.js';
 import { DEFAULT_PATCH_SITES, includeEntryProblem } from './include.js';
+import { lockfileDigest } from './locked-packages.js';
 import { patchSitesSetting, probeSettings } from './settings.js';
+import { PROBE_CONTRACT } from '../protect/probes/probe-contract.js';
+
+/**
+ * What one command reads once, however many applications share a folder: each application's step and
+ * targets (one resolution of its dependency closure), the applications of each folder, each workspace's
+ * index of the folders its applications work on, each folder's record, and each lockfile folder's
+ * digest. One command's
+ * lookups and its reconcile share it, so a workspace of n applications costs n reads, not n squared.
+ */
+export interface WorkspaceContext {
+  steps: Map<string, string | null>;
+  /** Each application's `instrumentTargets`. */
+  targets: Map<string, string[]>;
+  apps: Map<string, string[]>;
+  /** Each workspace root's `consumersIndex`. */
+  consumers: Map<string, Map<string, string[]>>;
+  /** Each node_modules folder's record, parsed (see `recordedProbeSettings`); cleared when it is written. */
+  records: Map<string, unknown>;
+  /** Each lockfile folder's digest (see `lockfileDigest`). */
+  digests: Map<string, string | null>;
+  /** The time the command started: what an empty lookup's expiry is held against. */
+  now: number;
+}
+
+export function workspaceContext(now: number = Date.now()): WorkspaceContext {
+  return { steps: new Map(), targets: new Map(), apps: new Map(), consumers: new Map(), records: new Map(), digests: new Map(), now };
+}
+
+/**
+ * How long a lookup that gave nothing holds for an application that has not built since: the default
+ * lifetime of an answer, so an advisory published in the meantime is looked up again.
+ */
+export const EMPTY_ADVISORY_MS = PROBE_CONTRACT.advisory_lookup.limits.defaultTtl * 1000;
+
+/** At most this many advisory lookups at once, for the applications a build looks up for. */
+export const LOOKUP_CONCURRENCY = 4;
+
+/**
+ * `lookup` for each of `apps`, at most `limit` at once; the lists by application. A workspace of many
+ * applications neither waits for each in turn nor sends them all at once.
+ */
+export async function lookupForApps(apps: readonly string[], lookup: (app: string) => Promise<AdvisoryList>, limit: number = LOOKUP_CONCURRENCY): Promise<Map<string, AdvisoryList>> {
+  const out = new Map<string, AdvisoryList>();
+  let next = 0;
+  const worker = async () => {
+    while (next < apps.length) {
+      const app = apps[next++]!;
+      out.set(app, await lookup(app));
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), apps.length) }, worker));
+  return out;
+}
+
+/** `instrumentTargets`, once per application for whoever passes a context. */
+export function targetsOf(app: string, context?: WorkspaceContext): string[] {
+  if (context === undefined) return instrumentTargets(app);
+  const key = resolve(app);
+  let found = context.targets.get(key);
+  if (found === undefined) {
+    found = instrumentTargets(app);
+    context.targets.set(key, found);
+  }
+  return [...found];
+}
+
+/** `ownInstrumentStep`, once per application for whoever passes a context. */
+function stepOf(app: string, context?: WorkspaceContext): string | null {
+  if (context === undefined) return ownInstrumentStep(app);
+  if (!context.steps.has(app)) context.steps.set(app, ownInstrumentStep(app));
+  return context.steps.get(app)!;
+}
 
 /** A script part that runs `probes instrument`, through the bin or `npx`. */
 export const NAMES_INSTRUMENT = /\bpatchstack-connect probes instrument\b|@patchstack\/connect probes instrument\b/;
@@ -66,14 +141,18 @@ export function ownInstrumentStep(dir: string): string | null {
  * workspace's applications that need it at run time (see `instrumentTargets`): each build there
  * instruments for itself and for them. Absolute paths, sorted.
  */
-export function instrumentingApps(target: string): string[] {
+export function instrumentingApps(target: string, context?: WorkspaceContext): string[] {
   const root = resolve(target);
+  const known = context?.apps.get(root);
+  if (known !== undefined) return [...known];
   const apps = new Set<string>();
-  if (ownInstrumentStep(root) !== null) apps.add(root);
+  if (stepOf(root, context) !== null) apps.add(root);
   const members = workspacePackageDirs(root);
-  for (const dir of members) if (ownInstrumentStep(dir) !== null) apps.add(resolve(dir));
-  if (members.length === 0) for (const app of linkingApps(root)) apps.add(app);
-  return [...apps].sort();
+  for (const dir of members) if (stepOf(resolve(dir), context) !== null) apps.add(resolve(dir));
+  if (members.length === 0) for (const app of linkingApps(root, context)) apps.add(app);
+  const out = [...apps].sort();
+  context?.apps.set(root, out);
+  return [...out];
 }
 
 function realDir(dir: string): string {
@@ -90,13 +169,13 @@ function realDir(dir: string): string {
  * from them (an application needs a library that needs it). None for a folder the workspace does not
  * declare as one of its packages, which costs no dependency walk.
  */
-function linkingApps(library: string): string[] {
+function linkingApps(library: string, context?: WorkspaceContext): string[] {
   const real = realDir(library);
   for (let up = dirname(resolve(library)), i = 0; up !== dirname(up) && i < 8; up = dirname(up), i++) {
     const members = workspacePackageDirs(up);
     if (members.length === 0) continue;
     if (!members.some((dir) => realDir(dir) === real)) return [];
-    return consumersIndex(up, members).get(real) ?? [];
+    return consumersIndex(up, members, context).get(real) ?? [];
   }
   return [];
 }
@@ -106,17 +185,20 @@ function linkingApps(library: string): string[] {
  * path) and the applications that work on it: one resolution of each application's dependency closure,
  * read back for every folder asked about.
  */
-export function consumersIndex(root: string, members: readonly string[] = workspacePackageDirs(root)): Map<string, string[]> {
+export function consumersIndex(root: string, members: readonly string[] = workspacePackageDirs(root), context?: WorkspaceContext): Map<string, string[]> {
+  const known = context?.consumers.get(resolve(root));
+  if (known !== undefined) return known;
   const index = new Map<string, string[]>();
-  const apps = [root, ...members].map((dir) => resolve(dir)).filter((app) => ownInstrumentStep(app) !== null);
+  const apps = [root, ...members].map((dir) => resolve(dir)).filter((app) => stepOf(app, context) !== null);
   for (const app of new Set(apps)) {
-    for (const target of instrumentTargets(app)) {
+    for (const target of targetsOf(app, context)) {
       const real = realDir(target);
       const list = index.get(real);
       if (list === undefined) index.set(real, [app]);
       else if (!list.includes(app)) list.push(app);
     }
   }
+  context?.consumers.set(resolve(root), index);
   return index;
 }
 
@@ -187,17 +269,61 @@ function usable(settings: AppProbeSettings): AppProbeSettings {
 
 /**
  * What the application at `app` asks for in the `node_modules` at `target`: what its last run recorded
- * there, where its step is still the one it ran; else what its step says.
+ * there, where its step is still the one it ran; else what its step says. With what the API's advisory
+ * lookup added for it in that run, where its step and the lockfiles it was looked up for are unchanged.
  */
-export function appProbeSettings(target: string, app: string, env: Record<string, string | undefined> = process.env): AppProbeSettings {
-  const step = ownInstrumentStep(app);
-  const entry = recordedProbeSettings(target, app);
-  return entry !== null && entry.step === step ? usable(entry.settings) : stepSettings(app, step, env);
+export function appProbeSettings(target: string, given: string, env: Record<string, string | undefined> = process.env, context: WorkspaceContext = workspaceContext()): { settings: AppProbeSettings; advisory?: RecordedAdvisories } {
+  const app = resolve(given);
+  const step = stepOf(app, context);
+  const entry = recordedProbeSettings(target, app, context.records);
+  if (entry === null || entry.step !== step) return { settings: stepSettings(app, step, env) };
+  const held = entry.advisory !== undefined && (entry.advisory.expires === undefined || entry.advisory.expires > context.now);
+  const advisory = held && entry.advisory!.lockfile === lockfileDigest(app, context.digests) ? entry.advisory : undefined;
+  return { settings: usable(entry.settings), ...(advisory ? { advisory } : {}) };
+}
+
+/**
+ * The applications other than `self` that run `probes instrument` wherever it works for `dir`, with no
+ * advisory list recorded for their current step and lockfiles, and whose step looks one up: the ones a
+ * build looks the list up for, as their own build would.
+ */
+export function appsWithoutAdvisories(dir: string, self: string | null, env: Record<string, string | undefined> = process.env, context: WorkspaceContext = workspaceContext()): string[] {
+  const out = new Set<string>();
+  const own = self === null ? null : resolve(self);
+  for (const target of targetsOf(dir, context)) {
+    for (const app of instrumentingApps(target, context)) {
+      if (app === own || out.has(app)) continue;
+      if (stepFlags(stepOf(app, context) ?? '').has('no-advisory-lookup')) continue;
+      if (appProbeSettings(target, app, env, context).advisory === undefined) out.add(app);
+    }
+  }
+  return [...out];
+}
+
+/**
+ * One advisory list for the folder: what each application's lookup added, together. Undefined where none
+ * added anything (the bundled list).
+ */
+function unionAdvisories(own: AdvisoryList | undefined, recorded: readonly (RecordedAdvisories | undefined)[]): AdvisoryList | undefined {
+  // A lookup that gave nothing adds nothing: it is recorded only so that it is not looked up again.
+  const lists = [...(own ? [own] : []), ...recorded.filter((one): one is RecordedAdvisories => one !== undefined && (one.packages.length > 0 || one.returnProbes.length > 0))];
+  if (lists.length === 0) return undefined;
+  if (lists.length === 1 && own) return own;
+  const all = (pick: (one: { packages: string[]; returnProbes: string[] }) => string[]) => [...new Set(lists.flatMap(pick))].sort();
+  return { source: own?.source ?? 'cache', packages: all((one) => one.packages), returnProbes: all((one) => one.returnProbes) };
 }
 
 export interface ReconcileOptions {
-  /** A build's own `probes instrument`: the application that runs it and what it asks for, recorded for the others. */
-  run?: { app: string; settings: AppProbeSettings };
+  /**
+   * A build's own `probes instrument`: the application that runs it, what it asks for, and the advisory
+   * list its lookup gave, recorded for the others.
+   */
+  run?: { app: string; settings: AppProbeSettings; advisoryList?: AdvisoryList };
+  /**
+   * Advisory lists looked up now for other applications with none recorded for their current lockfiles
+   * (see `appsWithoutAdvisories`): an application that has not built since an install still gets its tier.
+   */
+  lookups?: ReadonlyMap<string, AdvisoryList>;
   /** Put back every original first: what a removal does, and a build before its bundler reads the folder. */
   restore?: boolean;
   /** `false` leaves the folder with its originals (`probes restore` before a build). Default true. */
@@ -208,6 +334,8 @@ export interface ReconcileOptions {
   removed?: readonly string[];
   dryRun?: boolean;
   env?: Record<string, string | undefined>;
+  /** What this command already read (see `WorkspaceContext`); a new one where none is given. */
+  context?: WorkspaceContext;
 }
 
 export interface ReconcileResult {
@@ -230,23 +358,45 @@ export interface ReconcileResult {
  */
 export function reconcileWorkspace(target: string, options: ReconcileOptions = {}): ReconcileResult {
   const env = options.env ?? process.env;
+  const context = options.context ?? workspaceContext();
   const removed = new Set((options.removed ?? []).map((dir) => resolve(dir)));
   const restored = options.restore && !options.dryRun ? restoreOnDisk(target) : null;
-  if (removed.size > 0 && !options.dryRun) forgetProbeSettings(target, [...removed]);
+  if (removed.size > 0 && !options.dryRun) {
+    forgetProbeSettings(target, [...removed]);
+    context.records.clear();
+  }
   if (options.instrument === false) return { target, apps: [], restored, result: null };
   const self = options.run ? resolve(options.run.app) : null;
-  const others = instrumentingApps(target).filter((app) => app !== self && !removed.has(app));
+  target = resolve(target);
+  const others = instrumentingApps(target, context).filter((app) => app !== self && !removed.has(app));
   const apps = [...(self !== null ? [self] : []), ...others].sort();
   if (apps.length === 0) return { target, apps, restored, result: null };
   // In the applications' order, whichever of them runs: the folder's settings come out the same each time.
-  const settingsOf = (app: string) => (app === self ? options.run!.settings : appProbeSettings(target, app, env));
-  let settings = unionProbeSettings(apps.map(settingsOf));
-  settings = keepPatchSites(target, apps, apps.map(settingsOf), settings);
+  const each = apps.map((app) => (app === self ? { settings: options.run!.settings } : appProbeSettings(target, app, env, context)));
+  const looked = (app: string): RecordedAdvisories | undefined => {
+    const list = options.lookups?.get(app);
+    return list === undefined ? undefined : { lockfile: '', packages: list.packages, returnProbes: list.returnProbes };
+  };
+  const advisoryList = unionAdvisories(options.run?.advisoryList, each.map((one, i) => one.advisory ?? (apps[i] === self ? undefined : looked(apps[i]!))));
+  const all = each.map((one) => one.settings);
+  let settings = unionProbeSettings(all);
+  settings = keepPatchSites(target, apps, all, settings);
   if (options.exclude !== undefined && options.exclude.length > 0) settings = { ...settings, exclude: [...new Set([...(settings.exclude ?? []), ...options.exclude])] };
   const alone = apps.length === 1 && apps[0] === resolve(target);
-  const result = instrumentOnDisk(target, { ...(alone ? {} : { appDir: apps }), ...settings, dryRun: options.dryRun === true });
+  const result = instrumentOnDisk(target, { ...(alone ? {} : { appDir: apps }), ...settings, dryRun: options.dryRun === true, ...(advisoryList ? { advisoryList } : {}) });
   if (options.run && !options.dryRun && result.roots.length > 0) {
-    recordProbeSettings(target, options.run.app, { step: ownInstrumentStep(options.run.app), settings: options.run.settings });
+    const list = options.run.advisoryList;
+    // A list with packages holds while its lockfiles are unchanged; an answer that gave nothing (from the
+    // API or its cache, not the bundled list) holds for a while, so the other builds do not ask again.
+    const added = list !== undefined && (list.packages.length > 0 || list.returnProbes.length > 0);
+    const answered = list !== undefined && (list.source === 'api' || list.source === 'cache');
+    const lockfile = added || answered ? lockfileDigest(self!, context.digests) : null;
+    recordProbeSettings(target, self!, {
+      step: stepOf(self!, context),
+      settings: options.run.settings,
+      ...(lockfile !== null ? { advisory: { lockfile, packages: [...list!.packages], returnProbes: [...list!.returnProbes], ...(added ? {} : { expires: context.now + EMPTY_ADVISORY_MS }) } } : {}),
+    });
+    context.records.clear();
   }
   return { target, apps, restored, result };
 }
@@ -286,14 +436,17 @@ function keepPatchSites(target: string, apps: readonly string[], all: readonly A
  * compiler) is named in `errors`, and the others are still done.
  */
 export function reconcileTargets(dirs: string | readonly string[], options: ReconcileOptions = {}): { results: ReconcileResult[]; errors: string[] } {
+  // One context for every target: a package's and its workspace root's share the applications' steps,
+  // targets and the workspace's index of them.
+  const shared = { ...options, context: options.context ?? workspaceContext() };
   const targets = new Map<string, string>();
   for (const one of typeof dirs === 'string' ? [dirs] : dirs) {
-    for (const target of instrumentTargets(one)) if (!targets.has(resolve(target))) targets.set(resolve(target), target);
+    for (const target of targetsOf(one, shared.context)) if (!targets.has(resolve(target))) targets.set(resolve(target), target);
   }
   const out = { results: [] as ReconcileResult[], errors: [] as string[] };
   for (const target of targets.values()) {
     try {
-      out.results.push(reconcileWorkspace(target, options));
+      out.results.push(reconcileWorkspace(target, shared));
     } catch (error) {
       out.errors.push(error instanceof Error ? error.message : String(error));
     }

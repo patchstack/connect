@@ -48,4 +48,26 @@ describe('the webpack loader on files its build does not instrument', () => {
       remove();
     }
   });
+
+  it('with an advisory list of thousands of packages, builds one filter for every file of a rule', () => {
+    const { dir, remove } = scratchDir('loader-excluded-list');
+    try {
+      const pkg = join(dir, 'node_modules', 'other');
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'other', version: '1.0.0' }));
+      const packages = Array.from({ length: 5000 }, (_, i) => `pkg-${i}`);
+      // As webpack gives it: one options object for every module of the rule.
+      const options = { include: ['pkg-0'], target: 'node', advisoryList: { source: 'api', packages, returnProbes: packages.slice(0, 500) } };
+      const plain = 'export function f(a) { return a + 1; }\n';
+      const before = filters.built;
+      for (let i = 0; i < 100; i++) {
+        let out: string | undefined;
+        loader.call({ resourcePath: join(pkg, `m${i}.js`), getOptions: () => options, _module: { buildInfo: {} }, callback: (error: Error | null, code?: string) => { if (error) throw error; out = code; } } as never, plain);
+        expect(out).toBe(plain);
+      }
+      expect(filters.built - before).toBe(1);
+    } finally {
+      remove();
+    }
+  });
 });

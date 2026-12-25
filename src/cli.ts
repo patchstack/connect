@@ -222,6 +222,12 @@ Usage:
                                                      realtime. --best-effort: warn and exit 0
                                                      where it cannot instrument (what the installer
                                                      writes, so it never fails a build or install)
+                                                     With a site credential it asks the API which
+                                                     locked package versions have advisories (names
+                                                     and versions of public npm registry packages
+                                                     only) and gives them the advisory tier;
+                                                     --no-advisory-lookup keeps to the bundled list
+                                                     and sends nothing
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
                                                      --best-effort: warn and exit 0 where it cannot
                                                      (what the installer writes before a build)
@@ -2643,11 +2649,16 @@ function yarnPnp(dir: string): boolean {
 }
 
 /**
- * `probes instrument|restore [dir]`: dormant probes on disk. Local only: it reads and writes the
- * dependency folder and sends nothing. `probes lint <file>` checks a probe rule file.
+ * `probes instrument|restore [dir]`: dormant probes on disk. It reads and writes the dependency folder;
+ * with a site credential, `instrument` sends the API the names and versions of the packages the lockfile
+ * records as installed from the public npm registry, for the advisory list (see probes/advisory-list.ts),
+ * unless `--no-advisory-lookup`. `probes lint <file>` checks a probe rule file.
  */
 async function runProbesCommand(args: ParsedArgs): Promise<number> {
-  const [action, dir = '.'] = args.positional;
+  const [action, given = '.'] = args.positional;
+  // Absolute from here on: every folder this works out (the lockfile above an application, a workspace
+  // root, the record of each application) is found by walking up from it, which a relative `.` cannot do.
+  const dir = path.resolve(given);
   const list = (name: string) => {
     const value = getStringFlag(args.flags, name);
     return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
@@ -2724,8 +2735,20 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     }
     for (const problem of patchProblems) console.warn(`patchstack probes instrument: patch sites: ${problem.replace(/^patchSites: /, '')}.`);
     if (include !== undefined && include.length === 0) return failed('--include: no usable entry');
+    // The packages the API reports advisories for in the app's locked versions, once for every target.
+    const { resolveAdvisoryList } = await import('./probes/advisory-list.js');
+    const advisoryList = await resolveAdvisoryList({ cwd: dir, ...(args.flags.has('no-advisory-lookup') ? { advisoryLookup: false } : {}) });
+    // The other applications that instrument the same folders, with no list recorded for their lockfiles
+    // (none has built since an install changed them): looked up as their own build would, from the cache
+    // where it can.
+    // A few at a time, and with what reconcile reads after them read once (steps, records, lockfiles).
+    const { appsWithoutAdvisories, lookupForApps, targetsOf, workspaceContext } = await import('./probes/workspace.js');
+    const context = workspaceContext();
+    const lookups = args.flags.has('no-advisory-lookup')
+      ? new Map<string, Awaited<ReturnType<typeof resolveAdvisoryList>>>()
+      : await lookupForApps(appsWithoutAdvisories(dir, dir, process.env, context), (app) => resolveAdvisoryList({ cwd: app }));
     // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
-    const targets = instrumentTargets(dir);
+    const targets = targetsOf(dir, context);
     // What this run asks for, kept for the runs of the other packages that share a node_modules.
     const own: AppProbeSettings = {
       ...(args.flags.has('all') ? { include: '*' as const } : include !== undefined ? { include } : {}),
@@ -2744,7 +2767,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       // what the others need, and a build after `probes restore` instruments for them all.
       let result;
       try {
-        const reconciled = reconcileWorkspace(target, { run: { app: dir, settings: own }, dryRun: args.flags.has('dry-run') });
+        const reconciled = reconcileWorkspace(target, { run: { app: dir, settings: own, advisoryList }, lookups, context, dryRun: args.flags.has('dry-run') });
         result = reconciled.result!;
       } catch (error) {
         code = Math.max(code, failed(error instanceof Error ? error.message : String(error)));
@@ -2760,6 +2783,13 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       totalInstrumented += args.flags.has('dry-run') ? 0 : result.instrumented;
       const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
       console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+      if (result.raised.length > 0) {
+        const named = `${result.raised.slice(0, 5).join(', ')}${result.raised.length > 5 ? ', …' : ''}`;
+        console.log(`${args.flags.has('dry-run') ? 'Would re-instrument' : 'Re-instrumented'} the files of ${named}, which the advisory list now gives a higher tier.`);
+      }
+      if (result.raiseFailed.length > 0) {
+        console.warn(`patchstack probes instrument: could not re-instrument every file of ${result.raiseFailed.slice(0, 5).join(', ')}${result.raiseFailed.length > 5 ? ', …' : ''} for its higher tier; the next run tries again.`);
+      }
       if (result.settingsChanged) {
         console.warn('patchstack probes instrument: the files instrumented earlier used other settings and keep the probes they had; run `npx @patchstack/connect probes restore`, then this again, for the new settings to apply to them.');
       }
@@ -2843,7 +2873,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
     return rejected.length > 0 || errors > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] | restore [dir] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
   return 1;
 }
 

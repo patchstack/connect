@@ -19,12 +19,12 @@
 // `requestSeam: false` leaves it out.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { probesDisabled } from './build.js';
+import { advisoryListFor, probesDisabled } from './build.js';
 import { instrumentOnDisk, type DiskProbeOptions } from './disk.js';
 import { patchstackProbes, type ViteProbeOptions } from './vite.js';
 
 interface NitroLike {
-  options: { node?: boolean; preset?: string; noExternals?: unknown; externals?: unknown; plugins?: string[]; output?: { serverDir?: string } };
+  options: { node?: boolean; preset?: string; rootDir?: string; noExternals?: unknown; externals?: unknown; plugins?: string[]; output?: { serverDir?: string } };
   hooks: { hook(name: string, fn: (...args: any[]) => unknown): unknown };
 }
 
@@ -47,6 +47,7 @@ export function patchstackProbesNitro(options: NitroProbeOptions = {}): { name: 
     setup(nitro) {
       if (probesDisabled()) return;
       const edge = nitro.options.node === false;
+      const root = typeof nitro.options.rootDir === 'string' ? nitro.options.rootDir : process.cwd();
       if (requestSeam) {
         const plugins = Array.isArray(nitro.options.plugins) ? nitro.options.plugins : (nitro.options.plugins = []);
         if (!plugins.includes(NITRO_RUNTIME_PLUGIN)) plugins.push(NITRO_RUNTIME_PLUGIN);
@@ -59,13 +60,15 @@ export function patchstackProbesNitro(options: NitroProbeOptions = {}): { name: 
       if (bundle) nitro.options.noExternals = true;
       // The traced dependencies Nitro copies beside the output, instrumented where they were written.
       if (!edge && !bundle) {
-        nitro.hooks.hook('compiled', () => {
+        nitro.hooks.hook('compiled', async () => {
           const serverDir = nitro.options.output?.serverDir;
           if (typeof serverDir !== 'string') return;
           const modules = join(serverDir, 'node_modules');
           if (!existsSync(modules)) return;
+          // The list the Rollup build used: looked up once per process, for the project.
+          const advisoryList = await advisoryListFor(buildOptions, root);
           try {
-            const result = instrumentOnDisk(modules, tracedOptions(buildOptions));
+            const result = instrumentOnDisk(modules, { ...tracedOptions(buildOptions), advisoryList });
             console.log(`[patchstack] dormant probes: instrumented ${result.instrumented} files of the server's traced dependencies`);
           } catch (error) {
             console.warn(`[patchstack] dormant probes: the server's traced dependencies were left without probes (${(error as Error)?.message ?? error}); run \`patchstack-connect probes instrument ${modules}\``);
@@ -73,7 +76,7 @@ export function patchstackProbesNitro(options: NitroProbeOptions = {}): { name: 
         });
       }
       nitro.hooks.hook('rollup:before', (_nitro: unknown, config: { plugins?: unknown }) => {
-        const plugin = patchstackProbes({ target: edge ? 'edge' : 'node', ...buildOptions, bundleDependencies: false });
+        const plugin = patchstackProbes({ target: edge ? 'edge' : 'node', ...buildOptions, bundleDependencies: false, advisoryRoot: root });
         const plugins = config.plugins;
         if (Array.isArray(plugins)) plugins.push(plugin);
         else config.plugins = plugins ? [plugins, plugin] : [plugin];

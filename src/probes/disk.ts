@@ -44,12 +44,15 @@ import { DEFAULT_PATCH_SITES, FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_E
 import { compiler, planProbes, renderPlan } from './transform.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
+import type { AdvisoryList } from './advisory-list.js';
 
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
 const JOURNAL_FILE = 'journal.ndjson';
 /** The settings the files in the journal were instrumented with. */
 const SETTINGS_FILE = 'settings.json';
+/** The packages the advisory lookup has given the full tier (and return probes) to, over every run. */
+const TIERS_FILE = 'advisory-tiers.json';
 // The lock sits beside the journal's folder, not in it: `restore` removes that folder while it still
 // holds the lock, so no other run can start in between and lose its journal.
 const LOCK_FILE = `${DISK_JOURNAL_DIR}.lock`;
@@ -94,6 +97,12 @@ export interface DiskProbeOptions {
   appDir?: string | readonly string[];
   /** Report what would change without writing anything. */
   dryRun?: boolean;
+  /**
+   * The packages the API's advisory lookup added to the bundled advisory list (`resolveAdvisoryList`):
+   * they join `profile:advisories` and the default patch sites, and those of the `return` tier get return
+   * probes. Unset is the bundled list alone.
+   */
+  advisoryList?: AdvisoryList;
 }
 
 export interface DiskProbeResult {
@@ -114,6 +123,17 @@ export interface DiskProbeResult {
    * the probes they had: `probes restore` first, for the new settings to apply to them.
    */
   settingsChanged: boolean;
+  /**
+   * Packages whose files carried probes from an earlier run, re-instrumented from their originals because
+   * the advisory list now gives them a higher tier (patch sites, return probes).
+   */
+  raised: string[];
+  /**
+   * Packages the advisory list gives a higher tier whose files could not all be planned again (an
+   * original no longer kept, or not matching its hash) or written: their tier is not recorded, so the
+   * next run tries again.
+   */
+  raiseFailed: string[];
   /** Packages named for patch sites that no `node_modules` here holds. */
   patchSitesMissing: string[];
 }
@@ -126,7 +146,7 @@ export interface DiskProbeResult {
  */
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
-  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, patchSitesMissing: [] };
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], raiseFailed: [], patchSitesMissing: [] };
   // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
   // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
   // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
@@ -141,6 +161,9 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     returnProbes: options.returnProbes ?? null,
     trivialFunctions: options.trivialFunctions === true,
   });
+  // The advisory list is not one of the settings: it changes from build to build (the API, the cache, the
+  // bundled list), and a package it raises is re-instrumented below instead.
+  const advisories = options.advisoryList?.packages ?? [];
   const named = new Set(Array.isArray(options.patchSites) ? options.patchSites.filter((e) => /^(?:@[^/]+\/)?[^/*:]+$/.test(e)) : []);
   if (roots.length > 0 && !compiler()) throw new Error('the TypeScript compiler could not be loaded; install the `typescript` package');
   for (const root of roots) {
@@ -149,8 +172,8 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     const include = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
       ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
       : options.include;
-    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
-    const patches = patchSiteFilter(patchSites);
+    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*'], advisories);
+    const patches = patchSiteFilter(patchSites, advisories);
     const release = options.dryRun ? () => {} : lock(root);
     try {
       if (!options.dryRun) mkdirSync(join(root, DISK_JOURNAL_DIR), { recursive: true });
@@ -165,6 +188,20 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
       // Nothing instrumented here yet, or by a version that kept no settings.
     }
     const alreadyBefore = result.already;
+    // Packages the list gives a higher tier than any earlier run here did. Their instrumented files are
+    // planned again from their originals, where the settings are the ones they were instrumented with.
+    const tiers = readTiers(root);
+    const raised = new Set<string>(earlier === null || earlier === settings
+      ? [...(options.advisoryList?.packages ?? []).filter((n) => !tiers.packages.has(n)), ...(options.advisoryList?.returnProbes ?? []).filter((n) => !tiers.returnProbes.has(n))]
+      : []);
+    let journal: Map<string, string> | null = null;
+    const raisedHere = new Set<string>();
+    // Raised packages with a file left at its earlier tier: their tier is kept out of the record.
+    const leftBehind = new Set<string>();
+    // Recorded packages with a fresh original (a reinstall put it back) instrumented below their recorded tier
+    // here: the record no longer holds for their files, so it is dropped and the next run with the list
+    // plans them again.
+    const stale = { packages: new Set<string>(), returnProbes: new Set<string>() };
     try {
       for (const file of scripts(root)) {
         const found = packageFileOf(file);
@@ -175,14 +212,39 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         try {
           bytes = readFileSync(file);
         } catch {
+          // A file of a package being raised that cannot be read now is left at its earlier tier: the raise
+          // is incomplete, so the package is not recorded and the next run tries it again.
+          if (raised.has(name)) {
+            result.failed.push(file);
+            leftBehind.add(name);
+          }
           continue;
         }
+        const returnProbes = returnProbesFor(name, options.returnProbes, options.advisoryList?.returnProbes);
         if (bytes.includes(MARKER)) {
-          result.already++;
+          const again = raised.has(name) ? replan(root, file, bytes, (journal ??= readJournal(root)), { returnProbes, trivialFunctions: options.trivialFunctions === true, patchSites: patches(found.name, found.rel) }) : SAME;
+          if (again === SAME) {
+            result.already++;
+            continue;
+          }
+          if (again === REPLAN_FAILED) {
+            result.already++;
+            leftBehind.add(name);
+            continue;
+          }
+          result.instrumented++;
+          result.probes += again.probes;
+          raisedHere.add(name);
+          if (options.dryRun) continue;
+          try {
+            replaceFile(file, again.code);
+          } catch {
+            result.failed.push(file);
+            leftBehind.add(name);
+          }
           continue;
         }
         const source = utf8(bytes);
-        const returnProbes = returnProbesFor(name, options.returnProbes);
         let plan;
         try {
           plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true, patchSites: patches(found.name, found.rel) });
@@ -203,6 +265,8 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           const hash = keepOriginal(root, bytes);
           appendFileSync(join(root, DISK_JOURNAL_DIR, JOURNAL_FILE), `${JSON.stringify({ file: relative(root, file).split(sep).join('/'), hash })}\n`);
           replaceFile(file, code);
+          if (tiers.packages.has(name) && !advisories.includes(name)) stale.packages.add(name);
+          if (tiers.returnProbes.has(name) && !returnProbes) stale.returnProbes.add(name);
         } catch {
           result.failed.push(file);
         }
@@ -213,6 +277,20 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         // files with the earlier settings remain: `probes restore` clears it.
         writeFileSync(join(root, DISK_JOURNAL_DIR, SETTINGS_FILE), settings);
       }
+      const staleFound = stale.packages.size > 0 || stale.returnProbes.size > 0;
+      if (!options.dryRun && (raised.size > 0 || staleFound) && existsSync(join(root, DISK_JOURNAL_DIR))) {
+        // Every tier given so far: a package the list drops keeps the probes it has, and is not planned again.
+        // A package with a file left at its earlier tier is not recorded, so the next run plans it again, and
+        // nor is one whose fresh original was instrumented below its tier here.
+        const recorded = (names: string[] | undefined) => (names ?? []).filter((n) => !leftBehind.has(n));
+        const kept = (earlier: Set<string>, dropped: Set<string>) => [...earlier].filter((n) => !dropped.has(n));
+        writeTiers(root, {
+          packages: [...new Set([...kept(tiers.packages, stale.packages), ...(raised.size > 0 ? recorded(options.advisoryList?.packages) : [])])].sort(),
+          returnProbes: [...new Set([...kept(tiers.returnProbes, stale.returnProbes), ...(raised.size > 0 ? recorded(options.advisoryList?.returnProbes) : [])])].sort(),
+        });
+      }
+      for (const name of raisedHere) if (!leftBehind.has(name) && !result.raised.includes(name)) result.raised.push(name);
+      for (const name of leftBehind) if (!result.raiseFailed.includes(name)) result.raiseFailed.push(name);
     } finally {
       release();
     }
@@ -318,6 +396,23 @@ function recorded(one: unknown): AppProbeSettings | null {
 export interface AppRecord {
   step: string | null;
   settings: AppProbeSettings;
+  /**
+   * What the API's advisory lookup added for the application in that run (`AdvisoryList`), with the
+   * lockfiles it was looked up for (`lockfileDigest`): it holds while those are unchanged, and an install
+   * that changes them leaves it out until the application's next build looks again.
+   */
+  advisory?: RecordedAdvisories;
+}
+
+export interface RecordedAdvisories {
+  lockfile: string;
+  packages: string[];
+  returnProbes: string[];
+  /**
+   * Until when it holds, for a lookup that gave nothing: an advisory published since is looked up again.
+   * A list with packages holds while its lockfiles are unchanged.
+   */
+  expires?: number;
 }
 
 type AppsRecord = { version: 2; apps: Record<string, unknown> };
@@ -335,10 +430,18 @@ function readApps(root: string): AppsRecord {
 /** A record's entry, only in the shape a run writes; null for anything else. */
 function recordedEntry(one: unknown): AppRecord | null {
   if (one === null || typeof one !== 'object' || Array.isArray(one)) return null;
-  const { step, settings } = one as Record<string, unknown>;
+  const { step, settings, advisory } = one as Record<string, unknown>;
   if (step !== null && typeof step !== 'string') return null;
   const kept = recorded(settings);
-  return kept === null ? null : { step, settings: kept };
+  if (kept === null) return null;
+  const entry: AppRecord = { step, settings: kept };
+  if (advisory !== undefined) {
+    const { lockfile, packages, returnProbes, expires } = (advisory ?? {}) as Record<string, unknown>;
+    if (typeof lockfile !== 'string' || !strings(packages) || !strings(returnProbes)) return null;
+    if (expires !== undefined && (typeof expires !== 'number' || !Number.isFinite(expires))) return null;
+    entry.advisory = { lockfile, packages, returnProbes, ...(expires !== undefined ? { expires } : {}) };
+  }
+  return entry;
 }
 
 /** An application's folder as the record names it: relative to the folder that holds `node_modules` (`.` for that folder). */
@@ -389,9 +492,14 @@ export function forgetProbeSettings(dir: string, apps: readonly string[]): void 
 }
 
 /** What `app` last asked for in the `node_modules` at `dir` (see `recordProbeSettings`); null where nothing usable is recorded. */
-export function recordedProbeSettings(dir: string, app: string): AppRecord | null {
+export function recordedProbeSettings(dir: string, app: string, records?: Map<string, unknown>): AppRecord | null {
   for (const root of nodeModulesRoots(dir)) {
-    const record = readApps(root);
+    // Read once per folder for whoever passes `records` (one command, every application in it).
+    let record = records?.get(root) as AppsRecord | undefined;
+    if (record === undefined) {
+      record = readApps(root);
+      records?.set(root, record);
+    }
     const key = appKey(root, app);
     const entry = Object.prototype.hasOwnProperty.call(record.apps, key) ? recordedEntry(record.apps[key]) : null;
     if (entry !== null) return entry;
@@ -906,6 +1014,62 @@ function readOriginal(root: string, hash: string): Buffer {
   const compressed = join(dir, `${hash}.gz`);
   if (existsSync(compressed)) return gunzipSync(readFileSync(compressed), { maxOutputLength: 256 * 1024 * 1024 });
   return readFileSync(join(dir, hash));
+}
+
+/** The advisory tiers the files here were instrumented with, over every run. */
+function readTiers(root: string): { packages: Set<string>; returnProbes: Set<string> } {
+  const none = { packages: new Set<string>(), returnProbes: new Set<string>() };
+  try {
+    const path = join(root, DISK_JOURNAL_DIR, TIERS_FILE);
+    const info = lstatSync(path);
+    if (!info.isFile() || info.size > 1024 * 1024) return none;
+    const data = JSON.parse(readFileSync(path, 'utf8')) as { packages?: unknown; returnProbes?: unknown };
+    const names = (value: unknown) => new Set(Array.isArray(value) ? value.filter((n): n is string => typeof n === 'string') : []);
+    return { packages: names(data.packages), returnProbes: names(data.returnProbes) };
+  } catch {
+    return none;
+  }
+}
+
+function writeTiers(root: string, tiers: { packages: string[]; returnProbes: string[] }): void {
+  try {
+    writeFileSync(join(root, DISK_JOURNAL_DIR, TIERS_FILE), JSON.stringify(tiers));
+  } catch {
+    // The next run plans those files again, and finds them as they should be.
+  }
+}
+
+/** A file planned again that comes out as it already is. */
+const SAME = Symbol('same');
+/** A file that could not be planned again: its original is not kept, does not match, or does not plan. */
+const REPLAN_FAILED = Symbol('replan failed');
+
+/**
+ * An instrumented file planned again from its kept original with `settings`: the new code and its probe
+ * count, SAME where that changes nothing, or REPLAN_FAILED where the original is not kept, does not match
+ * its hash, or no longer plans.
+ */
+function replan(
+  root: string,
+  file: string,
+  current: Buffer,
+  journal: Map<string, string>,
+  settings: { returnProbes: boolean; trivialFunctions: boolean; patchSites: boolean },
+): { code: string; probes: number } | typeof SAME | typeof REPLAN_FAILED {
+  const hash = journal.get(relative(root, file).split(sep).join('/'));
+  if (hash === undefined) return REPLAN_FAILED;
+  try {
+    const original = readOriginal(root, hash);
+    if (sha256(original) !== hash) return REPLAN_FAILED;
+    const source = utf8(original);
+    if (source === null) return REPLAN_FAILED;
+    const plan = planProbes(source, { file, ...settings });
+    if (!plan || plan.prefix.startsWith('(unknown)@')) return REPLAN_FAILED;
+    const code = renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code;
+    return code === current.toString('utf8') ? SAME : { code, probes: plan.probes.length };
+  } catch {
+    return REPLAN_FAILED;
+  }
 }
 
 /** The journal: each line one changed file. A later line for the same file replaces an earlier one. */

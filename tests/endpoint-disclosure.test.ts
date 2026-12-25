@@ -48,6 +48,9 @@ const DISCLOSED_AS: Record<string, { doc: RegExp; files?: string[] }> = {
   'monitor/pulse/build': { doc: /monitor\/pulse\/build/i, files: ['src/client.ts'] },
   'monitor/pulse/run': { doc: /monitor\/pulse\/run/i, files: ['src/client.ts'] },
   'monitor/pulse/rules-reader': { doc: /monitor\/pulse\/rules-reader/i, files: ['src/client.ts'] },
+  // Built at build time from the probe contract's path; a build with the site's credential asks it which
+  // locked packages have advisories.
+  'probe-advisories': { doc: /monitor\/pulse\/probe-advisories/i, files: ['src/probes/advisory-list.ts', 'src/protect/probes/probe-contract.js', 'src/protect/probes/probe-contract-document.js'] },
   'monitor/widget/settings': { doc: /monitor\/widget\/settings/i },
   'monitor/claim': { doc: /claim/i },
   'monitor/claim/preview': { doc: /monitor\/claim\/preview/i },
@@ -96,7 +99,10 @@ const DISCLOSED_AS: Record<string, { doc: RegExp; files?: string[] }> = {
 const NOT_AN_ENDPOINT: Record<string, { why: string; files: string[] }> = {
   'monitor/pulse': {
     why: 'the base path the per-site endpoints are built on, not an endpoint itself',
-    files: ['src/device-flow.ts', 'src/protect/detections.js', 'src/protect/engine/pulse-client.js', 'src/protect/live-report.js'],
+    files: [
+      'src/device-flow.ts', 'src/protect/detections.js', 'src/protect/engine/pulse-client.js', 'src/protect/live-report.js',
+      'src/probes/advisory-list.ts', 'src/protect/probes/probe-contract-document.js',
+    ],
   },
   'api/auth': {
     why: "the default base path of an authentication library's route table, which the map reads in the scanned app's source",

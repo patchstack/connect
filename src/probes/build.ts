@@ -9,7 +9,8 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { bannerSource } from '../protect/probes/stub.js';
 import { PROBE_MAP_FILE } from '../protect/probes/core.js';
-import { ADVISORY_PACKAGES, returnProbesFor } from './advisory-packages.js';
+import { returnProbesFor } from './advisory-packages.js';
+import { resolveAdvisoryList, type AdvisoryList, type AdvisoryListSource } from './advisory-list.js';
 import { EDGE_FRAMEWORK_PROFILES, fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';
 import { isInstrumented, renderInsertions, renderPlan, TRANSFORM_VERSION, type Insertion, type ProbePlan, type RawSourceMap, type SkippedFunction } from './transform.js';
@@ -62,6 +63,23 @@ export interface ProbeBuildOptions {
    * it off. Default `node_modules/.cache/patchstack-probes`.
    */
   cacheDir?: string | false;
+  /**
+   * Ask the API which of the app's locked package versions have advisories, when the build holds a site
+   * credential, and give those packages the tier of the bundled advisory list. Default true; `false` (or
+   * `PATCHSTACK_PROBES_ADVISORY_LOOKUP=0`) keeps to the bundled list and sends nothing. See advisory-list.ts.
+   */
+  advisoryLookup?: boolean;
+  /** The list the lookup gave. Set by the integrations, once per build; unset is the bundled list alone. */
+  advisoryList?: AdvisoryList;
+}
+
+/**
+ * The advisory list for a build in `cwd`: the one the options carry, else the lookup's (once per build).
+ * Never rejects.
+ */
+export function advisoryListFor(options: ProbeBuildOptions, cwd: string = process.cwd()): Promise<AdvisoryList> {
+  if (options.advisoryList) return Promise.resolve(options.advisoryList);
+  return resolveAdvisoryList({ cwd, ...(options.advisoryLookup === false ? { advisoryLookup: false } : {}) });
 }
 
 export const DEFAULT_MANIFEST = PROBE_MAP_FILE;
@@ -94,6 +112,8 @@ export interface ProbeMapModule {
 export interface ProbeMap {
   version: 2;
   transform: number;
+  /** Which source decided the advisory list the build used (see advisory-list.ts), where it was looked up. */
+  advisoryList?: AdvisoryListSource;
   modules: Record<string, ProbeMapModule>;
 }
 
@@ -194,8 +214,9 @@ export class ProbeBuildSession {
     noCompilerSaid ||= saidNoCompiler();
     this.options = options;
     this.target = target;
-    this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? [...ADVISORY_PACKAGES, ...EDGE_FRAMEWORK_PROFILES] : ['*']);
-    this.patches = patchSiteFilter(options.patchSites);
+    const advisories = options.advisoryList?.packages ?? [];
+    this.selects = fileFilter(options.include, options.exclude, target === 'edge' ? ['profile:advisories', ...EDGE_FRAMEWORK_PROFILES] : ['*'], advisories);
+    this.patches = patchSiteFilter(options.patchSites, advisories);
   }
 
   /** Where names travel for this target. */
@@ -232,7 +253,7 @@ export class ProbeBuildSession {
     const returnProbes = this.options.returnProbes;
     try {
       const { plan } = cachedPlan(buildCache(this.options.cacheDir), file, code, {
-        returnProbes: returnProbesFor(name, returnProbes),
+        returnProbes: returnProbesFor(name, returnProbes, this.options.advisoryList?.returnProbes),
         trivialFunctions: this.options.trivialFunctions === true,
         patchSites: found !== null && this.patches(found.name, found.rel),
       });
@@ -297,7 +318,8 @@ export class ProbeBuildSession {
   manifest(): ProbeMap {
     const modules: Record<string, ProbeMapModule> = {};
     for (const key of [...this.modules.keys()].sort()) modules[key] = this.modules.get(key)!;
-    return { version: 2, transform: TRANSFORM_VERSION, modules };
+    const source = this.options.advisoryList?.source;
+    return { version: 2, transform: TRANSFORM_VERSION, ...(source ? { advisoryList: source } : {}), modules };
   }
 
   /** The probe map's file name, or null: none asked for, nothing instrumented, or a browser build (its output is public). */
