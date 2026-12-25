@@ -121,6 +121,33 @@ const OPERATORS: Operator[] = [
   { name: 'match jwt_claim_equals', ...match('jwt_claim_equals', (i) => ({ claim: 'role', value: `r${i}` }), { claim: 'role', value: 'admin' }), hit: () => jwt({ role: 'admin' }) },
   { name: 'match deep_key', ...match('deep_key', (i) => ({ key: `k${i}q` }), { key: END }), hit: () => ({ [END]: 1 }) },
   {
+    name: 'textDepth',
+    leaf: (on, i) => ({ on, type: 'textDepth', value: { open: '[', close: ']', max: 64 + i } }),
+    match: (on) => ({ on, type: 'textDepth', value: { open: '[', close: ']', max: 3 } }),
+    hit: () => `${text10}[[[[x`,
+    scans: 'text',
+  },
+  {
+    name: 'view text',
+    leaf: (on, i) => ({ on, view: 'text', type: 'regex', value: `/qz${i}w/` }),
+    match: (on) => ({ on, view: 'text', type: 'regex', value: `/${END}/` }),
+    scans: 'walk',
+  },
+  {
+    name: 'view urlPath',
+    leaf: (on, i) => ({ on, view: 'urlPath', type: 'startsWith', value: `/pfx${i}` }),
+    match: (on) => ({ on, view: 'urlPath', type: 'startsWith', value: '/admin' }),
+    hit: () => `/admin/${text10}`,
+  },
+  {
+    name: 'view jwtHeader',
+    leaf: (on, i) => ({ on, view: 'jwtHeader.alg', type: 'equals', value: `a${i}` }),
+    match: (on) => ({ on, view: 'jwtHeader.alg', type: 'equals', value: 'none' }),
+    hit: () => `${jwt({ role: 'admin' })}${text10}`,
+  },
+  // Keeps a long string by its digest: never holds, and reads the whole string.
+  { name: 'mark', ...state('mark', undefined, undefined), inert: true },
+  {
     name: 'match array_key_value',
     ...match('array_key_value', (i) => ({ key: `k${i}q`, match: { type: 'contains', value: 'x' } }), { key: 'a', match: { type: 'contains', value: 'x' } }),
     inert: true,
@@ -240,8 +267,8 @@ describe('text a body holds, under every check', () => {
     }
     expect(blocked).toEqual([]);
     // Unknown whatever the length, and not blocked: a list `equals` may compare as its text, and text that is
-    // no host for NO_PROXY.
-    expect([...unsure].sort()).toEqual(['equals', 'noProxy']);
+    // no host for NO_PROXY or no request target for the URL parser.
+    expect([...unsure].sort()).toEqual(['equals', 'noProxy', 'view urlPath']);
     expect(run).toBeGreaterThan(2000);
     expect(skipped).toBeLessThan(40);
   }, 600_000);

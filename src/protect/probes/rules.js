@@ -38,6 +38,7 @@ export const PROBE_TARGET_FIELDS = PROBE_CONTRACT.target_fields;
 export const PROBE_FINGERPRINT = new RegExp(`^[0-9a-f]{${PROBE_CONTRACT.fingerprint.length}}$`);
 export const PROBE_RULE_LIMITS = PROBE_CONTRACT.rule_limits;
 export const PROBE_RULE_CLASS = new RegExp(PROBE_CONTRACT.class_pattern);
+export const PROBE_RULE_ADVISORY = new RegExp(PROBE_CONTRACT.advisory_pattern);
 
 /** Why a probe rule cannot be used, or null. */
 export function probeRuleProblem(rule) {
@@ -59,6 +60,9 @@ export function probeRuleProblem(rule) {
   if (rule.outsideRequest !== undefined && !PROBE_CONTRACT.outside_request_values.includes(rule.outsideRequest)) return 'outsideRequest must be report or block';
   if (rule.class !== undefined && (typeof rule.class !== 'string' || !PROBE_RULE_CLASS.test(rule.class))) {
     return 'class must be a lower-case name (letters, digits and hyphens, up to 64)';
+  }
+  if (rule.advisory !== undefined && (typeof rule.advisory !== 'string' || !PROBE_RULE_ADVISORY.test(rule.advisory))) {
+    return 'advisory must be an advisory id (letters, digits, dots, underscores and hyphens, up to 64)';
   }
   if (rule.title !== undefined && (typeof rule.title !== 'string' || rule.title.length > PROBE_RULE_LIMITS.maxFieldLength)) {
     return 'title must be a string';
@@ -172,7 +176,7 @@ function leavesOf(check, out = [], depth = 0) {
   return out;
 }
 
-const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'maxNodes', 'maxBytes', 'callDepth', 'countMatches', 'count']);
+const WALKING_TYPES = new Set(['deniedKeys', 'maxDepth', 'maxKeys', 'maxNodes', 'maxBytes', 'callDepth', 'countMatches', 'textDepth', 'count']);
 
 /** `typeof` leaves that hold where they are not negated: a single type there reads as "is", and means "is not". */
 function plainTypeofLeaves(check, out = [], depth = 0, negated = false) {

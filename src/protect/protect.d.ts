@@ -656,6 +656,8 @@ export interface ProbeRule {
   outsideRequest?: 'report' | 'block';
   /** The generic class the rule belongs to (`prototype-pollution`, `shell-metacharacters`, `path-traversal-write`). */
   class?: string;
+  /** The advisory the rule answers (a GitHub advisory id or a CVE id): a letter or digit, then `[A-Za-z0-9._-]`, at most 64 characters. */
+  advisory?: string;
 }
 
 export interface ProbeEvent {
@@ -663,6 +665,8 @@ export interface ProbeEvent {
   ruleId: string;
   /** The rule's `class`, when it has one. */
   ruleClass?: string;
+  /** The rule's `advisory`, when it has one. */
+  advisory?: string;
   probe: string;
   phase: 'entry' | 'return';
   action: 'block' | 'log' | 'configuration' | 'patch';
@@ -702,6 +706,8 @@ export interface ProbeActivation {
   rejected: Array<{ id: string; reason: string }>;
   /** `rebuild`: the rule needs probes this build did not write (patch sites, return probes); a rebuild adds them. */
   unsupported: Array<{ id: string; reason: string; rebuild?: true }>;
+  /** The rules that name an advisory, by advisory, in rule order, whatever state they are in. */
+  advisories?: Record<string, string[]>;
 }
 
 export interface ProbeStatus {
@@ -713,7 +719,7 @@ export interface ProbeStatus {
   probes: number;
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
-  rules: Array<{ id: string; class?: string; action: string; mode: string; phase: string; probes: number }>;
+  rules: Array<{ id: string; class?: string; advisory?: string; action: string; mode: string; phase: string; probes: number }>;
   stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number; /** Calls a paused rule (one whose checks used too much CPU) did not check. */ paused: number };
 }
 

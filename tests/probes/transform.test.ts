@@ -18,6 +18,8 @@ import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
 import { compiler, setCompilerLoader, NO_COMPILER } from '../../src/probes/transform.js';
 import { createRequire } from 'node:module';
 import { resetProbeGlobals } from './helpers.js';
+import { sourceReadFunctions, SourceReadBound, type SourceReadWork } from '../../src/probes/transform.js';
+import { createRequire as requireFrom } from 'node:module';
 
 const pkg = { name: 'demo', version: '1.2.3', dir: '/app/node_modules/demo' };
 const file = '/app/node_modules/demo/lib/index.js';
@@ -162,6 +164,192 @@ describe('dormant probe transform', () => {
     expect(elsewhere({ tagName: 'P' })).toBe('P');
   });
 
+  it('leaves a function whose source text the file reads as it was written, with the functions inside it', () => {
+    // As a serialiser that sends its own helpers to the client does: their text must not carry probes.
+    const source = [
+      'const PROMISE_CONSTRUCTOR = () => { const r = { p: 0 }; r.p = new Promise((resolve) => { r.s = resolve; }); return r; };',
+      'const SERIALIZED_PROMISE = /* @__PURE__ */ PROMISE_CONSTRUCTOR.toString();',
+      'function ITERATOR(list) { return { next() { return list.shift(); } }; }',
+      'class Box { open(x) { return x.y(); } }',
+      'const helpers = {};',
+      'helpers.flush = function (q) { return q.splice(0); };',
+      'function decode(s) { return s.trim(); }',
+      'function worker(m) { return m.post(); }',
+      'module.exports = {',
+      '  decode, PROMISE_CONSTRUCTOR, ITERATOR, Box, flush: helpers.flush,',
+      '  texts: [SERIALIZED_PROMISE, String(ITERATOR), "(" + Box + ")", `${helpers.flush}`],',
+      '  viaCall: Function.prototype.toString.call(worker),',
+      '};',
+    ].join('\n');
+    const out = transform(source)!;
+    // The read functions and everything inside them keep their names but get no probe.
+    expect(out.plan.probes.map((p) => p.name)).toEqual(['decode']);
+    expect(out.plan.skipped).toEqual(
+      ['PROMISE_CONSTRUCTOR', 'PROMISE_CONSTRUCTOR.anon@1:74', 'ITERATOR', 'ITERATOR.next', 'Box.open', 'helpers.flush', 'worker'].map((name) => ({ name, reason: 'source-read' })),
+    );
+    const instrumented = evaluate(out.code);
+    const original = evaluate(source);
+    expect([...instrumented.texts, instrumented.viaCall]).toEqual([...original.texts, original.viaCall]);
+    expect([...instrumented.texts, instrumented.viaCall].join('\n')).not.toMatch(/\$ps|__ps/);
+    expect(instrumented.PROMISE_CONSTRUCTOR.toString()).toBe(original.PROMISE_CONSTRUCTOR.toString());
+    // A function the file does not stringify still has its probe.
+    expect(instrumented.decode.toString()).toContain(F(out.plan, 0));
+    expect(instrumented.decode(' a ')).toBe('a');
+  });
+
+  // Each source reads a name as text where that name is a parameter or a local, while a function elsewhere
+  // in the file has the same name: patterns from h3's error messages and from minified server bundles.
+  const sharedNames: [string, string[]][] = [
+    [
+      'a parameter in a template, a function-valued const elsewhere (h3)',
+      [
+        'function validate(handler) { if (typeof handler !== "function") throw new TypeError(`Invalid handler: ${handler}`); return handler; }',
+        'function rpc(methods) { const handler = async (event) => { if (event.req.method !== "POST") throw new Error("405"); return methods[event.m](event); }; return handler; }',
+        'module.exports = { validate, rpc };',
+      ],
+    ],
+    [
+      'one-letter parameters concatenated, one-letter functions elsewhere (minified)',
+      [
+        'function e(t){return t.split(",")}function o(t){return t.trim()}',
+        'function n(e,o){return e+"="+o}function i(e){return String(e)+e.toString()}',
+        'module.exports={e,o,n,i};',
+      ],
+    ],
+    [
+      'a let, a catch variable, a for…of variable and a destructured parameter',
+      [
+        'function a(x) { return x.y(); }',
+        'function f() { let a = 1; return `${a}`; }',
+        'function g(h) { try { return h(); } catch (a) { return "failed: " + a; } }',
+        'function k(list) { for (const a of list) list.push(String(a)); }',
+        'function m({ a }) { return "<" + a + ">"; }',
+        'module.exports = { a, f, g, k, m };',
+      ],
+    ],
+    [
+      'a var hoisted above the read, in a block, and a parameter of a nested arrow',
+      [
+        'function b(x) { return x.z(); }',
+        'function w() { var r = "" + b; var b = 1; return r; }',
+        'function v() { { let b = 2; return b + "px"; } }',
+        'const u = [1].map((b) => `${b}`);',
+        'module.exports = { b, w, v, u };',
+      ],
+    ],
+    [
+      'a local declared with another value and reused for a function, as minifiers reuse locals (Next.js)',
+      [
+        'function C(x) { return x.r(); }',
+        'function s(d, e) { var C = d.get(e); if (C !== void 0) return C + ":" + e; C = function () { return d.size; }; return e.then(C, C); }',
+        'function p(t, C) { C = function () { return t.n(); }; return "" + C + t; }',
+        'module.exports = { C, s, p };',
+      ],
+    ],
+    [
+      'a tagged template, which hands the value to the tag',
+      ['function c(x) { return x.q(); }', 'const tag = (s, ...v) => v.length;', 'module.exports = { c, n: tag`${c}` };'],
+    ],
+  ];
+  for (const [what, lines] of sharedNames) {
+    it(`keeps every probe where the text read is not a function's own binding: ${what}`, () => {
+      const source = lines.join('\n');
+      const plan = planProbes(source, { file, package: pkg, trivialFunctions: true })!;
+      expect(plan.skipped.filter((s) => s.reason === 'source-read')).toEqual([]);
+      expect(plan.skipped).toEqual([]);
+    });
+  }
+
+  // Each source reads a function's text through a binding or a path written more than once: the read can
+  // run while any of the functions written there is held, so each of them keeps its text.
+  const writtenAgain: [string, string[], string[]][] = [
+    [
+      'a declaration read, then the name written with something else',
+      ['function helper(x) { return x.y(); }', 'const texts = [helper.toString()];', 'helper = null;'],
+      ['helper'],
+    ],
+    [
+      'a let written with a second arrow on one branch',
+      ['let helper = (x) => x.a();', 'if (module.exports.flag === undefined) helper = (x) => x.b();', 'const texts = [`${helper}`];'],
+      ['helper', 'helper#2'],
+    ],
+    [
+      'a function declared twice, and a var declared again with a second function',
+      [
+        'function helper(x) { return x.c(); }',
+        'function helper(x) { return x.d(); }',
+        'var other = function (x) { return x.e(); };',
+        'var other = function (x) { return x.f(); };',
+        'const texts = [String(helper), "(" + other + ")"];',
+      ],
+      ['helper', 'helper#2', 'other', 'other#2'],
+    ],
+    [
+      'a var declared without a value, then assigned a function on each branch',
+      ['var pick;', 'if (module.exports.flag) pick = function (x) { return x.l(); };', 'else pick = function (x) { return x.m(); };', 'const texts = [String(pick)];'],
+      ['pick', 'pick#2'],
+    ],
+    [
+      'a three-part path on module.exports',
+      ['module.exports.helper = function (x) { return x.g(); };', 'const texts = [String(module.exports.helper)];'],
+      ['module.exports.helper'],
+    ],
+    [
+      'a four-part path, written with dots and with a string key',
+      [
+        'const a = { b: { c: {} } };',
+        'a.b.c.d = function (x) { return x.h(); };',
+        'a["b"].c["d"] = function (x) { return x.i(); };',
+        'const texts = [Function.prototype.toString.call(a.b.c.d)];',
+      ],
+      ['a.b.c.d', 'a[b].c[d]'],
+    ],
+    [
+      'a binding rewritten from itself, a path whose object is assigned again, a path assigned twice',
+      [
+        'let d = function (x) { return x.w(); };',
+        'd = d.bind(null);',
+        'let holder = {};',
+        'holder.fn = function (x) { return x.v(); };',
+        'holder = { fn: holder.fn };',
+        'const twice = {};',
+        'twice.fn = function (x) { return x.u(); };',
+        'twice.fn = function (x) { return x.t(); };',
+        'const texts = [String(d), `${holder.fn}`, "" + twice.fn];',
+      ],
+      ['d', 'holder.fn', 'twice.fn', 'twice.fn#2'],
+    ],
+  ];
+  for (const [what, lines, names] of writtenAgain) {
+    it(`leaves every function a binding or path read as text can hold as written: ${what}`, () => {
+      const source = [...lines, 'function keep(x) { return x.k(); }', 'module.exports.keep = keep;', 'module.exports.texts = texts;'].join('\n');
+      const out = transform(source)!;
+      expect(out.plan.skipped).toEqual(names.map((name) => ({ name, reason: 'source-read' })));
+      expect(out.plan.probes.map((p) => p.name)).toEqual(['keep']);
+      const instrumented = evaluate(out.code).texts;
+      expect(instrumented).toEqual(evaluate(source).texts);
+      expect(instrumented.join('\n')).not.toMatch(/\$ps|__ps/);
+    });
+  }
+
+  it('finds a function read through its own binding: its own name, before its declaration, from a nested scope', () => {
+    const source = [
+      'exports.f = function f(x) { return f.toString() + x.y(); };',
+      'exports.s = "(" + later + ")";',
+      'function later(x) { return x.z(); }',
+      'function outer(helper2) { return function inner() { return `${helper}` + helper2; }; }',
+      'const helper = (x) => x.k();',
+      'implicit = function (x) { return x.j(); };',
+      'exports.t = String(implicit);',
+      'class Box { open(x) { return x.o(); } }',
+      'exports.box = Box.toString();',
+      'exports.outer = outer;',
+    ].join('\n');
+    const plan = planProbes(source, { file, package: pkg, trivialFunctions: true })!;
+    expect(plan.skipped.filter((s) => s.reason === 'source-read').map((s) => s.name)).toEqual(['exports.f', 'later', 'helper', 'implicit', 'Box.open']);
+    expect(plan.probes.map((p) => p.name)).toEqual(['outer', 'outer.inner']);
+  });
+
   it('turns a concise arrow into a block that returns the same value', () => {
     const out = transform('module.exports = [x => ({ x }), (a, b) => (a, b), y => z => y + z];')!;
     const [obj, seq, curried] = evaluate(out.code);
@@ -222,6 +410,10 @@ describe('dormant probe transform', () => {
     expect(checkPlan(cached, source + ' ', expected)).toBe('key differs');
     expect(checkPlan(cached, source, { ...expected, prefix: 'other@1.0.0:x.js:' })).toBe('prefix differs');
     expect(checkPlan({ ...cached, ops: [[20, 0, 0], [10, 0, 0]] }, source, expected)).toBe('insertions out of order');
+    // A plan from before skipped functions carried a reason is planned again.
+    expect(checkPlan({ ...cached, skipped: ['f'] }, source, expected)).toBe('bad skipped list');
+    expect(checkPlan({ ...cached, skipped: [{ name: 'f', reason: 'other' }] }, source, expected)).toBe('bad skipped list');
+    expect(checkPlan({ ...cached, skipped: [{ name: 'f', reason: 'source-read' }] }, source, expected)).toBeNull();
   });
 
   it('registers the module and defines its probe globals before any of its code runs', () => {
@@ -252,7 +444,7 @@ describe('dormant probe transform', () => {
     ].join('\n');
     const plan = planProbes(source, { file, package: pkg })!;
     expect(plan.probes.map((p) => p.name)).toEqual(['calls', 'assigns', 'safeGet']);
-    expect(plan.skipped).toEqual(['get', 'same', 'noop', 'get2', 'first']);
+    expect(plan.skipped).toEqual(['get', 'same', 'noop', 'get2', 'first'].map((name) => ({ name, reason: 'trivial' })));
     const all = planProbes(source, { file, package: pkg, trivialFunctions: true })!;
     expect(all.probes.map((p) => p.name)).toEqual(['get', 'same', 'noop', 'calls', 'get2', 'assigns', 'safeGet', 'first']);
   });
@@ -289,6 +481,43 @@ describe('dormant probe transform', () => {
     const g = globalThis as any;
     expect(typeof g.__patchstack_probes.r).toBe('function');
     expect(Object.keys(globalThis)).not.toContain('__patchstack_probes');
+  });
+});
+
+describe('the source-read scan', () => {
+  const ts = requireFrom(import.meta.url)('typescript');
+  const work = (source: string, limit?: number): SourceReadWork => {
+    const done: SourceReadWork = { steps: 0, ...(limit !== undefined ? { limit } : {}) };
+    sourceReadFunctions(ts, ts.createSourceFile('/app/node_modules/demo/index.js', source, ts.ScriptTarget.Latest, true), done);
+    return done;
+  };
+  // Minified shapes that share one-letter names: many scopes each defining and reading `e`, and one
+  // global name assigned a function and read many times.
+  const flat = (n: number) => Array.from({ length: n }, (_, i) => `function a${i}(t){var e=function(){return t+1};return ""+e+t}`).join('');
+  const global = (n: number) => 'var e;' + Array.from({ length: n }, (_, i) => `e=function(){return ${i}};y=""+e;function g${i}(q){return q(${i})+1}`).join('');
+
+  it('does work in proportion to the file, not to reads times definitions', () => {
+    for (const shape of [flat, global]) {
+      const one = work(shape(1000)).steps;
+      const four = work(shape(4000)).steps;
+      expect(four).toBeGreaterThan(0);
+      expect(four / one).toBeLessThan(4.5);
+    }
+  });
+
+  it('stops at its bound, and the file is then left without probes', () => {
+    expect(() => work(flat(50), 10)).toThrow(SourceReadBound);
+    expect(work(flat(50)).steps).toBeGreaterThan(10);
+    // Two thousand functions read by name from 200 scopes down: every read walks every scope up.
+    const names = 2000;
+    const depth = 200;
+    const defs = Array.from({ length: names }, (_, i) => `function r${i}(){}`).join('');
+    const reads = 'x=`' + Array.from({ length: names }, (_, i) => `\${r${i}}`).join('') + '`;';
+    const nested = (inner: string) => 'function keep(t){return t.k()}' + '(function(t){'.repeat(depth) + inner + '})(1);'.repeat(depth);
+    const options = { file: '/app/node_modules/demo/index.js', package: { name: 'demo', version: '1.2.3', dir: '/app/node_modules/demo' } };
+    expect(() => work(defs + nested(reads))).toThrow(SourceReadBound);
+    expect(planProbes(defs + nested(''), options)).not.toBeNull();
+    expect(planProbes(defs + nested(reads), options)).toBeNull();
   });
 });
 
@@ -417,8 +646,10 @@ Object.keys(inner).forEach(function (k) {
 });
 `;
       const out = transform(source)!;
-      // The function the module defines still has its probe; the export forms have none.
+      // The function the module defines still has its probe; the export forms have none, and say why.
       expect(out.plan.probes.map((p) => p.name)).toEqual(['compile']);
+      expect(out.plan.skipped.map((s) => s.reason)).toEqual(['export-form', 'export-form']);
+      expect(checkPlan(JSON.parse(JSON.stringify(out.plan)), source, { prefix: out.plan.prefix, returnProbes: out.plan.returnProbes, patchSites: out.plan.patchSites })).toBeNull();
       writeFileSync(join(dir, 'outer.cjs'), out.code);
       const imported = await import(pathToFileURL(join(dir, 'outer.cjs')).href);
       expect(Object.keys(imported).filter((k) => k !== 'default' && k !== 'module.exports').sort()).toEqual(['compile', 'leaf', 'ref', 'unref']);

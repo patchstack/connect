@@ -29,6 +29,10 @@
 //     line keeps its number;
 //   - a file the parser reports any problem with is returned unchanged (fail open), and so is a file that
 //     already carries probes;
+//   - a function whose source text the file itself reads (`fn.toString()`, `String(fn)`, `"(" + fn + ")"`,
+//     `` `${fn}` ``, where `fn` resolves through the file's scopes to a binding that only ever holds that
+//     function), and every function inside it, is left without a probe: a package that serialises its own
+//     code, as seroval does for the helpers it sends to the client, must get back the text it wrote;
 //   - probes never evaluate rule-supplied code. A rule can only switch a probe on and attach one of the
 //     declarative checks implemented by the runtime.
 import { createHash } from 'node:crypto';
@@ -39,7 +43,7 @@ import { probeIdPrefix, packageInfo, type PackageInfo } from './package-info.js'
 import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 8;
+export const TRANSFORM_VERSION = 9;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -150,9 +154,25 @@ export interface ProbePlan {
   probes: ProbeRecord[];
   sites: ProbeSite[];
   ops: PlanOp[];
-  /** Names of the trivial functions left without a probe; a rule targets their caller instead. */
-  skipped: string[];
+  /** The functions left without a probe, each with why. */
+  skipped: SkippedFunction[];
 }
+
+/**
+ * Why a function has no probe: `trivial`, too small to reach anything by itself (a rule targets its
+ * caller); `asm`, an asm.js module or a function inside one; `source-read`, a function or class whose
+ * source text the file reads, or a function inside one; `export-form`, a function of a CommonJS export
+ * form Node reads as text (a re-export callback, an export getter), or a function inside one.
+ */
+export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form';
+
+export interface SkippedFunction {
+  /** Named as a probe would be. */
+  name: string;
+  reason: SkipReason;
+}
+
+const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form'] satisfies SkipReason[];
 
 export type PreludeMode =
   /** Registers the probes; the build adds the registry stub once per output chunk. */
@@ -328,8 +348,9 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
   const pkg = options.package ?? packageInfo(options.file);
   const prefix = probeIdPrefix(pkg, options.file);
   const returnProbes = options.returnProbes === true;
-  const planner = new Planner(ts, sf, source, returnProbes, options.trivialFunctions === true);
+  let planner: Planner;
   try {
+    planner = new Planner(ts, sf, source, returnProbes, options.trivialFunctions === true, sourceReadFunctions(ts, sf));
     planner.visit(sf);
   } catch {
     return null;
@@ -413,7 +434,7 @@ export function checkPlan(
     if ((kind === Op.ReturnOpen || kind === Op.ReturnClose) && !p.returnProbes) return 'return insertion without return probes';
     last = pos;
   }
-  if (p.skipped.some((name) => typeof name !== 'string')) return 'bad skipped list';
+  if (p.skipped.some((s) => !s || typeof s.name !== 'string' || s.name.length > 4096 || !SKIP_REASONS.includes(s.reason))) return 'bad skipped list';
   return null;
 }
 
@@ -562,10 +583,11 @@ function assignmentText(params: string[]): string {
 
 /**
  * A module's registration flags: 1, return probes are compiled in; 2, its probes are patch sites; 4, its
- * probes are block-only by choice (the build left its package out of the patch set), not by age.
+ * probes are block-only by choice (the build left its package out of the patch set), not by age; 8, some
+ * of its functions have no probe because the file reads their source text.
  */
 export function registrationFlags(plan: ProbePlan): number {
-  return (plan.returnProbes ? 1 : 0) | (plan.patchSites ? 2 : 4);
+  return (plan.returnProbes ? 1 : 0) | (plan.patchSites ? 2 : 4) | (plan.skipped.some((s) => s.reason === 'source-read') ? 8 : 0);
 }
 
 /**
@@ -675,6 +697,501 @@ function baseName(prefix: string): string {
   return file.split('/').pop() || 'input.js';
 }
 
+/** The most members a read or write target names after its root name: `a.b.c.d`. */
+const MAX_MEMBERS = 3;
+
+/** Steps of the source-read scan allowed per node of the file, after its first pass. */
+const SOURCE_READ_STEPS_PER_NODE = 16;
+
+/**
+ * The work the source-read scan did, in steps: scopes walked to resolve a read and names resolved. It
+ * grows with the file's size; past `limit` (by default 16 steps per node of the file) the scan stops with
+ * `SourceReadBound`, and the file is left without probes, as one that may read its own source.
+ */
+export interface SourceReadWork {
+  steps: number;
+  limit?: number;
+}
+
+/** The source-read scan stopped at its bound: the caller leaves the whole file without probes. */
+export class SourceReadBound extends Error {
+  constructor() {
+    super('the source-read scan stopped at its bound');
+  }
+}
+
+/**
+ * The functions and classes whose source text the file reads. A read is `String(x)`,
+ * `Function.prototype.toString.call(x)` (or `.apply`), `x.toString()`, an untagged template (`${x}`) or a
+ * string concatenation (`"(" + x + ")"`), where `x` is a name or a path of up to three members on a name
+ * (`a.b`, `a.b.c`, `a["b"].c.d`). The root name is resolved through the file's scopes to the binding it
+ * refers to there. A name read counts every function or class that binding is ever written with: a function
+ * or class declaration, a variable initialiser, an assignment, or a named function or class expression's
+ * own name. A path read counts every function or class the file assigns to that same path on that same
+ * binding. A later write of anything else adds nothing, and does not stop the others counting: a read can
+ * run before or after any of them. A name declared as something other than a function (a parameter, a
+ * catch or loop variable, a destructured or imported name, a variable initialised with another value) is
+ * a value the code passes around, and a read of it counts nothing; minified code reuses such locals for
+ * every kind of value. A local that only shares the name is another binding, and what is written to the
+ * function's own binding never reaches it. A read the file cannot see (another module calling `toString`
+ * on an export) is not found.
+ */
+export function sourceReadFunctions(ts: typeof TS, sf: TS.SourceFile, work: SourceReadWork = { steps: 0 }): Set<TS.Node> {
+  const K = ts.SyntaxKind;
+  let nodes = 0;
+  /** Counts a step of the work after the first pass, which is bounded by the file's size (see `SourceReadWork`). */
+  const step = (n = 1) => {
+    work.steps += n;
+    if (work.steps > (work.limit ?? SOURCE_READ_STEPS_PER_NODE * nodes + 4096)) throw new SourceReadBound();
+  };
+  const out = new Set<TS.Node>();
+  const unwrap = (n: TS.Node): TS.Node => {
+    while (ts.isParenthesizedExpression(n)) n = n.expression;
+    return n;
+  };
+  /** A read or write target: its root name, then up to `MAX_MEMBERS` members, each `.m` or `["m"]`. */
+  type Path = [TS.Identifier, ...string[]];
+  const member = (n: TS.Node): string | null =>
+    ts.isPropertyAccessExpression(n)
+      ? ts.isIdentifier(n.name)
+        ? n.name.text
+        : null
+      : ts.isElementAccessExpression(n) && (ts.isStringLiteral(n.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(n.argumentExpression))
+        ? n.argumentExpression.text
+        : null;
+  const target = (n: TS.Node | undefined): Path | null => {
+    if (!n) return null;
+    n = unwrap(n);
+    const members: string[] = [];
+    for (let m = member(n); m !== null && members.length < MAX_MEMBERS; m = member(n)) {
+      members.unshift(m);
+      n = unwrap((n as TS.PropertyAccessExpression | TS.ElementAccessExpression).expression);
+    }
+    return ts.isIdentifier(n) ? [n, ...members] : null;
+  };
+  const definition = (n: TS.Node | undefined): TS.Node | null => {
+    if (!n) return null;
+    n = unwrap(n);
+    return ts.isFunctionExpression(n) || ts.isArrowFunction(n) || ts.isClassExpression(n) ? n : null;
+  };
+  const textual = (n: TS.Node) =>
+    ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isTemplateExpression(n) || (ts.isBinaryExpression(n) && n.operatorToken.kind === K.PlusToken);
+  /** A path's members, joined so that no two paths share a spelling. */
+  const membersOf = (t: Path) => t.slice(1).join('\0');
+  const spelled = (t: Path) => (t.length === 1 ? t[0].text : `${t[0].text}\0${membersOf(t)}`);
+
+  // First pass: the reads, the functions and classes a read could name, and the scopes, each with the names
+  // it declares other than by a function or class. A read can only name a function or class bound in a
+  // scope between it and the nearest scope that declares its name otherwise (a parameter or a local), or
+  // assigned inside that scope; a read with none is dropped without resolving scopes. In minified code,
+  // where reads and functions share one-letter names, that is almost every read.
+  /** A scope, and the names it declares: true for one that is also written other than with a function or class. */
+  type Frame = { names: Map<string, boolean>; pos: number; end: number; up: Frame | null; fn: boolean };
+  /** A function or class a read could name: the scopes its declaration binds it in (null for an assignment), and the scope it is defined from. */
+  type Def = { node: TS.Node; in: Frame[] | null; from: Frame };
+  const reads: [Path, Frame][] = [];
+  const root: Frame = { names: new Map(), pos: sf.pos, end: sf.end, up: null, fn: true };
+  let scope = root;
+  const varScope = () => {
+    let f = scope;
+    while (!f.fn) f = f.up!;
+    return f;
+  };
+  const defined = new Map<string, Def[]>();
+  const define = (name: string, node: TS.Node, frames: Frame[] | null) => {
+    const list = defined.get(name);
+    const def = { node, in: frames, from: scope };
+    if (list) list.push(def);
+    else defined.set(name, [def]);
+  };
+  const read = (n: TS.Node | undefined) => {
+    const t = target(n);
+    if (t) reads.push([t, scope]);
+  };
+  const bound = (name: TS.BindingName, into: Map<string, boolean>, written = true): void => {
+    if (ts.isIdentifier(name)) into.set(name.text, written || into.get(name.text) === true);
+    else for (const element of name.elements) if (!ts.isOmittedExpression(element)) bound(element.name, into);
+  };
+  const walk = (node: TS.Node): void => {
+    nodes++;
+    // Scopes: a function's (its parameters and `var`s), and a block's or a class's (`let`, `const`, a catch
+    // variable, a class expression's own name).
+    const kind = node.kind;
+    const fn = ts.isFunctionLike(node) || kind === K.ClassStaticBlockDeclaration || kind === K.ModuleDeclaration;
+    const own: Frame | null =
+      fn ||
+      kind === K.Block ||
+      kind === K.CaseBlock ||
+      kind === K.ForStatement ||
+      kind === K.ForInStatement ||
+      kind === K.ForOfStatement ||
+      kind === K.CatchClause ||
+      kind === K.ModuleBlock ||
+      kind === K.ClassDeclaration ||
+      kind === K.ClassExpression
+        ? { names: new Map(), pos: node.pos, end: node.end, up: scope, fn }
+        : null;
+    switch (kind) {
+      case K.CallExpression: {
+        const call = node as TS.CallExpression;
+        const callee = unwrap(call.expression);
+        if (ts.isPropertyAccessExpression(callee)) {
+          const method = callee.name.text;
+          if (method === 'toString') {
+            if (call.arguments.length === 0) read(callee.expression);
+          } else if ((method === 'call' || method === 'apply') && ts.isPropertyAccessExpression(unwrap(callee.expression))) {
+            if ((unwrap(callee.expression) as TS.PropertyAccessExpression).name.text === 'toString') read(call.arguments[0]);
+          }
+        } else if (ts.isIdentifier(callee) && callee.text === 'String') {
+          read(call.arguments[0]);
+        }
+        break;
+      }
+      case K.TemplateExpression:
+        for (const span of (node as TS.TemplateExpression).templateSpans) read(span.expression);
+        break;
+      case K.TaggedTemplateExpression: {
+        // A tagged template hands its values to the tag as they are; only an untagged one makes text of them.
+        const tagged = node as TS.TaggedTemplateExpression;
+        walk(tagged.tag);
+        if (ts.isTemplateExpression(tagged.template)) for (const span of tagged.template.templateSpans) walk(span.expression);
+        return;
+      }
+      case K.BinaryExpression: {
+        const b = node as TS.BinaryExpression;
+        const op = b.operatorToken.kind;
+        if (op === K.PlusToken) {
+          if (textual(unwrap(b.left))) read(b.right);
+          if (textual(unwrap(b.right))) read(b.left);
+        } else if (op === K.EqualsToken) {
+          const value = definition(b.right);
+          const t = value && target(b.left);
+          if (t) define(spelled(t), value, null);
+        }
+        break;
+      }
+      case K.FunctionDeclaration: {
+        // Bound in its block, and, outside strict code, in the function around it as well.
+        const name = (node as TS.FunctionDeclaration).name;
+        if (name) define(name.text, node, [scope, varScope()]);
+        break;
+      }
+      case K.ClassDeclaration: {
+        const name = (node as TS.ClassDeclaration).name;
+        if (name) define(name.text, node, [scope]);
+        break;
+      }
+      case K.FunctionExpression:
+      case K.ClassExpression: {
+        const name = (node as TS.FunctionExpression | TS.ClassExpression).name;
+        if (name) define(name.text, node, [own!]);
+        break;
+      }
+      case K.VariableDeclarationList: {
+        const list = node as TS.VariableDeclarationList;
+        const into = (list.flags & ts.NodeFlags.BlockScoped) !== 0 ? scope : varScope();
+        for (const d of list.declarations) {
+          const value = ts.isIdentifier(d.name) ? definition(d.initializer) : null;
+          bound(d.name, into.names, value === null && d.initializer !== undefined);
+          if (value) define((d.name as TS.Identifier).text, value, [into]);
+        }
+        break;
+      }
+      case K.ImportClause:
+      case K.NamespaceImport:
+      case K.ImportSpecifier:
+      case K.ImportEqualsDeclaration: {
+        const name = (node as TS.ImportClause | TS.NamespaceImport | TS.ImportSpecifier | TS.ImportEqualsDeclaration).name;
+        if (name) root.names.set(name.text, true);
+        break;
+      }
+    }
+    if (!own) {
+      ts.forEachChild(node, walk);
+      return;
+    }
+    if (ts.isFunctionLike(node)) for (const p of node.parameters) bound(p.name, own.names);
+    if (ts.isCatchClause(node) && node.variableDeclaration) bound(node.variableDeclaration.name, own.names);
+    // The variable of a `for…in` or `for…of` head is written by the loop.
+    if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) && ts.isVariableDeclarationList(node.initializer)) {
+      const into = (node.initializer.flags & ts.NodeFlags.BlockScoped) !== 0 ? own : varScope();
+      for (const d of node.initializer.declarations) bound(d.name, into.names);
+    }
+    const outer = scope;
+    scope = own;
+    ts.forEachChild(node, walk);
+    scope = outer;
+  };
+  walk(sf);
+
+  // Each read is resolved by walking up from its scope to the nearest scope that binds its name: one
+  // declaring it otherwise, or one a declaration binds it in. Where that walk ends is kept for every scope
+  // passed on the way, per name, so each scope is walked at most once per name the file reads.
+  /** The names (spelled, as `defined` keys them) a declaration binds in each scope. */
+  const declaredIn = new Map<Frame, Set<string>>();
+  for (const [key, defs] of defined) {
+    for (const d of defs) {
+      for (const f of d.in ?? []) {
+        const keys = declaredIn.get(f);
+        if (keys) keys.add(key);
+        else declaredIn.set(f, new Set([key]));
+      }
+    }
+  }
+  const declaresKey = (f: Frame, key: string) => declaredIn.get(f)?.has(key) === true;
+  const locals = new Map<string, Map<Frame, Frame | null>>();
+  /** The nearest scope from `at` up that binds `name` (read as `key`), or null for none. */
+  const localOf = (at: Frame, name: string, key: string): Frame | null => {
+    let memo = locals.get(key);
+    if (!memo) locals.set(key, (memo = new Map()));
+    const passed: Frame[] = [];
+    let found: Frame | null = null;
+    for (let f: Frame | null = at; f; f = f.up) {
+      const known = memo.get(f);
+      if (known !== undefined) {
+        found = known;
+        break;
+      }
+      step();
+      if (f.names.has(name) || declaresKey(f, key)) {
+        found = f;
+        memo.set(f, f);
+        break;
+      }
+      passed.push(f);
+    }
+    for (const f of passed) memo.set(f, found);
+    return found;
+  };
+  /** Per name read, where each assignment of a function or class to it resolves: a scope, or null for none. */
+  const assigned = new Map<string, Set<Frame | null>>();
+  const assignedTo = (key: string, name: string, defs: Def[]): Set<Frame | null> => {
+    let at = assigned.get(key);
+    if (!at) {
+      at = new Set();
+      for (const d of defs) if (!d.in) at.add(localOf(d.from, name, key));
+      assigned.set(key, at);
+    }
+    return at;
+  };
+  const candidates = reads
+    .filter(([t, at]) => {
+      const key = spelled(t);
+      const defs = defined.get(key);
+      if (!defs) return false;
+      const name = t[0].text;
+      const local = localOf(at, name, key);
+      // A name that starts out holding something else (a parameter, or a local declared with another value)
+      // is a value the code passes around, not a function's name (a member of it may still be one).
+      if (t.length === 1 && local && local.names.get(name) === true && !declaresKey(local, key)) return false;
+      // A declaration counts where it binds the name in the scope the read resolves to (no scope between
+      // them binds it); an assignment counts where the name it assigns resolves, from where it is made, to
+      // that same scope, or to no scope where the read's does not either.
+      return (local !== null && declaresKey(local, key)) || assignedTo(key, name, defs).has(local);
+    })
+    .map(([t]) => t);
+  if (candidates.length === 0) return out;
+
+  try {
+    resolveReads(scopeChecker(ts, sf));
+  } catch (error) {
+    if (error instanceof SourceReadBound) throw error;
+    // Without scopes, every function a read could name keeps its text: a probe less, never a changed text.
+    for (const key of new Set(candidates.map(spelled))) for (const def of defined.get(key) ?? []) out.add(def.node);
+  }
+  return out;
+
+  function resolveReads(checker: TS.TypeChecker): void {
+    // A binding: the symbol a name resolves to where it is used, or, for a name the file never declares
+    // (`exports`, an implicit global), the name itself.
+    type Binding = TS.Symbol | string;
+    const declares = (d: TS.Declaration) =>
+      d.kind === K.VariableDeclaration ||
+      d.kind === K.Parameter ||
+      d.kind === K.BindingElement ||
+      d.kind === K.FunctionDeclaration ||
+      d.kind === K.ClassDeclaration ||
+      d.kind === K.FunctionExpression ||
+      d.kind === K.ClassExpression ||
+      d.kind === K.ImportClause ||
+      d.kind === K.ImportSpecifier ||
+      d.kind === K.NamespaceImport ||
+      d.kind === K.ImportEqualsDeclaration ||
+      d.kind === K.EnumDeclaration ||
+      d.kind === K.ModuleDeclaration;
+    const resolve = (id: TS.Identifier): Binding => {
+      step();
+      const symbol = checker.resolveName(id.text, id, ts.SymbolFlags.Value, false);
+      // The checker also gives names it infers from assignments (`window.x = …`) a symbol; only a declaration
+      // in the file's scopes makes a binding of its own.
+      return symbol?.declarations?.some(declares) ? symbol : `free:${id.text}`;
+    };
+
+    /** The writes a binding's declarations make: the function or class written, or null for anything else. */
+    const declared = (binding: Binding): (TS.Node | null)[] => {
+      const list: (TS.Node | null)[] = [];
+      if (typeof binding === 'string') return list;
+      for (const d of binding.declarations ?? []) {
+        if (!declares(d)) continue;
+        if (ts.isFunctionDeclaration(d)) {
+          if (d.body) list.push(d);
+        } else if (ts.isClassDeclaration(d) || ts.isFunctionExpression(d) || ts.isClassExpression(d)) {
+          list.push(d);
+        } else if (ts.isVariableDeclaration(d)) {
+          const holder = d.parent?.parent;
+          if (ts.isCatchClause(d.parent) || (holder && (ts.isForInStatement(holder) || ts.isForOfStatement(holder)))) list.push(null);
+          else if (d.initializer) list.push(definition(d.initializer));
+        } else {
+          // A parameter, a destructured or imported name: written by something other than a function here.
+          list.push(null);
+        }
+      }
+      return list;
+    };
+
+    // Resolve each read to the binding of its root name.
+    // Each binding and path once: many reads of one name add what is written to it once.
+    const named = new Set<Binding>();
+    const membered = new Map<Binding, Set<string>>();
+    const names = new Set<string>();
+    const paths = new Set<string>();
+    const lasts = new Set<string>();
+    for (const t of candidates) {
+      const binding = resolve(t[0]);
+      if (t.length === 1) {
+        // As in the first pass: a name declared with something other than a function counts nothing.
+        if (declared(binding).includes(null)) continue;
+        named.add(binding);
+        names.add(t[0].text);
+      } else {
+        names.add(t[0].text);
+        const byBinding = membered.get(binding);
+        if (byBinding) byBinding.add(membersOf(t));
+        else membered.set(binding, new Set([membersOf(t)]));
+        paths.add(membersOf(t));
+        lasts.add(t[t.length - 1] as string);
+      }
+    }
+
+    // Every other write the file makes to those names and paths: the function or class it writes, or null
+    // for anything else.
+    const writes = new Map<Binding, (TS.Node | null)[]>();
+    const memberWrites = new Map<Binding, Map<string, (TS.Node | null)[]>>();
+    const note = <T>(map: Map<T, (TS.Node | null)[]>, key: T, value: TS.Node | null) => {
+      const list = map.get(key);
+      if (list) list.push(value);
+      else map.set(key, [value]);
+    };
+    /** The value written where `n` is assigned: a function or class for a plain `=`, null for any other write, undefined where `n` is only read. */
+    const written = (n: TS.Node): TS.Node | null | undefined => {
+      let child: TS.Node = n;
+      let parent = n.parent;
+      let direct = true;
+      while (parent) {
+        if (ts.isParenthesizedExpression(parent)) {
+          child = parent;
+          parent = parent.parent;
+          continue;
+        }
+        if (ts.isBinaryExpression(parent)) {
+          if (parent.left !== child) return undefined;
+          const op = parent.operatorToken.kind;
+          if (op === K.EqualsToken) return direct ? definition(parent.right) : null;
+          return op >= K.FirstAssignment && op <= K.LastAssignment ? null : undefined;
+        }
+        if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) {
+          return parent.operator === K.PlusPlusToken || parent.operator === K.MinusMinusToken ? null : undefined;
+        }
+        if (ts.isDeleteExpression(parent)) return null;
+        if ((ts.isForInStatement(parent) || ts.isForOfStatement(parent)) && parent.initializer === child) return null;
+        // Inside a literal, a write only where the literal is itself assigned to (destructuring).
+        if ((ts.isShorthandPropertyAssignment(parent) && parent.name === child) || (ts.isPropertyAssignment(parent) && parent.initializer === child) || ts.isSpreadAssignment(parent)) {
+          child = parent.parent;
+          parent = child.parent;
+          direct = false;
+          continue;
+        }
+        if (ts.isArrayLiteralExpression(parent) || ts.isSpreadElement(parent)) {
+          child = parent;
+          parent = parent.parent;
+          direct = false;
+          continue;
+        }
+        return undefined;
+      }
+      return undefined;
+    };
+    const scan = (node: TS.Node): void => {
+      if (node.kind === K.Identifier) {
+        if (names.has((node as TS.Identifier).text)) {
+          const value = written(node);
+          if (value !== undefined) note(writes, resolve(node as TS.Identifier), value);
+        }
+        return;
+      }
+      const last = paths.size > 0 ? member(node) : null;
+      if (last !== null && lasts.has(last)) {
+        const t = target(node);
+        if (t && t.length > 1 && names.has(t[0].text) && paths.has(membersOf(t))) {
+          const value = written(node);
+          if (value !== undefined) {
+            const binding = resolve(t[0]);
+            let byPath = memberWrites.get(binding);
+            if (!byPath) memberWrites.set(binding, (byPath = new Map()));
+            note(byPath, membersOf(t), value);
+          }
+        }
+      }
+      ts.forEachChild(node, scan);
+    };
+    scan(sf);
+
+    const add = (list: (TS.Node | null)[] | undefined) => {
+      for (const value of list ?? []) if (value) out.add(value);
+    };
+    for (const binding of named) {
+      add(declared(binding));
+      add(writes.get(binding));
+    }
+    for (const [binding, paths] of membered) for (const path of paths) add(memberWrites.get(binding)?.get(path));
+  }
+}
+
+/** The name of the one file in a scope checker's program, by script kind: the checker reads the kind from it. */
+const SCOPE_FILE: Record<number, string> = {};
+
+/**
+ * A checker over this one file, for its scopes only: no library, no other file, no type is ever asked
+ * for. Binding the file sets parent links and symbols on its nodes and changes nothing else the planner
+ * reads.
+ */
+function scopeChecker(ts: typeof TS, sf: TS.SourceFile): TS.TypeChecker {
+  const kind = scriptKindOf(ts, sf.fileName);
+  const name =
+    SCOPE_FILE[kind] ??
+    (SCOPE_FILE[kind] = `/__ps_scope${kind === ts.ScriptKind.TS ? '.ts' : kind === ts.ScriptKind.TSX ? '.tsx' : kind === ts.ScriptKind.JSX ? '.jsx' : '.js'}`);
+  const fileName = sf.fileName;
+  const host: TS.CompilerHost = {
+    getSourceFile: (f) => (f === name ? sf : undefined),
+    getDefaultLibFileName: () => '/__ps_lib.d.ts',
+    writeFile: () => undefined,
+    getCurrentDirectory: () => '/',
+    getCanonicalFileName: (f) => f,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => '\n',
+    fileExists: (f) => f === name,
+    readFile: () => undefined,
+  };
+  try {
+    const program = ts.createProgram({ rootNames: [name], options: { noLib: true, noResolve: true, allowJs: true, types: [] }, host });
+    if (program.getSourceFile(name) !== sf) throw new Error('the file was not taken as it is');
+    return program.getTypeChecker();
+  } finally {
+    // The program renames the file it is given; the planner's own name for it stays.
+    sf.fileName = fileName;
+  }
+}
+
 type FnKind = 'function' | 'method' | 'accessor' | 'constructor';
 
 interface FnFrame {
@@ -691,12 +1208,15 @@ class Planner {
   readonly probes: ProbeRecord[] = [];
   readonly sites: ProbeSite[] = [];
   readonly ops: PlanOp[] = [];
-  readonly skipped: string[] = [];
+  readonly skipped: SkippedFunction[] = [];
   private readonly names: string[] = [];
   private readonly derived: boolean[] = [];
   private readonly used = new Map<string, number>();
   private frame: FnFrame | null = null;
   private tokens: TokenIndex | null = null;
+  /** Above 0 inside a function or class whose source text the file reads: nothing in it gets a probe. */
+  private quiet = 0;
+  private readonly sourceRead: Set<TS.Node>;
 
   private readonly ts: typeof TS;
   private readonly sf: TS.SourceFile;
@@ -707,7 +1227,8 @@ class Planner {
   /** Functions of the CommonJS export forms Node reads as text, left as written (`exportForms`). */
   private readonly asWritten: Set<TS.Node>;
 
-  constructor(ts: typeof TS, sf: TS.SourceFile, text: string, returnProbes: boolean, trivialFunctions: boolean) {
+  constructor(ts: typeof TS, sf: TS.SourceFile, text: string, returnProbes: boolean, trivialFunctions: boolean, sourceRead: Set<TS.Node>) {
+    this.sourceRead = sourceRead;
     this.ts = ts;
     this.sf = sf;
     this.text = text;
@@ -759,7 +1280,10 @@ class Planner {
         const name = c.name?.text ?? hint ?? (isDefault ? 'default' : this.anonymous('class', c));
         this.names.push(name);
         this.derived.push(heritage.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword));
+        const quiet = this.sourceRead.has(c);
+        if (quiet) this.quiet++;
         for (const member of c.members) this.visit(member);
+        if (quiet) this.quiet--;
         this.derived.pop();
         this.names.pop();
         return;
@@ -843,16 +1367,22 @@ class Planner {
     // makes the engine drop its asm.js compilation.
     // A function of a CommonJS export form is left as it is too, with the functions inside it: Node finds
     // the names an ES module may import from the file by reading those forms as text.
-    const asm = this.asWritten.has(fn) || (ts.isBlock(body) && body.statements.some((st) => isDirective(ts, st) && ((st as TS.ExpressionStatement).expression as TS.StringLiteral).text === 'use asm'));
-    const trivial = asm || (!this.trivialFunctions && this.isTrivial(fn));
+    const exportForm = this.asWritten.has(fn);
+    const asm = exportForm || (ts.isBlock(body) && body.statements.some((st) => isDirective(ts, st) && ((st as TS.ExpressionStatement).expression as TS.StringLiteral).text === 'use asm'));
+    const sourceRead = this.sourceRead.has(fn);
+    const trivial = asm || sourceRead || this.quiet > 0 || (!this.trivialFunctions && this.isTrivial(fn));
     const k = trivial ? -1 : this.probes.length;
     const frame: FnFrame = { k, arrow, derivedCtor, outer, usesArguments: false };
 
     this.frame = frame;
     this.names.push(base);
     if (trivial) {
-      this.skipped.push(name);
+      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : 'trivial' });
+      // The functions inside one whose text is read are part of that text: they are named, so the names
+      // after them stay the same, but get no probe either.
+      if (sourceRead) this.quiet++;
       if (!asm) ts.forEachChild(fn, (child) => this.visit(child));
+      if (sourceRead) this.quiet--;
     } else {
       const start = this.functionStart(fn);
       this.probes.push({

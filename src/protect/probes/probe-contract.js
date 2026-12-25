@@ -21,7 +21,8 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "patch",
     "class",
     "inconclusive",
-    "outsideRequest"
+    "outsideRequest",
+    "advisory"
   ],
   "target_fields": [
     "package",
@@ -51,6 +52,7 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
   ],
   "default_scope": "request",
   "class_pattern": "^[a-z][a-z0-9-]{0,63}$",
+  "advisory_pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
   "inconclusive_values": [
     "report",
     "block"
@@ -77,6 +79,7 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "maxNodes",
     "maxBytes",
     "callDepth",
+    "textDepth",
     "deniedKeys",
     "typeof",
     "absent",
@@ -103,6 +106,8 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "total",
     "bytes",
     "remember",
+    "mark",
+    "marked",
     "fromRequest",
     "inherited",
     "noProxy"
@@ -156,6 +161,7 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "URLSearchParams",
     "FormData",
     "Blob",
+    "ReadableStream",
     "KeyObject"
   ],
   "check_variables": [
@@ -191,11 +197,15 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "where",
     "key",
     "scope",
-    "read"
+    "sum",
+    "read",
+    "lookup",
+    "view"
   ],
   "state_scopes": [
     "request",
-    "instance"
+    "instance",
+    "arg:<n>"
   ],
   "check_match": "any request-engine match type in rule-contract.json except those listed in unusable_match_types; it compares one value as text: a scalar, an array of scalars as String() joins it, or binary data (a Buffer, typed array, DataView or ArrayBuffer) as UTF-8, of any length, its characters paid for from the check's step budget (an object never matches; text past what the budget reads stops at a bound), except deep_key, which takes a single key",
   "unusable_match_types": [

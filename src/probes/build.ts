@@ -12,7 +12,7 @@ import { PROBE_MAP_FILE } from '../protect/probes/core.js';
 import { ADVISORY_PACKAGES, returnProbesFor } from './advisory-packages.js';
 import { EDGE_FRAMEWORK_PROFILES, fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache, type PlanCache } from './plan-cache.js';
-import { isInstrumented, renderInsertions, renderPlan, TRANSFORM_VERSION, type Insertion, type ProbePlan, type RawSourceMap } from './transform.js';
+import { isInstrumented, renderInsertions, renderPlan, TRANSFORM_VERSION, type Insertion, type ProbePlan, type RawSourceMap, type SkippedFunction } from './transform.js';
 import { isUndiciFetchFile, undiciRedirectMark } from './undici-mark.js';
 import { compiler, NO_COMPILER } from './transform.js';
 
@@ -86,8 +86,8 @@ export interface ProbeMapModule {
   names: string[];
   /** The fingerprints, eight hex characters each, in probe order. */
   fingerprints: string;
-  /** Trivial functions left without a probe. */
-  skipped: string[];
+  /** The functions left without a probe, each with why (`trivial`, `asm` or `source-read`). */
+  skipped: SkippedFunction[];
 }
 
 /** The map from each module's key to its probe IDs and fingerprints, written next to a build's output. */

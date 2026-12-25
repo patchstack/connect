@@ -57,7 +57,7 @@ const FIELDS = {
   rewrite: ['op', 'at', 'steps', 'in_place'],
   clamp: ['op', 'at', 'min', 'max', 'mask', 'max_length', 'in_place'],
   coerce: ['op', 'at', 'to', 'in_place'],
-  return: ['op', 'value', 'from', 'generator', 'length'],
+  return: ['op', 'value', 'from', 'generator', 'length', 'call'],
   callback_error: ['op', 'callback', 'code', 'message'],
 };
 
@@ -191,6 +191,12 @@ function opProblem(op) {
     case 'coerce':
       return COERCE_TYPES.includes(op.to) ? null : `to must be one of ${COERCE_TYPES.join(', ')}`;
     case 'return':
+      if (hasOwn(op, 'call')) {
+        // What the fixed version returns: the continuation it was handed (`return next()`).
+        if (typeof op.call !== 'string' || !/^arg:\d{1,2}$/.test(op.call)) return 'call must name an argument, arg:<n>';
+        if (['value', 'from', 'generator', 'length'].some((k) => hasOwn(op, k))) return 'return takes call or one of value, from or generator';
+        return null;
+      }
       return sourceProblem(op);
     case 'callback_error': {
       if (typeof op.callback !== 'string' || !/^arg:\d{1,2}$/.test(op.callback)) return 'callback must name an argument, arg:<n>';
@@ -432,6 +438,7 @@ export function compilePatch(patch) {
     if (typeof op.keys_from === 'string') compiled.keysFrom = parseCheckTarget(op.keys_from);
     if (hasOwn(op, 'value')) compiled.json = JSON.stringify(op.value);
     if (op.op === 'callback_error') compiled.callbackIndex = Number(op.callback.slice(4));
+    if (op.op === 'return' && typeof op.call === 'string') compiled.callIndex = Number(op.call.slice(4));
     return compiled;
   });
   return { run: (call) => runPatch(ops, call) };
@@ -732,6 +739,14 @@ function runPatch(ops, call) {
       }
       case 'return': {
         if (typeof site !== 'string' || site[0] !== 'R') fail('this call cannot return early (a generator, a constructor, a function called with new, or a build without patch sites)');
+        if (op.callIndex !== undefined) {
+          // The function the caller passed: an earlier operation's new value for that argument is not called.
+          const fn = args == null ? undefined : args[op.callIndex];
+          if (typeof fn !== 'function') fail(`${op.call} is not a function`);
+          state.exit = { call: fn };
+          state.changes.push({ op: 'return', at: 'call', before: '(body)', after: `${op.call}()` });
+          break;
+        }
         const value = valueOf(op);
         state.exit = { value };
         state.changes.push({ op: 'return', at: 'call', before: '(body)', after: summarise(value, '', op.from) });
@@ -739,8 +754,8 @@ function runPatch(ops, call) {
       }
       case 'callback_error': {
         if (typeof site !== 'string' || site[0] !== 'R') fail('this call cannot return early (a generator, a constructor, a function called with new, or a build without patch sites)');
-        const list = state.args ?? args;
-        const fn = list == null ? undefined : list[op.callbackIndex];
+        // The callback the caller passed: an earlier operation's new value for that argument is not called.
+        const fn = args == null ? undefined : args[op.callbackIndex];
         if (typeof fn !== 'function') fail(`${op.callback} is not a function`);
         const error = new Error(op.message);
         if (op.code !== undefined) error.code = op.code;
