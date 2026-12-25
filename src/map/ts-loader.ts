@@ -24,7 +24,8 @@ export async function loadTypeScript(cwd: string): Promise<TsModule | null> {
   // 2. A `typescript` resolvable from here (connect dev / a global install).
   try {
     const mod = await import('typescript');
-    return (mod.default ?? mod) as TsModule;
+    const ts: unknown = mod.default ?? mod;
+    return hasCompilerApi(ts) ? ts : null;
   } catch {
     return null;
   }
