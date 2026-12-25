@@ -894,6 +894,10 @@ describe('probe checks', () => {
     expect(run('/^(?:[a-z]|\\d)+!/', 'a1'.repeat(mib / 2))).toBe(false);
     expect(run('/^(?:x|[^x])*$/', 'a'.repeat(mib))).toBe(true);
     expect(run('/^a{8,}?b/', `${'a'.repeat(mib)}b`)).toBe(true);
+    const count = (pattern: string, max: number, text: string) =>
+      compileCheck({ on: 'arg:0', type: 'countMatches', value: { pattern, max } }).test([text], undefined, undefined, { left: 100_000 });
+    expect(count('/(?:^|\\S)\\s{64,}\\S/', 0, ' '.repeat(mib))).toBe(false);
+    expect(count('/x(?:a|\\d)+y/', 1, `${'xa1y'.repeat(4)}x${'a'.repeat(mib)}y`)).toBe(true);
   });
 
   it('reads binary data and strings of any length a body holds, and stops only where the budget does', () => {
@@ -925,6 +929,48 @@ describe('probe checks', () => {
     const budget: any = { left: 100, context };
     expect(check.test([wide], undefined, undefined, budget)).toBeUndefined();
     expect(budget.limited).toBe(true);
+  });
+
+  it('reads only the length of a prefix for startsWith, stops at a bound on ** depth, and counts a long string\'s bytes cheaply', () => {
+    const stopped = (check: any, args: unknown[]) => {
+      const budget: any = { left: 100_000 };
+      const verdict = compileCheck(check).test(args, undefined, undefined, budget);
+      return verdict === undefined ? (budget.limited === true ? 'bound' : 'unknown') : verdict;
+    };
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '//' }, [['//x']])).toBe(true);
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '//' }, [Buffer.from('//x')])).toBe(true);
+    // A prefix reads only its own length: a string, list or binary value of any length answers.
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '//' }, ['/'.repeat(10 * 1024 * 1024)])).toBe(true);
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '//' }, [['/'.repeat(10 * 1024 * 1024)]])).toBe(true);
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '//' }, [Buffer.alloc(10 * 1024 * 1024, 0x2f)])).toBe(true);
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '//' }, [Buffer.from('/\u00e9')])).toBe(false);
+    expect(stopped({ on: 'arg:0', type: 'startsWith', value: '/\u00e9' }, [Buffer.from('/\u00e9'.repeat(1000))])).toBe(true);
+    let deep: any = { leaf: 1 };
+    for (let i = 0; i < 80; i++) deep = { a: deep };
+    expect(stopped({ on: 'arg:0.**', type: 'regex', value: '/zz/' }, [deep])).toBe('bound');
+    // deniedKeys at ** reads every key under the value in one pass, at any depth.
+    expect(stopped({ on: 'arg:0.**', type: 'deniedKeys', value: ['__proto__'] }, [deep])).toBe(false);
+    let deeper: any = JSON.parse('{"__proto__":{"x":1}}');
+    for (let i = 0; i < 80; i++) deeper = { a: deeper };
+    expect(stopped({ on: 'arg:0.**', type: 'deniedKeys', value: ['__proto__'] }, [deeper])).toBe(true);
+    const big = 'x'.repeat(10 * 1024 * 1024);
+    const spent = (check: any, args: unknown[]) => {
+      const budget: any = { left: 100_000 };
+      compileCheck(check).test(args, undefined, undefined, budget);
+      return 100_000 - budget.left;
+    };
+    expect(stopped({ on: 'arg:0', type: 'maxBytes', value: 1024 }, [big])).toBe(true);
+    // Its bytes are counted as its text is read: 10 MiB is within the budget, so the total answers, and so
+    // it does with the same text behind ten thousand references, counted once and added for each.
+    expect(stopped({ on: 'arg:0', type: 'maxBytes', value: 1e12 }, [big])).toBe(false);
+    expect(stopped({ on: 'arg:0', type: 'maxBytes', value: 1e12 }, [new Array(10_000).fill(big)])).toBe(false);
+    expect(stopped({ on: 'arg:0', type: 'maxBytes', value: 1e11 }, [new Array(10_000).fill(big)])).toBe(true);
+    // Read once: ten thousand references cost what one does, and a node each.
+    const once = spent({ on: 'arg:0', type: 'maxBytes', value: 1e12 }, [[big]]);
+    expect(once).toBeGreaterThan(1000);
+    expect(spent({ on: 'arg:0', type: 'maxBytes', value: 1e12 }, [new Array(10_000).fill(big)])).toBeLessThanOrEqual(once + 100);
+    expect(stopped({ on: 'arg:0', type: 'maxBytes', value: 3 }, ['\u00e9\u00e9'])).toBe(true);
+    expect(stopped({ on: 'arg:0', type: 'maxBytes', value: 4 }, ['\u00e9\u00e9'])).toBe(false);
   });
 
   it('reads an array of scalars and binary data as the text a converting target sees', () => {

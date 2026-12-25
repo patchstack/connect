@@ -14,6 +14,7 @@ import { PulseRuleClient } from '../engine/pulse-client.js';
 import { isUnsupportedVocabulary, validateBundle } from './validate.js';
 import { notify } from '../notify.js';
 import { loadProbeRuleValidator, probeRuleValidator } from '../probes/load.js';
+import { siteFieldProblem } from '../probes/site.js';
 
 // A LIVE update is accepted ATOMICALLY. Dropping individual invalid rules is fine for a bundle we
 // already trust (a cache entry, a bundled fallback), but for a fresh remote response it would let a
@@ -530,6 +531,9 @@ export function normalizeBundle(b, options = {}) {
     ...(probes ? { probes: probes.accepted } : {}),
     // The service's opt-in to the outbound-call screen (see the runtime's `egress`), kept only when it is on.
     ...(b?.egress_enabled === true ? { egress_enabled: true } : {}),
+    // The site's own hostnames and values for probe rules, kept only when they read as such.
+    ...((options.probes || options[HOLD_PROBE_RULES]) && b?.site !== undefined && siteFieldProblem(b.site) === null
+      ? { site: b.site } : {}),
   };
 }
 

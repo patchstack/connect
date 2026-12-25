@@ -231,6 +231,7 @@ export class PulseRuleClient {
       ...enforcementField(data),
       // Experimental probe rules, carried only when the API sends them; validated with the bundle.
       ...(data.probes !== undefined ? { probes: data.probes } : {}),
+      ...(data.site !== undefined ? { site: data.site } : {}),
       // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
       ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
