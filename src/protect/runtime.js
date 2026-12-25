@@ -17,7 +17,8 @@
 // Runtime guards: .express(), .node(), .fetch(handler) / .fetchGuard() — same policy,
 // every runtime an AI builder deploys to.
 // Vendored node-waf engine (this package is self-contained — no @patchstack/node-waf dep).
-import { resolveClientIp } from './client-ip.js';
+import { peerTrustedAsProxy, readTrustPolicy, resolveClientIp } from './client-ip.js';
+import { hostList, mergeSite, platformHosts } from './probes/site.js';
 import { RuleEngine } from './engine/index.js';
 import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engine.js';
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
@@ -25,6 +26,7 @@ import { captureValues, createPlanCache, permitsAnything } from './capture-plan.
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
 import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
+import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
@@ -48,7 +50,7 @@ import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, linkProbes } from './probes/link.js';
-import { instrumentedCodePresent, instrumentedCodeRegistered, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
+import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
 import { refuseResponse } from './probes/refuse.js';
@@ -266,7 +268,7 @@ export async function createProtection(options = {}) {
     } catch {
       path = null;
     }
-    const described = { method: typeof method === 'string' ? method : null, path };
+    const described = { method: typeof method === 'string' ? method : null, path, ...(req ? { host: () => requestHostFields(req, peerOf), inputs: requestInputsOf(req) } : {}) };
     if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}) }, fn);
     const answered = (err) => {
       if (err?.code !== PROBE_BLOCKED_CODE) throw err;
@@ -418,6 +420,15 @@ export async function createProtection(options = {}) {
   // Read once and reused below, so the state reported on the fetch and the state compared against the
   // settled one are the same value rather than two reads of a store the fetch has since written to.
   const preFetchState = stateFor(await cachedOrigin()).state;
+  // The site's own hostnames and values for probe rules (`$site.…`): the platform's and the local
+  // configuration's, resolved once; the bundle's join them at each apply. Never the request's own host.
+  const probesWanted = Boolean(options.probes || options[HOLD_PROBE_RULES]) && !probesSwitchedOff();
+  const platformSite = !probesWanted ? [] : platformHosts(typeof process !== 'undefined' ? process.env : undefined);
+  const localSite = probesWanted ? await resolveLocalSite(options) : null;
+  // `$request.host` takes the forwarded host only from a peer the `trustedProxy` policy trusts.
+  const trustProxyForHost = readTrustPolicy(options.trustedProxy) !== null ? (peer) => peerTrustedAsProxy(options.trustedProxy, peer) : false;
+  // The site's hostnames and values delivered with the rules last applied.
+  let deliveredSite = null;
   const probeRuntimeLoaded = probeRuntimeLoad ? await probeRuntimeLoad : false;
   let bundle = await resolveRules(options, store, {
     timeoutMs: bootBudget(),
@@ -766,7 +777,9 @@ export async function createProtection(options = {}) {
       engine: new RuleEngine({ firewall: [rule], onError }),
     }));
     if (probes) {
-      probes.apply(delivered.probes, mode);
+      deliveredSite = delivered.site ?? null;
+      const site = mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite });
+      probes.apply(delivered.probes, mode, { site, trustProxy: trustProxyForHost });
       announceProbes();
     }
     syncLiveEgress();
@@ -2768,6 +2781,143 @@ async function readCredentialField(options, field) {
   }
 
   return undefined;
+}
+
+/**
+ * The `site` object of `.patchstackrc.json` (`{ hosts, values }`), for probe rules that compare with the
+ * site's own hostnames and values; undefined when there is none or no file system.
+ */
+async function readSiteConfig(options) {
+  const cwd = workingDirectory(options);
+  if (!cwd) return undefined;
+  try {
+    const [fs, pathMod] = await Promise.all([import('node:fs'), import('node:path')]);
+    const site = JSON.parse(fs.readFileSync(pathMod.join(cwd, '.patchstackrc.json'), 'utf8'))?.site;
+    return site && typeof site === 'object' && !Array.isArray(site) ? site : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The site's hostnames and values from the guard's own configuration: its `siteHosts` and `siteValues`
+ * options, `PATCHSTACK_SITE_HOSTS`, and `site` in `.patchstackrc.json`, merged.
+ */
+async function resolveLocalSite(options) {
+  const env = typeof process !== 'undefined' ? process.env : undefined;
+  const file = await readSiteConfig(options);
+  const hosts = [
+    ...hostList(options.siteHosts),
+    ...hostList(typeof env?.PATCHSTACK_SITE_HOSTS === 'string' ? env.PATCHSTACK_SITE_HOSTS : undefined),
+    ...hostList(file?.hosts),
+  ];
+  const values = { ...(file?.values && typeof file.values === 'object' ? file.values : {}), ...(options?.siteValues && typeof options.siteValues === 'object' ? options.siteValues : {}) };
+  return { hosts, values };
+}
+
+/**
+ * The host fields of a Node request or a fetch `Request` for `$request.host` (see probes/checks.js), read
+ * when a check first asks: its `Host`, the first forwarded host, and the peer address the probe runtime
+ * checks against the `trustedProxy` policy. An Express app's own `trust proxy` setting, asked about that
+ * peer as Express asks, trusts the forwarded host too.
+ */
+function requestHostFields(req, peerOf) {
+  const headers = req.headers;
+  if (headers && typeof headers.get === 'function') {
+    let host = headers.get('host');
+    if (!host && typeof req.url === 'string') {
+      try {
+        host = new URL(req.url).host;
+      } catch {
+        host = null;
+      }
+    }
+    const peer = peerOf(req, []);
+    return { host: host ?? undefined, forwardedHost: headers.get('x-forwarded-host') ?? undefined, peer: typeof peer === 'string' ? peer : undefined };
+  }
+  if (!headers || typeof headers !== 'object') return null;
+  const peer = typeof req.socket?.remoteAddress === 'string' ? req.socket.remoteAddress : undefined;
+  let framework = false;
+  try {
+    const trusts = typeof req.app?.get === 'function' ? req.app.get('trust proxy fn') : null;
+    framework = peer !== undefined && typeof trusts === 'function' && trusts(peer, 0) === true;
+  } catch {
+    framework = false;
+  }
+  const forwarded = headers['x-forwarded-host'];
+  return {
+    host: typeof headers.host === 'string' ? headers.host : undefined,
+    forwardedHost: typeof forwarded === 'string' ? forwarded : Array.isArray(forwarded) ? forwarded[0] : undefined,
+    peer,
+    trustProxy: framework,
+  };
+}
+
+/**
+ * The reader of a request's inputs for `fromRequest` probe checks: `(coordinate) => values | null`,
+ * resolved as request rules resolve them (`get.<name>`, `post.<path>`, `cookie.<name>`, `query`, `body`).
+ * Built on first use, from the request as the application has it then: the query string from its URL,
+ * and the body a Node framework parsed onto it (`req.body`, own data of a plain object or a string). A
+ * fetch `Request`'s body, or a Node body nothing parsed, is not read: coordinates in it are null, so a check
+ * on them is inconclusive.
+ */
+function requestInputsOf(req) {
+  let resolver = null;
+  let bodyKnown = false;
+  const build = () => {
+    const headers = req.headers;
+    let url = '/';
+    let cookie;
+    if (headers && typeof headers.get === 'function') {
+      url = typeof req.url === 'string' ? req.url : '/';
+      cookie = headers.get('cookie') ?? undefined;
+    } else {
+      url = typeof req.originalUrl === 'string' ? req.originalUrl : typeof req.url === 'string' ? req.url : '/';
+      cookie = typeof headers?.cookie === 'string' ? headers.cookie : undefined;
+      const descriptor = Object.getOwnPropertyDescriptor(req, 'body');
+      let body = descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value') ? descriptor.value : undefined;
+      // A text body counts where it is JSON; other text is not read as fields.
+      if (typeof body === 'string' && body.length <= MAX_INPUT_BODY_TEXT) {
+        try {
+          body = JSON.parse(body);
+        } catch {
+          body = undefined;
+        }
+      }
+      const proto = body && typeof body === 'object' && !isProxyValue(body) ? Object.getPrototypeOf(body) : undefined;
+      if (proto === Object.prototype || proto === null || Array.isArray(body)) {
+        bodyKnown = true;
+        return { url, query: queryOf(url), body, headers: cookie ? { cookie } : {} };
+      }
+    }
+    return { url, query: queryOf(url), body: {}, headers: cookie ? { cookie } : {} };
+  };
+  return (coordinate) => {
+    resolver ??= new RequestResolver(build());
+    if ((coordinate === 'body' || coordinate.startsWith('post.')) && !bodyKnown) return null;
+    return resolver.resolve(coordinate);
+  };
+}
+
+/** The longest URL, or text body, whose fields `fromRequest` checks read. */
+const MAX_INPUT_BODY_TEXT = 65536;
+
+/** A URL's query string as request rules read it: each name to its value, or its values. */
+function queryOf(url) {
+  const query = {};
+  try {
+    const at = url.indexOf('?');
+    if (at === -1 || url.length > MAX_INPUT_BODY_TEXT) return query;
+    for (const [key, value] of new URLSearchParams(url.slice(at + 1))) {
+      // A repeated key grows its own array in place: one copy per value would be quadratic in the repeats.
+      if (!Object.prototype.hasOwnProperty.call(query, key)) Object.defineProperty(query, key, { value, enumerable: true, writable: true, configurable: true });
+      else if (Array.isArray(query[key])) query[key].push(value);
+      else query[key] = [query[key], value];
+    }
+  } catch {
+    // An unreadable query adds nothing.
+  }
+  return query;
 }
 
 /** Whether `PATCHSTACK_EGRESS=0` (or `false`, `off`) keeps the egress guard off. */

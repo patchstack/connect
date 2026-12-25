@@ -104,6 +104,7 @@ export class PatchstackRuleClient {
         whitelist_keys: data.whitelist_keys ?? {},
         // Experimental probe rules, carried only when the API sends them; validated with the bundle.
         ...(data.probes !== undefined ? { probes: data.probes } : {}),
+        ...(data.site !== undefined ? { site: data.site } : {}),
         // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
         ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
       };
