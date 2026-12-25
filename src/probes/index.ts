@@ -3,7 +3,7 @@
 // EXPERIMENTAL and opt-in. Nothing here runs unless an application adds one of these integrations to its
 // build or preloads `@patchstack/connect/probes/register`. The runtime that switches probes on is part of
 // `@patchstack/connect/protect` (`createProtection({ probes: true })`), so it also runs on edge runtimes.
-export { patchstackProbes, type ViteProbeOptions, type ProbePlugin } from './vite.js';
+export { patchstackProbes, patchstackProbeOriginals, type ViteProbeOptions, type ProbePlugin } from './vite.js';
 export { patchstackProbesEsbuild, type EsbuildProbePlugin, type EsbuildProbeOptions } from './esbuild.js';
 export { PatchstackProbesWebpackPlugin, withPatchstackProbes, WEBPACK_LOADER, type WebpackProbeOptions } from './webpack.js';
 export { NITRO_RUNTIME_PLUGIN, patchstackProbesNitro, patchstackProbesNuxt, type NitroProbeOptions } from './nitro.js';

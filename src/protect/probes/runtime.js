@@ -39,6 +39,8 @@ const DEFAULT_INPUT_COORDINATES = Object.freeze(['query', 'body']);
 const RULE_CPU_PER_REQUEST_MS = 20;
 const RULE_CPU_PER_SECOND_MS = 100;
 const RULE_PAUSE_MS = 60_000;
+// How long a request held open by a wrapper counts as open beside others (see `ownCall`).
+const WRAPPER_COUNTED_MS = 30_000;
 
 /** Milliseconds, as finely as the runtime measures them (a frozen clock on some edge runtimes). */
 function clock() {
@@ -593,6 +595,9 @@ export function installProbeRuntime() {
     trustProxy: false,
     warnedNoContext: false,
     busy: 0,
+    // Requests held open by a wrapper that awaits the handler (see `heldByWrapper`).
+    // The requests a wrapper that awaits the handler holds open (`fetch(handler)`).
+    wrappers: new Set(),
     stats: { hits: 0, violations: 0, blocked: 0, inconclusive: 0, notBlockedOutsideRequest: 0, contained: 0, unsafeConfiguration: 0, patched: 0, patchFailed: 0, paused: 0 },
     errorsReported: new Set(),
     warned: new Set(),
@@ -1139,8 +1144,13 @@ export function installProbeRuntime() {
    * continuation. A timer, a socket or stream callback, an emitter fired later, or a promise nobody may
    * await inherits the request's context but not its handler: a throw there could stop the process.
    *
-   * Without a way to tell those apart, a throw is allowed only while `runInRequest` is still on the stack,
-   * or where an uncaught error ends one request, not the process (Workers, Vercel Edge).
+   * Without a way to tell those apart, a throw is allowed while `runInRequest` is still on the stack; where
+   * an uncaught error ends one request, not the process (Workers, Vercel Edge); and while a wrapper that
+   * awaits the handler holds the request open (`fetch(handler)`, whatever the runtime: Deno.serve, Bun.serve,
+   * Node), whatever other requests are open. There a rejection in the handler's chain becomes the wrapper's response, and a throw that
+   * escapes it (a timer, a promise nobody awaits) is contained by the listeners `guardBlock` installs, so
+   * it stops that call and never the process. Once the wrapper has answered, the request is closed and
+   * anything still running reports only.
    */
   const isContinuationResource = (resource) => resource !== null
     && ((state.continuation !== null && resource === state.continuation) || (state.drainResource !== null && resource === state.drainResource));
@@ -1148,7 +1158,7 @@ export function installProbeRuntime() {
     if (frame === null || frame.open !== true) return false;
     // Still inside `runInRequest` itself: the throw goes straight back to its caller.
     if (frame.sync) return true;
-    if (state.tracking === null || frame.entry === null) return !state.fatalUncaught;
+    if (state.tracking === null || frame.entry === null) return !state.fatalUncaught || heldByWrapper(frame);
     let resource;
     try {
       resource = state.tracking();
@@ -1162,6 +1172,33 @@ export function installProbeRuntime() {
     // server seam's request) relies on that guard alone. Node also calls the application's own `unhandledRejection` listeners, which may end the
     // process, and `--unhandled-rejections=strict` raises before any listener: there it only reports.
     return frame.contained !== true || rejectionsContainable();
+  };
+  // The request is held by a wrapper that awaits the handler and answers with what it returns (no Node
+  // response that the handler may answer on its own), and an error that escapes the handler's chain can be
+  // contained: the runtime takes the listeners, and none of the application's own may end the process.
+  // Other requests being open does not change it: the call is stopped wherever it runs, and `ownCall`
+  // decides whether this request is told to answer for it.
+  const heldByWrapper = (frame) => {
+    if (frame.awaited !== true || frame.response !== null || frame.contained === true) return false;
+    try {
+      const proc = nodeProcess();
+      if (typeof proc.prependListener !== 'function' || typeof proc.listeners !== 'function') return false;
+      return proc.listeners('uncaughtException').every((listener) => listener === onUncaught) && rejectionsContainable();
+    } catch {
+      return false;
+    }
+  };
+  // Whether a block here is this request's own to answer. Where callbacks cannot be told apart, a timer
+  // takes the context of the request that created it, so one shared across requests (a batcher, a pool)
+  // can run another request's input in this one's context. While another wrapper's request is open, the
+  // throw still stops the call and reaches whatever awaits it (the request whose input it was, through the
+  // batcher's promise), but this request is not told to answer 403. A request open longer than
+  // WRAPPER_COUNTED_MS no longer counts as another, so one held open changes nothing for the rest.
+  const ownCall = (frame) => {
+    if (frame.sync || state.tracking !== null || frame.response !== null) return true;
+    const now = Date.now();
+    for (const other of state.wrappers) if (other !== frame && now - other.openedAt < WRAPPER_COUNTED_MS) return false;
+    return true;
   };
   const rejectionsContainable = () => {
     try {
@@ -1234,7 +1271,9 @@ export function installProbeRuntime() {
   const guardBlock = (error, frame) => {
     if (!state.fatalUncaught) return;
     try {
+      // A block in a request is known as one when contained, also where the wrapper, not a Node response, answers it.
       if (frame?.response) blockedResponses.set(error, frame.response);
+      else if (frame?.open === true) blockedResponses.set(error, null);
       watching.holds++;
       if (!watching.listening) {
         // First, so the block's request is answered before the application's own listeners run.
@@ -1346,8 +1385,9 @@ export function installProbeRuntime() {
     state.stats.blocked++;
     const error = new Blocked(compiled.id, idOf(q));
     guardBlock(error, frame);
-    // A server that catches errors itself (Next.js renders its own 500) is told, so it answers 403.
-    if (frame !== null && frame.open === true && typeof frame.onBlock === 'function') {
+    // A server that catches errors itself (Next.js renders its own 500) is told, so it answers 403: where
+    // the call is known to be the request's own (see `ownCall`); otherwise the throw alone stops it.
+    if (frame !== null && frame.open === true && typeof frame.onBlock === 'function' && ownCall(frame)) {
       try {
         frame.onBlock(error);
       } catch {
@@ -1800,7 +1840,7 @@ export function installProbeRuntime() {
   // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
   define('runInRequest', function runInRequest(request, fn, ...args) {
     if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0)) return fn(...args);
-    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, ...described } = request ?? {};
+    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, signal, ...described } = request ?? {};
     // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
     // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
     // peer }` so a request whose rules never compare with its host costs nothing.
@@ -1832,9 +1872,30 @@ export function installProbeRuntime() {
     }
     const frame = { request: described, hostSource, host: undefined, inputs: typeof inputs === 'function' ? inputs : null, inputCache: null, state: null, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
     frames.add(frame);
+    // A wrapper's request (no Node response, the caller awaits `fn`) closes only when `fn` returns or
+    // settles, on every path, so the count of those open stays exact.
+    const wrapper = frame.awaited && frame.response === null;
+    if (wrapper) {
+      frame.openedAt = Date.now();
+      state.wrappers.add(frame);
+    }
     const close = () => {
+      if (frame.open !== true) return;
       frame.open = false;
+      if (wrapper) state.wrappers.delete(frame);
     };
+    // A request whose client went away no longer counts beside the others (`ownCall`), though its handler
+    // may never settle (a body read that waits for bytes that will not come). It stays open: what its
+    // handler still runs is still blocked.
+    if (wrapper && signal && typeof signal.addEventListener === 'function') {
+      const leave = () => state.wrappers.delete(frame);
+      try {
+        if (signal.aborted === true) leave();
+        else signal.addEventListener('abort', leave, { once: true });
+      } catch {
+        // A signal that takes no listener: the request ends with `fn`.
+      }
+    }
     const waitsForResponse = response && typeof response.once === 'function' && response.writableEnded !== true;
     if (waitsForResponse) {
       try {

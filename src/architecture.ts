@@ -45,6 +45,11 @@ export type RequestPath =
   | 'server'
   /** The project is positively a static build and nothing here receives a request. */
   | 'none'
+  /**
+   * The project's own build is positively a client bundle, and only function directories deployed apart
+   * from it, on a runtime of their own, receive requests. Nothing this build makes or installs runs there.
+   */
+  | 'elsewhere'
   /** Neither could be established. Never to be read as "no server side". */
   | 'unknown';
 
@@ -54,12 +59,273 @@ export interface ArchitectureVerdict {
   evidence: string[];
   /** One sentence a caller can print verbatim. */
   note: string;
+  /** With `elsewhere`: the project-relative directories whose functions receive the requests. */
+  separate?: string[];
 }
 
 interface Manifest {
   main?: unknown;
+  scripts?: Record<string, unknown>;
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
+}
+
+/**
+ * Function directories deployed apart from the project's build, on a runtime of their own. Supabase edge
+ * functions run on Deno: the Supabase CLI deploys each from its own source and imports (`npm:`, `jsr:`,
+ * URLs), never from this build's output or its node_modules, so a guard or probes added to the build do
+ * not reach them.
+ */
+const SEPARATE_RUNTIME_SHAPES = new Set(['supabase-functions']);
+
+/** What may stand before a script's command: a package runner, its flags, an environment assignment. */
+const SCRIPT_RUNNER = /^(?:npx|pnpx|bunx|pnpm|yarn|bun|npm|node|exec|run|x|dlx|cross-env|--yes|-y|--|[A-Za-z_][A-Za-z0-9_]*=\S*)$/;
+
+/**
+ * The command one step of a script runs, past any package runner (`npx vite build`, `pnpm exec vite build`,
+ * `yarn vite`, `bunx vite`, `cross-env NODE_ENV=production vite build`, `node node_modules/.bin/vite`): the
+ * tool's name and its arguments, quotes taken off. Null for a step with no command.
+ */
+export function scriptCommand(step: string): { tool: string; args: string[] } | null {
+  const words = [...step.trim().matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
+  let at = 0;
+  while (at < words.length && SCRIPT_RUNNER.test(words[at]!)) at++;
+  const head = words[at];
+  if (head === undefined) return null;
+  // A scoped package keeps its name; a path to a bin is the bin's.
+  const tool = head.startsWith('@') ? head : head.replace(/^.*[\\/]/, '').replace(/\.[cm]?js$/, '');
+  return { tool, args: words.slice(at + 1) };
+}
+
+/** What a shell would expand in a word before the command sees it: a variable, a glob, `~`, a substitution. */
+const SHELL_WORD = /[$`*?[\]{}]|^~/;
+
+/** One token of a script: a run of command text, or an operator between commands. */
+type ChainToken =
+  | { kind: 'text'; start: number; end: number; depth: number }
+  | { kind: 'op'; op: '&&' | '||' | ';' | '|' | '&'; start: number; end: number; depth: number }
+  | { kind: 'open' | 'close'; start: number; end: number; depth: number };
+
+/**
+ * A script read as a shell reads its control operators: the commands, the `&&`, `||`, `;`, `|` and `&`
+ * between them, and the `( … )` groups they run in, at the depth of each. Quotes, `$( … )` and backticks
+ * keep what is inside them in one command.
+ */
+function chainTokens(script: string): ChainToken[] {
+  const tokens: ChainToken[] = [];
+  let depth = 0;
+  let textStart = -1;
+  const flush = (at: number) => {
+    if (textStart !== -1 && script.slice(textStart, at).trim() !== '') tokens.push({ kind: 'text', start: textStart, end: at, depth });
+    textStart = -1;
+  };
+  for (let i = 0; i < script.length; i++) {
+    const c = script[i]!;
+    if (c === "'" || c === '"' || c === '`') {
+      if (textStart === -1) textStart = i;
+      const close = script.indexOf(c, i + 1);
+      i = close === -1 ? script.length : close;
+      continue;
+    }
+    if (c === '$' && script[i + 1] === '(') {
+      if (textStart === -1) textStart = i;
+      let level = 0;
+      for (i++; i < script.length; i++) {
+        if (script[i] === '(') level++;
+        else if (script[i] === ')' && --level === 0) break;
+      }
+      continue;
+    }
+    if (c === '\\') {
+      if (textStart === -1) textStart = i;
+      i++;
+      continue;
+    }
+    const two = script.slice(i, i + 2);
+    if (two === '&&' || two === '||') {
+      flush(i);
+      tokens.push({ kind: 'op', op: two, start: i, end: i + 2, depth });
+      i++;
+      continue;
+    }
+    // `2>&1`, `>&2` and `&>` redirect: no operator there.
+    if (c === '&' && (script[i - 1] === '>' || script[i + 1] === '>')) {
+      if (textStart === -1) textStart = i;
+      continue;
+    }
+    if (c === ';' || c === '|' || c === '&' || c === '\n') {
+      flush(i);
+      tokens.push({ kind: 'op', op: c === '\n' ? ';' : (c as ';' | '|' | '&'), start: i, end: i + 1, depth });
+      continue;
+    }
+    if (c === '(' && textStart === -1) {
+      tokens.push({ kind: 'open', start: i, end: i + 1, depth });
+      depth++;
+      continue;
+    }
+    if (c === ')' && depth > 0) {
+      flush(i);
+      depth--;
+      tokens.push({ kind: 'close', start: i, end: i + 1, depth });
+      continue;
+    }
+    if (textStart === -1 && !/\s/.test(c)) textStart = i;
+  }
+  flush(script.length);
+  return tokens;
+}
+
+/**
+ * The steps of a script a shell runs one after the other in its own folder: split at `&&` and `;` outside
+ * quotes and groups. What a step joins with `||` or `|`, or groups in parentheses, stays one step.
+ */
+export function sequentialSteps(script: string): string[] {
+  const cuts = chainTokens(script).filter((t) => t.kind === 'op' && t.depth === 0 && (t.op === '&&' || t.op === ';'));
+  const steps: string[] = [];
+  let from = 0;
+  for (const cut of cuts) {
+    steps.push(script.slice(from, cut.start));
+    from = cut.end;
+  }
+  steps.push(script.slice(from));
+  return steps.map((step) => step.trim()).filter((step) => step !== '');
+}
+
+/** One command of a script, and the folder it runs in: relative to the script's own, null where not known. */
+export interface ChainStep {
+  text: string;
+  /** The folder, `/`-separated and relative to where the script starts (`.`); null where it cannot be known. */
+  dir: string | null;
+  /** Where `dir` is null: the `cd` that made it so. */
+  why: string | null;
+}
+
+/** The commands that change the shell's folder. */
+const FOLDER_COMMANDS = new Set(['cd', 'pushd', 'popd']);
+
+/**
+ * Each command a script runs, with the folder it runs in, following each literal `cd` (and `pushd`,
+ * `popd`) as the shell does: a group in parentheses is a subshell, whose `cd` ends with it. A `cd` whose
+ * folder is not known here leaves every command after it in an unknown folder: one to a variable, a glob,
+ * `~`, `-` or home; one a `||`, `|` or `&` makes conditional or puts in a subshell of its own.
+ */
+export function scriptChain(script: string): { steps: ChainStep[]; end: string | null; endWhy: string | null } {
+  const tokens = chainTokens(script);
+  const steps: ChainStep[] = [];
+  let dir: string | null = '.';
+  let why: string | null = null;
+  let pushed: Array<string | null> = [];
+  const groups: Array<{ dir: string | null; why: string | null; pushed: Array<string | null> }> = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (token.kind === 'open') {
+      groups.push({ dir, why, pushed: [...pushed] });
+      continue;
+    }
+    if (token.kind === 'close') {
+      const saved = groups.pop();
+      if (saved !== undefined) ({ dir, why, pushed } = saved);
+      continue;
+    }
+    if (token.kind !== 'text') continue;
+    const text = script.slice(token.start, token.end).trim();
+    const words = [...text.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map((m) => m[1] ?? m[2] ?? m[3]!);
+    const name = words[0] ?? '';
+    if (!FOLDER_COMMANDS.has(name)) {
+      steps.push({ text, dir, why: dir === null ? why : null });
+      continue;
+    }
+    const before = tokens[i - 1];
+    const after = tokens[i + 1];
+    const conditional = [before, after].some((t) => t?.kind === 'op' && (t.op === '||' || t.op === '|' || t.op === '&'));
+    const targets = words.slice(1).filter((word) => !/^-[LPe@]+$/.test(word));
+    let next: string | null = null;
+    if (!conditional && name === 'popd') next = targets.length === 0 && pushed.length > 0 ? pushed.pop()! : null;
+    else if (!conditional && targets.length === 1 && targets[0] !== '-' && !/^[+-]\d+$/.test(targets[0]!) && !SHELL_WORD.test(targets[0]!) && dir !== null) {
+      next = path.posix.normalize(path.posix.isAbsolute(targets[0]!) ? targets[0]! : path.posix.join(dir, targets[0]!)).replace(/\/$/, '') || '/';
+      if (name === 'pushd') pushed.push(dir);
+    }
+    if (next === null) {
+      if (dir !== null) why = text;
+      dir = null;
+    } else {
+      dir = next;
+    }
+  }
+  return { steps, end: dir, endWhy: dir === null ? why : null };
+}
+
+/** Whether a step of a script is a client bundler's build (`vite build`, `parcel build`), however it is run. */
+export function clientBundlerBuild(step: string): boolean {
+  const command = scriptCommand(step);
+  return command !== null && (command.tool === 'vite' || command.tool === 'parcel') && command.args[0] === 'build';
+}
+
+/** One plain command, with nothing a shell would run beside it. */
+const PLAIN_STEP = /^[^;|&<>`$()]*$/;
+/**
+ * One command whose arguments the shell may expand (`$APP_DIR`, `${DIR}`, a glob) but that runs nothing
+ * else: no command substitution, chain, pipe or redirect. The command itself is still the word it reads.
+ */
+const EXPANDED_ARGS_STEP = /^[^;|&<>`()]*$/;
+
+/**
+ * A client bundler's command (build, dev server or preview) whose arguments the shell expands: still that
+ * bundler's, with a project root or config that is not known here. The installer wires what it can and
+ * lists that config as a step to do by hand.
+ */
+function expandedClientBundlerStep(step: string, build: boolean): boolean {
+  if (PLAIN_STEP.test(step) || !EXPANDED_ARGS_STEP.test(step)) return false;
+  const tool = scriptCommand(step)?.tool;
+  // A `cd` to a folder the shell expands only moves where the bundler runs: its config is left to the hand.
+  if (tool !== undefined && FOLDER_COMMANDS.has(tool)) return true;
+  return build ? clientBundlerBuild(step) : tool === 'vite' || tool === 'parcel';
+}
+
+/** A client bundler's build, a type check, or a step of this package's own: what a client-only build runs. */
+function clientBuildStep(step: string): boolean {
+  if (!PLAIN_STEP.test(step)) return expandedClientBundlerStep(step, true);
+  const tool = scriptCommand(step)?.tool;
+  return clientBundlerBuild(step) || tool === 'tsc' || tool === 'vue-tsc' || tool === 'patchstack-connect' || tool === '@patchstack/connect' || (tool !== undefined && FOLDER_COMMANDS.has(tool));
+}
+/**
+ * This package's own step as its installer writes it after install: `… || echo "…"`, or grouped in a chain,
+ * `(… || echo "…")`, so an install without the command goes on. The echo only prints a quoted message.
+ */
+const CONNECT_STEP_WITH_FALLBACK = /^(\()?((?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;|&<>`$()]*?)\s*\|\|\s*echo\s+"[^"`$\\]*"(\))?$/;
+
+/** A step with this package's own fallback taken off, so it reads as the step it guards. */
+function withoutConnectFallback(step: string): string {
+  const m = CONNECT_STEP_WITH_FALLBACK.exec(step);
+  return m !== null && (m[1] === undefined) === (m[3] === undefined) ? (m[2] ?? step).trim() : step;
+}
+
+/** A client bundler's dev server or preview, which serves the bundle while it is worked on. */
+function clientServeStep(step: string): boolean {
+  if (!PLAIN_STEP.test(step)) return expandedClientBundlerStep(step, false);
+  const tool = scriptCommand(step)?.tool;
+  return tool === 'vite' || tool === 'parcel' || (tool !== undefined && FOLDER_COMMANDS.has(tool));
+}
+/** Scripts a deployment runs: each must be absent, or a client bundler's own step. */
+const DEPLOY_SCRIPTS = ['prebuild', 'build', 'postbuild', 'postinstall', 'prestart', 'start', 'serve', 'server'];
+
+/**
+ * Whether the project's scripts only run a client bundler: a `build` script whose every step is a client
+ * bundler's build, a type check or this package's own step, and nothing else a deployment runs (`start`,
+ * `postinstall`) beyond a client bundler. Anything else, or no build script, answers no.
+ */
+export function scriptsOnlyBuildClient(scripts: Record<string, unknown> | undefined): boolean {
+  if (scripts === undefined || typeof scripts.build !== 'string') return false;
+  if (!sequentialSteps(scripts.build).some((step) => clientBundlerBuild(step))) return false;
+  for (const name of DEPLOY_SCRIPTS) {
+    const script = scripts[name];
+    if (script === undefined) continue;
+    if (typeof script !== 'string') return false;
+    const steps = sequentialSteps(script).map((step) => withoutConnectFallback(step));
+    const fits = name === 'start' || name === 'serve' || name === 'server' ? clientServeStep : clientBuildStep;
+    if (steps.some((step) => !fits(step))) return false;
+  }
+  return true;
 }
 
 /**
@@ -153,6 +419,29 @@ function serverEntries(cwd: string, manifest: Manifest): string[] {
   return found;
 }
 
+/**
+ * What suggests that something this project's build or install makes receives requests: a server
+ * dependency, an entry file that serves, a deployment shape that serves or may (function directories
+ * deployed apart on a runtime of their own excepted), or edge runtime tooling. Empty means nothing here
+ * points at a server, which is not proof that none exists; an unreadable project gives one sign.
+ */
+export function serverSigns(cwd: string): string[] {
+  try {
+    const manifest = readManifest(cwd);
+    const deps = { ...manifest.dependencies, ...manifest.devDependencies };
+    const shapes = detectDeploymentShapes(cwd).filter((shape) =>
+      !SEPARATE_RUNTIME_SHAPES.has(shape.shape) && (shape.evidence !== 'deployment-config' || RUNTIME_AMBIGUOUS_SHAPES.has(shape.shape)));
+    return [
+      ...serverDependencies(deps).map((dep) => `server dependency: ${dep}`),
+      ...shapes.map((shape) => `${shape.shape} (${shape.source})`),
+      ...EDGE_RUNTIME_TOOLING.filter((dep) => deps[dep] !== undefined).map((dep) => `edge runtime tooling: ${dep}`),
+      ...serverEntries(cwd, manifest).map((file) => `server entry: ${file}`),
+    ];
+  } catch {
+    return ['the project could not be read'];
+  }
+}
+
 export function classifyArchitecture(cwd: string): ArchitectureVerdict {
   let manifest: Manifest;
   let shapes: ReturnType<typeof detectDeploymentShapes>;
@@ -186,6 +475,25 @@ export function classifyArchitecture(cwd: string): ArchitectureVerdict {
     ...EDGE_RUNTIME_TOOLING.filter((dep) => deps[dep] !== undefined).map((dep) => `edge runtime tooling: ${dep}`),
     ...serverEntries(cwd, manifest).map((file) => `server entry: ${file}`),
   ];
+
+  // The functions that serve are deployed apart from the build, on a runtime of their own, and the build
+  // is a client bundle whose scripts run only a client bundler: nothing this build makes receives a request.
+  const separate = serving.filter((shape) => SEPARATE_RUNTIME_SHAPES.has(shape.shape)).map((shape) => shape.source);
+  if (servers.length === 0 && separate.length > 0 && separate.length === serving.length && ambiguous.length === 0 && scriptsOnlyBuildClient(manifest.scripts)) {
+    const bundle = clientOnlyBundle(cwd, { separate });
+    if (bundle !== null) {
+      return {
+        requestPath: 'elsewhere',
+        evidence: [`static build: ${bundle}`, ...separate.map((dir) => `deployed apart, on Deno: ${dir}`)],
+        separate,
+        note:
+          `No server code was found in this project's build, a ${bundle}: the guard and dormant probes need a ` +
+          `server, so neither was added. The functions in ${separate.join(', ')} run on Deno, deployed from ` +
+          'their own source and imports, and this command does not wire them. The widget and dependency ' +
+          'scanning still apply.',
+      };
+    }
+  }
 
   if (servers.length > 0 || serving.length > 0) {
     return {

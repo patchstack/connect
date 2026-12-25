@@ -138,7 +138,9 @@
     "rule-contract": "node scripts/emit-rule-contract.mjs",
     "rule-contract:check": "node scripts/emit-rule-contract.mjs --check",
     "probe-contract": "node scripts/emit-probe-contract.mjs",
-    "probe-contract:check": "node scripts/emit-probe-contract.mjs --check"
+    "probe-contract:check": "node scripts/emit-probe-contract.mjs --check",
+    "advisory-packages": "node scripts/emit-advisory-packages.mjs",
+    "advisory-packages:check": "node scripts/emit-advisory-packages.mjs --check"
   },
   "engines": {
     "node": ">=22.12.0"

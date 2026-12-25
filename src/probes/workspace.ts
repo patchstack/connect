@@ -99,13 +99,20 @@ function stepOf(app: string, context?: WorkspaceContext): string | null {
   if (!context.steps.has(app)) context.steps.set(app, ownInstrumentStep(app));
   return context.steps.get(app)!;
 }
+import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 
 /** A script part that runs `probes instrument`, through the bin or `npx`. */
-export const NAMES_INSTRUMENT = /\bpatchstack-connect probes instrument\b|@patchstack\/connect probes instrument\b/;
+export const NAMES_INSTRUMENT = /\bpatchstack-connect probes instrument\b|@patchstack\/connect(?:@[0-9A-Za-z.+-]+)? probes instrument\b/;
+/** What a browser-only workspace package runs after its build: what the others need, not its own. */
+const SIBLINGS_FLAG = /\s--siblings\b/;
 
-/** Whether one part of a script chain instruments its own application's dependencies. */
+/**
+ * Whether one part of a script chain instruments its own application's dependencies: a `probes
+ * instrument` without `--siblings` (a browser-only package's step, after which what it bundles stays
+ * original).
+ */
 export function instrumentsOwn(part: string): boolean {
-  return NAMES_INSTRUMENT.test(part);
+  return NAMES_INSTRUMENT.test(part) && !SIBLINGS_FLAG.test(part);
 }
 
 /** Scripts read first for the step: the ones the installer writes it into. */
@@ -467,7 +474,8 @@ export function reconcileAfterRemoval(dirs: readonly string[], env: Record<strin
   reinstrumentFailed: string[];
   apps: string[];
 } {
-  const done = reconcileTargets(dirs, { restore: true, removed: dirs, env });
+  // Switched off where it runs: the originals only, as a build step would leave them.
+  const done = reconcileTargets(dirs, { restore: true, removed: dirs, env, ...(probesSwitchedOffByEnvironment() ? { instrument: false } : {}) });
   const out = { restored: 0, failed: [] as string[], errors: done.errors, reinstrumented: 0, reinstrumentFailed: [] as string[], apps: [] as string[] };
   for (const one of done.results) {
     out.restored += one.restored?.restored ?? 0;
