@@ -35,7 +35,7 @@ function declaredMembers(name: string): Set<string> {
 /** Option names the runtime and its rule lifecycle read from the `createProtection` options object. */
 function optionsRead(): Set<string> {
   const names = new Set<string>();
-  for (const file of ['runtime.js', 'rules/source.js', 'rules/store.js']) {
+  for (const file of ['runtime.js', 'rules/source.js', 'rules/store.js', 'rules/startup.js', 'probes/site.js']) {
     for (const match of read(file).matchAll(/\boptions\.([A-Za-z_$][\w$]*)/g)) names.add(match[1]);
   }
   // Credential fields are read by name through one helper.

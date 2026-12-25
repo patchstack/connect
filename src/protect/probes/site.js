@@ -167,3 +167,29 @@ export function mergeSite({ bundle = null, platform = [], local = null } = {}) {
   }
   return { hosts: Object.freeze(hosts), values: Object.freeze(values), sources: Object.freeze(sources) };
 }
+
+/**
+ * The site's hostnames and values from the guard's own configuration: its `siteHosts` and `siteValues`
+ * options, `PATCHSTACK_SITE_HOSTS` in `env`, and `site` from `.patchstackrc.json` (`file`, see
+ * `siteConfigIn`), as `{ hosts, values }` for `mergeSite`'s `local`.
+ */
+export function localSite(options, file, env) {
+  const hosts = [
+    ...hostList(options.siteHosts),
+    ...hostList(typeof env?.PATCHSTACK_SITE_HOSTS === 'string' ? env.PATCHSTACK_SITE_HOSTS : undefined),
+    ...hostList(file?.hosts),
+  ];
+  const values = { ...(file?.values && typeof file.values === 'object' ? file.values : {}), ...(options.siteValues && typeof options.siteValues === 'object' ? options.siteValues : {}) };
+  return { hosts, values };
+}
+
+/** The `site` object of `.patchstackrc.json` in `cwd`, read with the given `fs` and `path`; undefined where there is none. */
+export function siteConfigIn(fs, path, cwd) {
+  if (!cwd || !fs || !path) return undefined;
+  try {
+    const site = JSON.parse(fs.readFileSync(path.join(cwd, '.patchstackrc.json'), 'utf8'))?.site;
+    return site && typeof site === 'object' && !Array.isArray(site) ? site : undefined;
+  } catch {
+    return undefined;
+  }
+}

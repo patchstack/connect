@@ -16,8 +16,10 @@ export function ruleRequestHeaders() {
 
 // Headers that describe the request rather than which rules it asks for. The build identity is excluded
 // because the rule source scopes revalidation by build on its own; the detection state does not change
-// which rules are served.
-const NOT_VARIANT = new Set(['x-patchstack-detections', 'x-patchstack-build']);
+// which rules are served, and nor do the probe rules' state and the instrumented code's coverage, which
+// change with every load and activation. The probe capability (`X-Patchstack-Probes`) does decide which
+// rules are served, so it stays in the variant.
+const NOT_VARIANT = new Set(['x-patchstack-detections', 'x-patchstack-build', 'x-patchstack-probe-rules', 'x-patchstack-probe-coverage']);
 
 /**
  * Which rules a request asks for: every `X-Patchstack-*` header it carries that can change what the

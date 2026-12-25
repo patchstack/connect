@@ -6,7 +6,12 @@ import type { RuleStore } from './store.js';
 export function resolveRules(
   options: Record<string, unknown>,
   store: RuleStore,
-  context?: { timeoutMs?: number; pulseAuth?: string | null },
+  context?: {
+    timeoutMs?: number;
+    pulseAuth?: string | null;
+    /** What the fetch says about probes: header values, or null to leave each out. */
+    probes?: { capability: string | null; coverage?: string | null; state?: string | null } | null;
+  },
 ): Promise<{
   firewall: Array<Record<string, unknown>>;
   synchronization?: { buildId: string | null; matched: boolean; mapRules: 'ready' | 'pending' | 'unknown'; etag: string | null };
