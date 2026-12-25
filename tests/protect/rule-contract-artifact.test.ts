@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { ruleContract } from '../../src/protect/rules/contract.js';
+import { publishedRuleContract } from '../../src/protect/rules/published-contract.js';
 
 /**
  * The published contract must be the source's contract.
@@ -17,7 +17,7 @@ describe('the committed rule contract', () => {
     const { $comment, ...published } = committed;
 
     expect($comment, 'the artifact should say it is generated').toContain('Do not edit');
-    expect(published).toEqual(ruleContract());
+    expect(published).toEqual(publishedRuleContract());
   });
 
   it('fails its own check command when stale', () => {

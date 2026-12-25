@@ -1552,6 +1552,12 @@ instead of reading them as a header nobody sends.
 `node --expose-gc scripts/bench-engine-capabilities.mjs` measures the per-request cost of both
 capabilities on small, 1 MiB and deeply nested bodies.
 
+### Probe rules
+
+Rule contract 2.15 adds the probe rule schema, under `probes` in `rule-contract.json`, and changes nothing
+else. Probe rules travel in the rule bundle field the schema names, apart from `firewall`; a guard on an
+earlier contract ignores that field. The schema has no version of its own: it is the rule contract's.
+
 ## What gets sent
 
 ```json
