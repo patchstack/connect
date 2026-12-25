@@ -50,6 +50,9 @@ const LOCKFILE_CANDIDATES: readonly LockfileCandidate[] = [
   { filename: 'yarn.lock', strategy: 'yarn-lockfile' },
 ];
 
+/** The files a package manager rewrites when it changes the installed packages. */
+export const LOCKFILE_NAMES: readonly string[] = LOCKFILE_CANDIDATES.map(({ filename }) => filename);
+
 export async function detectLockfile(cwd: string): Promise<DetectedLockfile> {
   // Probe every candidate concurrently, then resolve by declaration order so
   // the result is identical to a sequential first-match scan — but bounded by a

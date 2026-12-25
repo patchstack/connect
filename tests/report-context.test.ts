@@ -14,7 +14,7 @@ const config = {
 const payload = { packages: [{ name: 'lodash', version: '4.17.21' }] } as Parameters<typeof buildManifestBody>[1];
 
 describe('reportTrigger', () => {
-  it.each(['preinstall', 'install', 'postinstall', 'prepare'])('reads %s as an install', (event) => {
+  it.each(['preinstall', 'install', 'postinstall', 'prepare', 'dependencies'])('reads %s as an install', (event) => {
     expect(reportTrigger({ npm_lifecycle_event: event })).toBe('install');
   });
 

@@ -2266,8 +2266,8 @@ export async function createProtection(options = {}) {
   // rules current, and must not start scanning the project and posting from a guard that never did.
   const refreshable = live && ((refreshMs > 0 && !refreshDefaulted) || Boolean(refreshSecret));
 
-  // On the Patchstack for JavaScript (siteUuid) path, re-post the dependency manifest before re-fetching. A targeted
-  // `npm install <pkg>` fires no npm lifecycle hook, so nothing else re-scans; reporting here lets
+  // On the Patchstack for JavaScript (siteUuid) path, re-post the dependency manifest before re-fetching. Adding
+  // one package may run no package-manager script that reports it (`pnpm add <pkg>`); reporting here lets
   // the server flag a newly-added vulnerable dependency and the SAME tick's rule fetch pick up its
   // rule. Loaded once, up front, only when a refresh path is enabled — a refresh-off production
   // guard never pulls in the scan pipeline; a load/report failure never blocks the rule refresh.
