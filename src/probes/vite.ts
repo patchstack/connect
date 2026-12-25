@@ -12,7 +12,8 @@
 // published advisories, into the SSR build (`ssr.noExternal`), unless the config says what to bundle.
 //
 // A client build takes the originals of dependencies `probes instrument` changed on disk, so no probe
-// reaches a browser bundle.
+// reaches a browser bundle. `patchstackProbeOriginals()` does only that, for an app that runs no server of
+// its own but shares a node_modules another package instruments (a browser-only workspace package).
 //
 // Every output chunk's code starts with the probe registry stub, so every module can register its probes
 // before it runs, and a Node build writes `patchstack-probes.json`, the map from probe globals to probe
@@ -267,7 +268,9 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       listChanged.delete(envKey(this));
       // Only a build that gets probes looks the list up: never a client build.
       const consumer = this.environment?.config?.consumer;
-      const server = options.client === true || (consumer !== undefined ? consumer === 'server' : config.build === undefined || Boolean(config.build.ssr));
+      const server =
+        options.client === true ||
+        (options.target !== 'browser' && (consumer !== undefined ? consumer === 'server' : config.build === undefined || Boolean(config.build.ssr)));
       const before = digest;
       if (!probesDisabled() && server) await list(config.root);
       if (before !== null && digest !== before) listChanged.add(envKey(this));
@@ -344,6 +347,16 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       writeFileSync(path, JSON.stringify(s.manifest()));
     },
   };
+}
+
+/**
+ * A Vite plugin that adds no probes: every module from node_modules that `probes instrument` changed on
+ * disk is read as the original, by `vite build`, by `vite dev` and by its dependency prebundling, whatever
+ * the environment. For an app whose code only ever runs in a browser, in a workspace where another
+ * package's `probes instrument` changes the node_modules they share.
+ */
+export function patchstackProbeOriginals(): ProbePlugin {
+  return { ...patchstackProbes({ target: 'browser' }), name: 'patchstack:probe-originals' };
 }
 
 /** Every instrumented module in the build, including those whose transform Rollup took from its cache. */

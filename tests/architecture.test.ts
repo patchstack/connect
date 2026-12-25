@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { classifyArchitecture } from '../src/architecture.js';
+import { classifyArchitecture, clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient, sequentialSteps } from '../src/architecture.js';
 import { SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
 
 describe('classifyArchitecture', () => {
@@ -291,6 +291,54 @@ describe('classifyArchitecture: a single-page app a bundler builds', () => {
     expect(classifyArchitecture(cwd).requestPath).toBe('none');
   });
 
+  it('has its request path elsewhere when only Supabase edge functions serve, and scripts run only the bundler', () => {
+    write('supabase/functions/parse/index.ts', 'Deno.serve(async (req) => new Response(await req.text()));\n');
+    const verdict = classifyArchitecture(cwd);
+    expect(verdict.requestPath).toBe('elsewhere');
+    expect(verdict.separate).toEqual(['supabase/functions']);
+    expect(verdict.note).toContain('No server code was found');
+    // Anything that may serve from this build makes it a server, or leaves it unknown.
+    manifest({ scripts: { build: 'vite build', start: 'node server.js' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+    manifest({ scripts: { build: 'vite build && node prerender.js' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+    manifest({ dependencies: { express: '^5.0.0' } });
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+    manifest();
+    write('api/hello.ts', 'export default function handler() {}\n');
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+  });
+
+  it('runs only a client bundler: the build steps and the deployment scripts', () => {
+    expect(scriptsOnlyBuildClient({ build: 'vite build', dev: 'vite', lint: 'eslint .' })).toBe(true);
+    // A client bundler whose root or config the shell expands is still that bundler's build or preview;
+    // a command substitution, a chain or an expanded command is not.
+    expect(scriptsOnlyBuildClient({ build: 'vite build $APP_DIR', start: 'vite preview ${APP_DIR}' })).toBe(true);
+    expect(scriptsOnlyBuildClient({ build: 'pnpm exec vite build --config "configs/*.ts"' })).toBe(true);
+    expect(scriptsOnlyBuildClient({ build: 'vite build $(pick-root)' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build `pick-root`' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build $APP_DIR; node server.js' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: '$BUNDLER build web' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', start: 'node $ENTRY' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'tsc -b && vite build --mode production', start: 'vite preview' })).toBe(true);
+    expect(scriptsOnlyBuildClient({ build: 'patchstack-connect probes restore && vite build && patchstack-connect probes instrument --best-effort' })).toBe(true);
+    // This package's step after install, as its installer writes it: alone, with its fallback, or grouped.
+    const missing = ' || echo "patchstack-connect not installed: dependencies not instrumented"';
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: `patchstack-connect probes instrument --best-effort${missing}` })).toBe(true);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: `husky && (patchstack-connect probes instrument --best-effort${missing})` })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: `tsc && (patchstack-connect probes instrument --best-effort${missing})` })).toBe(true);
+    // Only a quoted message after it: anything else is not this package's own step.
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: 'patchstack-connect probes instrument || node x.js' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: '(patchstack-connect probes instrument || echo "x"' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: 'patchstack-connect probes instrument || echo "$(id)"' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'tsc' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build; node x.js' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', postinstall: 'node setup.js' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ build: 'vite build', start: 'node server.js' })).toBe(false);
+    expect(scriptsOnlyBuildClient({ dev: 'vite' })).toBe(false);
+    expect(scriptsOnlyBuildClient(undefined)).toBe(false);
+  });
+
   it('still has none once it is built', () => {
     // A bundle carries its libraries, and a client router's `history.listen(` reads like a server's.
     write('dist/index.html', '<!doctype html><script type="module" src="/assets/index.js"></script>');
@@ -358,5 +406,47 @@ describe('classifyArchitecture: a single-page app a bundler builds', () => {
 
     write('netlify/functions/hello.ts', 'export default () => new Response("hi");');
     expect(classifyArchitecture(cwd).requestPath).toBe('server');
+  });
+});
+
+describe('a client bundler build in a script', () => {
+  it('is found however the script runs it, and nothing else is one', () => {
+    for (const step of ['vite build', 'npx vite build', 'pnpm exec vite build', 'yarn vite build', 'bunx vite build --mode prod', 'cross-env NODE_ENV=production vite build', 'node node_modules/.bin/vite build', 'npx --yes parcel build index.html']) {
+      expect(clientBundlerBuild(step), step).toBe(true);
+    }
+    for (const step of ['vite', 'vite dev', 'vitest run', 'npm run build', 'node build.js', 'tsc', 'vite-node build']) {
+      expect(clientBundlerBuild(step), step).toBe(false);
+    }
+    expect(scriptCommand('pnpm exec vite --config "tools/dev.mjs"')).toEqual({ tool: 'vite', args: ['--config', 'tools/dev.mjs'] });
+    expect(scriptCommand('npx @patchstack/connect probes restore')?.tool).toBe('@patchstack/connect');
+    // A client-only build run through a package runner is still one.
+    expect(scriptsOnlyBuildClient({ build: 'tsc && pnpm exec vite build', dev: 'pnpm exec vite' })).toBe(true);
+    expect(scriptsOnlyBuildClient({ build: 'pnpm exec vite build', start: 'node server.js' })).toBe(false);
+  });
+
+  it('read a build that changes folder first as the client build it runs', () => {
+    expect(scriptsOnlyBuildClient({ build: 'cd web && vite build', dev: 'cd web; vite' })).toBe(true);
+    expect(scriptsOnlyBuildClient({ build: 'cd ./a/b && npx vite build --config x', start: 'pushd web && vite preview && popd' })).toBe(true);
+    // A cd the shell expands still runs the bundler: its config is left to the hand.
+    expect(scriptsOnlyBuildClient({ build: 'cd $APP && vite build' })).toBe(true);
+    // A cd before a server is still a server.
+    expect(scriptsOnlyBuildClient({ build: 'cd web && vite build', start: 'cd api && node server.js' })).toBe(false);
+  });
+
+  it('follow the folder each command of a script runs in', () => {
+    expect(sequentialSteps('cd web && vite build; echo "a && b"')).toEqual(['cd web', 'vite build', 'echo "a && b"']);
+    expect(sequentialSteps('(cd web && vite build) && tsc')).toEqual(['(cd web && vite build)', 'tsc']);
+    expect(sequentialSteps('cd web && vite build 2>&1 && tsc &> log')).toEqual(['cd web', 'vite build 2>&1', 'tsc &> log']);
+    const dirs = (script: string) => scriptChain(script).steps.map((step) => [step.text, step.dir, step.why]);
+    expect(dirs('cd web && vite build && cd .. && cd ./a/b && vite')).toEqual([['vite build', 'web', null], ['vite', 'a/b', null]]);
+    expect(dirs('pushd web && vite && popd && vite')).toEqual([['vite', 'web', null], ['vite', '.', null]]);
+    expect(dirs('(cd web && vite) && vite')).toEqual([['vite', 'web', null], ['vite', '.', null]]);
+    expect(scriptChain('cd web && vite build').end).toBe('web');
+    expect(scriptChain('cd .. && vite').end).toBe('..');
+    for (const script of ['cd $APP && vite', 'cd - && vite', 'cd && vite', 'cd web || exit 1 && vite', 'cd web & vite', 'cd web | vite', 'cd ~/web && vite', 'cd "$(dirname x)" && vite']) {
+      const [step] = scriptChain(script).steps.filter((s) => s.text === 'vite');
+      expect({ script, dir: step?.dir, why: step?.why }).toEqual({ script, dir: null, why: expect.stringMatching(/^cd/) });
+      expect(scriptChain(script).end).toBeNull();
+    }
   });
 });

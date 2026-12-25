@@ -71,14 +71,25 @@ export interface Adapter {
 }
 
 export type ProtectResult =
-  | { status: 'wired'; adapter: string; changed: string[] }
-  | { status: 'scaffolded'; adapter: string; changed: string[]; plan: string }
+  /** `manual`: dormant-probe wiring left to the hand (a config the installer could not edit). */
+  | { status: 'wired'; adapter: string; changed: string[]; manual?: string[] }
+  | { status: 'scaffolded'; adapter: string; changed: string[]; plan: string; manual?: string[] }
   /**
    * Nothing here receives a request, so no guard was installed and none is missing. `leftovers` names
    * generic-scaffold files an earlier run left behind, for a caller to offer removing — never deleted
-   * here, since by then they may have been edited or committed.
+   * here, since by then they may have been edited or committed. `separate` names the function
+   * directories that do receive requests, deployed apart from the build on a runtime of their own.
    */
-  | { status: 'not-applicable'; reason: string; evidence: string[]; leftovers: string[] }
+  | {
+      status: 'not-applicable';
+      reason: string;
+      evidence: string[];
+      leftovers: string[];
+      separate?: string[];
+      /** A browser-only workspace package's build, wired to read the originals: the files changed. */
+      changed?: string[];
+      manual?: string[];
+    }
   | { status: 'unsupported'; supported: string[] };
 
 export interface VerifyReport extends VerifyResult {

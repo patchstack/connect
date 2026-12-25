@@ -145,6 +145,33 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('protect at a workspace root wires a browser-only package beside a server package to read the originals, and --remove-probes takes it out', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-browser-member-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      const api = path.join(project, 'apps', 'api');
+      mkdirSync(api, { recursive: true });
+      writeFileSync(path.join(api, 'package.json'), JSON.stringify({ name: 'api', dependencies: { express: '5.0.0' }, scripts: { build: 'tsc', start: 'node server.js' } }));
+      writeFileSync(path.join(api, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/', (req, res) => res.send('ok'));\napp.listen(3000);\n");
+      const site = path.join(project, 'apps', 'site');
+      mkdirSync(path.join(site, 'src'), { recursive: true });
+      writeFileSync(path.join(site, 'index.html'), '<script type="module" src="/src/main.ts"></script>\n');
+      writeFileSync(path.join(site, 'src', 'main.ts'), 'document.title = "x";\n');
+      writeFileSync(path.join(site, 'package.json'), JSON.stringify({ name: 'site', dependencies: { vite: '5' }, scripts: { dev: 'vite', build: 'pnpm exec vite build' } }));
+      const wired = spawnSync(process.execPath, [bin, 'protect'], { cwd: project, encoding: 'utf8' });
+      expect(wired.status, wired.stderr).toBe(0);
+      const build = () => JSON.parse(readFileSync(path.join(site, 'package.json'), 'utf8')).scripts.build;
+      expect(build()).toBe('patchstack-connect probes restore --best-effort && pnpm exec vite build && patchstack-connect probes instrument --siblings --best-effort');
+      expect(readFileSync(path.join(site, 'vite.config.mjs'), 'utf8')).toContain('patchstackProbeOriginals()');
+      const removed = spawnSync(process.execPath, [bin, 'protect', '--remove-probes'], { cwd: project, encoding: 'utf8' });
+      expect(removed.status, removed.stderr).toBe(0);
+      expect(build()).toBe('pnpm exec vite build');
+      expect(existsSync(path.join(site, 'vite.config.mjs'))).toBe(false);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('protect says what is still to happen for probes, and --remove-probes puts node_modules back', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
     try {
@@ -285,6 +312,24 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('probes restore --best-effort never fails the build it runs before', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-restore-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app' }));
+      // Another run holds the lock: this process, which is alive.
+      mkdirSync(path.join(project, 'node_modules', '.patchstack-probes'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '.patchstack-probes.lock'), String(process.pid));
+      const plain = spawnSync(process.execPath, [bin, 'probes', 'restore'], { cwd: project, encoding: 'utf8' });
+      expect(plain.status).toBe(1);
+      expect(plain.stderr).toContain('another `probes instrument` or `probes restore` is working on');
+      const best = spawnSync(process.execPath, [bin, 'probes', 'restore', '--best-effort'], { cwd: project, encoding: 'utf8' });
+      expect(best.status, best.stderr).toBe(0);
+      expect(best.stderr).toContain('the script goes on (--best-effort)');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it("sequential builds of two workspace apps keep each other's dependencies instrumented at the root", () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-two-apps-'));
     try {
@@ -325,6 +370,51 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true }));
       writeFileSync(path.join(project, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n");
       sequence();
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it("a browser-only workspace package's build reads the originals, and leaves the server packages' dependencies instrumented", () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-browser-member-'));
+    try {
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      const file = (name: string) => path.join(project, 'node_modules', name, 'index.js');
+      for (const name of ['api-lib', 'shared-lib', 'site-lib']) {
+        mkdirSync(path.join(project, 'node_modules', name), { recursive: true });
+        writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+        writeFileSync(file(name), lib);
+      }
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+      const app = (name: string, deps: string[], build: string) => {
+        mkdirSync(path.join(project, 'apps', name), { recursive: true });
+        writeFileSync(path.join(project, 'apps', name, 'package.json'), JSON.stringify({ name, dependencies: Object.fromEntries(deps.map((d) => [d, '1.0.0'])), scripts: { build } }));
+      };
+      // The scripts as the installer writes them: a server app, and a browser-only one sharing a dependency.
+      app('api', ['api-lib', 'shared-lib'], 'patchstack-connect probes restore --best-effort && node build.js && patchstack-connect probes instrument --best-effort');
+      app('site', ['site-lib', 'shared-lib'], 'patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument --siblings --best-effort');
+      const probes = (name: string, ...args: string[]) => {
+        const run = spawnSync(process.execPath, [bin, 'probes', ...args, '--best-effort'], { cwd: path.join(project, 'apps', name), encoding: 'utf8' });
+        expect(run.status, run.stderr).toBe(0);
+      };
+      for (const order of [['api', 'site'], ['site', 'api'], ['site', 'site']]) {
+        for (const name of order) {
+          probes(name, 'restore');
+          // What the build reads: every original, whichever app built before.
+          for (const one of ['api-lib', 'shared-lib', 'site-lib']) expect(readFileSync(file(one), 'utf8'), `${order} ${name} ${one}`).toBe(lib);
+          probes(name, 'instrument', ...(name === 'site' ? ['--siblings'] : []));
+        }
+        // The server app's dependencies carry probes after either build; the browser-only app's own never do.
+        for (const one of ['api-lib', 'shared-lib']) expect(readFileSync(file(one), 'utf8'), `${order} ${one}`).toContain('__patchstack_probes');
+        expect(readFileSync(file('site-lib'), 'utf8'), `${order} site-lib`).toBe(lib);
+      }
+      // With no other package that instruments, the step instruments nothing.
+      app('api', ['api-lib', 'shared-lib'], 'node build.js');
+      probes('site', 'restore');
+      const alone = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--siblings', '--best-effort'], { cwd: path.join(project, 'apps', 'site'), encoding: 'utf8' });
+      expect(alone.status).toBe(0);
+      expect(alone.stdout).toContain('nothing to instrument');
+      for (const one of ['api-lib', 'shared-lib', 'site-lib']) expect(readFileSync(file(one), 'utf8')).toBe(lib);
     } finally {
       rmSync(project, { recursive: true, force: true });
     }
@@ -408,6 +498,56 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       rmSync(project, { recursive: true, force: true });
     }
   });
+
+  it("a browser-only package's build leaves each server package's framework files and profile packages instrumented, in any build order", () => {
+    const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+    // Each server app's files: a Next.js server file only its profile names, `qs` only Express's profile
+    // adds, and each app's own dependency.
+    const servers: Record<string, { deps: string[]; include: string; files: string[] }> = {
+      web: { deps: ['next', 'web-lib', 'shared-lib'], include: '*,profile:nextjs', files: ['next/dist/server/base-server.js', 'web-lib/index.js', 'shared-lib/index.js'] },
+      api: { deps: ['express', 'api-lib', 'shared-lib'], include: '*,profile:express', files: ['express/index.js', 'qs/index.js', 'api-lib/index.js', 'shared-lib/index.js'] },
+    };
+    const all = ['next/dist/server/base-server.js', 'web-lib/index.js', 'shared-lib/index.js', 'express/index.js', 'qs/index.js', 'api-lib/index.js', 'site-lib/index.js'];
+    for (const set of [['web'], ['api'], ['web', 'api']]) {
+      const builds = [[...set, 'site', ...[...set].reverse(), 'site'], ['site', ...set, 'site', ...[...set].reverse()]];
+      for (const order of builds) {
+        const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-browser-order-'));
+        try {
+          const file = (rel: string) => path.join(project, 'node_modules', ...rel.split('/'));
+          for (const rel of all) {
+            const name = rel.split('/')[0]!;
+            mkdirSync(path.dirname(file(rel)), { recursive: true });
+            writeFileSync(path.join(project, 'node_modules', name, 'package.json'), JSON.stringify({ name, version: '1.0.0' }));
+            writeFileSync(file(rel), lib);
+          }
+          writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
+          const app = (name: string, deps: string[], build: string) => {
+            mkdirSync(path.join(project, 'apps', name), { recursive: true });
+            writeFileSync(path.join(project, 'apps', name, 'package.json'), JSON.stringify({ name, dependencies: Object.fromEntries(deps.map((d) => [d, '1.0.0'])), scripts: { build } }));
+          };
+          for (const name of set) app(name, servers[name]!.deps, `patchstack-connect probes restore --best-effort && node build.js && patchstack-connect probes instrument --include "${servers[name]!.include}" --best-effort`);
+          app('site', ['site-lib', 'shared-lib'], 'patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument --siblings --best-effort');
+          const probes = (name: string, ...args: string[]) => {
+            const run = spawnSync(process.execPath, [bin, 'probes', ...args, '--best-effort'], { cwd: path.join(project, 'apps', name), encoding: 'utf8' });
+            expect(run.status, run.stderr).toBe(0);
+          };
+          const built = new Set<string>();
+          for (const name of order) {
+            probes(name, 'restore');
+            // What every build reads: the originals.
+            for (const rel of all) expect(readFileSync(file(rel), 'utf8'), `${order} ${name} ${rel}`).toBe(lib);
+            probes(name, 'instrument', ...(name === 'site' ? ['--siblings'] : ['--include', servers[name]!.include]));
+            if (name !== 'site') built.add(name);
+            // After any build, every file a server app that has built needs carries probes.
+            for (const one of built) for (const rel of servers[one]!.files) expect(readFileSync(file(rel), 'utf8'), `${order} after ${name}: ${rel}`).toContain('__patchstack_probes');
+            expect(readFileSync(file('site-lib/index.js'), 'utf8'), `${order} site-lib`).toBe(lib);
+          }
+        } finally {
+          rmSync(project, { recursive: true, force: true });
+        }
+      }
+    }
+  }, 120_000);
 
   it("--remove-probes at a workspace root puts back each workspace package's own node_modules, and fails while any is not back", () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-ws-'));

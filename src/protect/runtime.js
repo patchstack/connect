@@ -270,7 +270,7 @@ export async function createProtection(options = {}) {
       path = null;
     }
     const described = { method: typeof method === 'string' ? method : null, path, ...(req ? { host: () => requestHostFields(req, peerOf), inputs: requestInputsOf(req) } : {}) };
-    if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}) }, fn);
+    if (!response) return probes.run({ ...described, awaited: true, ...(onBlock ? { onBlock } : {}), ...(req?.signal ? { signal: req.signal } : {}) }, fn);
     const answered = (err) => {
       if (err?.code !== PROBE_BLOCKED_CODE) throw err;
       answerProbeBlock(response);
