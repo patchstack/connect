@@ -615,7 +615,10 @@ export function notConnectedItem(why: string[] = [], noServer = false): MissingI
 /** The build-script lines `setup` adds, for someone adding them by hand. */
 function buildScriptLines(state: GuideState): string[] {
   const lines: string[] = [];
-  if (!state.installScanWired) lines.push('"postinstall": "patchstack-connect scan"');
+  if (!state.installScanWired) {
+    lines.push('"postinstall": "patchstack-connect scan"');
+    if (state.packageManager === 'npm') lines.push('"dependencies": "(patchstack-connect scan || exit 0)"');
+  }
   if (state.hasBuildScript && !(state.prebuildWired && state.postbuildWired)) {
     if (state.packageManager !== 'npm') {
       lines.push('"build": "patchstack-connect scan && patchstack-connect map --upload && <existing build command> && patchstack-connect mark-build"');
