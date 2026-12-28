@@ -220,6 +220,14 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   return result;
 }
 
+/** What one application's `probes instrument` asks for: the settings that decide what carries which probes. */
+export interface AppProbeSettings {
+  include?: string[] | '*';
+  exclude?: string[];
+  returnProbes?: boolean | string[];
+  patchSites?: boolean | string[];
+}
+
 /** Put back every file `instrumentOnDisk` changed under `dir`, and remove the journal. Returns how many. */
 export function restoreOnDisk(dir: string): { restored: number; failed: string[] } {
   const out = { restored: 0, failed: [] as string[] };

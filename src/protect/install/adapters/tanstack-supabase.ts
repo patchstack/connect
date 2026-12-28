@@ -30,7 +30,7 @@ const CLIENT_TUNNEL = [
 ].join('\n');
 
 const GUARD_IMPORT =
-  'import { GUARD_PATH, handleGuardRequest, inspectServerFn, screenResponse, guardRequest } from "@/integrations/patchstack/guard";';
+  'import { GUARD_PATH, handleGuardRequest, inspectServerFn, probeRequest, screenResponse, guardRequest } from "@/integrations/patchstack/guard";';
 const GUARD_IMPORT_RE = /import \{[^}]*\} from "@\/integrations\/patchstack\/guard";/;
 
 const START_IMPORTS = ['import { getRequest } from "@tanstack/react-start/server";', GUARD_IMPORT].join('\n');
@@ -49,8 +49,9 @@ const REQUEST_MIDDLEWARE_BLOCK = [
   '    const blocked = await guardRequest(request);',
   '    if (blocked) return blocked;',
   '  }',
-  '  // The request is passed so route/method-scoped response rules can apply their scope.',
-  '  const result = await next();',
+  '  // The request is passed so route/method-scoped response rules can apply their scope. The route runs',
+  '  // as a probe request: a probe rule that blocks inside it answers 403.',
+  '  const result = await probeRequest(request, next);',
   '  if (result instanceof Response) return screenResponse(result, request);',
   '  return { ...result, response: await screenResponse(result.response, request) };',
   '});',
@@ -214,7 +215,7 @@ function patchStart(ts: Compiler, original: string): string | null {
     if (!ts.isImportDeclaration(guardImport) || !guardImport.importClause?.namedBindings
       || !ts.isNamedImports(guardImport.importClause.namedBindings)
       || guardImport.importClause.namedBindings.elements.some(e => e.propertyName || e.isTypeOnly
-        || !['GUARD_PATH', 'handleGuardRequest', 'inspectServerFn', 'screenResponse', 'guardRequest'].includes(e.name.text))) return null;
+        || !['GUARD_PATH', 'handleGuardRequest', 'inspectServerFn', 'probeRequest', 'screenResponse', 'guardRequest'].includes(e.name.text))) return null;
     edits.push({ start: guardImport.getStart(tree), end: guardImport.end, text: GUARD_IMPORT });
   }
   for (const edit of edits.sort((a, b) => b.start - a.start)) s = s.slice(0, edit.start) + edit.text + s.slice(edit.end);

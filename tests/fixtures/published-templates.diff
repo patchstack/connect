@@ -1,0 +1,611 @@
+diff --git a/src/protect/templates/astro-middleware.ts b/src/protect/templates/astro-middleware.ts
+index 47d6e5e..5b6867c 100644
+--- a/src/protect/templates/astro-middleware.ts
++++ b/src/protect/templates/astro-middleware.ts
+@@ -77 +77,2 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
+-  return protection.screenResponse(await next(), context.request);
++  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
++  return protection.screenResponse(await protection.probeRequest(context.request, () => next()), context.request);
+diff --git a/src/protect/templates/express-guard.cjs b/src/protect/templates/express-guard.cjs
+index 7f8b7ee..f639adf 100644
+--- a/src/protect/templates/express-guard.cjs
++++ b/src/protect/templates/express-guard.cjs
+@@ -2 +2 @@
+-const { createProtection, sentinelAnswer, VERIFY_HEADER } = require("@patchstack/connect/protect");
++const { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } = require("@patchstack/connect/protect");
+@@ -32 +32,3 @@ async function getProtection() {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -40 +42 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -45 +47 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules },
++        : { ...common, rules: fallbackRules }
+@@ -48,0 +51,21 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them. They go by the
++// settings set by now; the protection reads every setting again as it is built, and its rules then decide.
++startGuardProbeRules(psOptions());
++
++// Built as soon as the app's own startup code has run rather than on the first request, so the first
++// request after a start (each serverless cold start) finds it under way, and probe rules apply to the code
++// it reaches. Not as this file loads: the settings are read as it is built, and an entry that loads its
++// `.env` below its imports (`dotenv.config()` in an ES module, which runs after every import) has not set
++// them yet. Not awaited, and the timer keeps no process alive; a build that fails is tried again by the
++// next request.
++const psStart = setTimeout(() => getProtection().catch(() => {}), 0);
++psStart.unref?.();
++
+diff --git a/src/protect/templates/express-guard.js b/src/protect/templates/express-guard.js
+index 0493753..6dbdb0f 100644
+--- a/src/protect/templates/express-guard.js
++++ b/src/protect/templates/express-guard.js
+@@ -3 +3 @@ import { readFileSync } from "node:fs";
+-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -33 +33,3 @@ async function getProtection() {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -41 +43 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -46 +48 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules },
++        : { ...common, rules: fallbackRules }
+@@ -49,0 +52,21 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them. They go by the
++// settings set by now; the protection reads every setting again as it is built, and its rules then decide.
++startGuardProbeRules(psOptions());
++
++// Built as soon as the app's own startup code has run rather than on the first request, so the first
++// request after a start (each serverless cold start) finds it under way, and probe rules apply to the code
++// it reaches. Not as this file loads: the settings are read as it is built, and an entry that loads its
++// `.env` below its imports (`dotenv.config()` in an ES module, which runs after every import) has not set
++// them yet. Not awaited, and the timer keeps no process alive; a build that fails is tried again by the
++// next request.
++const psStart = setTimeout(() => getProtection().catch(() => {}), 0);
++psStart.unref?.();
++
+diff --git a/src/protect/templates/express-guard.ts b/src/protect/templates/express-guard.ts
+index e3f05e4..76eda8d 100644
+--- a/src/protect/templates/express-guard.ts
++++ b/src/protect/templates/express-guard.ts
+@@ -3 +3 @@
+-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -29 +29,3 @@ async function getProtection() {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -37 +39 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -42 +44 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules as never },
++        : { ...common, rules: fallbackRules as never }
+@@ -45,0 +48,21 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them. They go by the
++// settings set by now; the protection reads every setting again as it is built, and its rules then decide.
++startGuardProbeRules(psOptions());
++
++// Built as soon as the app's own startup code has run rather than on the first request, so the first
++// request after a start (each serverless cold start) finds it under way, and probe rules apply to the code
++// it reaches. Not as this file loads: the settings are read as it is built, and an entry that loads its
++// `.env` below its imports (`dotenv.config()` in an ES module, which runs after every import) has not set
++// them yet. Not awaited, and the timer keeps no process alive; a build that fails is tried again by the
++// next request.
++const psStart = setTimeout(() => getProtection().catch(() => {}), 0);
++(psStart as { unref?: () => void }).unref?.();
++
+diff --git a/src/protect/templates/fastify-plugin.cjs b/src/protect/templates/fastify-plugin.cjs
+index a003e1b..53f30ad 100644
+--- a/src/protect/templates/fastify-plugin.cjs
++++ b/src/protect/templates/fastify-plugin.cjs
+@@ -3 +3 @@
+-const { createProtection, sentinelAnswer, VERIFY_HEADER } = require("@patchstack/connect/protect");
++const { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } = require("@patchstack/connect/protect");
+@@ -49 +49,3 @@ function psScreeningUrl(target) {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -57 +59 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -62 +64 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules },
++        : { ...common, rules: fallbackRules }
+@@ -65,0 +68,10 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them.
++startGuardProbeRules(psOptions());
+@@ -93 +105,8 @@ async function patchstackFastify(fastify, options = {}) {
+-  await activeProtection();
++  let probing = await activeProtection();
++
++  // The rest of each request — content-type parsing, validation, hooks and the route — runs as a probe
++  // request on the raw response, so a probe rule that blocks anywhere in it answers 403.
++  fastify.addHook("onRequest", (request, reply, done) => {
++    if (!probing || typeof probing.probeRequest !== "function") return done();
++    probing.probeRequest(request.raw, () => done(), reply.raw);
++  });
+@@ -109,0 +129 @@ async function patchstackFastify(fastify, options = {}) {
++    if (protection) probing = protection;
+diff --git a/src/protect/templates/fastify-plugin.js b/src/protect/templates/fastify-plugin.js
+index 27d542f..9961dd2 100644
+--- a/src/protect/templates/fastify-plugin.js
++++ b/src/protect/templates/fastify-plugin.js
+@@ -4 +4 @@ import { readFileSync } from "node:fs";
+-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -50 +50,3 @@ function psScreeningUrl(target) {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -58 +60 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -63 +65 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules },
++        : { ...common, rules: fallbackRules }
+@@ -66,0 +69,10 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them.
++startGuardProbeRules(psOptions());
+@@ -94 +106,8 @@ export async function patchstackFastify(fastify, options = {}) {
+-  await activeProtection();
++  let probing = await activeProtection();
++
++  // The rest of each request — content-type parsing, validation, hooks and the route — runs as a probe
++  // request on the raw response, so a probe rule that blocks anywhere in it answers 403.
++  fastify.addHook("onRequest", (request, reply, done) => {
++    if (!probing || typeof probing.probeRequest !== "function") return done();
++    probing.probeRequest(request.raw, () => done(), reply.raw);
++  });
+@@ -110,0 +130 @@ export async function patchstackFastify(fastify, options = {}) {
++    if (protection) probing = protection;
+diff --git a/src/protect/templates/fastify-plugin.ts b/src/protect/templates/fastify-plugin.ts
+index dca4483..4aa90f9 100644
+--- a/src/protect/templates/fastify-plugin.ts
++++ b/src/protect/templates/fastify-plugin.ts
+@@ -5 +5 @@
+-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -47 +47,3 @@ function psScreeningUrl(target: string | undefined) {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -55 +57 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -60 +62 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules as never },
++        : { ...common, rules: fallbackRules as never }
+@@ -63,0 +66,11 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them.
++startGuardProbeRules(psOptions());
++
+@@ -92 +105,8 @@ export async function patchstackFastify(fastify: any, options: { protection?: Aw
+-  await activeProtection();
++  let probing: Awaited<ReturnType<typeof activeProtection>> = await activeProtection();
++
++  // The rest of each request — content-type parsing, validation, hooks and the route — runs as a probe
++  // request on the raw response, so a probe rule that blocks anywhere in it answers 403.
++  fastify.addHook("onRequest", (request: any, reply: any, done: (error?: Error) => void) => {
++    if (!probing || typeof probing.probeRequest !== "function") return done();
++    probing.probeRequest(request.raw, () => done(), reply.raw);
++  });
+@@ -108,0 +129 @@ export async function patchstackFastify(fastify: any, options: { protection?: Aw
++    if (protection) probing = protection;
+diff --git a/src/protect/templates/generic-guard.cjs b/src/protect/templates/generic-guard.cjs
+index 07a61a6..6f74457 100644
+--- a/src/protect/templates/generic-guard.cjs
++++ b/src/protect/templates/generic-guard.cjs
+@@ -3 +3 @@
+-const { createProtection, sentinelAnswer, VERIFY_HEADER } = require("@patchstack/connect/protect");
++const { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } = require("@patchstack/connect/protect");
+@@ -33 +33,3 @@ async function getProtection() {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -41 +43 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -46 +48 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules },
++        : { ...common, rules: fallbackRules }
+@@ -49,0 +52,10 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them.
++startGuardProbeRules(psOptions());
+@@ -87 +99,3 @@ function protectFetch(handler) {
+-    return active.screenResponse(await handler(request, ...rest), request);
++    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
++    // answers 403.
++    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
+@@ -93,0 +108,65 @@ function patchstackMiddleware(req, res, next) {
++  screenNode(req, res, next, { screenResponses: true });
++}
++
++/**
++ * The same screen without the request body, for a server whose own code reads it (Koa's
++ * `app.callback()`, a plain `node:http` handler): query, path, header and cookie rules apply; rules on the
++ * body do not.
++ */
++function patchstackHeadersMiddleware(req, res, next) {
++  screenNode(req, res, next, { screenResponses: true, inspectBody: false });
++}
++
++/**
++ * Koa middleware: after the body parser, before the
++ * routes. Rules on the query, path, headers, cookies and the body the parser kept or parsed (koa-bodyparser,
++ * @koa/bodyparser, koa-body) apply; uploaded files and the response are not screened.
++ */
++async function patchstackKoa(ctx, next) {
++  const answered = await sentinelAnswer(ctx.get(VERIFY_HEADER));
++  if (answered) {
++    ctx.status = 200;
++    ctx.type = "text/plain";
++    ctx.body = answered;
++
++    return;
++  }
++  const protection = await getProtection().catch(psStepAside);
++  if (!protection) return next();
++  let blocked;
++  try {
++    const headers = { ...ctx.headers };
++    delete headers["content-length"];
++    delete headers["transfer-encoding"];
++    // The body the parser kept: its raw text where it keeps one (koa-bodyparser, @koa/bodyparser), else
++    // what it parsed (koa-body), for any method.
++    const kept = ctx.request.rawBody ?? ctx.request.body;
++    const body = typeof kept === "string" ? kept
++      : kept !== null && typeof kept === "object" && Object.keys(kept).length > 0 ? JSON.stringify(kept) : undefined;
++    if (body !== undefined && typeof kept !== "string") headers["content-type"] = "application/json";
++    // The URL is built on a fixed origin, the Host header going with the other headers, so no Host or
++    // X-Forwarded-Host a client sends can make it fail; a method a Request refuses, or a body on GET or
++    // HEAD, is screened as POST.
++    const method = /^(?:CONNECT|TRACE|TRACK)$/i.test(ctx.method) || (body !== undefined && /^(?:GET|HEAD)$/i.test(ctx.method)) ? "POST" : ctx.method;
++    const path = ctx.originalUrl.startsWith("/") ? ctx.originalUrl : ctx.path + ctx.search;
++    const request = new Request("http://localhost" + path, { method, headers: headers, body });
++    blocked = await protection.fetchGuard()(request, ctx.req);
++  } catch (err) {
++    // A request that cannot be put to the rules is refused rather than passed on unscreened.
++    psStepAside(err);
++    ctx.status = 403;
++    ctx.body = "Forbidden";
++
++    return;
++  }
++  if (blocked) {
++    ctx.status = blocked.status;
++    blocked.headers.forEach((value, key) => ctx.set(key, value));
++    ctx.body = await blocked.text();
++
++    return;
++  }
++  return next();
++}
++
++function screenNode(req, res, next, nodeOptions) {
+@@ -111 +190 @@ function patchstackMiddleware(req, res, next) {
+-      (active) => active.node({ screenResponses: true })(req, res, carryOn),
++      (active) => active.node(nodeOptions)(req, res, carryOn),
+@@ -137 +216 @@ function patchstackMiddleware(req, res, next) {
+-module.exports = { getProtection, protectFetch, patchstackMiddleware };
++module.exports = { getProtection, protectFetch, patchstackMiddleware, patchstackHeadersMiddleware, patchstackKoa };
+diff --git a/src/protect/templates/generic-guard.js b/src/protect/templates/generic-guard.js
+index 175d516..1a65809 100644
+--- a/src/protect/templates/generic-guard.js
++++ b/src/protect/templates/generic-guard.js
+@@ -4 +4 @@ import { readFileSync } from "node:fs";
+-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -34 +34,3 @@ export async function getProtection() {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -42 +44 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -47 +49 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules },
++        : { ...common, rules: fallbackRules }
+@@ -50,0 +53,10 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them.
++startGuardProbeRules(psOptions());
+@@ -89 +101,3 @@ export function protectFetch(handler) {
+-    return active.screenResponse(await handler(request, ...rest), request);
++    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
++    // answers 403.
++    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
+@@ -95,0 +110,65 @@ export function patchstackMiddleware(req, res, next) {
++  screenNode(req, res, next, { screenResponses: true });
++}
++
++/**
++ * The same screen without the request body, for a server whose own code reads it (Koa's
++ * `app.callback()`, a plain `node:http` handler): query, path, header and cookie rules apply; rules on the
++ * body do not.
++ */
++export function patchstackHeadersMiddleware(req, res, next) {
++  screenNode(req, res, next, { screenResponses: true, inspectBody: false });
++}
++
++/**
++ * Koa middleware: after the body parser, before the
++ * routes. Rules on the query, path, headers, cookies and the body the parser kept or parsed (koa-bodyparser,
++ * @koa/bodyparser, koa-body) apply; uploaded files and the response are not screened.
++ */
++export async function patchstackKoa(ctx, next) {
++  const answered = await sentinelAnswer(ctx.get(VERIFY_HEADER));
++  if (answered) {
++    ctx.status = 200;
++    ctx.type = "text/plain";
++    ctx.body = answered;
++
++    return;
++  }
++  const protection = await getProtection().catch(psStepAside);
++  if (!protection) return next();
++  let blocked;
++  try {
++    const headers = { ...ctx.headers };
++    delete headers["content-length"];
++    delete headers["transfer-encoding"];
++    // The body the parser kept: its raw text where it keeps one (koa-bodyparser, @koa/bodyparser), else
++    // what it parsed (koa-body), for any method.
++    const kept = ctx.request.rawBody ?? ctx.request.body;
++    const body = typeof kept === "string" ? kept
++      : kept !== null && typeof kept === "object" && Object.keys(kept).length > 0 ? JSON.stringify(kept) : undefined;
++    if (body !== undefined && typeof kept !== "string") headers["content-type"] = "application/json";
++    // The URL is built on a fixed origin, the Host header going with the other headers, so no Host or
++    // X-Forwarded-Host a client sends can make it fail; a method a Request refuses, or a body on GET or
++    // HEAD, is screened as POST.
++    const method = /^(?:CONNECT|TRACE|TRACK)$/i.test(ctx.method) || (body !== undefined && /^(?:GET|HEAD)$/i.test(ctx.method)) ? "POST" : ctx.method;
++    const path = ctx.originalUrl.startsWith("/") ? ctx.originalUrl : ctx.path + ctx.search;
++    const request = new Request("http://localhost" + path, { method, headers: headers, body });
++    blocked = await protection.fetchGuard()(request, ctx.req);
++  } catch (err) {
++    // A request that cannot be put to the rules is refused rather than passed on unscreened.
++    psStepAside(err);
++    ctx.status = 403;
++    ctx.body = "Forbidden";
++
++    return;
++  }
++  if (blocked) {
++    ctx.status = blocked.status;
++    blocked.headers.forEach((value, key) => ctx.set(key, value));
++    ctx.body = await blocked.text();
++
++    return;
++  }
++  return next();
++}
++
++function screenNode(req, res, next, nodeOptions) {
+@@ -113 +192 @@ export function patchstackMiddleware(req, res, next) {
+-      (active) => active.node({ screenResponses: true })(req, res, carryOn),
++      (active) => active.node(nodeOptions)(req, res, carryOn),
+diff --git a/src/protect/templates/generic-guard.ts b/src/protect/templates/generic-guard.ts
+index ed50fff..f017bd7 100644
+--- a/src/protect/templates/generic-guard.ts
++++ b/src/protect/templates/generic-guard.ts
+@@ -7 +7 @@
+-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -37 +37,3 @@ export async function getProtection() {
+-async function buildProtection() {
++// The options the protection is built with; the probe rules applied as this file loads are read with
++// them too, so both come from the same rules source.
++function psOptions() {
+@@ -45 +47 @@ async function buildProtection() {
+-  return createProtection(
++  return (
+@@ -50 +52 @@ async function buildProtection() {
+-        : { ...common, rules: fallbackRules as never },
++        : { ...common, rules: fallbackRules as never }
+@@ -53,0 +56,10 @@ async function buildProtection() {
++async function buildProtection() {
++  return createProtection(psOptions());
++}
++
++// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
++// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
++// protection built below takes them over. They are read as that protection reads its rules before it
++// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
++// accepted since, else the bundled ones, and the site's hostnames and values with them.
++startGuardProbeRules(psOptions());
+@@ -93 +105,3 @@ export function protectFetch<H extends (request: Request, ...rest: unknown[]) =>
+-    return protection.screenResponse(await handler(request, ...rest) as Response, request);
++    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
++    // answers 403.
++    return protection.screenResponse(await protection.probeRequest(request, () => handler(request, ...rest)) as Response, request);
+@@ -100,0 +115,82 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
++  screenNode(req, res, next, { screenResponses: true });
++}
++
++/**
++ * The same screen without the request body, for a server whose own code reads it (Koa's
++ * `app.callback()`, a plain `node:http` handler): query, path, header and cookie rules apply; rules on the
++ * body do not.
++ */
++export function patchstackHeadersMiddleware(req: unknown, res: unknown, next: (err?: unknown) => void) {
++  screenNode(req, res, next, { screenResponses: true, inspectBody: false });
++}
++
++interface KoaContext {
++  method: string;
++  protocol: string;
++  host: string;
++  originalUrl: string;
++  headers: Record<string, string | string[] | undefined>;
++  request: { rawBody?: unknown; body?: unknown };
++  path: string;
++  search: string;
++  req: unknown;
++  status: number;
++  type: string;
++  body: unknown;
++  get(name: string): string;
++  set(name: string, value: string): void;
++}
++
++/**
++ * Koa middleware: after the body parser, before the
++ * routes. Rules on the query, path, headers, cookies and the body the parser kept or parsed (koa-bodyparser,
++ * @koa/bodyparser, koa-body) apply; uploaded files and the response are not screened.
++ */
++export async function patchstackKoa(ctx: KoaContext, next: () => Promise<unknown>) {
++  const answered = await sentinelAnswer(ctx.get(VERIFY_HEADER));
++  if (answered) {
++    ctx.status = 200;
++    ctx.type = "text/plain";
++    ctx.body = answered;
++
++    return;
++  }
++  const protection = await getProtection().catch(psStepAside);
++  if (!protection) return next();
++  let blocked: Response | null | undefined;
++  try {
++    const headers = { ...ctx.headers };
++    delete headers["content-length"];
++    delete headers["transfer-encoding"];
++    // The body the parser kept: its raw text where it keeps one (koa-bodyparser, @koa/bodyparser), else
++    // what it parsed (koa-body), for any method.
++    const kept = ctx.request.rawBody ?? ctx.request.body;
++    const body = typeof kept === "string" ? kept
++      : kept !== null && typeof kept === "object" && Object.keys(kept).length > 0 ? JSON.stringify(kept) : undefined;
++    if (body !== undefined && typeof kept !== "string") headers["content-type"] = "application/json";
++    // The URL is built on a fixed origin, the Host header going with the other headers, so no Host or
++    // X-Forwarded-Host a client sends can make it fail; a method a Request refuses, or a body on GET or
++    // HEAD, is screened as POST.
++    const method = /^(?:CONNECT|TRACE|TRACK)$/i.test(ctx.method) || (body !== undefined && /^(?:GET|HEAD)$/i.test(ctx.method)) ? "POST" : ctx.method;
++    const path = ctx.originalUrl.startsWith("/") ? ctx.originalUrl : ctx.path + ctx.search;
++    const request = new Request("http://localhost" + path, { method, headers: headers as Record<string, string>, body });
++    blocked = await protection.fetchGuard()(request, ctx.req);
++  } catch (err) {
++    // A request that cannot be put to the rules is refused rather than passed on unscreened.
++    psStepAside(err);
++    ctx.status = 403;
++    ctx.body = "Forbidden";
++
++    return;
++  }
++  if (blocked) {
++    ctx.status = blocked.status;
++    blocked.headers.forEach((value, key) => ctx.set(key, value));
++    ctx.body = await blocked.text();
++
++    return;
++  }
++  return next();
++}
++
++function screenNode(req: unknown, res: unknown, next: (err?: unknown) => void, nodeOptions: { screenResponses: boolean; inspectBody?: boolean }) {
+@@ -118 +214 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
+-      (protection) => (protection.node({ screenResponses: true }) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
++      (protection) => (protection.node(nodeOptions) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
+diff --git a/src/protect/templates/guard.ts b/src/protect/templates/guard.ts
+index 4d06fad..e0d1788 100644
+--- a/src/protect/templates/guard.ts
++++ b/src/protect/templates/guard.ts
+@@ -143,0 +144,9 @@ export async function screenResponse<T>(response: T, request?: Request): Promise
++// Dormant probes: run the rest of a request (the route) as a probe request, so a probe rule that blocks
++// inside it answers 403. Without a protection, or without probes, `fn` runs as it is.
++export async function probeRequest<T>(request: Request | undefined, fn: () => T | Promise<T>): Promise<T | Response> {
++  if (!request) return fn();
++  const protection = await getProtection().catch(psStepAside);
++  if (!protection || typeof protection.probeRequest !== "function") return fn();
++  return protection.probeRequest(request, fn);
++}
++
+diff --git a/src/protect/templates/react-router-guard.server.ts b/src/protect/templates/react-router-guard.server.ts
+index 2eb0fc6..dfe3808 100644
+--- a/src/protect/templates/react-router-guard.server.ts
++++ b/src/protect/templates/react-router-guard.server.ts
+@@ -83 +83,2 @@ export async function patchstackRootMiddleware(
+-  return protection.screenResponse(await next(), request);
++  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
++  return protection.screenResponse(await protection.probeRequest(request, next), request);
+diff --git a/src/protect/templates/sveltekit-hooks.ts b/src/protect/templates/sveltekit-hooks.ts
+index c266ba7..e3f59c2 100644
+--- a/src/protect/templates/sveltekit-hooks.ts
++++ b/src/protect/templates/sveltekit-hooks.ts
+@@ -77 +77,2 @@ export const handle: Handle = async ({ event, resolve }) => {
+-  return protection.screenResponse(await resolve(event), event.request);
++  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
++  return protection.screenResponse(await protection.probeRequest(event.request, () => resolve(event)), event.request);

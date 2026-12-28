@@ -41,7 +41,7 @@ export function workspacePatterns(dir: string): string[] | null {
 }
 
 /** The `packages:` list of a pnpm-workspace.yaml, block or flow style. */
-function pnpmPackages(text: string): string[] {
+export function pnpmPackages(text: string): string[] {
   const unquote = (item: string) => item.split(/\s#/)[0]!.trim().replace(/^"(.*)"$|^'(.*)'$/, '$1$2');
   const lines = text.split(/\r?\n/);
   const at = lines.findIndex((line) => /^packages[ \t]*:/.test(line));
@@ -63,14 +63,16 @@ function pnpmPackages(text: string): string[] {
 
 /**
  * Whether the relative path `member` is listed by the workspace patterns: an exact path, `*` within one
- * segment, `**` across any number, and `!` patterns excluding. Any other glob syntax matches nothing.
+ * segment, `**` across any number, and `!` patterns excluding. Any other glob syntax (`?`, classes, braces,
+ * groups, and extglobs such as `@(a|b)`) matches nothing. Every other character is a literal one in a
+ * directory name: `@`, `+` and `!` inside a path (`packages/@scope/*`) are glob syntax only before `(`.
  */
 export function isWorkspaceMember(patterns: string[], member: string): boolean {
   const segments = member.split('/').filter((segment) => segment !== '' && segment !== '.');
   if (segments.length === 0 || segments.includes('..')) return false;
   const matches = (pattern: string) => {
     const parts = pattern.replace(/\\/g, '/').split('/').filter((part) => part !== '' && part !== '.');
-    if (parts.length === 0 || parts.some((part) => /[?[\]{}()!+@]/.test(part) || part === '..')) return false;
+    if (parts.length === 0 || parts.some((part) => /[?[\]{}()]/.test(part) || part === '..')) return false;
     return globSegments(parts, segments);
   };
   let included = false;

@@ -1,6 +1,6 @@
 // Patchstack runtime protection — GENERIC guard (CommonJS). Managed by `patchstack-connect protect`.
 // Wire whichever helper fits your server into your request path, then run `protect --check`.
-const { createProtection, sentinelAnswer, VERIFY_HEADER } = require("@patchstack/connect/protect");
+const { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } = require("@patchstack/connect/protect");
 // The fallback bundle is optional at RUNTIME. This file is imported on the app's own module path, so a
 // throw here is the app failing to boot rather than protection failing open — and a rules file can be
 // absent for ordinary reasons: a bundler that copied no JSON, a partial deploy, a half-written edit.
@@ -30,7 +30,9 @@ async function getProtection() {
   return protection;
 }
 
-async function buildProtection() {
+// The options the protection is built with; the probe rules applied as this file loads are read with
+// them too, so both come from the same rules source.
+function psOptions() {
   const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
   const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
   const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
@@ -38,15 +40,25 @@ async function buildProtection() {
   // The dependency manifest is reported at install and build time; re-posting it from every worker on every
   // rule refresh would repeat the same report, so a refresh fetches rules only.
   const common = { mode, egress: true, refreshMs, reportManifest: false };
-  return createProtection(
+  return (
     siteUuid
       ? { ...common, siteUuid, rules: fallbackRules, cacheDir: ".patchstack" }
       : token
         ? { ...common, token, cacheDir: ".patchstack" }
-        : { ...common, rules: fallbackRules },
+        : { ...common, rules: fallbackRules }
   );
 }
 
+async function buildProtection() {
+  return createProtection(psOptions());
+}
+
+// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
+// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
+// protection built below takes them over. They are read as that protection reads its rules before it
+// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
+// accepted since, else the bundled ones, and the site's hostnames and values with them.
+startGuardProbeRules(psOptions());
 
 // A protection that could not be built must not become an app that cannot answer. Each seam below asks
 // for one, steps aside when it cannot have one, and leaves the app to carry on unscreened.
@@ -84,13 +96,80 @@ function protectFetch(handler) {
     // Response rules can be scoped to a route or a method, and the engine can only apply that scope if it is
     // given the request the response belongs to. Passed through here for that reason: without it a scoped
     // response rule is delivered, counted as protection, and never matches anything.
-    return active.screenResponse(await handler(request, ...rest), request);
+    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
+    // answers 403.
+    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
   };
 }
 
 // Node / Connect: app.use(patchstackMiddleware) — before any body parser. This guard reads the request
 // stream itself and exposes what it read as req.body, so a parser is not also needed.
 function patchstackMiddleware(req, res, next) {
+  screenNode(req, res, next, { screenResponses: true });
+}
+
+/**
+ * The same screen without the request body, for a server whose own code reads it (Koa's
+ * `app.callback()`, a plain `node:http` handler): query, path, header and cookie rules apply; rules on the
+ * body do not.
+ */
+function patchstackHeadersMiddleware(req, res, next) {
+  screenNode(req, res, next, { screenResponses: true, inspectBody: false });
+}
+
+/**
+ * Koa middleware: after the body parser, before the
+ * routes. Rules on the query, path, headers, cookies and the body the parser kept or parsed (koa-bodyparser,
+ * @koa/bodyparser, koa-body) apply; uploaded files and the response are not screened.
+ */
+async function patchstackKoa(ctx, next) {
+  const answered = await sentinelAnswer(ctx.get(VERIFY_HEADER));
+  if (answered) {
+    ctx.status = 200;
+    ctx.type = "text/plain";
+    ctx.body = answered;
+
+    return;
+  }
+  const protection = await getProtection().catch(psStepAside);
+  if (!protection) return next();
+  let blocked;
+  try {
+    const headers = { ...ctx.headers };
+    delete headers["content-length"];
+    delete headers["transfer-encoding"];
+    // The body the parser kept: its raw text where it keeps one (koa-bodyparser, @koa/bodyparser), else
+    // what it parsed (koa-body), for any method.
+    const kept = ctx.request.rawBody ?? ctx.request.body;
+    const body = typeof kept === "string" ? kept
+      : kept !== null && typeof kept === "object" && Object.keys(kept).length > 0 ? JSON.stringify(kept) : undefined;
+    if (body !== undefined && typeof kept !== "string") headers["content-type"] = "application/json";
+    // The URL is built on a fixed origin, the Host header going with the other headers, so no Host or
+    // X-Forwarded-Host a client sends can make it fail; a method a Request refuses, or a body on GET or
+    // HEAD, is screened as POST.
+    const method = /^(?:CONNECT|TRACE|TRACK)$/i.test(ctx.method) || (body !== undefined && /^(?:GET|HEAD)$/i.test(ctx.method)) ? "POST" : ctx.method;
+    const path = ctx.originalUrl.startsWith("/") ? ctx.originalUrl : ctx.path + ctx.search;
+    const request = new Request("http://localhost" + path, { method, headers: headers, body });
+    blocked = await protection.fetchGuard()(request, ctx.req);
+  } catch (err) {
+    // A request that cannot be put to the rules is refused rather than passed on unscreened.
+    psStepAside(err);
+    ctx.status = 403;
+    ctx.body = "Forbidden";
+
+    return;
+  }
+  if (blocked) {
+    ctx.status = blocked.status;
+    blocked.headers.forEach((value, key) => ctx.set(key, value));
+    ctx.body = await blocked.text();
+
+    return;
+  }
+  return next();
+}
+
+function screenNode(req, res, next, nodeOptions) {
   // `next` is wrapped so it can run at most once, whatever happens. That is what makes the two
   // handlers below safe: a rejection handler passed to `then` sees only a failed build, the trailing
   // one sees whatever the guard or the app's own chain threw and reports it — and neither can pass a
@@ -108,7 +187,7 @@ function patchstackMiddleware(req, res, next) {
   // there is nothing to answer and the request is screened as normal.
   const screen = () => {
     getProtection().then(
-      (active) => active.node({ screenResponses: true })(req, res, carryOn),
+      (active) => active.node(nodeOptions)(req, res, carryOn),
       (err) => {
         psStepAside(err);
         carryOn();
@@ -134,4 +213,4 @@ function patchstackMiddleware(req, res, next) {
   }, screen);
 }
 
-module.exports = { getProtection, protectFetch, patchstackMiddleware };
+module.exports = { getProtection, protectFetch, patchstackMiddleware, patchstackHeadersMiddleware, patchstackKoa };

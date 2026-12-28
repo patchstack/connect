@@ -11,6 +11,7 @@ import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { installTemplate } from './template-upgrade.js';
+import { allowJsonImports, jsonImportStyle, tsProject } from './json-imports.js';
 import {
   stripComments,
   maskStringContents,
@@ -63,9 +64,22 @@ export interface GenericGuardTarget {
   specifier: string;
 }
 
+/**
+ * A Deno project (a `deno.json` or `deno.jsonc`). Deno runs TypeScript, but imports a JSON file only with an
+ * import attribute, which the TypeScript guard's `import ... from "./rules.json"` lacks; it loads the ES
+ * module guard, which reads its rules through `node:fs`, and resolves only a specifier with its extension.
+ */
+export function denoProject(cwd: string): boolean {
+  return existsSync(join(cwd, 'deno.json')) || existsSync(join(cwd, 'deno.jsonc'));
+}
+
 export function genericGuardTarget(cwd: string): GenericGuardTarget {
+  if (denoProject(cwd)) {
+    return { template: 'generic-guard.js', file: 'guard.js', specifier: 'guard.js' };
+  }
   if (hasTypeScript(cwd)) {
-    return { template: 'generic-guard.ts', file: 'guard.ts', specifier: 'guard' };
+    // Node resolves an ES module import only with its extension; `.js` is the one TypeScript maps to `.ts`.
+    return { template: 'generic-guard.ts', file: 'guard.ts', specifier: packageIsEsm(cwd) ? 'guard.js' : 'guard' };
   }
   if (packageIsEsm(cwd)) {
     return { template: 'generic-guard.js', file: 'guard.js', specifier: 'guard.js' };
@@ -108,13 +122,15 @@ export function scaffoldGeneric(
   ensureProjectDirectorySync(cwd, dst);
   const guardRel = `${dir}/${guardFile}`;
   const changed: string[] = [];
-  if (installTemplate(cwd, guardRel, guardTemplate)) changed.push(guardRel);
+  const project = guardFile.endsWith('.ts') ? tsProject(cwd) : null;
+  if (installTemplate(cwd, guardRel, guardTemplate, jsonImportStyle(cwd, project))) changed.push(guardRel);
   if (!opts.demo && matchesGuardTemplate(cwd, guardRel, guardTemplate)) bakeSiteUuid(cwd, guardRel);
   const rulesDst = join(dst, 'rules.json');
   if (opts.demo || !existsSync(rulesDst)) {
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), rulesDst);
     changed.push(`${dir}/rules.json`);
   }
+  if (guardFile.endsWith('.ts')) changed.push(...allowJsonImports(cwd, project));
   return { changed, dir };
 }
 
@@ -122,7 +138,7 @@ export function scaffoldGeneric(
 function candidateEntries(cwd: string): string[] {
   const names = [
     'src/server.ts', 'src/server.js', 'src/index.ts', 'src/index.js', 'src/app.ts', 'src/app.js',
-    'src/main.ts', 'server.ts', 'server.js', 'index.ts', 'index.js', 'app.ts', 'app.js',
+    'src/main.ts', 'server.ts', 'server.js', 'index.ts', 'index.js', 'app.ts', 'app.js', 'main.ts', 'main.js',
   ];
   const hits = names.filter((n) => existsSync(join(cwd, n)));
   try {
@@ -144,14 +160,51 @@ export function wiringPlan(cwd: string, dir: string): string {
     // The specifier is the one this project's loader resolves — a bare path is right for a compiler and
     // wrong for `require()`, which never guesses `.cjs`.
     `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "${dir}/${target.specifier}"`,
+    ...(denoProject(cwd)
+      ? [
+        `  • Deno.serve:       Deno.serve(protectFetch(yourHandler))                  // import from "./${dir}/${target.specifier}"`,
+        '    Deno resolves the guard\'s "@patchstack/connect/protect" from deno.json or package.json: `deno add npm:@patchstack/connect` if neither lists it',
+      ]
+      : []),
     `  • Node / Connect:   app.use(patchstackMiddleware)                          // before any body parser`,
-    `  • Node http:        http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res)))`,
+    `  • Koa:              app.use(bodyParser()); app.use(patchstackKoa);   // after the body parser, before the routes`,
+    `  • Node http:        http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))`,
+    '    (patchstackHeadersMiddleware leaves the body to the app: rules on the request body do not apply there;',
+    '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
+    '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
     entries.length
       ? `Likely server ${entries.length === 1 ? 'entry' : 'entries'}: ${entries.join(', ')}${express ? '  (Express detected)' : ''}.`
       : 'Could not locate a server entry — wire it wherever requests enter your app.',
     'Then confirm it is hooked up:  npx @patchstack/connect protect --check',
+    ...workerEnvNote(cwd),
   ];
   return lines.join('\n');
+}
+
+/**
+ * A Cloudflare Worker whose `process.env` stays empty, where the generic guard reads its settings: it would
+ * fetch no rules and say nothing. A Worker fills `process.env` with `nodejs_compat` from the 2025-04-01
+ * compatibility date on, or with the `nodejs_compat_populate_process_env` flag.
+ */
+export function workerEnvNote(cwd: string): string[] {
+  const file = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'].find((name) => existsSync(join(cwd, name)));
+  if (!file) return [];
+  let text: string;
+  try {
+    text = read(join(cwd, file));
+  } catch {
+    return [];
+  }
+  const flag = (name: string) => new RegExp(`["']${name}["']`).test(text);
+  const date = /compatibility_date["']?\s*[=:]\s*["'](\d{4}-\d{2}-\d{2})["']/.exec(text)?.[1];
+  const filled = !flag('nodejs_compat_do_not_populate_process_env')
+    && (flag('nodejs_compat_populate_process_env') || ((flag('nodejs_compat') || flag('nodejs_compat_v2')) && date !== undefined && date >= '2025-04-01'));
+  if (filled) return [];
+  return [
+    `Warning: this Worker's process.env stays empty under ${file} (it needs the nodejs_compat flag and a compatibility_date`,
+    '  of 2025-04-01 or later, or the nodejs_compat_populate_process_env flag), and the guard reads its settings there:',
+    '  without them it fetches no rules.',
+  ];
 }
 
 /**
@@ -166,7 +219,7 @@ export function wiringPlan(cwd: string, dir: string): string {
  * protection object inside `protectFetch`, so an app importing it from the scaffolded module fails at load
  * — which is worse than unwired, and it verified green.
  */
-const GUARD_EXPORTS = ['protectFetch', 'patchstackMiddleware'] as const;
+const GUARD_EXPORTS = ['protectFetch', 'patchstackMiddleware', 'patchstackHeadersMiddleware', 'patchstackKoa'] as const;
 
 /**
  * Whether this file imports the guard module and uses what it imported.
@@ -324,6 +377,7 @@ export function genericVerify(cwd: string): VerifyResult {
   const template = present?.endsWith('.ts') ? 'generic-guard.ts' : present?.endsWith('.cjs') ? 'generic-guard.cjs' : 'generic-guard.js';
   const helperVerified = !!present && matchesGuardTemplate(cwd, `${dir}/${present}`, template);
   const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
+  const workerEnv = workerEnvNote(cwd);
   return {
     wired: scaffolded && helperVerified && imported,
     checks: [
@@ -332,8 +386,11 @@ export function genericVerify(cwd: string): VerifyResult {
       {
         label: 'guard imported and called in a server entry',
         ok: imported,
-        hint: `import { protectFetch } (or patchstackMiddleware) from "${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
+        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
       },
+      ...(workerEnv.length > 0
+        ? [{ label: "the Worker's process.env carries the guard's settings", ok: false, optional: true, hint: workerEnv.map((line) => line.trim()).join(' ').replace(/^Warning: /, '') }]
+        : []),
     ],
   };
 }
