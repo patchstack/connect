@@ -66,8 +66,8 @@ describe('edge conditional-export resolution', () => {
       const r = await bundleWith([condition, 'import']);
       expect(r.errors).toEqual([]);
       expect(r.ok).toBe(true);
-      // The edge artifact is the only one carrying the Node-only stub message.
-      expect(r.text).toContain('Node-only');
+      // The edge artifact is the only one carrying the message of its stand-ins for Node servers.
+      expect(r.text).toContain('unavailable on an edge runtime');
     },
     60_000,
   );

@@ -1,3 +1,6 @@
+/** Marks options that read probe rules without running them yet. */
+export declare const HOLD_PROBE_RULES: unique symbol;
+
 import type { RuleStore } from './store.js';
 
 export function resolveRules(

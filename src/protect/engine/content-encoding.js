@@ -37,7 +37,11 @@ export function requestCodings(value) {
 let zlibModule;
 function loadZlib() {
   // Loaded once, on the first encoded body. A runtime without it resolves to null.
-  zlibModule ??= import('node:zlib').then((m) => m.default ?? m, () => null);
+  zlibModule ??= import('node:zlib').then((m) => {
+    const zlib = m.default ?? m;
+    // An edge build's stand-in for node:zlib has no exports.
+    return typeof zlib?.createGunzip === 'function' ? zlib : null;
+  }, () => null);
   return zlibModule;
 }
 

@@ -20,6 +20,8 @@ async function loadFs() {
   if (fsMod !== undefined) return fsMod;
   try {
     const [fs, path] = await Promise.all([import('node:fs'), import('node:path')]);
+    // An edge build's stand-in for these has no exports.
+    if (typeof fs.readFileSync !== 'function' || typeof path.join !== 'function') throw new Error('no filesystem');
     fsMod = {
       chmodSync: fs.chmodSync,
       closeSync: fs.closeSync,

@@ -316,7 +316,11 @@ function credentialHeaderNames(names = []) {
 // The guard's Node surfaces (`egress-node.js`), loaded once where the runtime has a module they patch.
 let nodeSurfaces = null;
 function loadNodeSurfaces() {
-  nodeSurfaces ??= import('./egress-node-kit.js').then((kit) => kit.nodeKit).catch((error) => {
+  nodeSurfaces ??= import('./egress-node-kit.js').then((kit) => {
+    // An edge build's stand-in for the kit has no exports.
+    if (!kit.nodeKit) throw new Error('no Node surfaces');
+    return kit.nodeKit;
+  }).catch((error) => {
     nodeSurfaces = null;
     throw error;
   });
@@ -923,7 +927,7 @@ async function subscribeUndiciRedirects(registry) {
   } catch {
     return null;
   }
-  if (typeof dc?.channel !== 'function') return null;
+  if (typeof dc?.channel !== 'function' || typeof createUndiciRedirectTracker !== 'function') return null;
   const tracker = createUndiciRedirectTracker(registry);
   const create = dc.channel('undici:request:create');
   const headers = dc.channel('undici:request:headers');
