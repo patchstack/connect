@@ -10,6 +10,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
 import { instrumentOnDisk, instrumentTargets, restoreOnDisk, type AppProbeSettings, type DiskProbeResult } from './disk.js';
+import type { AdvisoryList } from './advisory-list.js';
 import { probeSettings } from './settings.js';
 
 /** A script part that runs `probes instrument`, through the bin or `npx`. */
@@ -60,8 +61,11 @@ export function instrumentingApps(target: string): string[] {
 }
 
 export interface ReconcileOptions {
-  /** A build's own `probes instrument`: the application that runs it and what it asks for. */
-  run?: { app: string; settings: AppProbeSettings };
+  /**
+   * A build's own `probes instrument`: the application that runs it, what it asks for, and the advisory
+   * list its lookup gave (the bundled list where unset).
+   */
+  run?: { app: string; settings: AppProbeSettings; advisoryList?: AdvisoryList };
   /** Put back every original first: what a removal does. */
   restore?: boolean;
   /** `false` leaves the folder with its originals (`probes restore` before a build). Default true. */
@@ -102,7 +106,8 @@ export function reconcileWorkspace(target: string, options: ReconcileOptions = {
   const same = self !== null && others.every((app) => ownInstrumentStep(app) === step);
   const settings: AppProbeSettings = same ? options.run!.settings : projectDefaults(target, options.env ?? process.env);
   const alone = apps.length === 1 && apps[0] === resolve(target);
-  const result = instrumentOnDisk(target, { ...(alone ? {} : { appDir: apps }), ...settings, dryRun: options.dryRun === true });
+  const advisoryList = options.run?.advisoryList;
+  const result = instrumentOnDisk(target, { ...(alone ? {} : { appDir: apps }), ...settings, dryRun: options.dryRun === true, ...(advisoryList ? { advisoryList } : {}) });
   return { target, apps, restored, result };
 }
 

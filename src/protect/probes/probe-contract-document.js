@@ -242,6 +242,49 @@ export const PROBE_CONTRACT_DOCUMENT = /* @__PURE__ */ freeze({
     "maxStateKeys": 64,
     "minFromRequestLength": 8
   },
+  "advisory_lookup": {
+    "description": "Build time only. The build integrations and probes instrument, given a site credential, ask the API which of the app's locked package versions have advisories, and give those packages the tier of the bundled advisory list (full: instrumented on edge targets by default, patch sites by default; return: return probes as well). path is relative to the Patchstack for JavaScript API base the site credential is exchanged at (https://api.patchstack.com/monitor/pulse by default); {site} is the site UUID. The request carries the contract version and the deduplicated name and exact version of each package the lockfile records as installed from the public npm registry (registry.npmjs.org or registry.yarnpkg.com), nothing else: never a workspace member, a local folder or tarball, a git dependency, a tarball from another host, or a package from a private registry or a scope set to one; where a lockfile does not record where a package came from, it is not sent. Nothing is sent without a bearer token from the credential exchange. Only a 200 whose body is the response below is used; anything else, a body past maxResponseBytes, or a timeout leaves the bundled list. A 403, 404 or 410 is remembered for an hour, and no request is made meanwhile; a 5xx, a timeout or a network failure is not remembered. Entries for a name and version that were not sent are ignored. ttl, in seconds, is how long the answer is cached, clamped to minTtl and maxTtl; defaultTtl where it is absent.",
+    "method": "POST",
+    "path": "/probe-advisories/{site}",
+    "request_fields": [
+      "contract",
+      "packages"
+    ],
+    "package_fields": [
+      "name",
+      "version"
+    ],
+    "response_fields": [
+      "packages",
+      "ttl"
+    ],
+    "response_package_fields": [
+      "name",
+      "version",
+      "tier",
+      "advisories"
+    ],
+    "tiers": [
+      "full",
+      "return"
+    ],
+    "name_pattern": "^(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+$",
+    "version_pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+    "limits": {
+      "maxPackages": 5000,
+      "maxRequestBytes": 262144,
+      "maxResponseBytes": 262144,
+      "maxNameLength": 214,
+      "maxVersionLength": 64,
+      "maxAdvisoriesPerPackage": 32,
+      "minTtl": 300,
+      "defaultTtl": 86400,
+      "maxTtl": 604800,
+      "defaultTimeoutMs": 3000,
+      "minTimeoutMs": 500,
+      "maxTimeoutMs": 10000
+    }
+  },
   "patch_ops": [
     "delete",
     "set",
