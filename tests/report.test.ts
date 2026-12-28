@@ -88,9 +88,9 @@ describe('renderStatus concise', () => {
       '',
       ' ⚠ 5 vulnerabilities in 3 packages',
       '',
-      '   High     ███████░░░░░░░░░░░░░  1',
-      '   Medium   ████████████████████  3',
-      '   Low      ███████░░░░░░░░░░░░░  1',
+      '   Highly exploitable  ███████░░░░░░░░░░░░░  1',
+      '   Exploitable         ████████████████████  3',
+      '   No impact           ███████░░░░░░░░░░░░░  1',
       '',
       '   12 packages are outdated',
       '   12 protection rules from Patchstack',
@@ -194,7 +194,7 @@ describe('renderSummary', () => {
 
     expect(lines).toEqual([
       ...LOGO,
-      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (highest severity: high)',
+      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (1 highly exploitable)',
       '',
       '#### 👉 Connect your Patchstack account to see the details and protect your live app from common attacks, secret leaks and future vulnerabilities',
       '',
@@ -203,7 +203,7 @@ describe('renderSummary', () => {
       `When you've connected, say **done**, and we'll get your live app protected.`,
       '',
       '#### What Patchstack found',
-      '🔴 High **1** · 🟠 Medium **3** · 🔵 Low **1** · 12 packages outdated · 12 protection rules from Patchstack',
+      '🔴 Highly exploitable **1** · 🟠 Exploitable **3** · 🔵 No impact **1** · 12 packages outdated · 12 protection rules from Patchstack',
       '',
       "**Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page.",
     ]);
@@ -297,7 +297,7 @@ describe('renderSummary', () => {
     const lines = renderSummary(report({ missing: [] }), { ...notConnected, connected: true }, context, { widgetOnPage: false, dashboardUrl });
 
     expect(lines.slice(LOGO.length, LOGO.length + 4)).toEqual([
-      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (highest severity: high)',
+      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (1 highly exploitable)',
       '',
       `See what Patchstack found in your dashboard: ${dashboardUrl}`,
       '',

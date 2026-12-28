@@ -184,7 +184,6 @@ async function reconnectedElsewhere(status: number, config: Config): Promise<boo
   return status === 401 && (await fetchSiteStatus(config)) === 'reconnected';
 }
 
-/** Build the live Patchstack for JavaScript rules URL corresponding to a manifest endpoint override. */
 /** Where a site's own credential reads when its app last fetched rules, beside the rules endpoint. */
 export function buildSyncStatusUrl(manifestEndpoint: string, siteUuid: string): string {
   const url = new URL(buildRulesUrl(manifestEndpoint, siteUuid));
@@ -192,6 +191,14 @@ export function buildSyncStatusUrl(manifestEndpoint: string, siteUuid: string): 
   return url.toString();
 }
 
+/** Where a site's own key reads the packages Patchstack found vulnerable, beside the rules endpoint. */
+export function buildFindingsUrl(manifestEndpoint: string, siteUuid: string): string {
+  const url = new URL(buildRulesUrl(manifestEndpoint, siteUuid));
+  url.pathname = url.pathname.replace(/\/rules\/([^/]+)$/, '/findings/$1');
+  return url.toString();
+}
+
+/** Build the live Patchstack for JavaScript rules URL corresponding to a manifest endpoint override. */
 export function buildRulesUrl(manifestEndpoint: string, siteUuid: string): string {
   const url = new URL(manifestEndpoint);
   const path = url.pathname.replace(/\/$/, '');
@@ -552,13 +559,27 @@ export interface PackageSummary {
   vulnerable: number;
   outdated: number;
   total: number;
+  /** Patchstack's priority of each vulnerable package: high is highly exploitable, medium exploitable, low no impact. */
   severity: { high: number; medium: number; low: number; unknown: number };
+  /**
+   * Vulnerabilities by the same priority, counted as the dashboard counts them: one package can have
+   * several. Absent when the API does not send them; the per-package counts stand in then.
+   */
+  priority?: PriorityTotals;
   /**
    * False when Patchstack could not finish checking the packages for vulnerabilities, so the counts
    * above are not a result: zero then means "not checked", never "nothing found". An API that does
    * not say is read as having checked.
    */
   checkComplete: boolean;
+}
+
+export interface PriorityTotals {
+  highlyExploitable: number;
+  exploitable: number;
+  noImpact: number;
+  /** In packages only build and development tools use; not part of the three counts above. */
+  buildToolsOnly: number;
 }
 
 export interface ClaimPreview {
@@ -605,10 +626,23 @@ export async function fetchClaimPreview(config: Config): Promise<ClaimPreview> {
   }
 }
 
+const count = (raw: unknown): number | null =>
+  typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null;
+
+/** The dashboard's counts, only when all four are there. */
+function readPriorityTotals(value: unknown): PriorityTotals | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const highlyExploitable = count(raw.highly_exploitable);
+  const exploitable = count(raw.exploitable);
+  const noImpact = count(raw.no_impact);
+  const buildToolsOnly = count(raw.build_tools_only);
+  if (highlyExploitable === null || exploitable === null || noImpact === null || buildToolsOnly === null) return null;
+  return { highlyExploitable, exploitable, noImpact, buildToolsOnly };
+}
+
 /** A summary only when every count is a non-negative integer; anything else is no summary at all. */
 function readPackageSummary(value: unknown): PackageSummary | null {
-  const count = (raw: unknown): number | null =>
-    typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null;
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as Record<string, unknown>;
   const severity = (typeof raw.severity === 'object' && raw.severity !== null ? raw.severity : {}) as Record<string, unknown>;
@@ -622,12 +656,112 @@ function readPackageSummary(value: unknown): PackageSummary | null {
     unknown: count(severity.unknown),
   };
   if (Object.values(fields).some((field) => field === null)) return null;
+  const priority = readPriorityTotals(raw.priority_totals);
   return {
     vulnerable: fields.vulnerable!,
     outdated: fields.outdated!,
     total: fields.total!,
     severity: { high: fields.high!, medium: fields.medium!, low: fields.low!, unknown: fields.unknown! },
+    ...(priority !== null ? { priority } : {}),
     checkComplete: raw.vulnerability_check_complete !== false,
+  };
+}
+
+/** One vulnerable package at one installed version, and what fixes it. */
+export interface VulnerablePackage {
+  name: string;
+  /** Null when only the live build still installs an affected version. */
+  version: string | null;
+  priority: 'highly_exploitable' | 'exploitable' | 'no_impact';
+  vulnerabilities: number;
+  /** The version that fixes every vulnerability that has a fix; null when none has. */
+  fixedIn: string | null;
+  /** How many of the vulnerabilities have no fix yet. */
+  withoutFix: number;
+  /** How many of the vulnerabilities Patchstack blocks attacks on. */
+  mitigated: number;
+  buildToolsOnly: boolean;
+}
+
+export interface SiteFindings {
+  /** Vulnerable package versions Patchstack knows of, which can be more than it lists. */
+  packagesTotal: number;
+  packages: VulnerablePackage[];
+  total: number;
+  outdated: number;
+  priority: PriorityTotals | null;
+  checkComplete: boolean;
+}
+
+/** What `fetchSiteFindings` learned. `status` is the HTTP status of an unusable answer, absent when nothing answered. */
+export type SiteFindingsResult =
+  | { state: 'found'; findings: SiteFindings }
+  | { state: 'refused' }
+  | { state: 'failed'; status?: number };
+
+/**
+ * The vulnerable packages of a connected site, by name, with the version that fixes each. Sent with the
+ * site's own key: a copy of the project without one has no way to read them. Never throws.
+ */
+export async function fetchSiteFindings(config: Config): Promise<SiteFindingsResult> {
+  if (config.siteUuid === null) return { state: 'failed' };
+  let status: number | undefined;
+  try {
+    const response = await pulseFetch(config, buildFindingsUrl(config.endpoint, config.siteUuid), {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache', ...connectHeaders() },
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+    status = response.status;
+    if (status === 401 || status === 403) return { state: 'refused' };
+    if (!response.ok) return { state: 'failed', status };
+    const findings = readSiteFindings(await readBoundedJson(response));
+    return findings !== null ? { state: 'found', findings } : { state: 'failed', status };
+  } catch {
+    return { state: 'failed', ...(status !== undefined ? { status } : {}) };
+  }
+}
+
+// Printed to a terminal and read by assistants, so a name or version is only ever the characters npm allows.
+const PACKAGE_NAME = /^(?:@[\w.~-]+\/)?[\w.~-]{1,214}$/;
+const PACKAGE_VERSION = /^[\w.+-]{1,128}$/;
+
+function readSiteFindings(value: unknown): SiteFindings | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const body = value as Record<string, unknown>;
+  const summary = (typeof body.package_summary === 'object' && body.package_summary !== null ? body.package_summary : {}) as Record<string, unknown>;
+  const total = count(summary.total);
+  const outdated = count(summary.outdated);
+  const packagesTotal = count(body.packages_total);
+  if (total === null || outdated === null || packagesTotal === null || !Array.isArray(body.packages)) return null;
+
+  return {
+    packagesTotal,
+    packages: body.packages.map(readVulnerablePackage).filter((entry): entry is VulnerablePackage => entry !== null),
+    total,
+    outdated,
+    priority: readPriorityTotals(summary.priority_totals),
+    checkComplete: summary.vulnerability_check_complete !== false,
+  };
+}
+
+function readVulnerablePackage(value: unknown): VulnerablePackage | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const version = (field: unknown): string | null => (typeof field === 'string' && PACKAGE_VERSION.test(field) ? field : null);
+  const vulnerabilities = count(raw.vulnerabilities);
+  const { name, priority } = raw;
+  if (typeof name !== 'string' || !PACKAGE_NAME.test(name) || vulnerabilities === null) return null;
+  if (priority !== 'highly_exploitable' && priority !== 'exploitable' && priority !== 'no_impact') return null;
+  return {
+    name,
+    version: version(raw.version),
+    priority,
+    vulnerabilities,
+    fixedIn: version(raw.fixed_in),
+    withoutFix: count(raw.without_fix) ?? 0,
+    mitigated: count(raw.mitigated) ?? 0,
+    buildToolsOnly: raw.build_tools_only === true,
   };
 }
 
