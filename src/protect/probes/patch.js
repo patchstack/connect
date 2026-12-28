@@ -68,12 +68,15 @@ const STEP_FIELDS = {
 
 // ---- validation ----
 
-/** A patch path: a check target without `*`, `args` or a key no object should be given. */
+/**
+ * A patch path: a check target without `*` or `**` (a patch reads and writes one value, and would take
+ * either as a key), `args` or a key no object should be given.
+ */
 function pathProblem(at, name) {
   const target = parseCheckTarget(at);
   if (typeof target === 'string') return `${name}: ${target}`;
   if (target.source === 'args') return `${name} must name arg:<n>, this or return, not args`;
-  if (target.path.some((s) => s === '*')) return `${name} cannot fan out with *`;
+  if (target.path.some((s) => s === '*' || s === '**')) return `${name} cannot fan out with * or **`;
   if (target.path.some((s) => FORBIDDEN_KEYS.has(s))) return `${name} names a key a patch never touches`;
   return null;
 }
@@ -123,7 +126,8 @@ function stepProblem(step) {
     const why = probePatternProblem(step.pattern);
     if (why !== null) return `${step.fn} pattern ${why}`;
   }
-  if (step.fn === 'replace' && (typeof step.with !== 'string' || step.with.length > 256 || /\$(?![1-9]|\$)/.test(step.with))) {
+  // Read as the runtime reads it, left to right: `$1`-`$9` and `$$` are tokens, and any other `$` is refused.
+  if (step.fn === 'replace' && (typeof step.with !== 'string' || step.with.length > 256 || step.with.replace(/\$[1-9$]/g, '').includes('$'))) {
     return 'replace needs a literal of at most 256 characters, using only $1-$9 and $$';
   }
   if ((step.fn === 'collapse' || step.fn === 'cut_at') && (typeof step.char !== 'string' || step.char.length !== 1)) {
@@ -147,6 +151,10 @@ function opProblem(op) {
     if (problem) return problem;
     const target = parseCheckTarget(op.at);
     if (target.source === 'this' && op.in_place !== true) return 'a patch changes this only in place: set in_place: true';
+    // `this` itself is never given a new value: only delete and rename work on it, inside the object.
+    if (target.source === 'this' && target.path.length === 0 && !['delete', 'rename'].includes(op.op)) {
+      return `${op.op} cannot replace this: name a property of it`;
+    }
     if (target.path.length === 0 && ['delete', 'rename'].includes(op.op) && target.source === 'this' && op.in_place !== true) {
       return `${op.op} on this needs in_place: true`;
     }
@@ -220,7 +228,8 @@ export function patchProblem(patch, phase) {
     const op = patch[i];
     if (LAST_OPS.has(op.op) && i !== patch.length - 1) return `patch[${i}]: ${op.op} must be the last operation`;
     const writesReturn = typeof op.at === 'string' && op.at.startsWith('return');
-    const readsReturn = typeof op.from === 'string' && op.from.startsWith('return');
+    // A rename's `from` is a key, not a path.
+    const readsReturn = op.op !== 'rename' && typeof op.from === 'string' && op.from.startsWith('return');
     if (phase.exit) {
       if (LAST_OPS.has(op.op)) return `patch[${i}]: ${op.op} is only for a check on the arguments, before the body runs`;
       if (!writesReturn || (op.op === 'delete' && typeof op.keys_from === 'string' && !op.keys_from.startsWith('return'))) {

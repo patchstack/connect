@@ -8,6 +8,8 @@ export declare function probeFileMatches(ruleFile: string, moduleFile: string): 
 export declare function probeRuleWarnings(rule: unknown): string[];
 /** What finds a target's functions: its fingerprint where it gives one, else its function name. */
 export declare function probeTargetKey(target: unknown): { fingerprint: string } | { function: string } | null;
+/** How the functions two targets bind compare, by function name and fingerprint: see probe-target-overlap.json. */
+export declare function probeTargetRelation(a: unknown, b: unknown): 'same' | 'disjoint' | 'overlap';
 export declare function checkCostVaries(check: unknown): boolean;
 /** Why a probe rule cannot be used, or null. */
 export declare function probeRuleProblem(rule: unknown): string | null;
