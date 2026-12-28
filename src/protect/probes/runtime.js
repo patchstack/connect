@@ -17,7 +17,7 @@
 import { ensureRegistry, FLAG_PREFIX } from './stub.js';
 import { CHECK_LIMITS, compileCheck, MAX_STATE_KEYS, MIN_FROM_REQUEST_LENGTH, stoppedAtLimit, UNRESOLVED } from './checks.js';
 import { compilePatch, PatchFailure } from './patch.js';
-import { checkCostVaries, checkKeepsState, PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, probeTargetKey, validateProbeRules } from './rules.js';
+import { checkCostVaries, checkInheritedParts, checkKeepsState, checkReadsOneArg, PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, probeTargetKey, validateProbeRules } from './rules.js';
 import { parseVersion, satisfies } from './semver.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
@@ -880,6 +880,12 @@ export function installProbeRuntime() {
       costVaries: checkCostVaries(rule.check),
       // Rules with the same check (one compiled test) that keeps no state share its verdict on a call.
       shareable: signature !== null && !checkKeepsState(rule.check),
+      // The argument the check reads alone, if it does: in a request, an object it passed is not checked again.
+      readsArg: checkReadsOneArg(rule.check),
+      // Where it is memoised, the parts that read the prototypes, run again on every call.
+      recheck: checkReadsOneArg(rule.check) !== null && checkInheritedParts(rule.check) !== null
+        ? compileCheck({ any: checkInheritedParts(rule.check) }).test
+        : null,
       callsCounted: callsCounted(rule.check),
       cpuWindow: 0,
       cpuSpent: 0,
@@ -1371,6 +1377,14 @@ export function installProbeRuntime() {
     return verdict;
   };
 
+  /** The objects a compiled check has passed in a request. */
+  const passedIn = (frame, test) => {
+    frame.passed ??= new WeakMap();
+    let objects = frame.passed.get(test);
+    if (objects === undefined) frame.passed.set(test, (objects = new WeakSet()));
+    return objects;
+  };
+
   const evaluate = (compiled, q, args, self, ret, site = null, free = true, shared = null) => {
     // A rule that enforces (a block or a patch, in block mode) is never paused or capped: that would let
     // costly input switch it off.
@@ -1383,6 +1397,13 @@ export function installProbeRuntime() {
       return;
     }
     const frame = currentFrame();
+    // In a request, an object a check that reads it alone has passed passes again: a recursive function
+    // handed the same object on every nested call has it walked once, not once per call.
+    const root = compiled.readsArg !== null && args != null && frame !== null && frames.has(frame) ? args[compiled.readsArg] ?? null : null;
+    const passed = root !== null && typeof root === 'object' ? passedIn(frame, compiled.test) : null;
+    // Passed before: only the parts that read the prototypes run again, where there are any.
+    const again = passed?.has(root) === true;
+    if (again && compiled.recheck === null) return;
     const spentHere = timed && frame !== null && frames.has(frame) ? frame.cpu?.get(compiled.id) ?? 0 : 0;
     let verdict;
     let budget = null;
@@ -1394,7 +1415,7 @@ export function installProbeRuntime() {
     } else {
       try {
         budget = { left: CHECK_LIMITS.budget, context: checkContext };
-        verdict = runTest(compiled, args, self, ret, shared, budget);
+        verdict = again ? compiled.recheck(args, self, ret, budget) : runTest(compiled, args, self, ret, shared, budget);
       } catch (error) {
         reportError(compiled, error);
         // A check that throws is inconclusive, not a pass. A RangeError (the stack or a length ran out)
@@ -1405,7 +1426,10 @@ export function installProbeRuntime() {
         if (timed) chargeCpu(compiled, frame, clock() - started, started);
       }
     }
-    if (verdict === false) return;
+    if (verdict === false) {
+      if (passed !== null && !again && budget !== null && budget.limited !== true) passed.add(root);
+      return;
+    }
     const inconclusive = verdict !== true;
     // Inconclusive because the input is past a bound, not because a value could not be read.
     const limit = inconclusive && stoppedAtLimit(budget);

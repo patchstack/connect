@@ -79,3 +79,6 @@ const IS_PROXY = (() => {
 
 /** Whether `v` is a Proxy, where the platform can tell; false where it cannot. */
 export const isProxyValue = (v) => IS_PROXY !== null && IS_PROXY(v);
+
+/** Whether this platform can tell a Proxy: where it cannot, `isProxyValue` is always false. */
+export const proxiesTold = IS_PROXY !== null;

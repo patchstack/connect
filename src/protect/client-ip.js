@@ -331,6 +331,17 @@ export function readTrustPolicy(trustedProxy) {
   return { header, cidrs, hops, predicate };
 }
 
+/**
+ * Whether a request from `peer` came through the deployment's own proxy under the `trustedProxy` policy,
+ * decided as `resolveClientIp` decides it: false without a policy or a peer address.
+ */
+export function peerTrustedAsProxy(trustedProxy, peerAddress) {
+  const peer = identifyingIp(peerAddress);
+  const policy = readTrustPolicy(trustedProxy);
+  if (peer === null || policy === null) return false;
+  return policy.cidrs.length > 0 || policy.predicate !== null ? isTrustedPeer(policy, peer) : policy.hops !== null;
+}
+
 /** Whether an address is one of the deployment's declared proxies. */
 function isTrustedPeer(policy, value) {
   const numeric = toNumeric(value);

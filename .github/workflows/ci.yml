@@ -228,6 +228,13 @@ jobs:
       - name: Test
         run: npm test
 
+      # The text matrix takes minutes, so `npm test` skips it: it runs here, on one Node version.
+      - name: Text matrix (every check on the text a body holds)
+        if: matrix.node-version == '24.x'
+        run: npx vitest run tests/probes/text-budget.test.ts
+        env:
+          PATCHSTACK_TEXT_MATRIX: '1'
+
       # After the build, because it drives the built bin. npm installs a bin as a SYMLINK, so this is the
       # only invocation shape that catches an entry point which runs when called directly and does nothing
       # when installed — silently, with exit 0.
