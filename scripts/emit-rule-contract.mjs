@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Writes `rule-contract.json` from src/protect/rules/contract.js.
+// Writes `rule-contract.json` from src/protect/rules/published-contract.js: contract.js and the probe contract.
 //
 // The engine's rule vocabulary, published for the layers that produce or forward a rule document: the
 // vPatch skill that authors one, Hub's importer, and the platform's ingress. None of them can import this
@@ -16,14 +16,14 @@
 import { writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ruleContract } from '../src/protect/rules/contract.js';
+import { publishedRuleContract } from '../src/protect/rules/published-contract.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(root, 'rule-contract.json');
 
 const document = {
   $comment: 'Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.',
-  ...ruleContract(),
+  ...publishedRuleContract(),
 };
 
 const text = JSON.stringify(document, null, 2) + '\n';
