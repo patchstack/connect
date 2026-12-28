@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
 
 // A REAL edge build test. The source-level "no static node import" check (edge-safe.test.ts) is
@@ -130,6 +130,25 @@ describe('edge bundle', () => {
       new Request('https://app.test/x', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
     expect((await p.fetch(() => new Response('ok'))(post('{"__proto__":{"x":1}}'))).status).toBe(403);
     expect((await p.fetch(() => new Response('ok'))(post('{"a":1}'))).status).toBe(200);
+  }, 60_000);
+
+  it('starts where there is no process global, as on a Worker without nodejs_compat', () => {
+    const script = `
+      const exit = process.exit.bind(process);
+      const target = process.argv[1];
+      delete globalThis.process;
+      globalThis.fetch = async () => new Response('{}', { status: 503 });
+      const { createProtection } = await import(target);
+      const p = await createProtection({ siteUuid: '00000000-0000-4000-8000-000000000000', apiKey: 'k', reportManifest: false, refreshMs: 0, onError: () => {} });
+      const res = await p.fetch(() => new Response('ok'))(new Request('https://app.test/'));
+      console.log('status ' + res.status);
+      exit(0);
+    `;
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) if (name.startsWith('PATCHSTACK_')) delete env[name];
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script, EDGE], { encoding: 'utf8', env, timeout: 30_000 });
+    expect(run.stderr).not.toMatch(/process is not defined/);
+    expect(run.stdout.trim()).toBe('status 200');
   }, 60_000);
 
   it('leaves the Node server integrations out and says so when one is used', async () => {

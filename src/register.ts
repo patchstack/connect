@@ -36,7 +36,9 @@ export const protection: Protection = await createProtection({
   fetchImpl: serviceFetch,
   ruleFetchImpl: serviceFetch,
   mode: mode ?? 'block',
-  egress: process.env.PATCHSTACK_EGRESS === '1',
+  // `1` screens outbound calls now; left unset, live delivered egress rules with the service's opt-in turn
+  // it on (`0` keeps it off).
+  egress: process.env.PATCHSTACK_EGRESS === '1' ? true : undefined,
   refreshMs: process.env.PATCHSTACK_ENVIRONMENT === 'sandbox' ? 15_000 : 300_000,
   reportManifest: false,
   cacheDir: join(process.cwd(), '.patchstack'),

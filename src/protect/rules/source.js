@@ -296,6 +296,7 @@ export async function resolveRules(options, store, ctx = {}) {
       fetchImpl: options.ruleFetchImpl,
       detectionState: ctx.detectionState,
       buildId: identity.id,
+      egress: ctx.egress === true,
     });
     const res = await client.getRules();
     const now = Date.now();
@@ -480,6 +481,8 @@ export function normalizeBundle(b, options = {}) {
     whitelists: checked.whitelists,
     whitelist_keys: checked.whitelist_keys,
     ...(enforcement === 'block' || enforcement === 'dry-run' ? { enforcement } : {}),
+    // The service's opt-in to the outbound-call screen (see the runtime's `egress`), kept only when it is on.
+    ...(b?.egress_enabled === true ? { egress_enabled: true } : {}),
   };
 }
 

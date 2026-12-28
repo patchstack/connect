@@ -19,7 +19,10 @@ import { readFileSync } from 'node:fs';
 
 const NODE_ONLY = /^(node:)?(fs|fs\/promises|path|os|dns|net|crypto|http|https|child_process|worker_threads|module|url|zlib)$/;
 // `refresh-manifest` pulls in the lockfile scanner (node:fs/promises) — Node-only by nature.
-const NODE_ONLY_LOCAL = /refresh-manifest(\.js)?$/;
+// `egress-node-kit` (and so `egress-node`) patches node:http, node:https and node:net, and `egress-undici`
+// reads undici's diagnostics channels, which only Node's fetch and the `undici` package publish; the egress
+// guard loads each in a try/catch and goes without it where the import fails.
+const NODE_ONLY_LOCAL = /(refresh-manifest|egress-node-kit|egress-undici)(\.js)?$/;
 // `node-servers` screens Node HTTP servers (WebSocket upgrades, the Vite plugin). It is imported
 // statically, so it is not stubbed to throw on import: the edge build takes `node-servers.edge.js`,
 // which has the same exports and throws only when one of them is used.
