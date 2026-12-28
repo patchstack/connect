@@ -1,12 +1,12 @@
 {
   "name": "patchstack",
   "description": "Connect a JS/Node project to Patchstack: check its packages for known vulnerabilities, add runtime protection, and get one link to connect your Patchstack account.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": {
     "name": "Patchstack",
     "url": "https://patchstack.com"
   },
-  "homepage": "https://github.com/patchstack/connect",
+  "homepage": "https://patchstack.com",
   "repository": "https://github.com/patchstack/connect",
   "license": "MIT",
   "keywords": [
@@ -19,5 +19,6 @@
   "documentationUrl": "https://github.com/patchstack/connect#claude-code-plugin",
   "supportUrl": "https://github.com/patchstack/connect/issues",
   "privacyPolicyUrl": "https://patchstack.com/privacy-policy/",
-  "termsOfServiceUrl": "https://patchstack.com/terms-and-conditions/"
+  "termsOfServiceUrl": "https://patchstack.com/terms-and-conditions/",
+  "icon": "./.claude-plugin/icon.png"
 }
