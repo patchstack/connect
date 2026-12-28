@@ -4,6 +4,9 @@ node_modules
 !tests/fixtures/**/node_modules
 !tests/fixtures/**/node_modules/**
 dist
+# Synthetic packages keep their published layout, `dist` folders included.
+!tests/fixtures/**/node_modules/**/dist
+!tests/fixtures/**/node_modules/**/dist/**
 *.log
 .DS_Store
 .env
