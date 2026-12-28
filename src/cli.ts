@@ -60,6 +60,7 @@ import {
 import { painter, renderBox, renderFindings, renderLogo } from './art.js';
 import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
 import { productionSiteUrl } from './site-url.js';
+import { detectOtherProject, otherProjectLines } from './project-kind.js';
 import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
 import {
   buildInjectionSnippet,
@@ -1670,6 +1671,14 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   const cwd = process.cwd();
   // One command does it all: a plain HTML folder gets the small Node project Connect needs, and a project
   // without Connect gets it installed, so the person approves setup once instead of a chain of commands.
+  // Before the HTML check: other projects keep pages at their root too (WordPress ships a readme.html), and
+  // the build step a plain HTML site gets would copy their source into dist/.
+  const otherProject = detectOtherProject(cwd);
+  if (otherProject !== null) {
+    for (const line of otherProjectLines(otherProject)) console.error(line);
+    console.error('Setup changed nothing.');
+    return 1;
+  }
   const ignoredBefore = readIgnoreLines(cwd);
   const createdProject = isPlainHtmlSite(cwd);
   if (createdProject) {
@@ -1678,7 +1687,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   }
   let before = await collectGuideState(cwd);
   if (!before.hasPackageJson) {
-    console.error('No package.json or HTML page here. Run setup from your project folder.');
+    console.error('No package.json or HTML page here. Patchstack Connect checks JavaScript packages, so run setup in the folder that has your app\'s package.json.');
     return 1;
   }
   const addedSelf = before.installed === null;

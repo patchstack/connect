@@ -13,6 +13,9 @@ import {
   renderSummary,
   SUMMARY_AGAIN,
   SUMMARY_HEADING,
+  BUILDER_SAVED_CHECK,
+  NEXT_INTRO,
+  SETUP_NOT_FINISHED,
   SUMMARY_INTRO,
   summaryClosingLine,
   type StatusReport,
@@ -382,13 +385,13 @@ describe('renderNext', () => {
 describe('summaryClosingLine', () => {
   it('carries the link to connect until the site has an owner, then the link to its dashboard', () => {
     expect(summaryClosingLine(false, context.claimUrl)).toBe(
-      `Your reply to the person must include the summary above, as written, with this link to connect their Patchstack account: ${context.claimUrl}`,
+      `The summary above is for the person. Their link to connect their Patchstack account: ${context.claimUrl}`,
     );
     expect(summaryClosingLine(true, 'https://app.example.com/site/7/monitoring')).toBe(
-      'Your reply to the person must include the summary above, as written, with this link to their Patchstack dashboard: https://app.example.com/site/7/monitoring',
+      'The summary above is for the person. Their Patchstack dashboard: https://app.example.com/site/7/monitoring',
     );
     expect(summaryClosingLine(true, null)).toBe(
-      'Your reply to the person must include the summary above, as written: it is their result and their next step.',
+      'The summary above is for the person: it has their result and their next step.',
     );
   });
 });
@@ -400,6 +403,14 @@ describe('the summary heading', () => {
     const plainHtml = doc.slice(doc.indexOf('#### Creating a Node project for a plain HTML site'), doc.indexOf('### JS/Node applications — the usual path'));
     for (const section of [doc.slice(0, doc.indexOf('## Choose the project path first')), usualPath, plainHtml]) {
       expect(section).toContain(`\`${SUMMARY_HEADING}\``);
+    }
+  });
+});
+
+describe('the lines setup and next print for an assistant', () => {
+  it('say what the message is and who it is for, not what the assistant has to reply', () => {
+    for (const line of [SUMMARY_INTRO, NEXT_INTRO, SETUP_NOT_FINISHED, BUILDER_SAVED_CHECK, summaryClosingLine(false, 'l'), summaryClosingLine(true, 'l'), summaryClosingLine(false, null)]) {
+      expect(line).not.toMatch(/your (final )?(reply|message)|as written|you must|must include/i);
     }
   });
 });

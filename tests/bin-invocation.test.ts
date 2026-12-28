@@ -1091,12 +1091,12 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             expect(setup).not.toMatch(/attack-surface|rule lookup/i);
             // Run outside a terminal, as an assistant runs it: the message to pass on comes last.
             expect(setup).toContain(SUMMARY_INTRO + '\n──── Summary ────\n```\n████████  P A T C H S T A C K\n▄▄▄▄▀▀▀▀\n```\n\n### 🛡️ Checked ');
-            // The very last line, the one an assistant is surest to read, says to pass the summary on and carries the link.
+            // The very last line, the one an assistant is surest to read, says who the summary is for and carries the link.
             const last = setup.trimEnd().split('\n').at(-1) ?? '';
-            expect(last).toMatch(/^Your reply to the person must include the summary above, as written, with this link to connect their Patchstack account: /);
+            expect(last).toMatch(/^The summary above is for the person\. Their link to connect their Patchstack account: /);
             expect(last).toContain(`/monitor/claim?site=${SITE}`);
             // Only a hosted builder's project is asked to read its files back first.
-            expect(setup).not.toContain('Before you reply, run npx @patchstack/connect doctor');
+            expect(setup).not.toContain(BUILDER_SAVED_CHECK);
             // The coloured banner is for a person's terminal; piped output carries only the summary's two-line mark.
             expect(setup).not.toContain("Checking your app's packages for known vulnerabilities");
             expectPlain(setup);
@@ -1108,9 +1108,9 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           }
         });
 
-        it("asks the assistant in a hosted builder to check setup's files were kept before it replies", async () => {
-          // The files setup writes reach the project only if the builder keeps them, and the assistant's reply
-          // is all the person sees. doctor reads them back, so the line before the closing line asks for it.
+        it("asks the assistant in a hosted builder to check setup's files were kept", async () => {
+          // The files setup writes reach the project only if the builder keeps them. doctor reads them back,
+          // so the line before the closing line names it.
           const server = await acceptingServer();
           const dir = freshProject();
           try {
@@ -1120,7 +1120,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             const lines = setup.trimEnd().split('\n');
 
             expect(lines.at(-2)).toBe(BUILDER_SAVED_CHECK);
-            expect(lines.at(-1)).toMatch(/^Your reply to the person must include the summary above, as written, with this link to connect their Patchstack account: /);
+            expect(lines.at(-1)).toMatch(/^The summary above is for the person\. Their link to connect their Patchstack account: /);
             expectPlain(setup);
           } finally {
             await server.close();
@@ -1134,7 +1134,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           try {
             const setup = await run(dir, server.endpoint, ['setup', '--widget'], CONCISE);
             // The summary is what sits between its heading and the closing line for the assistant.
-            const summary = setup.slice(setup.indexOf('──── Summary ────'), setup.lastIndexOf('\n\nYour reply to the person'));
+            const summary = setup.slice(setup.indexOf('──── Summary ────'), setup.lastIndexOf('\n\nThe summary above is for the person'));
 
             expect(summary).toContain("**Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page.");
             expect(summary).toContain('Your API key is in `.patchstackrc.local.json`: git ignores it, so never share it.');
@@ -1148,9 +1148,9 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             expect(report).toContain('`patchstack/rules.json`: protection files, for when your app has a server');
             expect(readFileSync(path.join(dir, '.patchstack', 'summary.md'), 'utf8')).toBe(`${summary.slice(summary.indexOf('\n') + 1).trimEnd()}\n`);
             const again = await run(dir, server.endpoint, ['summary'], CONCISE);
-            const body = (text: string) => text.slice(text.indexOf('Setup is finished.'), text.lastIndexOf('\n\nYour reply to the person'));
+            const body = (text: string) => text.slice(text.indexOf('Setup is finished.'), text.lastIndexOf('\n\nThe summary above is for the person'));
             expect(body(again)).toBe(body(setup));
-            expect(again.trimEnd().split('\n').at(-1)).toMatch(/^Your reply to the person must include the summary above, as written/);
+            expect(again.trimEnd().split('\n').at(-1)).toMatch(/^The summary above is for the person/);
           } finally {
             await server.close();
             rmSync(dir, { recursive: true, force: true });
@@ -1184,11 +1184,11 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           const dir = freshProject();
           try {
             const setup = await run(dir, server.endpoint, ['setup', '--claim-token', 'tok-123'], CONCISE);
-            const summary = setup.slice(setup.indexOf('──── Summary ────'), setup.lastIndexOf('\n\nYour reply to the person'));
+            const summary = setup.slice(setup.indexOf('──── Summary ────'), setup.lastIndexOf('\n\nThe summary above is for the person'));
 
             expect(summary).toContain(`See what Patchstack found in your dashboard: ${dashboardUrl}`);
             expect(setup.trimEnd().split('\n').at(-1)).toBe(
-              `Your reply to the person must include the summary above, as written, with this link to their Patchstack dashboard: ${dashboardUrl}`,
+              `The summary above is for the person. Their Patchstack dashboard: ${dashboardUrl}`,
             );
             // The connect link is dropped once the site has an owner, so the file is not said to hold one.
             expect(readConfig(dir)).not.toHaveProperty('claimUrl');
@@ -1196,7 +1196,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
 
             const again = await run(dir, server.endpoint, ['summary'], CONCISE);
             expect(again).toContain(`See what Patchstack found in your dashboard: ${dashboardUrl}`);
-            expect(again.trimEnd().split('\n').at(-1)).toMatch(/with this link to their Patchstack dashboard: .*\/monitor\/claim\?site=/);
+            expect(again.trimEnd().split('\n').at(-1)).toMatch(/Their Patchstack dashboard: .*\/monitor\/claim\?site=/);
           } finally {
             await server.close();
             rmSync(dir, { recursive: true, force: true });
@@ -1226,7 +1226,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
 
             expect(setup).toContain(`See what Patchstack found in your dashboard: ${link}`);
             expect(setup.trimEnd().split('\n').at(-1)).toBe(
-              `Your reply to the person must include the summary above, as written, with this link to their Patchstack dashboard: ${link}`,
+              `The summary above is for the person. Their Patchstack dashboard: ${link}`,
             );
           } finally {
             await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -1373,6 +1373,33 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
 
 describe('the first thing a person sees', () => {
   const run = (args: string[], cwd = tmpdir()) => spawnSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8' });
+
+  it.each([
+    ['a Flask app', { 'requirements.txt': 'flask', 'templates/index.html': '<html></html>' }, ['Python project (found requirements.txt)', '"Application" site', 'does not check Python packages']],
+    ['a WordPress site, which has an HTML page at its root', { 'wp-config.php': '<?php', 'readme.html': '<html></html>' }, ['WordPress site (found wp-config.php)', 'https://wordpress.org/plugins/patchstack/']],
+    ['a Django app with a JavaScript front end', { 'manage.py': '', 'frontend/package.json': '{}' }, ['package.json in frontend/. To check those packages, run setup in that folder.']],
+  ])('says what fits %s, and changes nothing', (_name, files, expected) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ps-other-'));
+    try {
+      for (const [file, text] of Object.entries(files)) {
+        mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+        writeFileSync(path.join(dir, file), text);
+      }
+      const before = readdirSync(dir, { recursive: true }).sort();
+
+      const setup = run(['setup', '--widget'], dir);
+      expect(setup.status).toBe(1);
+      for (const text of [...expected, 'Setup changed nothing.']) expect(setup.stderr).toContain(text);
+      expect(setup.stderr).not.toContain('your project folder');
+      expect(readdirSync(dir, { recursive: true }).sort()).toEqual(before);
+
+      const guide = run(['guide'], dir);
+      for (const text of expected) expect(guide.stdout).toContain(text);
+      expect(guide.stdout).not.toContain('setup --widget');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('shows where to start, and the few commands that follow, when run with no command', () => {
     const result = run([]);
