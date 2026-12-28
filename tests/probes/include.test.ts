@@ -206,7 +206,7 @@ describe('patch sites', () => {
 
   it('hand every preload the patch set its settings give', () => {
     // Each preload builds the hooks' options from `probeSettings`: none may leave a setting behind.
-    for (const file of ['src/probes/next.ts']) {
+    for (const file of ['src/register.ts', 'src/probes/register.ts', 'src/probes/next.ts']) {
       const calls = readFileSync(join(repoRoot, file), 'utf8').match(/installProbeHooks\(\{[^}]*\}\)/g) ?? [];
       expect(calls.length, file).toBeGreaterThan(0);
       for (const call of calls) {
