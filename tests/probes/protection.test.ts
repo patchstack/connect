@@ -8,6 +8,8 @@ import { transformProbes } from '../../src/probes/transform.js';
 import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus, ProbeBlockedError } from '../../src/protect/probes/runtime.js';
 import { endStartupProbes, linkedProbeOwners, linkProbes, PROBE_DETECTION_INTERVAL_MS, probeCoverage, startProbeRules } from '../../src/protect/probes/link.js';
 import { normalizeBundle } from '../../src/protect/rules/source.js';
+import { PROBE_CONTRACT } from '../../src/protect/probes/probe-contract.js';
+import { probeRuleProblem } from '../../src/protect/probes/rules.js';
 import { resetProbeGlobals } from './helpers.js';
 
 function loadLib(): { parse(s: string): string } {
@@ -548,7 +550,7 @@ describe('probe rules delivered with the rule bundle', () => {
     } as never;
     try {
       const protection = await createProtection({ ...(options as object), probes: true } as never);
-      expect(calls[0]!['X-Patchstack-Probes']).toBe('2.15');
+      expect(calls[0]!['X-Patchstack-Probes']).toBe(PROBE_CONTRACT.version);
       // This guard opted out of reporting, so the coverage leaves the package names out.
       expect(calls[0]!['X-Patchstack-Probe-Coverage']).toMatch(/^modules=1;packages=1;digest=[0-9a-f]{8};site=none$/);
       await protection.refresh!();
@@ -600,7 +602,7 @@ describe('probe rule delivery', () => {
     const calls: Array<Record<string, string>> = [];
     try {
       const protection = await createProtection(pulse(() => ({ firewall: [], probes: [probeRule] }), calls, cacheDir));
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': '2.15', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': PROBE_CONTRACT.version, 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(protection.probeStatus()).toBeNull();
       // A dependency loads after the guard was built: the next refresh links it, with the rules held so far.
       const lib = loadLib();
@@ -714,7 +716,7 @@ describe('probe rule delivery', () => {
     calls.length = 0;
     try {
       const protection = await createProtection({ ...(pulse(() => ({ firewall: [], probes: [{ id: 'bad' }] }), calls, heldDir) as object), onRuleRejected: (r: unknown) => rejected.push(r) } as never);
-      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': '2.15', 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
+      expect(calls[0]).toMatchObject({ 'X-Patchstack-Probes': PROBE_CONTRACT.version, 'X-Patchstack-Probe-Coverage': 'modules=0;reason=no-instrumented-code' });
       expect(rejected).toEqual([]);
       expect((globalThis as any).__patchstack_probes).toBeUndefined();
       await protection.stop();
@@ -754,6 +756,27 @@ describe('probe rule delivery', () => {
     expect(header).toMatch(/^modules=120;packages=120;digest=[0-9a-f]{8};site=none;list=@scope%2Fpkg-0-x+@1\.0\.0,/);
     expect(header).toMatch(/,@scope%2Fpkg-\d+-x{20}@1\.0\.0;truncated=1$/);
     expect(probeCoverage({ list: false })).toMatch(/^modules=120;packages=120;digest=[0-9a-f]{8};site=none$/);
+  });
+
+  it('count the modules with functions left without a probe because the file reads their source text', () => {
+    const load = (name: string, source: string) => {
+      const out = transformProbes(source, {
+        file: `/app/node_modules/${name}/index.js`,
+        package: { name, version: '1.0.0', dir: `/app/node_modules/${name}` },
+        prelude: 'inline',
+        trivialFunctions: true,
+      })!;
+      runInThisContext(`(function (module, exports) {${out.code}\n})`)({ exports: {} }, {});
+      return out;
+    };
+    const plain = load('plain', 'exports.f = function f(s) { return `${s}`; };');
+    expect(plain.plan.skipped).toEqual([]);
+    expect(probeCoverage()).not.toMatch(/sourceread=/);
+    const serialiser = load('serialiser', 'function helper(x) { return x.y(); }\nexports.code = "(" + helper + ")";\nexports.f = function f(s) { return s; };');
+    expect(serialiser.plan.skipped).toEqual([{ name: 'helper', reason: 'source-read' }]);
+    expect(serialiser.code).toContain(`.r("${serialiser.plan.key}",1,"serialiser@1.0.0:index.js:",10,`);
+    load('serialiser-two', 'const helper = (x) => x.y();\nexports.code = String(helper);\nexports.f = function f(s) { return s; };');
+    expect(probeCoverage()).toMatch(/^modules=3;packages=3;digest=[0-9a-f]{8};sourceread=2;site=none;list=/);
   });
 
   it('tell an unaffected version and a missing function from a package not instrumented', () => {
@@ -1069,6 +1092,136 @@ describe('what a guard says in the application\'s log', () => {
       info.mockRestore();
       vi.unstubAllEnvs();
       delete (globalThis as any)[announced];
+    }
+  });
+});
+
+describe('probe rules that name an advisory', () => {
+  beforeEach(() => {
+    resetProbeGlobals();
+    configureProbes({ report: () => {} });
+  });
+
+  const band = (id: string, advisory?: string) => ({ ...probeRule, id, ...(advisory !== undefined ? { advisory } : {}) });
+
+  it('take an advisory id of at most 64 conservative characters, and refuse anything else', () => {
+    for (const advisory of ['SEC-2026-0042', 'vendor.notice.7', 'kb_1182', '9z', 'X-1-y-2', `Q${'r'.repeat(63)}`]) {
+      expect(probeRuleProblem(band('A', advisory)), advisory).toBeNull();
+    }
+    for (const advisory of [`Q${'r'.repeat(64)}`, '', '_lead', '.dot', 'SEC 2', 'SEC/2', 'SEC:2', 'kb#1', 'é1', '"q"']) {
+      expect(probeRuleProblem(band('A', advisory)), advisory).toMatch(/^advisory must be/);
+    }
+    for (const advisory of [7, false, null, ['kb_1'], { ref: 'kb_1' }]) {
+      expect(probeRuleProblem(band('A', advisory as any)), String(advisory)).toMatch(/^advisory must be/);
+    }
+    expect(probeRuleProblem(band('A'))).toBeNull();
+    expect(PROBE_CONTRACT.rule_fields).toContain('advisory');
+  });
+
+  it('carry it on their probe events and in the probe status; a rule without one carries none', () => {
+    const lib = loadLib();
+    const events: any[] = [];
+    const link = linkProbes({ onProbe: (e: any) => events.push(e) }, {});
+    link.apply([band('NOTED', 'SEC-2026-0042'), { ...band('BARE'), check: { on: 'arg:0', type: 'maxLength', value: 6 } }], 'monitor');
+    lib.parse('too long');
+    expect(events.map((e) => [e.ruleId, e.advisory])).toEqual([['NOTED', 'SEC-2026-0042'], ['BARE', undefined]]);
+    expect(events.find((e) => e.ruleId === 'BARE')).not.toHaveProperty('advisory');
+    const rules = probeStatus()!.rules;
+    expect(rules.find((r) => r.id === 'NOTED')).toMatchObject({ advisory: 'SEC-2026-0042' });
+    expect(rules.find((r) => r.id === 'BARE')).not.toHaveProperty('advisory');
+    link.detach();
+  });
+
+  it('are grouped by advisory in the rule-state header, last, and the header without them is unchanged', () => {
+    loadLib();
+    const link = linkProbes(true, {});
+    link.apply([band('Q3')], 'block');
+    const plain = link.activationState()!;
+    expect(plain).toBe('active=Q3;uninstrumented=;unaffected=;missing=;pending=;rebuild=;unsupported=;rejected=');
+    link.apply([
+      { ...band('range-a', 'kb_1182'), probe: { ...probeRule.probe, versions: '>= 2.0.0' } },
+      { ...band('range b', 'kb_1182'), probe: { ...probeRule.probe, versions: '>= 1.0.0 < 2.0.0' } },
+      band('K9', 'SEC-2026-0042'),
+      band('Q3'),
+    ], 'block');
+    expect(link.activationState()).toBe(
+      'active=range%20b,K9,Q3;uninstrumented=;unaffected=range-a;missing=;pending=;rebuild=;unsupported=;rejected=' +
+        ';advisory=SEC-2026-0042:K9,kb_1182:range-a+range%20b',
+    );
+    link.detach();
+  });
+
+  it('keep the header within its bound, cutting whole advisory groups first', () => {
+    const link = linkProbes(true, {});
+    const many = Array.from({ length: 35 }, (_, i) => band(`n${i}`, `NOTE.${String(i).padStart(3, '0')}.${'w'.repeat(55)}`));
+    link.apply(many.map((r) => ({ ...r, probe: { package: 'absent', function: 'f' } })), 'block');
+    const state = link.activationState()!;
+    expect(state.length).toBeLessThanOrEqual(2048);
+    expect(state).toMatch(/^active=;uninstrumented=n0,.*,n34;/);
+    expect(state.endsWith(';truncated=1')).toBe(true);
+    const groups = state.replace(/;truncated=1$/, '').split(';advisory=')[1]!.split(',');
+    expect(groups.length).toBeGreaterThan(0);
+    for (const group of groups) expect(group).toMatch(/^NOTE\.\d{3}\.w{55}:n\d+$/);
+    link.detach();
+  });
+
+  it('keep the advisory key, with no group, when the only group does not fit', () => {
+    const link = linkProbes(true, {});
+    // Ids that fill the lists before it to just under the bound, then one advisory group too long to fit.
+    const rules = Array.from({ length: 16 }, (_, i) => ({ ...band(`${String(i).padStart(2, '0')}${'j'.repeat(116)}`), probe: { package: 'absent', function: 'f' } }));
+    rules.push({ ...band('final', `Z${'v'.repeat(63)}`), probe: { package: 'absent', function: 'f' } });
+    link.apply(rules, 'block');
+    const state = link.activationState()!;
+    expect(state.length).toBeLessThanOrEqual(2048);
+    expect(state.endsWith(';advisory=;truncated=1')).toBe(true);
+    expect(state).toMatch(/;rejected=;advisory=;truncated=1$/);
+    link.detach();
+  });
+
+  it('never pass the bound or leave a key without its = or an entry cut short, for any number and length of ids', () => {
+    const keys = new Set(['active', 'restart', 'uninstrumented', 'unaffected', 'missing', 'pending', 'rebuild', 'unsupported', 'rejected', 'advisory', 'truncated']);
+    for (let count = 1; count <= 120; count += 7) {
+      for (const idLength of [1, 2, 5, 13, 31, 64, 127]) {
+        for (const advisoryLength of [0, 8, 40, 64]) {
+          const ids = Array.from({ length: count }, (_, i) => `${i}-${'d'.repeat(idLength)}`.slice(0, Math.max(idLength, String(i).length + 1)));
+          const advisoryOf = (i: number) => (advisoryLength === 0 ? undefined : `A${i % 5}${'v'.repeat(advisoryLength - 2)}`);
+          const rules = ids.map((id, i) => ({
+            ...band(id, advisoryOf(i)),
+            // A third of them refused, so the cut also falls in the last fixed list.
+            ...(i % 3 === 2 ? { check: { on: 'arg:0', type: 'nope' } } : {}),
+            probe: { package: i % 2 === 0 ? 'absent' : 'lib', function: 'f' },
+          }));
+          const link = linkProbes(true, {});
+          link.apply(rules as never, 'block');
+          const state = link.activationState()!;
+          link.detach();
+          const where = `${count} ids of ${idLength}, advisories of ${advisoryLength}`;
+          expect(state.length, where).toBeLessThanOrEqual(2048);
+          const segments = state.split(';');
+          for (const segment of segments) {
+            expect(segment, where).toMatch(/^[a-z]+=/);
+            expect(keys.has(segment.slice(0, segment.indexOf('='))), `${where}: ${segment}`).toBe(true);
+          }
+          const encoded = new Set(ids.map((id) => encodeURIComponent(id)));
+          for (const segment of segments) {
+            const [key, value] = [segment.slice(0, segment.indexOf('=')), segment.slice(segment.indexOf('=') + 1)];
+            if (key === 'truncated') {
+              expect(value, where).toBe('1');
+              expect(segment, where).toBe(segments[segments.length - 1]);
+            } else if (key === 'advisory') {
+              for (const group of value === '' ? [] : value.split(',')) {
+                const [advisory, members] = group.split(':');
+                const listed = members!.split('+');
+                // A group is whole: every rule of that advisory is in it.
+                const expected = ids.filter((_, i) => advisoryOf(i) === advisory && i % 3 !== 2).map((id) => encodeURIComponent(id));
+                expect(listed.sort(), `${where}: ${group}`).toEqual(expected.sort());
+              }
+            } else {
+              for (const id of value === '' ? [] : value.split(',')) expect(encoded.has(id), `${where}: ${key} ${id}`).toBe(true);
+            }
+          }
+        }
+      }
     }
   });
 });

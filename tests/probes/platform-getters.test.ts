@@ -31,7 +31,6 @@ describe('a Blob read through the platform getters', () => {
   });
 });
 
-
 describe('a fetch Request or Response read through the platform getters', () => {
   it('leaves bodyUsed unread, since the platform reads the body stream through its prototype chain', () => {
     let ran = 0;
@@ -136,3 +135,39 @@ describe('platform getters that reach other members through a prototype', () => 
   });
 });
 
+describe('a ReadableStream branded through the platform getter', () => {
+  it('brands a stream the platform made, and runs nothing of a look-alike or its state', async () => {
+    const brand = { on: 'arg:0', type: 'brand', value: 'ReadableStream' };
+    const { Readable } = await import('node:stream');
+    const lockedStream = new ReadableStream();
+    lockedStream.getReader();
+    const real = [new ReadableStream(), lockedStream, new Response('x').body, Readable.toWeb(Readable.from(['a'])), new ReadableStream({ type: 'bytes' })];
+    for (const stream of real) expect(t(brand, [stream])).toBe(true);
+    // The platform's own getter still reads each of them right.
+    const locked = Object.getOwnPropertyDescriptor(ReadableStream.prototype, 'locked')!.get!;
+    expect(real.map((stream) => Reflect.apply(locked, stream, []))).toEqual([false, true, false, false, false]);
+    expect(t(brand, [{}])).toBe(false);
+    // Node's getter reads the state object kept under a symbol key on the stream, and a field of it: a
+    // look-alike with the prototype whose state is no plain data object is not a stream, and none of its
+    // code runs.
+    let ran = 0;
+    const counted = (o: object, key: string) => Object.defineProperty(o, key, { get() { ran++; return undefined; } });
+    const sample = new ReadableStream() as any;
+    const symbols = Object.getOwnPropertySymbols(sample);
+    const states = [
+      (state: any) => counted({ __proto__: null, ...state }, 'reader'),
+      (state: any) => Object.create(counted({ __proto__: null }, 'reader')),
+      (state: any) => Object.setPrototypeOf({ ...state }, counted({}, 'reader')),
+      (state: any) => new Proxy({ __proto__: null, ...state }, { get() { ran++; }, getOwnPropertyDescriptor() { ran++; return undefined; } }),
+    ];
+    for (const makeState of states) {
+      const lookalike = Object.create(ReadableStream.prototype);
+      for (const symbol of symbols) {
+        const value = sample[symbol];
+        lookalike[symbol] = value !== null && typeof value === 'object' ? makeState(value) : value;
+      }
+      expect(t(brand, [lookalike])).toBe(false);
+    }
+    expect(ran).toBe(0);
+  });
+});

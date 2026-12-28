@@ -518,7 +518,8 @@
       "patch",
       "class",
       "inconclusive",
-      "outsideRequest"
+      "outsideRequest",
+      "advisory"
     ],
     "target_fields": [
       "package",
@@ -551,6 +552,8 @@
     "default_scope": "request",
     "class_pattern": "^[a-z][a-z0-9-]{0,63}$",
     "class_description": "Optional. The generic class a rule belongs to: one check for a class of input, delivered as one rule per package function. Carried on the rule's probe events and in the probe status.",
+    "advisory_pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+    "advisory_description": "Optional. The id of the advisory the rule answers (a GHSA, a CVE or another advisory id): a letter or digit, then letters, digits, dots, underscores and hyphens, at most 64 characters in all. Carried on the rule's probe events and in the probe status, and the rule-state header groups the rules of one advisory (one per version band) under it.",
     "inconclusive_values": [
       "report",
       "block"
@@ -580,6 +583,7 @@
       "maxNodes",
       "maxBytes",
       "callDepth",
+      "textDepth",
       "deniedKeys",
       "typeof",
       "absent",
@@ -606,6 +610,8 @@
       "total",
       "bytes",
       "remember",
+      "mark",
+      "marked",
       "fromRequest",
       "inherited",
       "noProxy"
@@ -659,6 +665,7 @@
       "URLSearchParams",
       "FormData",
       "Blob",
+      "ReadableStream",
       "KeyObject"
     ],
     "check_variables": [
@@ -694,13 +701,17 @@
       "where",
       "key",
       "scope",
-      "read"
+      "sum",
+      "read",
+      "lookup",
+      "view"
     ],
     "state_scopes": [
       "request",
-      "instance"
+      "instance",
+      "arg:<n>"
     ],
-    "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, and blocking only where the rule says inconclusive: \"block\". count counts the elements (where: a check on item, item.key, item.value). calls, total, bytes and remember keep state per request or per this, under key, and count only when reached; bytes sums the bytes each value carries (a Buffer, typed array, ArrayBuffer or DataView, or a string as UTF-8; anything else carries none), so on a stream's write or transform with scope instance it counts what has passed through that stream, and holds once the sum passes value, or ref times factor. fromRequest holds where the value equals one of the current request's values or field names, or holds one of its strings of 8 characters or more: the inputs at the coordinates in value (get.<name>, post.<path>, cookie.<name>, query, body; the coordinates the input map links to the package call), or every query and body value. inherited holds where the last key of on is not an own property of the object before it but is data on Object.prototype (the end of its chain), Array.prototype or Function.prototype, as a polluted prototype gives one: an absent key, undefined, defaults inherited from another object and functions do not hold; with value {\"functions\": true}, a function holds too unless it is one of that prototype's own when the runtime loaded. noProxy holds where on (a host, host:port, origin or URL) is one the NO_PROXY list in value or ref sends direct, read as the corrected clients read it: names compared lowercase, without a trailing dot or brackets, IDN as punycode, IPv6 canonical and IPv4-mapped IPv6 as IPv4; localhost, 127.0.0.0/8, ::1, 0.0.0.0 and :: as one host; .name and *.name the name and the hosts under it; CIDR ranges; :port that port only; * every host. hostIn with $env.NO_PROXY reads it as proxy-from-env does. $env.<NAME> is one of the environment variables listed in env_variables, read when the rule is applied, never from the request; $now is the time in milliseconds since the epoch when the check runs; compared with it, an ISO-8601 date or date-time string is its time in milliseconds. With where (a check on item, holding no fromRequest), only a request input that passes it counts, and request strings of 3 characters or more are looked for inside the value. Outside any request it does not hold; where a coordinate cannot be read, or the request holds more than the check reads (past 65536 values and field names, 2 MiB in all, or 32 levels deep, which stops it at a bound), and nothing matched, it is inconclusive. A path may hold ** once: the rest of the path is read at that value and at every value under it, each object once, at most 64 levels down. maxNodes and maxBytes total a whole value (each object once, Map and Set entries included): its values, or their bytes (a string's UTF-8 bytes, binary data's bytes, 8 for anything else, plus each key's bytes), holding once the total passes value; a proxy or accessor in it leaves it inconclusive. callDepth (on args, value at most 256) holds where more calls of the probed function than value are running in the call's own chain of calls, through helpers and awaiting async functions; another request's calls do not count. countMatches ({pattern, max}) holds where a string has more than max non-overlapping matches of a linear-time pattern. read (uint8, uint16le, uint16be, uint32le or uint32be, @ and a byte offset) on equals, notEquals, in or a numeric comparison compares that field of binary data; a value that is not binary data or ends first has no field and does not hold, notEquals included. $request.method (upper case) and $request.query.<name> (one value; a leaf against one not sent does not hold; inconclusive if repeated or nested) compare only with equals, notEquals, startsWith and the numeric comparisons.",
+    "check_description": "A leaf reads on and compares with value or ref (a second target, or a variable). A ref that cannot be read or a variable that is not resolved makes the leaf inconclusive: reported, and blocking only where the rule says inconclusive: \"block\". count counts the elements (where: a check on item, item.key, item.value). calls, total, bytes and remember keep state per request or per this, under key, and count only when reached; bytes sums the bytes each value carries (a Buffer, typed array, ArrayBuffer or DataView, or a string as UTF-8; anything else carries none), so on a stream's write or transform with scope instance it counts what has passed through that stream, and holds once the sum passes value, or ref times factor. fromRequest holds where the value equals one of the current request's values or field names, or holds one of its strings of 8 characters or more: the inputs at the coordinates in value (get.<name>, post.<path>, cookie.<name>, query, body; the coordinates the input map links to the package call), or every query and body value. inherited holds where the last key of on is not an own property of the object before it but is data on Object.prototype (the end of its chain), Array.prototype or Function.prototype, as a polluted prototype gives one: an absent key, undefined, defaults inherited from another object and functions do not hold; with value {\"functions\": true}, a function holds too unless it is one of that prototype's own when the runtime loaded. noProxy holds where on (a host, host:port, origin or URL) is one the NO_PROXY list in value or ref sends direct, read strictly: names compared lowercase, without a trailing dot or brackets, IDN as punycode, IPv6 canonical and IPv4-mapped IPv6 as IPv4; localhost, 127.0.0.0/8, ::1, 0.0.0.0 and :: as one host; .name and *.name the name and the hosts under it; CIDR ranges; :port that port only; * every host. hostIn with $env.NO_PROXY reads it as proxy-from-env does. $env.<NAME> is one of the environment variables listed in env_variables, read when the rule is applied, never from the request; $now is the time in milliseconds since the epoch when the check runs; compared with it, an ISO-8601 date or date-time string is its time in milliseconds. With where (a check on item, holding no fromRequest), only a request input that passes it counts, and request strings of 3 characters or more are looked for inside the value. Outside any request it does not hold; where a coordinate cannot be read, or the request holds more than the check reads (past 65536 values and field names, 2 MiB in all, or 32 levels deep, which stops it at a bound), and nothing matched, it is inconclusive. A path may hold ** once: the rest of the path is read at that value and at every value under it, each object once, at most 64 levels down. maxNodes and maxBytes total a whole value (each object once, Map and Set entries included): its values, or their bytes (a string's UTF-8 bytes, binary data's bytes, 8 for anything else, plus each key's bytes), holding once the total passes value; a proxy or accessor in it leaves it inconclusive. callDepth (on args, value at most 256) holds where more calls of the probed function than value are running in the call's own chain of calls, through helpers and awaiting async functions; another request's calls do not count. countMatches ({pattern, max}) holds where a string has more than max non-overlapping matches of a linear-time pattern. textDepth ({open, close, max, quotes?, escape?}) holds where a string nests deeper than max: outside quoted strings each character of open goes one level down and each of close one back up; a string runs from a character of quotes (default \") to the same character, and escape (default \\, \"\" for none) takes the next character as text inside it. It reads the text once, stopping at the first level past max; text past what the step budget reads that has not gone deeper stops at a bound. read (uint8, uint16le, uint16be, uint32le or uint32be, @ and a byte offset) on equals, notEquals, in or a numeric comparison compares that field of binary data; a value that is not binary data or ends first has no field and does not hold, notEquals included. $request.method (upper case) and $request.query.<name> (one value; a leaf against one not sent does not hold; inconclusive if repeated or nested) compare only with equals, notEquals, startsWith and the numeric comparisons. mark (a state leaf, key and scope, no value) keeps the value at on, an object by identity (held weakly) or a scalar a list may hold, at most 4096 per key; marked (key and scope) holds where the value at on is one a mark leaf kept under key in that scope. With nothing kept, marked does not hold where a rule that marks under key is applied to a probe, and is inconclusive otherwise. A mark that could not be kept (past 4096, a longer scalar, out of budget, not reached, or its rule paused or not run) makes a value not found inconclusive, and one left out past 4096, as a longer string or out of budget stops it at a bound. lookup (a target like on, no *) reads the value at on as a key, a string or number, into the collection lookup names: a Map entry, or an own data property by its string form; the leaf then reads that entry (undefined where there is none). A collection that cannot be read leaves the leaf inconclusive. this reads the same object at a function's entry and at its return, so a check on the return value may read it. scope arg:<n> keeps a state leaf's state on the object passed as that argument (a parser's state, so a sum runs over one parse), at the function's entry; a value that is not an object keeps none and the leaf is inconclusive. total with sum \"keys\" adds the number of own enumerable string keys of the value at on (what Object.keys lists; anything not an object has none), one step of budget each, counting only as far as one past the limit; a proxy or a count the budget cannot finish leaves it inconclusive. view reads the value at on as something else before the leaf compares it, then reads the path after its name (jwtHeader.alg) in what it gives: text, a string, or binary data as UTF-8 text, of any length, paid for from the step budget; jwtHeader, the text before the first . of a JWS or JWT, base64url-decoded as Node decodes it (characters outside the alphabet skipped, the first = ends it) and parsed as JSON, a plain object or undefined; urlPath, the path the platform URL parser gives a request target (dot segments resolved, backslashes as slashes, nothing decoded; an absolute-form target by its own URL; * as /*); a value that is not a string reads as undefined, a token or target past what the step budget reads stops the leaf at a bound, and a target the parser refuses leaves it inconclusive.",
     "check_match": "any request-engine match type in rule-contract.json except those listed in unusable_match_types; it compares one value as text: a scalar, an array of scalars as String() joins it, or binary data (a Buffer, typed array, DataView or ArrayBuffer) as UTF-8, of any length, its characters paid for from the check's step budget (an object never matches; text past what the budget reads stops at a bound), except deep_key, which takes a single key",
     "unusable_match_types": [
       "cross_origin",
@@ -746,7 +757,7 @@
       "truncate",
       "replace"
     ],
-    "patch_description": "Each operation names its target with at: arg:<n>, this or return, then a property path (no *, and never __proto__, constructor or prototype). By default an argument is copied on write: the copy, changed, becomes the parameter's new value; in_place: true changes the object the caller passed, and is required for this. return and callback_error come last and run at entry only; with a check on the return value, every operation targets the return value. generator random_words (signed 32-bit words) and random_bytes come from the platform's secure random source: length up to 4096 or, for set, as many as the array or binary value replaced.",
+    "patch_description": "Each operation names its target with at: arg:<n>, this or return, then a property path (no *, and never __proto__, constructor or prototype). By default an argument is copied on write: the copy, changed, becomes the parameter's new value; in_place: true changes the object the caller passed, and is required for this. return and callback_error come last and run at entry only; return with call: arg:<n> (no value, from or generator) returns what that argument returns, called once with no arguments after the checks, where it is a function (otherwise the patch fails and the call runs unchanged): the continuation a middleware was handed (return next()); with a check on the return value, every operation targets the return value. generator random_words (signed 32-bit words) and random_bytes come from the platform's secure random source: length up to 4096 or, for set, as many as the array or binary value replaced.",
     "patch_limits": {
       "maxOps": 4,
       "maxSteps": 8,
