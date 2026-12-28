@@ -42,4 +42,17 @@ describe('the scripts a probes instrument step counts in', () => {
       rmSync(byHand, { recursive: true, force: true });
     }
   });
+
+  it('the load-time hooks count only in the start script', () => {
+    const hooks = 'node --import @patchstack/connect/probes/register server.js';
+    const dev = app({ dev: hooks });
+    const start = app({ start: hooks });
+    try {
+      expect(probeChecks(dev, false)[0]!.label).toBe('dormant probes are optional and not set up');
+      expect(probeChecks(start, false)[0]!.label).not.toBe('dormant probes are optional and not set up');
+    } finally {
+      rmSync(dev, { recursive: true, force: true });
+      rmSync(start, { recursive: true, force: true });
+    }
+  });
 });
