@@ -8,6 +8,8 @@ export const PROBE_CONTRACT_DOCUMENT = /* @__PURE__ */ freeze({
   "$comment": "Probe rule schema, part of the rule contract from 2.15: rule-contract.json publishes it under `probes`, without the version below, which is the rule contract's. Probe rules travel in the rule bundle field named below, which a guard on an earlier contract ignores. src/protect/probes/probe-contract.js is generated from this file by scripts/emit-probe-contract.mjs.",
   "version": "2.15",
   "bundle_field": "probes",
+  "bundle_description": "The complete list of probe rules. An empty list ([]) withdraws every probe rule, and applies even when the guard refuses the update's request rules. A response without probes says nothing about probe rules, and the guard keeps the ones it runs; only servers that do not deliver probe rules omit it. A server must send probes (possibly []) to every guard that claims a probe rule format.",
+  "off_description": "probes_off, beside probes: optional; true switches every probe rule off, whatever the bundle, the guard's local mode or its environment says, and holds for an update the guard refuses for its request rules. Kept by the guard across restarts until a later response carries probe rules without it.",
   "site_field": "site",
   "site_description": "Optional. { hosts: [hostname or *.pattern], values: { name: scalar or list } }, the site's own hostnames and named values for $site.hosts and $site.<name>. The guard merges hosts with those of its platform's environment and its local configuration; an empty set leaves a check that needs it inconclusive.",
   "kind": "probe",

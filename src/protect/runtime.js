@@ -18,7 +18,6 @@
 // every runtime an AI builder deploys to.
 // Vendored node-waf engine (this package is self-contained — no @patchstack/node-waf dep).
 import { peerTrustedAsProxy, readTrustPolicy, resolveClientIp } from './client-ip.js';
-import { hostList, mergeSite, platformHosts } from './probes/site.js';
 import { RuleEngine } from './engine/index.js';
 import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engine.js';
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
@@ -50,7 +49,7 @@ import { canonicalBuildId, readBuildStamp } from '../build-id.js';
 import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
-import { endStartupProbes, linkedProbeOwners } from './probes/link-table.js';
+import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
@@ -110,6 +109,7 @@ export {
 } from './probes/api.js';
 export { ProbeBlockedError, PROBE_BLOCKED_CODE, PROBE_MAP_FILE } from './probes/core.js';
 export { startProbeRules } from './probes/link-startup.js';
+export { startGuardProbeRules } from './rules/startup.js';
 
 // Server-function guard. Modern Lovable apps mutate data through TanStack server functions
 // (browser → server fn → server-side Supabase client), which bypass the browser-side tunnel the
@@ -352,6 +352,20 @@ export async function createProtection(options = {}) {
     }
     return result && typeof result.then === 'function' ? Promise.resolve(result).then(undefined, answered) : result;
   };
+  // What a rule fetch says about probes: the capability unless they are off (`probes: false` or
+  // PATCHSTACK_PROBES), the instrumented code loaded (or why there is none), and where the probe rules stand.
+  // Where the rule state cannot be read, the fetch goes without it: a refresh must never stop on it, or the
+  // guard would keep its rules for good, a withdrawal or probes_off included.
+  const probeRuleState = () => {
+    try {
+      return probes?.activationState() ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const probeFetchState = () => (options.probes || options[HOLD_PROBE_RULES]
+    ? { capability: probeCapability(), coverage: probeCoverage({ list: options.reportDetections !== false, site: siteSources() }), state: probeRuleState() }
+    : null);
   // How long a detect-only detection may sit on the request seam before a request delivers it rather than
   // the background flush (see DETECTION_STALE_MS). Configurable so a test need not wait out the real window.
   const detectionStaleMs = Number.isFinite(options.detectionStaleMs) ? Math.max(0, options.detectionStaleMs) : DETECTION_STALE_MS;
@@ -489,15 +503,34 @@ export async function createProtection(options = {}) {
   const preFetchState = stateFor(await cachedOrigin()).state;
   // The site's own hostnames and values for probe rules (`$site.…`): the platform's and the local
   // configuration's, resolved once; the bundle's join them at each apply. Never the request's own host.
-  const probesWanted = Boolean(options.probes || options[HOLD_PROBE_RULES]) && !probesSwitchedOff();
-  const platformSite = !probesWanted ? [] : platformHosts(typeof process !== 'undefined' ? process.env : undefined);
-  const localSite = probesWanted ? await resolveLocalSite(options) : null;
+  // The merging code loads with the probe rules it serves (site-kit.js): a guard that runs none carries
+  // none of it at startup. Probes linked later (`linkAwaitedProbes`) load it then.
+  let siteMerge = null;
+  let platformSite = [];
+  let localSite = null;
+  const loadSiteMerge = async () => {
+    if (siteMerge) return;
+    try {
+      const { siteKit: kit } = await import('./probes/site-kit.js');
+      const env = typeof process !== 'undefined' ? process.env : undefined;
+      platformSite = kit.platformHosts(env);
+      localSite = kit.localSite(options, await readSiteConfig(options, kit), env);
+      siteMerge = kit;
+    } catch {
+      // Not loadable: the site is the bundle's alone, as merged below.
+    }
+  };
+  if (options.probes || options[HOLD_PROBE_RULES]) await loadSiteMerge();
   // `$request.host` takes the forwarded host only from a peer the `trustedProxy` policy trusts.
   const trustProxyForHost = readTrustPolicy(options.trustedProxy) !== null ? (peer) => peerTrustedAsProxy(options.trustedProxy, peer) : false;
   // The site's hostnames and values delivered with the rules last applied.
   let deliveredSite = null;
+  let probesOffSaid = false;
+  const mergedSite = () => siteMerge?.mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite }) ?? null;
+  const siteSources = () => mergedSite()?.sources ?? [];
   const probeRuntimeLoaded = probeRuntimeLoad ? await probeRuntimeLoad : false;
   let bundle = await resolveRules(options, store, {
+    probes: probeFetchState(),
     timeoutMs: bootBudget(),
     pulseAuth: rulesAuth,
     egress: !egressOff,
@@ -519,6 +552,7 @@ export async function createProtection(options = {}) {
     pulseAuth = undefined;
     rulesAuth = reader;
     bundle = await resolveRules(options, store, {
+      probes: probeFetchState(),
       timeoutMs: bootBudget(),
       pulseAuth: rulesAuth,
       egress: !egressOff,
@@ -725,6 +759,8 @@ export async function createProtection(options = {}) {
     }
     if (probes || refreshStopped) return;
     options = { ...options, probes: true };
+    await loadSiteMerge();
+    if (probes || refreshStopped) return;
     probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
     await installSeam();
   };
@@ -849,8 +885,12 @@ export async function createProtection(options = {}) {
     }));
     if (probes) {
       deliveredSite = delivered.site ?? null;
-      const site = mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite });
-      probes.apply(delivered.probes, mode, { site, trustProxy: trustProxyForHost });
+      const site = mergedSite();
+      probes.apply(delivered.probes, mode, { site, trustProxy: trustProxyForHost, rejected: delivered.probes_rejected });
+      if (delivered.probes_off === true && !probesOffSaid) {
+        probesOffSaid = true;
+        console.warn('[patchstack] probe rules are switched off by Patchstack for now (probes_off)');
+      }
       announceProbes();
     } else if (probesAwaited && Array.isArray(delivered.probes) && delivered.probes.length === 0) {
       // Rules that withdraw every probe rule (or switch them off) end those the guard applied as it loaded,
@@ -2640,6 +2680,7 @@ export async function createProtection(options = {}) {
     const declaredState = stateFor(currentOrigin).state;
     await linkAwaitedProbes();
     const next = await resolveRules(options, store, {
+    probes: probeFetchState(),
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
       pulseAuth: rulesAuth,
       egress: !egressOff,
@@ -2862,32 +2903,15 @@ async function readCredentialField(options, field) {
  * The `site` object of `.patchstackrc.json` (`{ hosts, values }`), for probe rules that compare with the
  * site's own hostnames and values; undefined when there is none or no file system.
  */
-async function readSiteConfig(options) {
+async function readSiteConfig(options, kit) {
   const cwd = workingDirectory(options);
   if (!cwd) return undefined;
   try {
     const [fs, pathMod] = await Promise.all([import('node:fs'), import('node:path')]);
-    const site = JSON.parse(fs.readFileSync(pathMod.join(cwd, '.patchstackrc.json'), 'utf8'))?.site;
-    return site && typeof site === 'object' && !Array.isArray(site) ? site : undefined;
+    return kit.siteConfigIn(fs, pathMod, cwd);
   } catch {
     return undefined;
   }
-}
-
-/**
- * The site's hostnames and values from the guard's own configuration: its `siteHosts` and `siteValues`
- * options, `PATCHSTACK_SITE_HOSTS`, and `site` in `.patchstackrc.json`, merged.
- */
-async function resolveLocalSite(options) {
-  const env = typeof process !== 'undefined' ? process.env : undefined;
-  const file = await readSiteConfig(options);
-  const hosts = [
-    ...hostList(options.siteHosts),
-    ...hostList(typeof env?.PATCHSTACK_SITE_HOSTS === 'string' ? env.PATCHSTACK_SITE_HOSTS : undefined),
-    ...hostList(file?.hosts),
-  ];
-  const values = { ...(file?.values && typeof file.values === 'object' ? file.values : {}), ...(options?.siteValues && typeof options.siteValues === 'object' ? options.siteValues : {}) };
-  return { hosts, values };
 }
 
 /**

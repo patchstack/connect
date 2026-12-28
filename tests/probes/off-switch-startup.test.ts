@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createProtection } from '../../src/protect/runtime.js';
+import { transformProbes } from '../../src/probes/transform.js';
 import { configureProbes, probeStatus } from '../../src/protect/probes/runtime.js';
 import { endStartupProbes, startProbeRules } from '../../src/protect/probes/link.js';
 import { resetProbeGlobals } from './helpers.js';
@@ -10,6 +11,21 @@ import { resetProbeGlobals } from './helpers.js';
 const configurationRule = (id: string, name: string) => ({
   id, kind: 'probe', probe: { package: name, function: 'exports.build' }, check: { on: 'arg:0', type: 'regex', value: '/^x/' },
   action: 'configuration',
+});
+const load = (name: string) => {
+  const out = transformProbes('exports.build = function build(key) { return { key }; };', {
+    file: `/app/node_modules/${name}/index.js`,
+    package: { name, version: '1.0.0', dir: `/app/node_modules/${name}` },
+    prelude: 'inline',
+    trivialFunctions: true,
+  })!;
+  const mod = { exports: {} as any };
+  new Function('module', 'exports', 'require', out.code)(mod, mod.exports, () => ({}));
+  return mod.exports as { build(key: string): { key: string } };
+};
+const patchRule = (id: string, name: string) => ({
+  id, kind: 'probe', probe: { package: name, function: 'exports.build' }, check: { on: 'arg:0', type: 'regex', value: '/^x/' },
+  action: 'patch', mode: 'block', patch: [{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'upper' }] }],
 });
 const startupRules = () => (probeStatus()?.rules ?? []).map((r: { id: string }) => r.id);
 
@@ -36,6 +52,20 @@ describe('startup probe rules and the off switch', () => {
     expect(startupRules()).toEqual([]);
     answer(new Response(null, { status: 503 }));
     await (await building).stop();
+  });
+
+  it('end where the first bundle switches probes off and no instrumented code has loaded yet', async () => {
+    expect(startProbeRules({ firewall: [], probes: [patchRule('S2', 'awaitlib')] })).toBe(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const protection: any = await createProtection({ rules: { firewall: [], probes: [patchRule('S2', 'awaitlib')], probes_off: true }, mode: 'block' });
+      expect(startupRules()).toEqual([]);
+      // A dependency loaded after the protection was built is left as it is.
+      expect(load('awaitlib').build('xkey').key).toBe('xkey');
+      await protection.stop();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it('end where the first rules withdraw every probe rule and no instrumented code has loaded yet', async () => {

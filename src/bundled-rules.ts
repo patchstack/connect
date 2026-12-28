@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import { findRulesFile, ruleBundleOf } from './build-stamp.js';
 import { writeProjectFileSync } from './safe-file.js';
+import { siteFieldProblem } from './protect/probes/site.js';
 
 /** Starter signatures shipped with every guard. They stay in the file whatever the site's rules are. */
 const STARTER_PREFIX = 'ps-fallback-';
@@ -50,7 +51,7 @@ export function bundleRulesAllowed(cwd: string): boolean {
  */
 export function writeBundledRules(
   cwd: string,
-  live: { firewall?: unknown; whitelists?: unknown; whitelist_keys?: unknown; enforcement?: unknown },
+  live: { firewall?: unknown; whitelists?: unknown; whitelist_keys?: unknown; enforcement?: unknown; probes?: unknown; site?: unknown },
   rulesReader: string | null = null,
   fetchedAt: number | null = null,
 ): BundledRulesResult {
@@ -84,6 +85,13 @@ export function writeBundledRules(
     whitelist_keys: live.whitelist_keys !== null && typeof live.whitelist_keys === 'object' ? live.whitelist_keys : {},
   };
   if (typeof live.enforcement === 'string') next.enforcement = live.enforcement;
+  // The site's probe rules, which the guard applies as it loads where it has fetched nothing yet. Where the
+  // rules service sent none, none are kept: a withdrawn rule must not live on in the file.
+  if (Array.isArray(live.probes) && live.probes.length > 0) next.probes = live.probes;
+  else delete next.probes;
+  // The site's hostnames and values travel with its probe rules.
+  if (next.probes !== undefined && siteFieldProblem(live.site) === null) next.site = live.site;
+  else delete next.site;
   // The read-only credential a guard without the site credential fetches live rules with. Beside the map
   // identity in the same namespace; a later run without one keeps whatever is there.
   const namespace = (): Record<string, unknown> =>

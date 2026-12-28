@@ -2,6 +2,7 @@
 import { probesSwitchedOff } from './core.js';
 import {
   configureLinks,
+  configureShared,
   describeEvent,
   fault,
   linkTable,
@@ -55,6 +56,9 @@ function startupRules(bundles) {
  * They apply at once where the probe runtime is loaded or can be loaded without waiting (an installed
  * runtime, the CommonJS build, the ES module build on Node); otherwise as soon as it has loaded, unless a
  * protection has taken over by then. Never throws; false where nothing applies.
+ *
+ * `options.site`, the merged site (`mergeSite`), is configured before any of them applies, so a check on
+ * `$site.hosts` or `$site.<name>` reads it from the start.
  */
 export function startProbeRules(bundles, options = {}) {
   try {
@@ -65,10 +69,11 @@ export function startProbeRules(bundles, options = {}) {
     // bundle that has one, then the caller's mode, else block, as the scaffolded guards pass it (a
     // `createProtection` given no mode runs in dry-run, where its probe rules only report).
     const env = environmentValue('PATCHSTACK_MODE');
-    const set = [...(Array.isArray(bundles) ? bundles : [])].reverse().find((b) => b?.enforcement === 'block' || b?.enforcement === 'dry-run')?.enforcement;
+    const set = [...(Array.isArray(bundles) ? bundles : [bundles])].reverse().find((b) => b?.enforcement === 'block' || b?.enforcement === 'dry-run')?.enforcement;
     const mode = env === 'block' || env === 'dry-run' ? env : set ?? (options?.mode === 'dry-run' ? 'dry-run' : 'block');
+    const site = startupSite(options?.site);
     const ps = probeRuntime();
-    if (ps) return applyStartupRules(ps, rules, mode);
+    if (ps) return applyStartupRules(ps, rules, mode, site);
     // Waiting on the shared registry (where instrumented code made one), so a protection of any copy that
     // takes over first cancels them.
     const table = linkTable(currentRegistry(), true);
@@ -79,7 +84,7 @@ export function startProbeRules(bundles, options = {}) {
       table.pending = null;
       if (linkTable(currentRegistry()).size > 0) return;
       const loaded = probeRuntime({ load: false });
-      if (loaded) applyStartupRules(loaded, rules, mode);
+      if (loaded) applyStartupRules(loaded, rules, mode, site);
     });
     return true;
   } catch (error) {
@@ -88,7 +93,49 @@ export function startProbeRules(bundles, options = {}) {
   }
 }
 
-function applyStartupRules(ps, rules, mode) {
+/**
+ * Start the startup probe rules `read()` gives once `ready` settles, as `startProbeRules` does, unless a
+ * protection has taken over or ended them by then (`endStartupProbes`). For a guard whose rules can only be
+ * read once something has loaded. Never throws.
+ */
+export function startProbeRulesAfter(ready, read) {
+  try {
+    // Waiting on the shared table, as `startProbeRules` waits for the runtime: a protection of any copy
+    // that links or ends the startup rules first cancels them.
+    const table = linkTable(currentRegistry(), true);
+    if (table.size > 0) return false;
+    const pending = {};
+    table.pending = pending;
+    Promise.resolve(ready).then(
+      () => {
+        if (table.pending !== pending) return;
+        table.pending = null;
+        try {
+          const later = read();
+          if (later) startProbeRules(later.bundles, later.options);
+        } catch (error) {
+          fault(error);
+        }
+      },
+      () => {
+        if (table.pending === pending) table.pending = null;
+      },
+    );
+    return true;
+  } catch (error) {
+    fault(error);
+    return false;
+  }
+}
+
+/** The merged site as `configure` takes it, or null. */
+function startupSite(site) {
+  return site && typeof site === 'object' && Array.isArray(site.hosts) && site.values && typeof site.values === 'object'
+    ? { hosts: site.hosts, values: site.values, sources: Array.isArray(site.sources) ? site.sources : [] }
+    : null;
+}
+
+function applyStartupRules(ps, rules, mode, site = null) {
   try {
     if (ps.status()?.disabled) return false;
     const said = new Set();
@@ -107,6 +154,8 @@ function applyStartupRules(ps, rules, mode) {
         }
       },
       error: () => {},
+      // The site the startup rules read, theirs until they end (`configureShared`).
+      ...(site ? { config: { site } } : {}),
     };
     const table = linkTable(ps, true);
     // Held from the start only the first time startup rules apply in the process, by any copy: applied
@@ -115,7 +164,9 @@ function applyStartupRules(ps, rules, mode) {
     table.started = true;
     table.set(STARTUP_OWNER, startupLink);
     table.set(STARTUP_PATCH_OWNER, startupLink);
-    configureLinks(ps, table);
+    configureLinks(ps, table, {});
+    // The site's hostnames and values come before the rules that read them.
+    if (site) configureShared(ps, table);
     // The process starts with these rules, in these forms: none needs a restart (`heldAtStart`).
     ps.activate(rules.filter((rule) => rule.action === 'configuration'), { owner: STARTUP_OWNER, forceMonitor: true, reportEveryMs: 0, heldAtStart: held });
     ps.activate(rules.filter((rule) => rule.action === 'patch'), { owner: STARTUP_PATCH_OWNER, forceMonitor: mode !== 'block', reportEveryMs: 0, heldAtStart: held });
