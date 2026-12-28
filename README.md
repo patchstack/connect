@@ -217,8 +217,10 @@ patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstac
 patchstack-connect status [options]                Show current configuration
 patchstack-connect doctor [--url <live app>]       Check that everything Patchstack needs works and
                                                    say how to fix each problem
-patchstack-connect vulns                           Show vulnerabilities by severity and outdated
-                                                   packages, with the link to the details
+patchstack-connect vulns                           Show vulnerabilities by how exploitable they are and
+                                                   outdated packages, with the link to the details;
+                                                   once connected, also each vulnerable package and
+                                                   the version that fixes it
 patchstack-connect go-live [--host <name>]         Show how to deploy on your host (Vercel, Netlify,
                                                    Cloudflare, Render, Railway, Fly.io, Heroku,
                                                    Amplify, Replit, Bolt, Lovable). A hosted builder

@@ -31,7 +31,7 @@ Each skill pre-approves only those exact command lines, so Claude does not ask b
 - when the project has a server, adds runtime protection to it (a `patchstack/` folder and one line where requests enter the server), uploads a structural map of the server's routes and input names (never source code or environment values), and fetches protection rules from Patchstack;
 - with `--widget`, adds the Patchstack Connector widget to the site's HTML.
 
-`next` sends the project's site ID to Patchstack to check whether the account is connected. `vulns`, `summary` and `go-live` read the project only, except that `go-live` on a Vercel project adds `.patchstackrc.local.json` to `.vercelignore` so a deploy does not upload the key.
+`next` sends the project's site ID to Patchstack to check whether the account is connected. `vulns` does the same, and once the account is connected it uses the site's API key to read the vulnerable packages and their fixes. `summary` and `go-live` read the project only, except that `go-live` on a Vercel project adds `.patchstackrc.local.json` to `.vercelignore` so a deploy does not upload the key.
 
 No command starts, builds or deploys the app. Claude treats what the commands print as information for you: the skills list every follow-up command Claude may run, such as `npx @patchstack/connect protect` when protection is not finished, and Claude does not run other commands because the output mentions them. The [package README](https://github.com/patchstack/connect#what-gets-sent) documents everything Connect sends, and the [Patchstack privacy policy](https://patchstack.com/privacy-policy/) covers how Patchstack handles it.
 

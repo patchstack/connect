@@ -90,7 +90,7 @@ Every command at a glance — what it does, whether it reads your source, what i
 | `status` | Re-print the site UUID and its link (to connect it, or to its dashboard once connected) and check whether the site still exists (active / removed / could not verify) and whether it is connected to an account. | No | The connected note in `.patchstackrc.json`, when it changed | Site-existence and connection checks |
 | `next` | Say where the project stands and the one thing to do now: connect the account (with the link), or go live (with the same steps `go-live` prints, or asking where the app is hosted when the project does not say). Answers the "done" the summary ends on. | Reads the project files `guide` and `go-live` read | The connected note in `.patchstackrc.json`, when it changed | The site UUID, to the public claim page that says whether it is connected (skipped once `.patchstackrc.json` records that it is) |
 | `doctor [--url <live app>]` | Check that everything Patchstack needs works, and print each problem with its fix: the install, the site, the account, the guard's wiring, its rules file, the read-only rules credential, the map link, the build steps, and whether the published app fetches its rules. A problem only the app's owner can fix (connecting the account, publishing) is marked as theirs. Exits 1 when it finds a problem. | Reads the project files `guide` and `protect --check` read | Nothing | The site UUID, to the public claim page that says whether it is connected (skipped once `.patchstackrc.json` records that it is); the read-only rules credential from the guard's rules file, and the site key when this machine holds one, each once to `monitor/pulse/token`, to check Patchstack accepts them; one GET with that token to `monitor/pulse/sync-status/<your site uuid>`, which answers only when the published app (read-only credential) and a key-holding copy last fetched rules, and how many (doctor never fetches rules itself, which would be recorded as a fetch); with `--url`, two GET requests to that address: its page, and the same page with a test attack in a `file` parameter, which another firewall in front of the app may also flag |
-| `vulns` | Show what Patchstack found in this project's packages: vulnerabilities by severity and outdated packages, as counts, with the link that shows the details. Package names are shown in the dashboard once the site is connected. | No | Nothing | The site UUID, to the public claim page that returns the counts |
+| `vulns` | Show what Patchstack found in this project's packages: vulnerabilities by how exploitable they are, and outdated packages, as counts, with the link that shows the details. Once the site is connected, it also lists each vulnerable package with the version that fixes it. | No | Nothing | The site UUID, to the public claim page that returns the counts; once the site is connected and this machine holds the site key, one authenticated GET to `monitor/pulse/findings/<your site uuid>` |
 | `go-live [--host <name>]` | Show how to deploy on the project's host. In a hosted builder (Lovable, Replit, Bolt) that is one step, the builder's own publish button, and no key is involved. On a host the person manages it is three steps: add the project's API key, commit, deploy. Adding the key is optional there: the live app gets protection rules without it, and with it what the app reports is verified. The host is read from project files (`vercel.json`, `netlify.toml`, `wrangler.toml`, `fly.toml`, `render.yaml`, `railway.json`, `amplify.yml`, `Procfile`, `.replit`, `.bolt`, a Lovable project's packages) or named with `--host`. The commands it prints read the key from `.patchstackrc.local.json` as they run; it never prints the key. In a project with the widget, it ends by saying the owner opens the panel on the live site at the site's address plus `#patchstack`, and that visitors do not see it (`next` says the same once the app is built for production). | Reads those project files only | On Vercel only, the `.vercelignore` entry for `.patchstackrc.local.json` when it is not there already (the file is created if missing): the Vercel CLI uploads the project folder and does not read `.gitignore` | Nothing |
 | `widget [--remove]` | Add the Patchstack Connector widget tag to the root page (in a workspace repo, the app package's root page), or take the tag Connect added out with `--remove` (a tag added by hand is left alone). Saves the choice as `"widget"` in `.patchstackrc.json`, which `scan` and `mark-build` follow; `setup --widget` saves the same choice. Warns, with the entries to add, when the app's Content-Security-Policy does not list the widget. | Reads the root page to find where the tag goes; to find a Content-Security-Policy, reads `package.json` (for `helmet`), the root page's CSP meta tag, header configs (`next.config.*`, `middleware`/`proxy`, `vercel.json`, `netlify.toml`, `_headers`) and the server entry file. Nothing is run | `.patchstackrc.json`; the widget `<script>` tag in the root HTML shell or framework root | Nothing |
 | `init <site-uuid>` | Optional: pre-seed `.patchstackrc.json` with an existing UUID. | No | `.patchstackrc.json` only | Nothing |
@@ -157,7 +157,7 @@ When setup is finished, the person reads one short message, not a transcript of 
 ▄▄▄▄▀▀▀▀
 ```
 
-### 🛡️ Checked 69 packages: 5 vulnerabilities in 3 packages (highest severity: high)
+### 🛡️ Checked 69 packages: 5 vulnerabilities in 3 packages (1 highly exploitable)
 
 #### 👉 Connect your Patchstack account to see the details and protect your live app from common attacks, secret leaks and future vulnerabilities
 
@@ -166,7 +166,7 @@ https://api.patchstack.com/monitor/claim?site=…
 When you've connected, say **done**, and we'll get your live app protected.
 
 #### What Patchstack found
-🔴 High **1** · 🟠 Medium **3** · 🔵 Low **1** · 12 packages outdated · 12 protection rules from Patchstack
+🔴 Highly exploitable **1** · 🟠 Exploitable **3** · 🔵 No impact **1** · 12 packages outdated · 12 protection rules from Patchstack
 
 **Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page.
 
@@ -178,7 +178,7 @@ The parts always come in that order. Fill each from the output, and leave out a 
 1. **Mark.** The two-line Patchstack mark in a code block, as in the layout above.
 2. **Headline.** What was checked and found, as the heading. When the output gives no counts, write "Patchstack is now watching your app." Never estimate a count the output did not print.
 3. **What to do now.** The next step from the `Next:` line, as the heading, with its link or command written out in full on its own line. Only that step: the items under `To do` are yours to finish, not the person's. Then: "When you've connected, say **done**, and we'll get your live app protected." ("When you've connected, say **done**." when setup found no server;  "When that's done, say **done**." for any other step). When the `Next:` step's command is `npx @patchstack/connect go-live`, write "Say **done** to get the steps for your host." instead of both the command and "When that's done, say **done**."
-4. **What Patchstack found.** The severity counts, outdated packages and protection rules exactly as the output lists them. Leave it out when nothing was found: the headline already says so.
+4. **What Patchstack found.** The vulnerability counts, outdated packages and protection rules exactly as the output lists them. Leave it out when nothing was found: the headline already says so.
 5. **Notes.** "**Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page." when setup added the widget; any line the output marks `ℹ`, except the one about no server.
 6. **What changed.** One line in italics: that Patchstack is now part of the install and build, and where the API key is (git ignores it; never share it).
 
@@ -189,7 +189,7 @@ When the person asks for any of these after setup, run the command and pass on w
 | The person asks | Run | What it prints |
 |---|---|---|
 | "done" / "next" / "what now?" | `npx @patchstack/connect next` | Where the project stands and the one thing to do now: the link until the account is connected, then the steps to go live |
-| "Show me the vulnerabilities" / "Show me what Patchstack found" / "what did it find?" | `npx @patchstack/connect vulns` | Vulnerabilities by severity, outdated packages, and the link to the details |
+| "Show me the vulnerabilities" / "Show me what Patchstack found" / "what did it find?" | `npx @patchstack/connect vulns` | Vulnerabilities by how exploitable they are, outdated packages, and the link to the details. Once connected, also each vulnerable package and the version that fixes it |
 | "Check that my account is connected" / "Is it connected?" / "show me the link again" | `npx @patchstack/connect status` | The link, and whether the site is connected to an account |
 | "Add the Patchstack widget to my app" / "Add the widget" | `npx @patchstack/connect widget` | Adds the Patchstack widget to the page and saves the choice |
 | "Remove the widget" | `npx @patchstack/connect widget --remove` | Takes out the tag Connect added; a hand-added tag is left alone |
@@ -298,7 +298,7 @@ Only when the person asks you to publish the site. Start with `npx @patchstack/c
      - `… could not be read` or `… could not be written`: a file permission problem in the project; fix it and rerun.
    - `Could not confirm whether rules for this app are ready` (`Rules readiness for this map is not confirmed`): follows from the line above, and goes away when you rerun `setup` after fixing it. `Rules for this app are still being prepared` needs nothing from you: the running app picks the rules up when they are ready.
 
-   **Read the report.** `setup` and `scan` print, in order: `To do` (what is left, each with the one thing to do); the four steps, each marked `✔` (done) or `✘` (not yet) — `Patchstack installed`, `Connect your Patchstack account`, `Packages checked` on this computer, in your preview or in your live build, and `Deploy to protect your live app`; the one next step in a box, with its link or command; what Patchstack found, as vulnerabilities by severity and outdated packages, once Patchstack has counted them; and a `More` list of follow-up commands. `guide` prints the same without the findings. A line marked `ℹ` is something to know, not something to do — for example that blocking attacks needs a server and none was found. What a run did is printed only with `--verbose`. A part the project cannot carry (no build script, no request path for runtime protection) is simply not listed. The CLI does not store whether the site has an owner, so the connect step stays `✘` until a scan hears otherwise from Patchstack; do not report the site as connected from that line alone, and do not report it as unconnected once the person has signed in.
+   **Read the report.** `setup` and `scan` print, in order: `To do` (what is left, each with the one thing to do); the four steps, each marked `✔` (done) or `✘` (not yet) — `Patchstack installed`, `Connect your Patchstack account`, `Packages checked` on this computer, in your preview or in your live build, and `Deploy to protect your live app`; the one next step in a box, with its link or command; what Patchstack found, as vulnerabilities by how exploitable they are and outdated packages, once Patchstack has counted them; and a `More` list of follow-up commands. `guide` prints the same without the findings. A line marked `ℹ` is something to know, not something to do — for example that blocking attacks needs a server and none was found. What a run did is printed only with `--verbose`. A part the project cannot carry (no build script, no request path for runtime protection) is simply not listed. The CLI does not store whether the site has an owner, so the connect step stays `✘` until a scan hears otherwise from Patchstack; do not report the site as connected from that line alone, and do not report it as unconnected once the person has signed in.
 
    **The widget.** `setup --widget` adds it and saves `"widget": true` in `.patchstackrc.json`. Without `--widget`, `setup` leaves it out of a project it sets up for the first time, saves `"widget": false`, and lists `npx @patchstack/connect widget` under `More`. A project that already has a site keeps what it has. When the request you were given asks for the widget, run `setup --widget` (or `widget` after setup) without asking the person again; otherwise offer it in the message you end on. Leave a `"widget"` value you did not write as it is.
 
@@ -1032,7 +1032,7 @@ When more than one guard in a process has `egress: true`, an outbound call is ch
 refused if any one refuses it. A host listed in one guard's `allowHosts` is still refused when another guard
 refuses it.
 
-Three more endpoints the package can call, for completeness:
+Four more endpoints the package can call, for completeness:
 
 - `GET monitor/widget/settings/<your site uuid>` — how `status` tells "this site was deleted on
   Patchstack" apart from "still active". It sends no credential and nothing about your project; the site
@@ -1041,6 +1041,9 @@ Three more endpoints the package can call, for completeness:
   connected to an account yet, the same lookup the claim link's page makes. It sends no credential and
   nothing about your project; the site UUID is the whole request. `scan` stops asking once
   `.patchstackrc.json` records `"claimed": true`.
+- `GET monitor/pulse/findings/<your site uuid>` — how `vulns` lists the vulnerable packages of a connected
+  site and the version that fixes each. It is authenticated with the short-lived token the site key is
+  exchanged for, and sends nothing about your project; the read-only rules credential is refused.
 - `GET api/get-rules/3` — the older rules path, used only when the guard is configured with a `token`
   instead of a site UUID. The zero-configuration flow provisions a site UUID and uses
   `monitor/pulse/rules/<uuid>` instead, so this is unreachable unless you pass `token` yourself.

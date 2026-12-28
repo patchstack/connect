@@ -16,6 +16,7 @@ import {
   DEFAULT_ENDPOINT,
   buildClaimUrl,
   fetchClaimPreview,
+  fetchSiteFindings,
   noAnswerMessage,
   fetchSiteStatus,
   reconnectedElsewhereLines,
@@ -57,7 +58,7 @@ import {
   persistWidgetChoice,
   hasWidgetChoice,
 } from './config.js';
-import { painter, renderBox, renderFindings, renderLogo } from './art.js';
+import { painter, renderBox, renderFindings, renderLogo, renderVulnerablePackages } from './art.js';
 import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
 import { productionSiteUrl } from './site-url.js';
 import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
@@ -233,10 +234,13 @@ Usage:
                                                      one test attack. Writes nothing.
                                                      Exits 1 when it finds a problem
   patchstack-connect vulns                           Show what Patchstack found in this project's
-                                                     packages: vulnerabilities by severity and
-                                                     outdated packages, with the link to the
-                                                     details. Sends the site UUID to the public
-                                                     claim page; writes nothing
+                                                     packages: vulnerabilities by how exploitable
+                                                     they are and outdated packages, with the link
+                                                     to the details. Once connected, also each
+                                                     vulnerable package and the version that fixes
+                                                     it. Sends the site UUID to the public claim
+                                                     page and, once connected, reads the packages
+                                                     with the site's API key; writes nothing
   patchstack-connect go-live [--host <name>]         Show how to deploy on the project's host. A
                                                      hosted builder (Lovable, Replit, Bolt) needs no
                                                      key; elsewhere adding the project's API key is
@@ -1960,7 +1964,8 @@ async function runNext(args: ParsedArgs): Promise<number> {
 
 /**
  * What Patchstack found in this project. The public claim page publishes counts only, so an unconnected
- * project gets the counts and the link that shows the packages; a connected one gets its dashboard link.
+ * project gets the counts and the link that shows the packages. A connected one gets the packages and
+ * their fixes, read with the site's key, and its dashboard link either way.
  */
 async function runVulns(args: ParsedArgs): Promise<number> {
   const config = await resolveCliConfig(args);
@@ -1986,7 +1991,7 @@ async function runVulns(args: ParsedArgs): Promise<number> {
     lines.push(...(findings.length > 0 ? findings : ['   Patchstack is still checking this project. Try again in a minute.']), '');
     title = (preview.summary?.vulnerable ?? 0) > 0 ? '➜ See which packages they are and how to fix them' : '➜ Connect this project to your Patchstack account';
   } else {
-    lines.push('   This project is connected. The full list is in your Patchstack dashboard.', '');
+    lines.push(...(await connectedFindings(config, color)), '');
     title = '➜ Open your Patchstack dashboard';
   }
   if (link !== null) {
@@ -1997,6 +2002,37 @@ async function runVulns(args: ParsedArgs): Promise<number> {
   }
   for (const line of lines) console.log(line);
   return 0;
+}
+
+/** The findings of a connected project, or why this copy cannot list them. */
+async function connectedFindings(config: Config, color: boolean): Promise<string[]> {
+  const elsewhere = 'The full list is in your Patchstack dashboard.';
+  if (!hasSiteCredential(config)) {
+    return [
+      `   This project is connected. ${elsewhere}`,
+      '   This copy has no API key, so it cannot list the packages here. To get one, run: npx @patchstack/connect login',
+    ];
+  }
+  const result = await fetchSiteFindings(config);
+  if (result.state === 'refused') {
+    return [`   Patchstack did not accept this project's API key, so the packages cannot be listed here. ${elsewhere}`, '   To replace the key, run: npx @patchstack/connect login'];
+  }
+  if (result.state === 'failed') return [`   ${noAnswerMessage(result.status)}`, `   ${elsewhere}`];
+
+  const { findings } = result;
+  const summary: PackageSummary = {
+    vulnerable: findings.packagesTotal,
+    outdated: findings.outdated,
+    total: findings.total,
+    severity: { high: 0, medium: 0, low: 0, unknown: 0 },
+    ...(findings.priority !== null ? { priority: findings.priority } : {}),
+    checkComplete: findings.checkComplete,
+  };
+  // Without the totals the counts would read as zero, so the packages are listed alone.
+  const counts = findings.priority !== null || findings.packagesTotal === 0 ? renderFindings(summary, { useColor: color }) : [];
+  const packages = renderVulnerablePackages(findings, { useColor: color });
+  const lines = [...counts, ...(counts.length > 0 && packages.length > 0 ? [''] : []), ...packages];
+  return lines.length > 0 ? lines : ['   Patchstack is still checking this project. Try again in a minute.'];
 }
 
 /**

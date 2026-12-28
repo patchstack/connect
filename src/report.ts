@@ -2,7 +2,7 @@
 // then the progress checklist and the one next step. Technical detail is not part of it; the commands
 // print that only with --verbose.
 
-import { renderBox, renderFindings, renderMarkdownLogo, renderMenu, STALE_NOTE, UNCHECKED_NOTE } from './art.js';
+import { buildToolsNote, countedVulnerabilities, findingLevels, renderBox, renderFindings, renderMarkdownLogo, renderMenu, STALE_NOTE, UNCHECKED_NOTE } from './art.js';
 import { DEFAULT_ENDPOINT, type PackageSummary } from './client.js';
 import { SECRET_CONFIG_FILENAME } from './config.js';
 import {
@@ -319,9 +319,8 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   const rules = canProtect && (report.rules ?? 0) > 0 ? `${report.rules} protection ${report.rules === 1 ? 'rule' : 'rules'} from Patchstack` : null;
   let headline: string;
   if (counted && findings.vulnerable > 0) {
-    const vulnerabilities = findings.severity.high + findings.severity.medium + findings.severity.low + findings.severity.unknown;
-    const worst = (['high', 'medium', 'low'] as const).find((level) => findings.severity[level] > 0);
-    headline = `${checked ?? 'Patchstack'}: ${vulnerabilities} ${vulnerabilities === 1 ? 'vulnerability' : 'vulnerabilities'} in ${findings.vulnerable} ${findings.vulnerable === 1 ? 'package' : 'packages'}${worst !== undefined ? ` (highest severity: ${worst})` : ''}`;
+    const { count, where } = countedVulnerabilities(findings);
+    headline = `${checked ?? 'Patchstack'}: ${count}${where}${worstFound(findings)}`;
   } else if (counted && !findings.checkComplete) {
     const found = report.checked !== undefined ? `Found ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : null;
     headline = found !== null ? `${found}: could not check them for vulnerabilities yet` : 'Patchstack could not check for vulnerabilities yet';
@@ -371,18 +370,14 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   const outdated = findings?.outdated ?? 0;
   // With nothing found, the headline already says it all.
   if (counted && (findings.vulnerable > 0 || outdated > 0 || rules !== null)) {
-    const severity = (
-      [
-        ['🔴 High', findings.severity.high],
-        ['🟠 Medium', findings.severity.medium],
-        ['🔵 Low', findings.severity.low],
-        ['⚪ Unrated', findings.severity.unknown],
-      ] as const
-    )
-      .filter(([, count]) => count > 0)
-      .map(([label, count]) => `${label} **${count}**`);
+    const levels = findingLevels(findings).filter(({ count }) => count > 0);
+    const toolsNote = buildToolsNote(findings);
+    const none = findings.vulnerable > 0 ? 'Vulnerabilities only in build tools' : 'No known vulnerabilities';
     const parts = [
-      ...(severity.length > 0 ? severity : [findings.checkComplete ? 'No known vulnerabilities' : 'Vulnerabilities not checked yet']),
+      ...(levels.length > 0
+        ? levels.map(({ key, label, count }) => `${LEVEL_MARKS[key]} ${label} **${count}**`)
+        : [findings.checkComplete ? none : 'Vulnerabilities not checked yet']),
+      ...(toolsNote !== null ? [toolsNote] : []),
       ...(outdated > 0 ? [`${outdated} ${outdated === 1 ? 'package' : 'packages'} outdated`] : []),
       ...(rules !== null ? [rules] : []),
     ];
@@ -408,6 +403,17 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
 
   if (lines[lines.length - 1] === '') lines.pop();
   return lines;
+}
+
+const LEVEL_MARKS = { highly_exploitable: '🔴', exploitable: '🟠', no_impact: '🔵', unrated: '⚪' } as const;
+
+/** How urgent the worst of it is, for the headline: " (1 highly exploitable)". */
+function worstFound(summary: PackageSummary): string {
+  const found = findingLevels(summary).filter(({ count }) => count > 0);
+  const [worst] = found;
+  if (worst === undefined || worst.key === 'unrated') return '';
+  if (worst.key === 'no_impact') return found.length === 1 ? ' (none exploitable)' : '';
+  return ` (${worst.count} ${worst.label.toLowerCase()})`;
 }
 
 /** What connecting turns on, in the summary's next step: the guard's hardening, secret-exposure and live vulnerability rules. */

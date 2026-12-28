@@ -46,6 +46,7 @@ const DISCLOSED_AS: Record<string, { doc: RegExp; files?: string[] }> = {
   'monitor/pulse/package-removed': { doc: /package-removed|package removal/i },
   'monitor/pulse/token': { doc: /short-lived token|pulse\/token/i },
   'monitor/pulse/build': { doc: /monitor\/pulse\/build/i, files: ['src/client.ts'] },
+  'monitor/pulse/findings': { doc: /monitor\/pulse\/findings/i, files: ['src/client.ts'] },
   'monitor/pulse/run': { doc: /monitor\/pulse\/run/i, files: ['src/client.ts'] },
   'monitor/pulse/rules-reader': { doc: /monitor\/pulse\/rules-reader/i, files: ['src/client.ts'] },
   'monitor/widget/settings': { doc: /monitor\/widget\/settings/i },
