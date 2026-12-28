@@ -50,7 +50,7 @@ describe('build sessions', () => {
     expect(session.transform(once.code, pkgFile)).toBeNull();
   });
 
-  it('instrument only the listed packages, and by default only packages with advisories on edge targets', () => {
+  it('instrument only the listed packages, and by default framework internals on no target', () => {
     const listed = new ProbeBuildSession({ include: ['qs'] });
     expect(listed.wants('/app/node_modules/qs/lib/parse.js')).not.toBeNull();
     expect(listed.wants('/app/node_modules/react/index.js')).toBeNull();

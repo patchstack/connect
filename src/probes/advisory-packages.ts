@@ -1,8 +1,8 @@
 // npm packages with published advisories whose upstream fix a probe rule can express, in full or in part.
-// Instrumented by default on edge targets (Workers, Next.js edge), where every byte of a bundle counts and
-// each probe global costs memory at startup, and always included on disk. Pass `include` to instrument
-// others, or `include: '*'` for all. A package whose new advisory a probe rule can express joins this list
-// in the release that ships the rule.
+// Every server-side dependency gets block-only sites by default, on every target; these packages also get
+// patch sites (`DEFAULT_PATCH_SITES`), and are always included on disk. An edge target built with
+// `edgeAllDependencies: false` instruments only these and the edge frameworks' profiles. A package whose
+// new advisory a probe rule can express joins this list in the release that ships the rule.
 export const ADVISORY_PACKAGES: readonly string[] = Object.freeze([
   '@adonisjs/bodyparser',
   '@auth/core',

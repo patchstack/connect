@@ -17,7 +17,7 @@
 // They take the originals of dependencies `probes instrument` changed on disk.
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
-import { ProbeBuildSession, advisoryListFor, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeTarget } from './build.js';
+import { EDGE_RUNTIME_CONDITIONS, ProbeBuildSession, advisoryListFor, edgeAllDependencies, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeTarget } from './build.js';
 import { browserOriginal } from './disk.js';
 
 const PLACEHOLDER = '/*__patchstack_probes__*/';
@@ -85,7 +85,12 @@ export interface EsbuildProbePlugin {
 export interface EsbuildProbeOptions extends ProbeBuildOptions {
   /** Also instrument browser builds. Off by default. */
   client?: boolean;
-  /** Where the output runs. Default: from `platform` and `conditions` (`workerd`, `worker`, `edge-light` mean edge). */
+  /**
+   * Where the output runs. Default: from `platform` and `conditions` (`workerd`, `worker`, `edge-light` or
+   * the `neutral` platform mean edge). `neutral` and a bare `worker` are also how isomorphic and browser
+   * worker builds are made, so unless this is `'edge'` or the build resolves `workerd` or `edge-light`,
+   * `edgeAllDependencies` defaults to false.
+   */
   target?: ProbeTarget;
 }
 
@@ -133,11 +138,13 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
       const format = initial.format === 'esm' || (bun && initial.format === undefined)
         ? 'esm'
         : initial.format === 'cjs' || (initial.format === undefined && initial.platform === 'node') ? 'cjs' : null;
+      const clearEdge = options.target === 'edge' || (!bun && conditions.some((c) => EDGE_RUNTIME_CONDITIONS.includes(c)));
+      const edgeOptions: ProbeBuildOptions = target === 'edge' && !clearEdge ? { ...options, edgeAllDependencies: edgeAllDependencies(options, false) } : options;
       // A build that keeps its output in memory (esbuild `write: false`, Bun.build without `outdir`) leaves
       // no folder to put the probe map in, and whoever writes the output may not carry one along: the
       // names go into the bundle unless the options say otherwise.
       const inMemory = bun ? !(build.config?.outdir ?? initial.outdir) : initial.write === false;
-      const sessionOptions: ProbeBuildOptions = inMemory && options.names === undefined ? { ...options, names: 'inline' } : options;
+      const sessionOptions: ProbeBuildOptions = inMemory && options.names === undefined ? { ...edgeOptions, names: 'inline' } : edgeOptions;
       let session = new ProbeBuildSession(sessionOptions, target);
       // A map only where the build writes source maps: esbuild reads an input map only then, and making
       // one costs more than the transform.
