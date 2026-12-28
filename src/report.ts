@@ -262,36 +262,35 @@ export const NEXT_REPLY = 'done';
 export const SUMMARY_HEADING = '──── Summary ────';
 
 /** The line printed just before the summary, saying what it is for. */
-export const SUMMARY_INTRO = `Setup is finished. The person may not see this command's output, only your reply. The summary below is written for them: put it in your final message exactly as written, with every section. When they say "${NEXT_REPLY}", run npx @patchstack/connect next.`;
+export const SUMMARY_INTRO = `Setup is finished. The summary below is written for the person, who may not see this command's output: what was checked, what was found, and their next step. When they say "${NEXT_REPLY}", npx @patchstack/connect next shows what comes after it.`;
 
 /**
  * The line setup's output ends on when it stopped before doing anything, read by an assistant. An install
  * that fails can scroll past in a long log; this keeps "it finished" from being the message the person gets.
  */
 export const SETUP_NOT_FINISHED =
-  'Setup did not finish, so Patchstack is not set up and there is no link to connect it yet. Your reply to the person must say so, and what to do next.';
+  'Setup did not finish, so Patchstack is not set up and there is no link to connect it yet. The lines above say why and what to do next.';
 
 /**
  * Printed just before the closing line in a hosted builder's workspace. The files setup writes reach the
- * project only if the builder keeps them, and the assistant's reply is all the person sees, so the reply has
- * to rest on the files being there. `doctor` reads them back.
+ * project only if the builder keeps them, and `doctor` reads them back.
  */
 export const BUILDER_SAVED_CHECK =
-  'Before you reply, run npx @patchstack/connect doctor. If it says "Patchstack is not installed in this project", the changes setup made were not saved: tell the person setup did not finish, and run setup again.';
+  'To confirm this workspace saved the changes setup made, run npx @patchstack/connect doctor. If it says "Patchstack is not installed in this project", they were not saved: setup did not finish and has to run again.';
 
 /**
  * The line setup's output ends on, after the summary. It is the line an assistant is surest to read, so it
- * repeats what the intro asks and carries the link the person needs: the one that connects their account
+ * says again who the summary is for and carries the link the person needs: the one that connects their account
  * while the site has no owner, their dashboard once it has one. An assistant left without a link writes
  * its own from the site ID, and no dashboard address is built from that.
  */
 export function summaryClosingLine(connected: boolean, link: string | null): string {
   if (link === null) {
-    return 'Your reply to the person must include the summary above, as written: it is their result and their next step.';
+    return 'The summary above is for the person: it has their result and their next step.';
   }
   return connected
-    ? `Your reply to the person must include the summary above, as written, with this link to their Patchstack dashboard: ${link}`
-    : `Your reply to the person must include the summary above, as written, with this link to connect their Patchstack account: ${link}`;
+    ? `The summary above is for the person. Their Patchstack dashboard: ${link}`
+    : `The summary above is for the person. Their link to connect their Patchstack account: ${link}`;
 }
 
 export interface SummaryOptions {
@@ -421,7 +420,7 @@ export const BUILD_SCRIPTS_CHANGE = 'Patchstack in the install and build scripts
 export const INSTALL_SCRIPT_CHANGE = 'a package check after each install';
 
 /** The line printed before what `next` says, saying what it is for. */
-export const NEXT_INTRO = `The person may not see this command's output, only your reply. The message below is written for them: put it in your reply as written. When they say "${NEXT_REPLY}" again, run npx @patchstack/connect next again.`;
+export const NEXT_INTRO = `The message below is written for the person, who may not see this command's output. When they say "${NEXT_REPLY}" again, npx @patchstack/connect next shows the step after it.`;
 
 export interface NextOptions {
   /** The link to connect the site, or its dashboard once connected. */

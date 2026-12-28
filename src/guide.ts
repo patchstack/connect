@@ -13,6 +13,7 @@ import path from 'node:path';
 import { serverFound } from './architecture.js';
 import { DEFAULT_ENDPOINT, buildClaimUrl } from './client.js';
 import { resolveConfig } from './config.js';
+import { detectOtherProject, otherProjectLines, type OtherProject } from './project-kind.js';
 import { runVerify } from './protect/install/index.js';
 import type { VerifyCheck } from './protect/install/types.js';
 import { workspacePackageDirs } from './protect/install/workspaces.js';
@@ -40,6 +41,8 @@ export interface GuideState {
   /** package.json `name`, when readable. */
   projectName: string | null;
   hasPackageJson: boolean;
+  /** The non-JavaScript project in this folder, when it has no package.json. */
+  otherProject: OtherProject | null;
   packageManager: PackageManager;
   /** Version + section when @patchstack/connect is declared, else null. */
   installed: { version: string; section: 'devDependencies' | 'dependencies' } | null;
@@ -491,6 +494,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
   return {
     projectName: pkg?.name ?? null,
     hasPackageJson: pkg !== null,
+    otherProject: detectOtherProject(cwd),
     packageManager,
     installed,
     siteUuid,
@@ -751,6 +755,10 @@ export function renderGuideChecklist(
     useColor ? `${code}${text}${ANSI.reset}` : text;
   const name = state.projectName ?? path.basename(process.cwd());
   const title = `Patchstack status for ${name}`;
+
+  if (state.otherProject !== null) {
+    return [paint(ANSI.bold, title), '', ...otherProjectLines(state.otherProject)].join('\n');
+  }
 
   if (!state.hasPackageJson) {
     return [
