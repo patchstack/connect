@@ -53,5 +53,19 @@
     "maxTextLength": 65536,
     "maxStateKeys": 64,
     "minFromRequestLength": 8
+  },
+  "patch_ops": ["delete", "set", "rename", "rewrite", "clamp", "coerce", "return", "callback_error"],
+  "rewrite_steps": ["lower", "upper", "trim", "percent_decode", "percent_encode", "strip", "collapse", "cut_at", "truncate", "replace"],
+  "patch_description": "Each operation names its target with at: arg:<n>, this or return, then a property path (no *, and never __proto__, constructor or prototype). By default an argument is copied on write: the copy, changed, becomes the parameter's new value; in_place: true changes the object the caller passed, and is required for this. return and callback_error come last and run at entry only; with a check on the return value, every operation targets the return value. generator random_words (signed 32-bit words) and random_bytes come from the platform's secure random source: length up to 4096 or, for set, as many as the array or binary value replaced.",
+  "patch_limits": {
+    "maxOps": 4,
+    "maxSteps": 8,
+    "maxDeleteKeys": 64,
+    "maxValueLength": 1024,
+    "maxTextLength": 65536,
+    "maxReplaceMatches": 1000,
+    "maxCopyKeys": 1024,
+    "maxCopyLength": 65536,
+    "maxSummary": 256
   }
 }

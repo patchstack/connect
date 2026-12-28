@@ -4,11 +4,10 @@ import { notify } from '../notify.js';
 import {
   configureLinks,
   configureShared,
-  describeProbeEvent,
+  describeEvent,
   endStartupProbes,
   fault,
   linkTable,
-  MAX_STATE_CHARS,
   probeCapability,
 } from './link-table.js';
 import { probeRuntime } from './load.js';
@@ -23,45 +22,6 @@ const LOG_LINES_PER_MINUTE = 60;
 /** `PATCHSTACK_PROBES_LOG=1` (or `on`, `true`, `yes`): log every probe event in the application's own log. */
 function logFromEnvironment() {
   return switchSetting('PATCHSTACK_PROBES_LOG', environmentValue('PATCHSTACK_PROBES_LOG'), false);
-}
-
-const TRUNCATED = ';truncated=1';
-
-/**
- * A rule-state header within its bound. `keys` are the header's keys in order: one with `always` is
- * written even with nothing in it (`active=`), any other only when it holds something. `items` are the
- * entries in the order they are kept when the header must be cut: each is one entry (`text`) of `key`, and
- * `also` names the keys that annotate it with the same text (an active id's `restart` and `partial`, a
- * rejected id's `nonlinear`). An entry is kept with all its annotations or not at all, so an id never
- * appears without what is said about it; the first that does not fit ends the header, which then says
- * `;truncated=1`, all within MAX_STATE_CHARS.
- */
-export function stateHeader(keys, items) {
-  const lists = new Map(keys.map((k) => [k.name, []]));
-  const write = () => keys
-    .filter((k) => k.always || lists.get(k.name).length > 0)
-    .map((k) => `${k.name}=${lists.get(k.name).join(',')}`)
-    .join(';');
-  for (const item of items) for (const name of [item.key, ...(item.also ?? [])]) lists.get(name).push(item.text);
-  const whole = write();
-  if (whole.length <= MAX_STATE_CHARS) return whole;
-  for (const list of lists.values()) list.length = 0;
-  const room = MAX_STATE_CHARS - TRUNCATED.length;
-  // The length so far, kept in step with `lists`: a key's first entry adds the key itself where it was not
-  // written yet, any later one a comma.
-  let length = write().length;
-  for (const item of items) {
-    let added = 0;
-    for (const name of [item.key, ...(item.also ?? [])]) {
-      const key = keys.find((k) => k.name === name);
-      const empty = lists.get(name).length === 0;
-      added += item.text.length + (empty ? (key.always ? 0 : name.length + 2) : 1);
-    }
-    if (length + added > room) break;
-    for (const name of [item.key, ...(item.also ?? [])]) lists.get(name).push(item.text);
-    length += added;
-  }
-  return write() + TRUNCATED;
 }
 
 /**
@@ -91,7 +51,7 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
       return;
     }
     logged.lines++;
-    console.info(describeProbeEvent(event));
+    console.info(describeEvent(event));
   };
   // An unsafe configuration is said in the application's log once per rule and probe even without logging:
   // it is about the application's setup, which only its owner can change.
@@ -137,7 +97,7 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
           // rule), and a block rule that could not read what its check needs and let the call through, as
           // the application's owner may want the rule to say `inconclusive: "block"`.
           configurationsSaid.add(`${event.ruleId}\u0000${event.probe}`);
-          console.warn(describeProbeEvent(event));
+          console.warn(describeEvent(event));
         }
       } catch {
         // Reporting never changes what the call does.
@@ -215,43 +175,9 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
       } catch {
         now = last;
       }
-      // Half of a surrogate pair cannot be URL-encoded: it is sent as U+FFFD, so one odd id never stops the header.
-      const ids = (list) => (list ?? []).map((e) => encodeURIComponent(String(typeof e === 'string' ? e : e.id).replace(/\p{Cs}/gu, '\uFFFD'))).join(',');
-      // A rule that needs probes the build did not write (patch sites, return probes) is listed apart, as
-      // needing a rebuild, from one this version cannot run at all.
-      const unsupported = now.unsupported ?? [];
-      const split = {
-        ...now,
-        unsupported: unsupported.filter((e) => typeof e === 'string' || !e.rebuild),
-        rebuild: unsupported.filter((e) => typeof e !== 'string' && e.rebuild),
-      };
-      // Rules refused for a pattern outside the linear-time subset, named apart (also among `rejected`):
-      // the rule needs rewriting, not a newer client. Only when there are any, before `rejected`.
-      // Active patch and configuration rules that came after their package loaded (`restart`): they apply
-      // to calls from now on, and objects built before keep their state until a restart. Active rules that
-      // some loaded copies of their package, in range, run without, or that matched more functions than a
-      // rule may probe (`partial`). Each only when there are any, after `active`. A header cut short keeps
-      // an id with these together or leaves it out.
-      const nonlinear = (now.rejected ?? []).filter((e) => typeof e === 'object' && /linear-time pattern/.test(String(e.reason)));
-      const keys = [
-        { name: 'active', always: true }, { name: 'restart' }, { name: 'partial' },
-        ...['uninstrumented', 'unaffected', 'missing', 'pending', 'rebuild', 'unsupported'].map((name) => ({ name, always: true })),
-        { name: 'nonlinear' }, { name: 'rejected', always: true },
-      ];
-      const annotated = (list, notes) => {
-        const sets = notes.map(([name, entries]) => [name, new Set(ids(entries).split(',').filter(Boolean))]);
-        return ids(list).split(',').filter(Boolean).map((text) => ({ text, also: sets.filter(([, set]) => set.delete(text)).map(([name]) => name) }));
-      };
-      const activeNotes = [['restart', now.restart], ['partial', now.partial]];
-      const active = annotated(split.active, activeNotes).map((e) => ({ key: 'active', ...e }));
-      // An annotation whose id is not among the active ones (it should be) still goes out, after them.
-      const strays = activeNotes.flatMap(([name, entries]) => ids(entries).split(',').filter(Boolean)
-        .filter((text) => !active.some((e) => e.text === text)).map((text) => ({ key: name, text })));
-      const others = ['uninstrumented', 'unaffected', 'missing', 'pending', 'rebuild', 'unsupported']
-        .flatMap((key) => ids(split[key]).split(',').filter(Boolean).map((text) => ({ key, text })));
-      const rejected = annotated(now.rejected, [['nonlinear', nonlinear]]).map((e) => ({ key: 'rejected', ...e }));
-      const text = stateHeader(keys, [...active, ...strays, ...others, ...rejected]);
-      return text;
+      // Written by the runtime's own code (see `state.js`), loaded with it: a guard whose probes never load
+      // carries none of it.
+      return typeof ps.activationHeader === 'function' ? ps.activationHeader(now) : null;
     },
     detach() {
       // Only this protection's own rules, link and configuration: those of other protections, of any copy,
