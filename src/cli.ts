@@ -467,8 +467,8 @@ function parseArgs(argv: string[]): ParsedArgs {
 
 /**
  * The site and endpoint overrides every command accepts, resolved against the current directory. The
- * first time a run resolves to an endpoint other than Patchstack's own, this says so on stderr, ahead of
- * any request, and `main` says it again when the command returns. Both lines print at every verbosity.
+ * first time a run resolves to an endpoint other than Patchstack's own, this says so on stderr, ahead of any
+ * request and at every verbosity. Setup's summary names the endpoint too, for the person it is passed on to.
  */
 async function resolveCliConfig(
   args: ParsedArgs,
@@ -481,15 +481,15 @@ async function resolveCliConfig(
     cliEndpoint,
     ...extra,
   });
-  if (endpointNotice === null && config.endpoint !== DEFAULT_ENDPOINT) {
+  if (!endpointNamed && config.endpoint !== DEFAULT_ENDPOINT) {
     const source = cliEndpoint !== undefined ? '--endpoint' : process.env.PATCHSTACK_ENDPOINT ? 'PATCHSTACK_ENDPOINT' : '.patchstackrc.json';
-    endpointNotice = `patchstack: this run uses ${new URL(config.endpoint).host} (set by ${source}) instead of Patchstack's own ${new URL(DEFAULT_ENDPOINT).host}.`;
-    console.error(endpointNotice);
+    endpointNamed = true;
+    console.error(`patchstack: this run uses ${new URL(config.endpoint).host} (set by ${source}) instead of Patchstack's own ${new URL(DEFAULT_ENDPOINT).host}.`);
   }
   return config;
 }
 
-let endpointNotice: string | null = null;
+let endpointNamed = false;
 
 /**
  * Whether a build agent is running this. `CI=false` is how a platform says "not a CI build", so it
@@ -2620,7 +2620,6 @@ async function main(): Promise<number> {
   let code = 1;
   try {
     code = await runCommand(args);
-    if (endpointNotice !== null) console.error(endpointNotice);
     return code;
   } finally {
     await noticeUnloggedRun(args, code);
