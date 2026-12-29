@@ -224,19 +224,21 @@ export function wireWranglerBuild(cwd: string, include: string): { changed: stri
   let out: string | null;
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
+    // A file with CRLF line endings keeps them on the lines written.
+    const cr = text.includes('\r\n') ? '\r' : '';
     const topLevel = tomlTopLevelBuild(lines);
     if (topLevel >= 0) return STEP.test(lines[topLevel]!) ? { changed: [], hint: null } : manual(file, step);
     const found = tomlBuild(lines);
     if (found && found.line >= 0) {
       if (found.value === null) return STEP.test(lines.slice(found.line).join('\n')) ? { changed: [], hint: null } : manual(file, step);
       if (STEP.test(found.value)) return { changed: [], hint: null };
-      lines[found.line] = `command = ${tomlString(`${step} && ${found.value}`, found.literal)}`;
+      lines[found.line] = `command = ${tomlString(`${step} && ${found.value}`, found.literal)}${cr}`;
     } else if (found) {
-      lines.splice(found.header + 1, 0, `command = ${tomlString(step, true)}`);
+      lines.splice(found.header + 1, 0, `command = ${tomlString(step, true)}${cr}`);
     } else {
       // A top-level key after a table would belong to it, so the new table goes at the end.
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      lines.push('', '[build]', `command = ${tomlString(step, true)}`, '');
+      lines.push(cr, `[build]${cr}`, `command = ${tomlString(step, true)}${cr}`, '');
     }
     out = lines.join('\n');
   } else {
@@ -281,14 +283,14 @@ export function unwireWranglerBuild(cwd: string): string[] {
       log(`dormant probes: remove \`${found[0]}\` from the build command in ${file} by hand`);
       return [];
     }
-    if (rest) lines[at.line] = `command = ${tomlString(rest, at.literal)}`;
+    if (rest) lines[at.line] = `command = ${tomlString(rest, at.literal)}${text.includes('\r\n') ? '\r' : ''}`;
     else {
       lines.splice(at.line, 1);
       // A [build] table left with nothing in it goes too.
       const next = lines.slice(at.header + 1).find((line) => line.trim() !== '');
       if (next === undefined || TOML_TABLE.test(next)) {
         lines.splice(at.header, 1);
-        if (at.header > 0 && lines[at.header - 1] === '' && (lines[at.header] ?? '') === '') lines.splice(at.header - 1, 1);
+        if (at.header > 0 && lines[at.header - 1]!.trim() === '' && (lines[at.header] ?? '') === '') lines.splice(at.header - 1, 1);
       }
     }
     out = lines.join('\n');

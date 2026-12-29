@@ -635,15 +635,21 @@ function configArray(ts: Compiler, initializer: tsType.Expression): tsType.Array
 
 /** The import line, after the last import (ES modules) or as a `require` at the top (CommonJS). */
 function importEdit(ts: Compiler, tree: tsType.SourceFile, name: string, commonjs: boolean): Edit {
+  const eol = tree.text.includes('\r\n') ? '\r\n' : '\n';
+  // After the statement's line: past a comment that ends it (`import x from 'x'; // why`), which stays on it.
+  const lineEnd = (end: number) => {
+    const rest = /^[^\S\r\n]*(?:\/\/[^\r\n]*|\/\*[^\r\n]*?\*\/[^\S\r\n]*)?(?=\r?\n|$)/.exec(tree.text.slice(end));
+    return rest ? end + rest[0].length : end;
+  };
   if (commonjs) {
     // After the directive prologue ('use strict'), which must stay first to apply.
     const directives = tree.statements.filter((s, i) => tree.statements.slice(0, i + 1).every((d) => ts.isExpressionStatement(d) && ts.isStringLiteral(d.expression)));
     const last = directives[directives.length - 1];
-    return last ? { at: last.end, text: `\nconst { ${name} } = require('${MODULE}');` } : { at: firstStatementStart(tree, ts), text: `const { ${name} } = require('${MODULE}');\n` };
+    return last ? { at: lineEnd(last.end), text: `${eol}const { ${name} } = require('${MODULE}');` } : { at: firstStatementStart(tree, ts), text: `const { ${name} } = require('${MODULE}');${eol}` };
   }
   const imports = tree.statements.filter(ts.isImportDeclaration);
   const last = imports[imports.length - 1];
-  return last ? { at: last.end, text: `\nimport { ${name} } from '${MODULE}';` } : { at: firstStatementStart(tree, ts), text: `import { ${name} } from '${MODULE}';\n` };
+  return last ? { at: lineEnd(last.end), text: `${eol}import { ${name} } from '${MODULE}';` } : { at: firstStatementStart(tree, ts), text: `import { ${name} } from '${MODULE}';${eol}` };
 }
 
 /**
@@ -1856,8 +1862,12 @@ function unwrapNextConfig(cwd: string): string[] {
   if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) || call.expression.text !== 'withPatchstackProbes' || call.arguments.length !== 1) return [];
   let out = source.slice(0, call.getStart(tree)) + call.arguments[0]!.getText(tree) + source.slice(call.end);
   for (const line of [
+    "\r\nimport { withPatchstackProbes } from '@patchstack/connect/probes';",
+    "\r\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');",
     "\nimport { withPatchstackProbes } from '@patchstack/connect/probes';",
     "\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');",
+    "import { withPatchstackProbes } from '@patchstack/connect/probes';\r\n",
+    "const { withPatchstackProbes } = require('@patchstack/connect/probes');\r\n",
     "import { withPatchstackProbes } from '@patchstack/connect/probes';\n",
     "const { withPatchstackProbes } = require('@patchstack/connect/probes');\n",
   ]) {
