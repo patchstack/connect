@@ -1543,7 +1543,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     if (probes.nothing) console.log('No dormant probe wiring found.');
     return probes.ok ? 0 : 1;
   }
-  // Best-effort: like mark-build, this runs during builds and must never fail one.
+  // An error is reported and never fails the command; a guard left unwired does (exit 1).
   const demo = args.flags.get('demo') === true;
   // On by default; `--probes` is still accepted and changes nothing.
   const probes = args.flags.get('no-probes') !== true;
@@ -1564,6 +1564,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       const { probeSetupLines } = await import('./protect/install/probes.js');
       const { instrumentedOnDisk } = await import('./probes/disk.js');
       for (const line of probeSetupLines(process.cwd(), instrumentedOnDisk(process.cwd()))) console.log(line);
+    }
+    // Nothing wired into the server: the steps printed above are still to do, so this is not a success.
+    // An app with no server found at all is not that: it only gets the files, for when it has one.
+    if (result.status === 'scaffolded' && !(result.plan.includes('Could not locate a server entry') && !serverFound(process.cwd()))) {
+      if (result.adapter !== 'generic' && result.plan.trim() !== '') console.log(`patchstack protect: to finish by hand:\n${result.plan}`);
+      console.log('patchstack protect: the guard is not wired into the server yet ✗ — finish the steps above, then run `npx @patchstack/connect protect --check`');
+      return 1;
     }
   } catch (err) {
     console.warn(`patchstack protect: skipped (${(err as Error).message}).`);

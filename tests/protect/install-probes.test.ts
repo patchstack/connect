@@ -49,6 +49,24 @@ describe('protect --probes', () => {
     expect(wireProbes(block, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
   });
 
+  it('edit a Vite or Nuxt config exported through a constant (`const config = defineConfig({...}); export default config`)', () => {
+    const vite = "import { defineConfig } from 'vite'\nimport { tanstackStart } from '@tanstack/react-start/plugin/vite'\n\nconst config = defineConfig({\n  plugins: [\n    tanstackStart(),\n  ],\n})\n\nexport default config\n";
+    const dir = app({ 'vite.config.ts': vite });
+    expect(wireProbes(dir, 'tanstack-start').changed).toContain('vite.config.ts');
+    expect(text(dir, 'vite.config.ts')).toContain('    tanstackStart(), patchstackProbes(),\n');
+    unwireProbes(dir);
+    expect(text(dir, 'vite.config.ts')).toBe(vite);
+    const nuxt = 'const config = defineNuxtConfig({ modules: [] });\nexport default config;\n';
+    const other = app({ 'nuxt.config.ts': nuxt });
+    wireProbes(other, 'nuxt');
+    expect(text(other, 'nuxt.config.ts')).toContain('defineNuxtConfig({ modules: [patchstackProbesNuxt()] })');
+    unwireProbes(other);
+    expect(text(other, 'nuxt.config.ts')).toBe(nuxt);
+    // A name that is not one top-level constant stays a step to do by hand.
+    const loose = app({ 'vite.config.ts': 'let config = { plugins: [] };\nexport default config;\n' });
+    expect(wireProbes(loose, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
+  });
+
   it('add a plugins list to a config without one', () => {
     const dir = app({ 'vite.config.mjs': 'export default { server: { port: 3000 } };\n' });
     wireProbes(dir, 'react-router');

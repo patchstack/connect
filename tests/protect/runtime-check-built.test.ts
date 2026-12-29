@@ -9,7 +9,7 @@
 // The middle case is the reason the whole feature exists. Its app imports the guard, calls it, and passes
 // the structural check — while the server that actually listens has no guard on it. `--check` says wired;
 // only a request can say otherwise.
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -58,7 +58,8 @@ function scaffolded(files: Record<string, string>): string {
     mkdirSync(path.dirname(file), { recursive: true });
     writeFileSync(file, body);
   }
-  execFileSync(process.execPath, [cliPath, 'protect'], { cwd: dir, stdio: 'ignore' });
+  // The generic guard: scaffolded, and left to wire (exit 1), which these tests do or leave undone.
+  spawnSync(process.execPath, [cliPath, 'protect'], { cwd: dir, stdio: 'ignore' });
 
   return dir;
 }

@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js';
-import { sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
+import { constantValue, sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
@@ -79,7 +79,9 @@ function defaultEntryConfig(ts: Compiler, file: string, source: string): boolean
   };
   const exports = tree.statements.filter(ts.isExportAssignment);
   if (exports.length !== 1 || exports[0]!.isExportEquals) return false;
-  let config = unwrap(exports[0]!.expression);
+  const value = constantValue(ts, tree, unwrap(exports[0]!.expression));
+  if (value === null) return false;
+  let config = unwrap(value);
   let wrapped = false;
   if (ts.isCallExpression(config)) {
     if (!ts.isIdentifier(config.expression)) return false;

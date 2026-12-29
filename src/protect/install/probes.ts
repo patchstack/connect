@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
-import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
+import { constantValue, parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { compiler, NO_COMPILER } from '../../probes/transform.js';
 import { instrumentingApps, NAMES_INSTRUMENT, reconcileAfterRemoval, STEP_SCRIPTS } from '../../probes/workspace.js';
 import { PROBE_MAP_FILE } from '../probes/core.js';
@@ -576,10 +576,13 @@ const unwrap = (ts: Compiler, node: tsType.Expression): tsType.Expression => {
 
 /**
  * The object a Vite or Nuxt config exports: the object itself, `defineConfig({...})`, or
- * `defineConfig(() => ({...}))`, an arrow that returns the object. Any other shape is null.
+ * `defineConfig(() => ({...}))`, an arrow that returns the object; directly, or through the name of a
+ * top-level constant (`const config = defineConfig({...}); export default config`). Any other shape is null.
  */
-function configObject(ts: Compiler, exported: tsType.Expression): tsType.ObjectLiteralExpression | null {
-  let node = unwrap(ts, exported);
+function configObject(ts: Compiler, tree: tsType.SourceFile, exported: tsType.Expression): tsType.ObjectLiteralExpression | null {
+  const value = constantValue(ts, tree, unwrap(ts, exported));
+  if (value === null) return null;
+  let node = unwrap(ts, value);
   if (ts.isCallExpression(node) && node.arguments.length === 1) node = unwrap(ts, node.arguments[0]!);
   if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) node = unwrap(ts, node.body);
   return ts.isObjectLiteralExpression(node) ? node : null;
@@ -653,7 +656,7 @@ function nextEdits(ts: Compiler, tree: tsType.SourceFile, file: string): Edit[] 
 function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt', plugin?: string): Edit[] | null {
   const found = exported(ts, tree);
   if (!found) return null;
-  const node = configObject(ts, found.node);
+  const node = configObject(ts, tree, found.node);
   if (!node) return null;
   const key = kind === 'vite' ? 'plugins' : 'modules';
   const name = plugin ?? (kind === 'vite' ? 'patchstackProbes' : 'patchstackProbesNuxt');
@@ -1804,7 +1807,7 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     const tree = parsedSource(ts, file, source);
     const found = tree && exported(ts, tree);
     if (!tree || !found) continue;
-    const node = configObject(ts, found.node);
+    const node = configObject(ts, tree, found.node);
     if (!node) continue;
     const key = kind === 'vite' ? 'plugins' : 'modules';
     const prop = node.properties.find((p): p is tsType.PropertyAssignment => ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key);
