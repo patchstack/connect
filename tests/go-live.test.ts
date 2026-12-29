@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { inferEnvironment } from '../src/environment.js';
-import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile, type Host } from '../src/go-live.js';
+import { detectHost, HOST_NAMES, inHostedBuilder, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile, type Host } from '../src/go-live.js';
 
 describe('detectHost', () => {
   let cwd: string;
@@ -205,5 +205,33 @@ describe('renderGoLive', () => {
     expect(lines[0]).toBe('Where is your app hosted?');
     expect(lines).toContain('  npx @patchstack/connect go-live --host vercel      Vercel');
     expect(lines.some((line) => line.includes('--host cloudflare '))).toBe(true);
+  });
+});
+
+describe('inHostedBuilder', () => {
+  let cwd: string;
+  const write = (name: string, text = '') => writeFileSync(path.join(cwd, name), text);
+  beforeEach(() => { cwd = mkdtempSync(path.join(tmpdir(), 'ps-builder-')); });
+  afterEach(() => rmSync(cwd, { recursive: true, force: true }));
+
+  it("is true in a builder's workspace and publish, with or without a builder dependency", () => {
+    expect(inHostedBuilder(cwd, { REPL_ID: 'r' }, {})).toBe(true);
+    expect(inHostedBuilder(cwd, { REPL_ID: 'r', REPLIT_DEPLOYMENT: '1' }, {})).toBe(true);
+    mkdirSync(path.join(cwd, '.bolt'));
+    expect(inHostedBuilder(cwd, {}, {})).toBe(true);
+    expect(inHostedBuilder(cwd, {}, { webcontainer: '1.0' })).toBe(true);
+    rmSync(path.join(cwd, '.bolt'), { recursive: true });
+    write('package.json', JSON.stringify({ devDependencies: { '@lovable.dev/vite-tanstack-config': '^2' } }));
+    expect(inHostedBuilder(cwd, {}, {})).toBe(true);
+  });
+
+  it('is false for any other project, and for a builder project another platform deploys', () => {
+    // The control: those are the places where PATCHSTACK_API_KEY is the right answer.
+    expect(inHostedBuilder(cwd, {}, {})).toBe(false);
+    expect(inHostedBuilder(cwd, {}, { webcontainer: '1.0' })).toBe(false);
+    write('package.json', JSON.stringify({ devDependencies: { 'lovable-tagger': '^1' } }));
+    mkdirSync(path.join(cwd, '.bolt'));
+    expect(inHostedBuilder(cwd, { VERCEL: '1', VERCEL_ENV: 'production' }, {})).toBe(false);
+    expect(inHostedBuilder(cwd, { NETLIFY: 'true', CONTEXT: 'production' }, {})).toBe(false);
   });
 });

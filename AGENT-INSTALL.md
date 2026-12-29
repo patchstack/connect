@@ -507,8 +507,8 @@ It is server-only. Never put it in the widget tag, client bundles, or public env
    `@patchstack/connect/protect` passes in, wherever that file is and whatever it is called. A copy of
    the guard's runtime cache (`{ "bundle": … }`) is read as the bundle it holds and rewritten as a plain
    rules file. So when a guard reports that it has no credential, run `setup` again; do not ask the
-   person for the key. Setting `PATCHSTACK_API_KEY` in the deployment also works, and makes reports
-   verified.
+   person for the key. On a host the person manages themselves, setting `PATCHSTACK_API_KEY` in the
+   deployment also works, and makes reports verified.
    An app that deploys as a Cloudflare Worker (`@cloudflare/vite-plugin` with a `wrangler.jsonc`,
    `wrangler.json` or `wrangler.toml`) runs the module its wrangler `main` names, so the Vite config's
    entry setting does not decide it. When `main` is TanStack's own `@tanstack/react-start/server-entry`,
@@ -1130,7 +1130,7 @@ Use this when the project **already has a site** but its credential is gone or r
 
 ### In a hosted builder
 
-In Lovable, Replit, Bolt and similar builders, `login` is the fix. In a Lovable or Replit project the CLI's missing-key and rejected-key messages say so. Elsewhere they also name `PATCHSTACK_API_KEY`: that is for CI and for hosts the person deploys to themselves, not for a builder's workspace. Publishing from a builder needs no key at all, and `go-live` there says so.
+In Lovable, Replit, Bolt and similar builders, `login` is the fix. In a Lovable, Replit or Bolt project the CLI's missing-key and rejected-key messages say so. Elsewhere they also name `PATCHSTACK_API_KEY`: that is for CI and for hosts the person deploys to themselves, not for a builder's workspace. Publishing from a builder needs no key at all, and `go-live` there says so.
 
 - Do not ask the person for the key, do not open the builder's secrets or environment settings for it, and do not tell them to create or copy one in the Patchstack dashboard. Setup never shows the key, so the person has none to give you; `login` writes a new one.
 - If a `PATCHSTACK_API_KEY` secret was already added in the workspace, ask the person to remove it first. It is read before `.patchstackrc.local.json`, so a wrong value keeps being used after `login`.

@@ -5,6 +5,7 @@
 
 export type ReportingState =
   | "on"
+  | "on-unverified"
   | "disabled-by-config"
   | "disabled-by-telemetry-opt-out"
   | "not-enrolled"
@@ -17,6 +18,8 @@ export function reportingState(input: {
   siteUuid?: unknown;
   ruleOrigin?: "api" | "cache" | "bundled" | "empty";
   hasCredential?: boolean;
+  /** The guard's rules file carries the read-only rules credential. */
+  readerCredential?: boolean;
   configOptOut?: boolean;
   env?: Record<string, string | undefined>;
 }): { state: ReportingState; reports: boolean };

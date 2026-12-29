@@ -11,6 +11,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { findRulesFile } from '../../build-stamp.js';
 import { reportingState, explainReportingState } from '../reporting-state.js';
 import type { VerifyCheck } from './types.js';
 import { read, hasResolvableCredential, envFileNamingCredential, isSiteUuid, findSiteUuidUp } from './util.js';
@@ -56,6 +57,19 @@ function siteIdentity(
   return { uuid: null, found: anything };
 }
 
+/** Whether the guard's rules file carries the site's read-only rules credential. */
+export function bundledRulesReader(cwd: string): boolean {
+  try {
+    const found = findRulesFile(cwd);
+    if (found.kind !== 'one') return false;
+    const reader = (JSON.parse(read(found.path)) as { _patchstack?: { rules_reader?: unknown } })._patchstack?.rules_reader;
+
+    return typeof reader === 'string' && /^rr_[0-9a-f]{48}-\d+$/.test(reader);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The reporting section of `protect --check`.
  *
@@ -94,13 +108,15 @@ export function reportingChecks(
 
   const hasCredential = hasResolvableCredential(cwd, env);
 
-  // Asked with the most favourable rule origin, so that anything OTHER than `on` came from a check
-  // `reportingState` makes before the origin is consulted — which is to say, from something readable
-  // here. `on` under that assumption means the real state is either `on` or `no-managed-rules`, and
+  // Asked with the most favourable rule origin, so that anything OTHER than `on` or `on-unverified`
+  // came from a check `reportingState` makes before the origin is consulted — which is to say, from
+  // something readable here. `on` under that assumption means the real state is either `on` or `no-managed-rules`, and
   // this machine cannot tell which.
-  const { state } = reportingState({ siteUuid, hasCredential, ruleOrigin: 'api', env });
+  const { state } = reportingState({
+    siteUuid, hasCredential, readerCredential: bundledRulesReader(cwd), ruleOrigin: 'api', env,
+  });
 
-  if (state === 'on') {
+  if (state === 'on' || state === 'on-unverified') {
     checks.push({
       group: 'reporting',
       label: 'detection reporting is switched on for this environment',

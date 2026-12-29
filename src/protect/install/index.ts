@@ -21,9 +21,9 @@ import { nestjsAdapter } from './adapters/nestjs.js';
 import { fastifyAdapter } from './adapters/fastify.js';
 import { expressAdapter } from './adapters/express.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
-import { reportingChecks } from './reporting.js';
-import { hasResolvableCredential, read } from './util.js';
-import { findRulesFile } from '../../build-stamp.js';
+import { bundledRulesReader, reportingChecks } from './reporting.js';
+import { hasResolvableCredential } from './util.js';
+import { inHostedBuilder } from '../../go-live.js';
 import type { Adapter, VerifyCheck, WireOptions, ProtectResult, VerifyReport } from './types.js';
 
 // Registry — order = match priority (most specific first): framework meta-frameworks before the
@@ -154,19 +154,6 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
  */
 const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'generic']);
 
-/** Whether the guard's rules file carries the site's read-only rules credential. */
-function bundledRulesReader(cwd: string): boolean {
-  try {
-    const found = findRulesFile(cwd);
-    if (found.kind !== 'one') return false;
-    const reader = (JSON.parse(read(found.path)) as { _patchstack?: { rules_reader?: unknown } })._patchstack?.rules_reader;
-
-    return typeof reader === 'string' && /^rr_[0-9a-f]{48}-\d+$/.test(reader);
-  } catch {
-    return false;
-  }
-}
-
 /**
  * A note about the deployment credential, when the stack needs one and this machine cannot confirm it.
  *
@@ -177,13 +164,29 @@ function bundledRulesReader(cwd: string): boolean {
 function credentialNote(cwd: string, adapterName: string): VerifyCheck[] {
   if (!RUNTIMES_WITHOUT_CONFIG_FILE.has(adapterName)) return [];
 
+  const builder = inHostedBuilder(cwd);
   if (bundledRulesReader(cwd)) {
     return [
       {
         label: 'live rule updates use the read-only rules credential in the guard rules file',
         ok: true,
         unverifiable: true,
-        hint: 'a deployment without PATCHSTACK_API_KEY still fetches live rules with it; set the key there too for detections to be reported',
+        hint: builder
+          ? 'the published app needs no key: it fetches live rules and reports detections with this credential'
+          : 'a deployment without PATCHSTACK_API_KEY fetches live rules and reports detections with it; setting the key there is optional, and makes those reports verified',
+      },
+    ];
+  }
+
+  // Naming the variable here would send a builder's assistant to its secrets form for a key the person has
+  // never seen. `setup` writes the credential the published app uses instead.
+  if (builder) {
+    return [
+      {
+        label: 'the guard rules file does not carry the read-only rules credential yet',
+        ok: true,
+        unverifiable: true,
+        hint: 'run `npx @patchstack/connect setup` to write it, then publish again. Do not ask the person for a key or add one as a secret. Until then the guard keeps running on the rules it shipped with.',
       },
     ];
   }

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { PatchstackError, type Config, type Environment, type EnvironmentSource } from './types.js';
 import { DEFAULT_ENDPOINT, DEFAULT_TIMEOUT_MS } from './client.js';
 import { detectHostedBuilder, inferEnvironment } from './environment.js';
+import { inHostedBuilder } from './go-live.js';
 import { detectSiteUrl, normaliseSiteUrl } from './site-url.js';
 import { detectSiteName, normaliseSiteName } from './site-name.js';
 import { isCanonicalUuid, safeRemoteUrl } from './endpoint-policy.js';
@@ -258,6 +259,7 @@ export async function resolveConfig(options: ResolveConfigOptions): Promise<Conf
     claimed: fromFile.claimed === true,
     claimToken,
     hostedBuilder,
+    inHostedBuilder: inHostedBuilder(options.cwd),
   };
 }
 

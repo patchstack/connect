@@ -314,7 +314,8 @@ export async function createProtection(options = {}) {
       ', so it cannot fetch rule updates or report attacks, and keeps the rules it was given. ' +
       'No key is needed for this: the guard rules file that `npx @patchstack/connect setup` keeps current carries a ' +
       'read-only rules credential (`_patchstack.rules_reader`). Pass that file as `rules` and run setup again. ' +
-      'Alternatively set PATCHSTACK_API_KEY in the deployment (or pass { pulseAuth }).';
+      'Do not ask anyone for a key in a hosted builder. On a host you manage yourself, PATCHSTACK_API_KEY ' +
+      '(or { pulseAuth }) also works.';
     notify(onError, new Error(message), 'onError');
     console.warn(message);
   }

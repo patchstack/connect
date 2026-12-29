@@ -59,7 +59,7 @@ import {
   hasWidgetChoice,
 } from './config.js';
 import { painter, renderBox, renderFindings, renderLogo, renderVulnerablePackages } from './art.js';
-import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
+import { detectHost, HOST_NAMES, inHostedBuilder, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
 import { productionSiteUrl } from './site-url.js';
 import { detectOtherProject, otherProjectLines } from './project-kind.js';
 import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
@@ -672,7 +672,11 @@ async function runLogin(args: ParsedArgs): Promise<number> {
   // CI has no browser and no human; build agents must not print credentials
   // into logs. Deploys use PATCHSTACK_API_KEY from the platform's secrets.
   if (runningInCi()) {
-    console.error('`login` is interactive and cannot run in CI. Set PATCHSTACK_API_KEY instead.');
+    console.error(
+      inHostedBuilder(process.cwd())
+        ? "`login` is interactive and cannot run in CI. Run it in the builder's workspace instead. Do not add a key as a secret; publishing needs none."
+        : '`login` is interactive and cannot run in CI. Set PATCHSTACK_API_KEY instead.',
+    );
     return 1;
   }
 

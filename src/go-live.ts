@@ -12,7 +12,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { painter, type Paint } from './art.js';
-import { detectHostedBuilder } from './environment.js';
+import { detectHostedBuilder, inferEnvironment } from './environment.js';
 import { detectHostingPlatform } from './hosting.js';
 import type { EnvLike } from './stack.js';
 
@@ -160,6 +160,27 @@ const BUILDER_PUBLISH: Record<'lovable' | 'replit' | 'bolt', string> = {
  */
 export function stepsReadKeyFile(host: Host | null): boolean {
   return host !== null && !(host in BUILDER_PUBLISH);
+}
+
+/**
+ * Whether this copy of the project is inside a hosted builder: its workspace, or its publish.
+ *
+ * There the person has never been shown the project's key, so no message may send them to a secrets form for
+ * it. A deploy platform that names itself is outside the builder, even for a project the builder made.
+ * Replit's own variables and the browser runtime Bolt uses also count as a platform naming itself, and
+ * those two are the builder.
+ */
+export function inHostedBuilder(
+  cwd: string,
+  env: EnvLike = process.env,
+  versions: Readonly<Record<string, string | undefined>> = process.versions,
+): boolean {
+  if ((env.REPL_ID ?? '') !== '' || (env.REPLIT_DEPLOYMENT ?? '') !== '') return true;
+  const inBrowser = (versions.webcontainer ?? '') !== '';
+  if (!inBrowser && inferEnvironment(env, null, versions).source === 'platform') return false;
+  if (detectHostedBuilder(cwd) !== null) return true;
+  const host = detectHost(cwd, env);
+  return host !== null && host in BUILDER_PUBLISH;
 }
 
 const GUIDES: Record<Exclude<Host, keyof typeof BUILDER_PUBLISH>, HostGuide> = {
