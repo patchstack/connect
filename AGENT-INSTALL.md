@@ -24,7 +24,7 @@ In the folder that has the app's `package.json`:
 - No probes reach the browser: `grep -rl __patchstack_probes <browser output>` (`dist/`, `.next/static/`, `build/`) prints nothing.
 - You end with setup's summary (see "The message you end on").
 
-**To undo it:** `npx @patchstack/connect protect --remove`, then remove the dependency with the project's package manager (`npm uninstall @patchstack/connect`). See "Uninstalling".
+**To undo it:** run `npx @patchstack/connect protect --remove`. If you ran `setup`, also remove its `patchstack-connect` scripts from package.json before uninstalling. See "Uninstalling" for the full steps.
 
 Plain HTML sites, hosted builders, platforms that block the CLI, workspaces and manual wiring are covered below.
 

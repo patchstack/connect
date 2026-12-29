@@ -674,6 +674,26 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('protect --remove names the setup scripts to take out before uninstalling, and exits 1 for an edited rules file', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', dependencies: { express: '^5.0.0' } }, null, 2));
+      writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+      const run = (...flags: string[]) => spawnSync(process.execPath, [bin, 'protect', ...flags], { cwd: project, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_TELEMETRY: 'off' } });
+      expect(run('--no-probes').status).toBe(0);
+      const rules = path.join(project, 'patchstack', 'rules.json');
+      writeFileSync(rules, readFileSync(rules, 'utf8').replace('"firewall": [', '"firewall": [{ "id": "own-rule" },'));
+      const edited = run('--remove');
+      expect(edited.status).toBe(1);
+      expect(edited.stdout).toContain('to do by hand: patchstack/rules.json: edited since protect or setup wrote it');
+      expect(edited.stdout).toContain('if you ran `setup`, also remove its `patchstack-connect` scripts from package.json');
+      rmSync(rules);
+      expect(run('--remove').status).toBe(0);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('says the existing site could not be updated when Patchstack cannot be reached on a rerun', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
     try {

@@ -1812,7 +1812,7 @@ async function removeProtect(): Promise<number> {
   const manager = detectPackageManager(cwd);
   const uninstall = manager === 'npm' ? 'npm uninstall' : `${manager} remove`;
   console.log(`Runtime protection is removed${removal.manual.length > 0 ? ' apart from the steps above' : ''}. Run the project's build and typecheck to confirm.`);
-  console.log(`To remove the package too: \`npx @patchstack/connect uninstall\` (if setup connected this project to Patchstack), then \`${uninstall} @patchstack/connect\`.`);
+  console.log(`To remove the package too: if you ran \`setup\`, also remove its \`patchstack-connect\` scripts from package.json, then run \`npx @patchstack/connect uninstall\` (if setup connected this project to Patchstack) and \`${uninstall} @patchstack/connect\`. See "Uninstalling" in AGENT-INSTALL.md for the full steps.`);
   return probes.ok && removal.manual.length === 0 ? 0 : 1;
 }
 
