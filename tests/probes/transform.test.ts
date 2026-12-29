@@ -353,6 +353,39 @@ describe('dormant probe transform', () => {
       expect(m.hoisted({ a: 3 })).toBe(3);
     });
 
+    it('passes no `this` or `arguments` in a React Server Function, and keeps its directive first', () => {
+      // A framework's compiler refuses `this` and `arguments` in a function under `'use server'` or
+      // `'use cache'`, inline or for the whole file, and wants every export of such a file async.
+      const inline = [
+        "export async function act(form) {\n  'use server';\n  return form.get('x');\n}",
+        "export async function cached(x) {\n  'use cache: remote';\n  return x + 1;\n}",
+        "export async function destructures({ a }) {\n  'use server';\n  return a;\n}",
+        "export const arrow = async ({ a }) => {\n  'use server';\n  return a;\n};",
+        "export function plain(v) {\n  return this === undefined ? v : arguments.length;\n}",
+      ].join('\n');
+      const out = transform(inline)!;
+      const body = out.code.slice(out.code.indexOf('export async function act'));
+      const fn = (name: string) => body.slice(body.indexOf(name), body.indexOf('\n}', body.indexOf(name)));
+      for (const name of ['act(form)', 'cached(x)']) {
+        expect(fn(name)).toMatch(/\{\n {2}'use (?:server|cache: remote)';/);
+        expect(fn(name)).toContain('void 0');
+        expect(fn(name)).not.toMatch(/\bthis\b|\barguments\b/);
+      }
+      // Where the probe would need `arguments`, or wrap the arrow, the function gets none.
+      expect(out.plan.skipped).toEqual(['destructures', 'arrow'].map((name) => ({ name, reason: 'server-function' })));
+      expect(body).toContain("export const arrow = async ({ a }) => {\n  'use server';");
+      // Any other function keeps its `this`.
+      expect(fn('plain(v)')).toContain(',this,arguments)');
+
+      const file = "'use server';\nfunction helper(v) { return String(v).trim(); }\nexport async function modAct(form) { return helper(form); }\n";
+      const module = transform(file)!;
+      expect(module.code.startsWith("'use server';")).toBe(true);
+      expect(module.plan.probes.map((p) => p.name)).toEqual(['helper', 'modAct']);
+      const code = module.code.slice(module.code.indexOf('function helper'));
+      expect(code).not.toMatch(/\bthis\b|\barguments\b/);
+      expect(code).not.toMatch(/\bexport\s+(?!async\s+function\b)/);
+    });
+
     it('takes a wrapper back from a cache only as a fixed template', () => {
       const source = 'const f = ({ a }, b = 1) => a + b;';
       const plan = planProbes(source, { file, package: pkg, trivialFunctions: true })!;
