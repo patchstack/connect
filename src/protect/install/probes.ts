@@ -460,7 +460,7 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     // A Docker final stage installs (or copies) node_modules where no package.json step runs on them.
     ...(include !== null && !pnp ? [wireDockerfiles(cwd, include)] : []),
     // wrangler bundles node_modules on every deploy: its own build command instruments them first.
-    ...(worker && include !== null && deploysWorker(cwd) ? [{ changed: wireWranglerBuild(cwd, include), hint: null }] : []),
+    ...(worker && include !== null && deploysWorker(cwd) ? [wireWranglerBuild(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
     ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
   ];

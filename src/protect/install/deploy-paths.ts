@@ -50,7 +50,7 @@ function tomlValue(text: string, section: string, key: string): string | null {
   let inSection = false;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
-    const header = /^\[([^\]]+)\]$/.exec(line);
+    const header = /^\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
     if (header) {
       inSection = header[1]!.trim() === section;
       continue;

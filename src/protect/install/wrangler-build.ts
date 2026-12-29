@@ -2,19 +2,26 @@
 //
 // wrangler bundles whatever is in node_modules on every deploy, and a Worker has no load-time hooks: a
 // deploy from a folder whose node_modules were never instrumented ships no probes. wrangler runs its own
-// build command (`[build] command` in wrangler.toml, `build.command` in wrangler.json/jsonc) before it
-// bundles, on every deploy; `protect` puts `probes instrument` at the front of it.
+// build command (the top-level `[build] command` in wrangler.toml, `build.command` in wrangler.json/jsonc)
+// before it bundles, on every deploy; `protect` puts `probes instrument` at the front of it.
+//
+// Edits are small and textual, so comments and layout stay. A JSON config is parsed again after the edit
+// and written only where everything but the build command is as it was; a config this cannot edit that
+// way is left alone, with the step to add by hand.
 
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { read } from './util.js';
+import { isDeepStrictEqual } from 'node:util';
+import { log, read } from './util.js';
 
 const CONFIGS = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
-const STEP = /npx --offline @patchstack\/connect probes instrument --include '[^']*' --best-effort/;
+const STEP = /npx --offline @patchstack\/connect probes instrument --include "[^"]*" --best-effort/;
+const TOML_HEADER = /^\s*\[\s*build\s*\]\s*(?:#.*)?$/;
+const TOML_TABLE = /^\s*\[/;
 
 /** The instrument step put in front of wrangler's build command. */
 export function wranglerInstrumentStep(include: string): string {
-  return `npx --offline @patchstack/connect probes instrument --include '${include}' --best-effort`;
+  return `npx --offline @patchstack/connect probes instrument --include "${include}" --best-effort`;
 }
 
 /** The app's wrangler config, if it has one. */
@@ -22,77 +29,182 @@ export function wranglerConfig(cwd: string): string | null {
   return CONFIGS.find((name) => existsSync(join(cwd, name))) ?? null;
 }
 
-/** A wrangler config deploys a Worker where it names a `main` script. */
+/**
+ * A config as a value: JSON as it is, JSONC with comments and trailing commas outside strings left out.
+ * Null where it does not parse.
+ */
+function parseConfig(text: string, jsonc = true): Record<string, unknown> | null {
+  if (!jsonc) return asObject(() => JSON.parse(text) as unknown);
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"') {
+      const end = /^"(?:[^"\\]|\\.)*"/.exec(text.slice(i));
+      if (!end) return null;
+      out += end[0];
+      i += end[0].length - 1;
+    } else if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      out += '\n';
+    } else if (c === '/' && text[i + 1] === '*') {
+      const close = text.indexOf('*/', i + 2);
+      if (close < 0) return null;
+      i = close + 1;
+    } else if (c === ',' && /^,\s*[}\]]/.test(text.slice(i).replace(/^,(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*/, ','))) {
+      // A trailing comma: left out.
+    } else out += c;
+  }
+  return asObject(() => JSON.parse(out) as unknown);
+}
+
+function asObject(parse: () => unknown): Record<string, unknown> | null {
+  try {
+    const value = parse();
+    return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+const topBuild = (config: Record<string, unknown> | null): Record<string, unknown> | null => {
+  const build = config?.build;
+  return build !== null && typeof build === 'object' && !Array.isArray(build) ? (build as Record<string, unknown>) : null;
+};
+
+/** The top-level `[build]` table's command line: its value where it is a one-line string, `unreadable` where it is not. */
+function tomlBuild(lines: string[]): { header: number; line: number; value: string | null; literal: boolean } | null {
+  const header = lines.findIndex((line) => TOML_HEADER.test(line));
+  if (header < 0) return null;
+  for (let i = header + 1; i < lines.length && !TOML_TABLE.test(lines[i]!); i++) {
+    if (!/^\s*command\s*=/.test(lines[i]!)) continue;
+    const m = /^\s*command\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/.exec(lines[i]!);
+    let value: string | null = null;
+    if (m) {
+      try {
+        value = m[1] !== undefined ? (JSON.parse(`"${m[1]}"`) as string) : m[2]!;
+      } catch {
+        value = null;
+      }
+    }
+    return { header, line: i, value, literal: m?.[2] !== undefined };
+  }
+  return { header, line: -1, value: null, literal: true };
+}
+
+/**
+ * A TOML string for `value`, in the quoting the line had: a literal string (where `value` allows one), so
+ * the step's double quotes stay as they are, or a basic string with them escaped.
+ */
+const tomlString = (value: string, literal: boolean) => (literal && !/['\n\r]/.test(value) ? `'${value}'` : JSON.stringify(value));
+
+/** A Worker: a wrangler config that names a `main` script. */
 export function deploysWorker(cwd: string): boolean {
   const file = wranglerConfig(cwd);
   if (file === null) return false;
   const text = read(join(cwd, file));
-  return file.endsWith('.toml') ? /^\s*main\s*=/m.test(text) : /"main"\s*:/.test(text);
+  if (file.endsWith('.toml')) {
+    const lines = text.split('\n');
+    const firstTable = lines.findIndex((line) => TOML_TABLE.test(line));
+    return lines.slice(0, firstTable < 0 ? lines.length : firstTable).some((line) => /^\s*main\s*=/.test(line));
+  }
+  return typeof parseConfig(text, file.endsWith('.jsonc'))?.main === 'string';
 }
 
-/** wrangler's build command in the config, or null. */
+/**
+ * wrangler's build command: null where there is none, and the text of the command line where it is not
+ * one this reads (a multi-line TOML string).
+ */
 export function wranglerBuildCommand(cwd: string): string | null {
   const file = wranglerConfig(cwd);
   if (file === null) return null;
   const text = read(join(cwd, file));
   if (file.endsWith('.toml')) {
-    const found = tomlBuildCommand(text);
-    return found ? found.value : null;
+    const lines = text.split('\n');
+    const found = tomlBuild(lines);
+    if (!found || found.line < 0) return null;
+    if (found.value !== null) return found.value;
+    let end = found.line + 1;
+    while (end < lines.length && !TOML_TABLE.test(lines[end]!)) end++;
+    return lines.slice(found.line, end).join('\n');
   }
-  const m = /"build"\s*:\s*\{[^{}]*?"command"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(text);
-  return m ? (JSON.parse(m[1]!) as string) : null;
+  const command = topBuild(parseConfig(text, file.endsWith('.jsonc')))?.command;
+  return typeof command === 'string' ? command : null;
 }
 
-/** The line of the top-level `[build]` table, or -1. */
-function tomlBuildHeader(lines: string[]): number {
-  return lines.findIndex((line) => /^\s*\[\s*build\s*\]\s*$/.test(line));
+/** The JSON config with the top-level build command `command` (or none, for null), everything else unchanged. */
+function withCommand(config: Record<string, unknown>, command: string | null, dropEmptyBuild: boolean): Record<string, unknown> {
+  const build = { ...(topBuild(config) ?? {}) };
+  if (command === null) delete build.command;
+  else build.command = command;
+  const out = { ...config };
+  if (command === null && dropEmptyBuild && Object.keys(build).length === 0) delete out.build;
+  else out.build = build;
+  return out;
 }
 
-/** The `command` line of the `[build]` table, with its value. */
-function tomlBuildCommand(text: string): { header: number; line: number; value: string } | null {
-  const lines = text.split('\n');
-  const header = tomlBuildHeader(lines);
-  if (header < 0) return null;
-  for (let i = header + 1; i < lines.length && !/^\s*\[/.test(lines[i]!); i++) {
-    const m = /^\s*command\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\s*(?:#.*)?$/.exec(lines[i]!);
-    if (m) return { header, line: i, value: m[1] !== undefined ? (JSON.parse(`"${m[1]}"`) as string) : m[2]! };
+/** The first edit of `text` whose result parses (as `file` is read) to one of `expected`, or null. */
+function firstThatParses(file: string, text: string, edits: string[], ...expected: Record<string, unknown>[]): string | null {
+  return edits.find((edit) => edit !== text && expected.some((want) => isDeepStrictEqual(parseConfig(edit, file.endsWith('.jsonc')), want))) ?? null;
+}
+
+/** Each place `pattern` matches in `text`, with `replace` applied there alone. */
+function eachMatch(text: string, pattern: RegExp, replace: (match: RegExpExecArray) => string): string[] {
+  const out: string[] = [];
+  const re = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) {
+    out.push(text.slice(0, m.index) + replace(m) + text.slice(m.index + m[0].length));
+    if (m[0].length === 0) re.lastIndex++;
   }
-  return null;
+  return out;
 }
 
-/** Put the instrument step in front of wrangler's build command, or make it the command. Returns the file changed. */
-export function wireWranglerBuild(cwd: string, include: string): string[] {
+const manual = (file: string, step: string) => {
+  const hint = `dormant probes: ${file} has a build command this cannot edit safely; put \`${step} && \` at the front of it, so every \`wrangler deploy\` instruments node_modules first`;
+  log(hint);
+  return { changed: [], hint };
+};
+
+/** Put the instrument step in front of wrangler's build command, or make it the command. */
+export function wireWranglerBuild(cwd: string, include: string): { changed: string[]; hint: string | null } {
   const file = wranglerConfig(cwd);
-  if (file === null) return [];
+  if (file === null) return { changed: [], hint: null };
   const path = join(cwd, file);
   const text = read(path);
-  const existing = wranglerBuildCommand(cwd);
-  if (existing !== null && STEP.test(existing)) return [];
   const step = wranglerInstrumentStep(include);
-  const command = existing ? `${step} && ${existing}` : step;
-  let out: string;
+  let out: string | null;
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
-    const found = tomlBuildCommand(text);
-    const header = tomlBuildHeader(lines);
-    if (found) lines[found.line] = `command = ${JSON.stringify(command)}`;
-    else if (header >= 0) lines.splice(header + 1, 0, `command = ${JSON.stringify(command)}`);
-    else {
+    const found = tomlBuild(lines);
+    if (found && found.line >= 0) {
+      if (found.value === null) return STEP.test(lines.slice(found.line).join('\n')) ? { changed: [], hint: null } : manual(file, step);
+      if (STEP.test(found.value)) return { changed: [], hint: null };
+      lines[found.line] = `command = ${tomlString(`${step} && ${found.value}`, found.literal)}`;
+    } else if (found) {
+      lines.splice(found.header + 1, 0, `command = ${tomlString(step, true)}`);
+    } else {
       // A top-level key after a table would belong to it, so the new table goes at the end.
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-      lines.push('', '[build]', `command = ${JSON.stringify(command)}`, '');
+      lines.push('', '[build]', `command = ${tomlString(step, true)}`, '');
     }
     out = lines.join('\n');
-  } else if (existing !== null) {
-    out = text.replace(/("build"\s*:\s*\{[^{}]*?"command"\s*:\s*)"(?:[^"\\]|\\.)*"/, (_, before: string) => `${before}${JSON.stringify(command)}`);
-  } else if (/"build"\s*:\s*\{/.test(text)) {
-    out = text.replace(/"build"\s*:\s*\{/, (open) => `${open} "command": ${JSON.stringify(command)},`).replace(/("command": "[^\n]*?"),(\s*\})/, '$1$2');
   } else {
-    out = text.replace(/^(\s*)\{/, (open) => `${open}\n  "build": { "command": ${JSON.stringify(command)} },`);
+    const config = parseConfig(text, file.endsWith('.jsonc'));
+    if (config === null) return manual(file, step);
+    const existing = topBuild(config)?.command;
+    if (typeof existing === 'string' && STEP.test(existing)) return { changed: [], hint: null };
+    const command = typeof existing === 'string' ? `${step} && ${existing}` : step;
+    const want = withCommand(config, command, false);
+    const value = JSON.stringify(command);
+    out = typeof existing === 'string'
+      ? firstThatParses(file, text, eachMatch(text, /("command"\s*:\s*)"((?:[^"\\]|\\.)*)"/, (m) => `${m[1]}"${JSON.stringify(step).slice(1, -1)} && ${m[2]}"`), want)
+      : topBuild(config)
+        ? firstThatParses(file, text, eachMatch(text, /"build"\s*:\s*\{(\s*)(\}?)/, (m) => `"build": {${m[1]}"command": ${value}${m[2] ? ' ' : ', '}${m[2]}`), want)
+        : firstThatParses(file, text, [text.replace(/^(\s*)\{(\s*)(\}?)/, (_, lead: string, space: string, close: string) => `${lead}{\n  "build": { "command": ${value} }${close ? '\n' : `,${space}`}${close}`)], want);
+    if (out === null) return manual(file, step);
   }
-  if (out === text) return [];
+  if (out === text) return { changed: [], hint: null };
   writeFileSync(path, out);
-  return [file];
+  return { changed: [file], hint: null };
 }
 
 /** Take the instrument step out of wrangler's build command, and the command out where it was only that. */
@@ -100,31 +212,50 @@ export function unwireWranglerBuild(cwd: string): string[] {
   const file = wranglerConfig(cwd);
   if (file === null) return [];
   const existing = wranglerBuildCommand(cwd);
-  if (existing === null || !STEP.test(existing)) return [];
+  const found = existing === null ? null : STEP.exec(existing);
+  if (found === null || existing === null) return [];
+  const rest = existing.replace(new RegExp(`${STEP.source}(?:\\s*&&\\s*)?`), '').trim();
   const path = join(cwd, file);
   const text = read(path);
-  const rest = existing.replace(new RegExp(`${STEP.source}(?:\\s*&&\\s*)?`), '').trim();
-  let out: string;
+  let out: string | null;
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
-    const found = tomlBuildCommand(text)!;
-    if (rest) lines[found.line] = `command = ${JSON.stringify(rest)}`;
+    const at = tomlBuild(lines);
+    if (!at || at.line < 0 || at.value === null) return [];
+    if (rest) lines[at.line] = `command = ${tomlString(rest, at.literal)}`;
     else {
-      lines.splice(found.line, 1);
+      lines.splice(at.line, 1);
       // A [build] table left with nothing in it goes too.
-      const next = lines.slice(found.header + 1).find((line) => line.trim() !== '');
-      if (next === undefined || /^\s*\[/.test(next)) {
-        lines.splice(found.header, 1);
-        if (found.header > 0 && lines[found.header - 1] === '' && (lines[found.header] ?? '') === '') lines.splice(found.header - 1, 1);
+      const next = lines.slice(at.header + 1).find((line) => line.trim() !== '');
+      if (next === undefined || TOML_TABLE.test(next)) {
+        lines.splice(at.header, 1);
+        if (at.header > 0 && lines[at.header - 1] === '' && (lines[at.header] ?? '') === '') lines.splice(at.header - 1, 1);
       }
     }
     out = lines.join('\n');
-  } else if (rest) {
-    out = text.replace(/("build"\s*:\s*\{[^{}]*?"command"\s*:\s*)"(?:[^"\\]|\\.)*"/, (_, before: string) => `${before}${JSON.stringify(rest)}`);
   } else {
-    out = text
-      .replace(/\n?\s*"build"\s*:\s*\{\s*"command"\s*:\s*"(?:[^"\\]|\\.)*"\s*\},?/, '')
-      .replace(/(\s*)"command"\s*:\s*"(?:[^"\\]|\\.)*"\s*,?/, '');
+    const config = parseConfig(text, file.endsWith('.jsonc'));
+    if (config === null) return [];
+    const inJson = JSON.stringify(found[0]).slice(1, -1);
+    if (rest) {
+      out = firstThatParses(file, text, [text.split(`${inJson} && `).join('')].filter((edit) => text.split(`${inJson} && `).length === 2), withCommand(config, rest, false));
+    } else {
+      const value = JSON.stringify(existing).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = firstThatParses(file, text, [
+        // The entry `protect` added, with the comma after it or before it.
+        ...eachMatch(text, new RegExp(`\\s*"build"\\s*:\\s*\\{\\s*"command"\\s*:\\s*${value}\\s*\\}\\s*,`), () => ''),
+        ...eachMatch(text, new RegExp(`,\\s*"build"\\s*:\\s*\\{\\s*"command"\\s*:\\s*${value}\\s*\\}`), () => ''),
+        ...eachMatch(text, new RegExp(`\\s*"build"\\s*:\\s*\\{\\s*"command"\\s*:\\s*${value}\\s*\\}`), () => ''),
+        // The command alone, in a build that has more.
+        ...eachMatch(text, new RegExp(`"command"\\s*:\\s*${value}\\s*,\\s*`), () => ''),
+        ...eachMatch(text, new RegExp(`,\\s*"command"\\s*:\\s*${value}`), () => ''),
+        ...eachMatch(text, new RegExp(`"command"\\s*:\\s*${value}\\s*`), () => ''),
+      ], withCommand(config, null, true), withCommand(config, null, false));
+    }
+    if (out === null) {
+      log(`dormant probes: remove \`${found[0]}\` from the build command in ${file} by hand`);
+      return [];
+    }
   }
   writeFileSync(path, out);
   return [file];

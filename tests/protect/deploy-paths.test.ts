@@ -35,6 +35,7 @@ describe('deploy paths', () => {
     ['netlify.toml', '[build]\ncommand = "pnpm build"\npublish = "dist"\n', 'build', null],
     ['netlify.toml', '[build]\n  command = "npx vite build"\n', 'build', 'runs the build tool directly'],
     ['wrangler.toml', 'name = "x"\n[build]\ncommand = "yarn build"\n', 'build', null],
+    ['wrangler.toml', 'name = "x"\n[build] # the Worker\ncommand = "vite build"\n', 'build', 'runs the build tool directly'],
     ['wrangler.toml', 'name = "x"\n[build]\ncommand = "esbuild src/index.ts --bundle --outfile=dist/index.js"\n', 'build', 'runs the build tool directly'],
     ['railway.json', '{"build":{"buildCommand":"npm run build"}}', 'build', null],
     ['railway.json', '{"build":{"buildCommand":"npm ci --ignore-scripts && npm run build"}}', 'postinstall', 'runs with --ignore-scripts'],

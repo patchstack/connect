@@ -35,6 +35,9 @@ describe("wrangler's build command", () => {
     ['a wrangler.toml with a literal-string build command', 'wrangler.toml', "name = \"app\"\nmain = \"src/index.ts\"\n[build]\ncommand = 'node gen.js \"x\"'\n[vars]\nA = \"1\"\n", `${STEP} && node gen.js "x"`],
     ['a wrangler.toml without one', 'wrangler.toml', 'name = "app"\nmain = "src/index.ts"\n\n[vars]\nA = "1"\n', STEP],
     ['a wrangler.jsonc with a build command', 'wrangler.jsonc', '{\n  // the Worker\n  "name": "app",\n  "main": "src/index.ts",\n  "build": { "command": "npm run codegen" }\n}\n', `${STEP} && npm run codegen`],
+    ['a wrangler.toml with a comment on the [build] header', 'wrangler.toml', 'name = "app"\nmain = "src/index.ts"\n\n[build] # codegen\nwatch_dir = "src"\n', STEP],
+    ['a wrangler.json whose build is an empty object, last', 'wrangler.json', '{\n  "name": "app",\n  "main": "src/index.ts",\n  "build": {}\n}\n', STEP],
+    ['a wrangler.json with a command under vars and env, and no top-level build', 'wrangler.json', '{\n  "name": "app",\n  "main": "src/index.ts",\n  "vars": { "command": "x" },\n  "env": { "staging": { "build": { "command": "npm run staging" } } }\n}\n', STEP],
     ['a wrangler.jsonc without one', 'wrangler.jsonc', '{\n  // the Worker\n  "name": "app",\n  "main": "src/index.ts"\n}\n', STEP],
   ])('runs probes instrument first in %s, once, and loses it on removal', (_name, file, original, command) => {
     const dir = worker({ [file]: original });
@@ -42,7 +45,8 @@ describe("wrangler's build command", () => {
     expect(wranglerBuildCommand(dir)).toBe(command);
     // The rest of the config is untouched.
     if (file.endsWith('.toml')) expect(text(dir, file)).toContain('main = "src/index.ts"');
-    else expect(text(dir, file)).toContain('// the Worker');
+    else if (file.endsWith('.jsonc')) expect(text(dir, file)).toContain('// the Worker');
+    else expect(JSON.parse(text(dir, file))).toEqual({ ...JSON.parse(original), build: { command } });
     const wired = text(dir, file);
     expect(wireProbes(dir, 'generic').changed).not.toContain(file);
     expect(text(dir, file)).toBe(wired);
@@ -50,8 +54,28 @@ describe("wrangler's build command", () => {
 
     expect(unwireProbes(dir).changed).toContain(file);
     expect(wranglerBuildCommand(dir)).toBe(command === STEP ? null : command.slice(STEP.length + 4));
-    if (command !== STEP && file === 'wrangler.toml' && original.includes("'node gen.js")) expect(text(dir, file)).toContain('command = "node gen.js \\"x\\""');
+    // Removal takes out the entry it would have added: a `"build": {}` that was there before goes with it.
+    if (original.includes('"build": {}')) expect(JSON.parse(text(dir, file))).toEqual({ name: 'app', main: 'src/index.ts' });
     else expect(text(dir, file)).toBe(original);
+  });
+
+  it('keeps the double quotes of the step as they are in a TOML literal string, and escapes them in a basic one', () => {
+    const literal = worker({ 'wrangler.toml': 'name = "app"\nmain = "src/index.ts"\n' });
+    wireProbes(literal, 'generic');
+    expect(text(literal, 'wrangler.toml')).toContain(`command = '${STEP}'`);
+    expect(STEP).toContain('--include "profile:advisories,profile:hono"');
+    const basic = worker({ 'wrangler.toml': "name = \"app\"\nmain = \"src/index.ts\"\n[build]\ncommand = \"npm run codegen\"\n" });
+    wireProbes(basic, 'generic');
+    expect(text(basic, 'wrangler.toml')).toContain(`command = ${JSON.stringify(`${STEP} && npm run codegen`)}`);
+  });
+
+  it('leaves alone a multi-line TOML build command, and says what to add', () => {
+    const original = 'name = "app"\nmain = "src/index.ts"\n[build]\ncommand = \"\"\"\nnpm run codegen\n\"\"\"\n';
+    const dir = worker({ 'wrangler.toml': original });
+    const wired = wireProbes(dir, 'generic');
+    expect(wired.changed).not.toContain('wrangler.toml');
+    expect(text(dir, 'wrangler.toml')).toBe(original);
+    expect(wired.hint).toContain('wrangler.toml has a build command this cannot edit safely');
   });
 
   it('leaves a wrangler config with no Worker (no main) alone', () => {
@@ -65,7 +89,7 @@ describe("wrangler's build command", () => {
     wireProbes(dir, 'generic');
     writeFileSync(join(dir, 'wrangler.toml'), 'name = "app"\nmain = "src/index.ts"\n');
     const gap = probeChecks(dir, false).find((c) => c.label === '`wrangler deploy` bundles instrumented dependencies (wrangler.toml)');
-    expect(gap).toMatchObject({ ok: false, deploy: true, hint: expect.stringContaining("put `npx --offline @patchstack/connect probes instrument --include '") });
+    expect(gap).toMatchObject({ ok: false, deploy: true, hint: expect.stringContaining('put `npx --offline @patchstack/connect probes instrument --include "') });
     // node_modules instrumented now is enough for a deploy from here.
     expect(probeChecks(dir, true)).toContainEqual(expect.objectContaining({ label: '`wrangler deploy` bundles instrumented dependencies (wrangler.toml)', ok: true }));
   });
