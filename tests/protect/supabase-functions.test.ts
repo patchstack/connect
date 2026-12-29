@@ -71,3 +71,20 @@ describe('Supabase edge functions', () => {
     expect(runVerify(dir).checks.some((check) => check.label.includes('supabase'))).toBe(false);
   });
 });
+
+describe('a builder platform\'s Deno functions folder', () => {
+  const DENO_FUNCTIONS_CLIENT = {
+    ...Object.fromEntries(Object.entries(CLIENT_WITH_FUNCTIONS).filter(([name]) => !name.startsWith('supabase/'))),
+    'base44/functions/greet/entry.ts': 'Deno.serve(async (req) => new Response(await req.text()));\n',
+  };
+
+  it.skipIf(!existsSync(bin))('are named by protect and --check, and no guard files are written for them', () => {
+    const dir = project(DENO_FUNCTIONS_CLIENT);
+    const protect = cli(dir, ['protect']);
+    expect(protect.stdout).toContain('Functions in base44/functions/* are not covered by dormant probes or the request guard: base44/functions/greet');
+    expect(existsSync(join(dir, 'src/patchstack'))).toBe(false);
+    const check = cli(dir, ['protect', '--check']);
+    expect(check.stdout).toContain('  ! base44/functions/greet: not covered by dormant probes or the request guard (deployed on Deno)');
+    expect(check.status).toBe(0);
+  });
+});

@@ -26,6 +26,7 @@ In the folder that has the app's `package.json`:
 - Verify what is deployed, after the deploy's final install: run `probes verify` in the deployable server folder once its last `npm ci` (or other install) has run. A deploy that replaces `node_modules` after the build (a clean install, a copy into a fresh image) needs `npx @patchstack/connect probes instrument` again after it.
 - A `working` self-test proves a probe can fire, not that a given rule reaches its route: to confirm one, send a request to a route that uses the rule's package and check it is blocked. Where `--runtime` cannot start the app and falls back to the files, start the production artefact yourself, look for `[patchstack] probe self-test: working` in its log, and send one protected request.
 - `protect` and `protect --check` say `Supabase functions in supabase/functions/* are not covered` for a project with Supabase edge functions: nothing Connect adds reaches them. Tell the person.
+- `protect` and `protect --check` say `Functions in base44/functions/* are not covered` for a project with backend functions there, which are deployed on Deno apart from the app: nothing Connect adds reaches them. Tell the person.
 - You end with setup's summary (see "The message you end on").
 
 **To undo it:** run `npx @patchstack/connect protect --remove`. It also takes out the `patchstack-connect` steps `setup` added to package.json's scripts. If it exits 1, do its `to do by hand` steps and run it again; uninstall the package only once it exits 0. See "Uninstalling" for the full steps.

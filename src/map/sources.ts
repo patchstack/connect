@@ -352,6 +352,9 @@ interface ShapeCandidate {
   requiresFunctionEntry?: boolean;
 }
 
+/** The folder a builder platform keeps its backend functions in, deployed on Deno apart from the app's build. */
+export const PLATFORM_FUNCTIONS_DIR = 'base44/functions';
+
 const DEPLOYMENT_SHAPES: ShapeCandidate[] = [
   // Config first: these are declarations by the project itself, and they survive a build output being
   // absent (a fresh clone has no `.vercel`/`.wrangler` directory).
@@ -364,6 +367,8 @@ const DEPLOYMENT_SHAPES: ShapeCandidate[] = [
   { shape: 'cloudflare-pages-advanced', evidence: 'runtime-entry', files: ['_worker.js', '_worker.ts'] },
   { shape: 'netlify-functions', evidence: 'runtime-entry', dirs: ['netlify/functions', 'netlify/edge-functions'] },
   { shape: 'supabase-functions', evidence: 'runtime-entry', dirs: ['supabase/functions'], requiresFunctionEntry: true },
+  // A builder platform's backend functions, `<PLATFORM_FUNCTIONS_DIR>/<name>/entry.ts`, deployed on Deno apart from the app.
+  { shape: 'platform-functions', evidence: 'runtime-entry', dirs: [PLATFORM_FUNCTIONS_DIR], requiresFunctionEntry: true },
   // Ambiguous by nature and reported as one shape: a root `functions/` directory is Cloudflare Pages
   // Functions, Firebase functions, or a Deno layout depending on the platform, and nothing inside the
   // repository always distinguishes them. Naming it honestly is better than guessing a provider.
@@ -444,7 +449,7 @@ export function detectDeploymentShapes(cwd: string, opts: DeploymentScanOptions 
 
 /**
  * Whether a directory holds at least one deployable FUNCTION, in the per-function layout: a child directory
- * whose name does not start with `_`, containing an `index.*` source file.
+ * whose name does not start with `_`, containing an `index.*` (Supabase) or `entry.*` (`PLATFORM_FUNCTIONS_DIR`) source file.
  *
  * Only ever called for a directory the caller has already confirmed is inside the project.
  *
@@ -457,7 +462,7 @@ function holdsFunctionEntry(dir: string): boolean {
       if (!entry.isDirectory() || entry.name.startsWith('_')) continue;
       try {
         for (const nested of readdirSync(join(dir, entry.name), { withFileTypes: true })) {
-          if (nested.isFile() && /^index\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(nested.name)) return true;
+          if (nested.isFile() && /^(?:index|entry)\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(nested.name)) return true;
         }
       } catch { /* unreadable candidate */ }
     }
