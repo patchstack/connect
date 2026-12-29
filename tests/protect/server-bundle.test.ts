@@ -48,23 +48,61 @@ describe('a build script that bundles the server for Node', () => {
     expect(buildScript(dir)).toBe(wired);
   });
 
-  it('puts the originals back straight after the bundle where a browser build follows it, once, and removal takes both steps out', () => {
+  it('puts the originals back straight after the bundle where a browser build follows it, instruments again at the end, once, and removal takes it all out', () => {
     const original = `${BUNDLE} && vite build`;
     const dir = app(original);
     wireProbes(dir, 'express');
     const parts = buildScript(dir).split(' && ');
     expect(parts[0]).toBe('patchstack-connect probes restore --best-effort');
     expect(parts[1]).toMatch(/^patchstack-connect probes instrument /);
-    expect(parts.slice(2)).toEqual([BUNDLE, 'patchstack-connect probes restore --best-effort', 'vite build']);
+    expect(parts.slice(2, 5)).toEqual([BUNDLE, 'patchstack-connect probes restore --best-effort', 'vite build']);
+    expect(parts[5]).toBe(parts[1]);
+    expect(parts).toHaveLength(6);
     const wired = buildScript(dir);
     wireProbes(dir, 'express');
     expect(buildScript(dir)).toBe(wired);
-    // A script wired before this, with no restore after the bundle, gets one.
-    writeFileSync(join(dir, 'package.json'), readFileSync(join(dir, 'package.json'), 'utf8').replace(`${BUNDLE} && patchstack-connect probes restore --best-effort && vite build`, `${BUNDLE} && vite build`));
+    // A script wired before this, with no restore after the bundle and no step at the end, gets both.
+    writeFileSync(join(dir, 'package.json'), readFileSync(join(dir, 'package.json'), 'utf8').replace(`${BUNDLE} && patchstack-connect probes restore --best-effort && vite build && ${parts[5]!.replace(/"/g, '\\"')}`, `${BUNDLE} && vite build`));
+    expect(buildScript(dir)).toBe(`${parts[0]} && ${parts[1]} && ${BUNDLE} && vite build`);
     wireProbes(dir, 'express');
     expect(buildScript(dir)).toBe(wired);
     expect(unwireProbes(dir).changed).toContain('package.json');
     expect(buildScript(dir)).toBe(original);
+  });
+
+  it('ends with node_modules instrumented, externals included, where a browser build follows a bundle that leaves a package out', () => {
+    const bundle = 'esbuild server.js --bundle --platform=node --external:lib-a --external:@patchstack/connect --outfile=dist/server.cjs';
+    const dir = app(`${bundle} && vite build`);
+    wireProbes(dir, 'express');
+    const parts = buildScript(dir).split(' && ');
+    // The browser build reads the originals (a restore before it, no instrument between); the step is last.
+    const vite = parts.indexOf('vite build');
+    expect(parts[vite - 1]).toBe('patchstack-connect probes restore --best-effort');
+    expect(parts[parts.length - 1]).toMatch(/^patchstack-connect probes instrument /);
+    if (!existsSync(cli) || !existsSync(esbuild)) return;
+    const bin = join(dir, '.bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'patchstack-connect'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(cli)} "$@"\n`, { mode: 0o755 });
+    symlinkSync(esbuild, join(bin, 'esbuild'));
+    // The browser build, as a script that records whether lib-a carries probes when it runs.
+    writeFileSync(join(bin, 'vite'), `#!/bin/sh\nif grep -q __patchstack_probes node_modules/lib-a/index.js; then echo probes > vite-saw; else echo originals > vite-saw; fi\n`, { mode: 0o755 });
+    const result = spawnSync('sh', ['-c', buildScript(dir)], {
+      cwd: dir, encoding: 'utf8',
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(readFileSync(join(dir, 'vite-saw'), 'utf8').trim()).toBe('originals');
+    expect(readFileSync(join(dir, 'node_modules', 'lib-a', 'index.js'), 'utf8')).toContain('__patchstack_probes');
+  }, 60_000);
+
+  it('ends with the step where the bundle leaves every package out (--packages=external)', () => {
+    const bundle = 'esbuild server.js --bundle --platform=node --packages=external --outfile=dist/server.cjs';
+    const dir = app(`${bundle} && vite build`);
+    wireProbes(dir, 'express');
+    const parts = buildScript(dir).split(' && ');
+    expect(parts.slice(0, 3)).toEqual(['patchstack-connect probes restore --best-effort', bundle, 'vite build']);
+    expect(parts[3]).toMatch(/^patchstack-connect probes instrument /);
+    expect(parts).toHaveLength(4);
   });
 
   it('moves a step written after the bundle to before it', () => {

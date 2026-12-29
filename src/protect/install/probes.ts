@@ -870,13 +870,23 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       edited = true;
       log('moved the `probes instrument` step before the server bundle in package.json build script, so the bundle carries probes');
     }
-    // Steps after the bundle (a browser build) read the originals: they are put back straight after it.
+    // Steps after the bundle (a browser build) read the originals: they are put back straight after it,
+    // and node_modules is instrumented again at the end, for the packages the bundle left out.
     const bundled = parts.findIndex(NODE_BUNDLE);
-    if (existingName === 'build' && bundled >= 0 && bundled > parts.findIndex((part) => NAMES_INSTRUMENT.test(part))
-      && bundled < parts.length - 1 && !RESTORE_STEP.test(parts[bundled + 1]!.trim())) {
-      parts.splice(bundled + 1, 0, RESTORE);
-      edited = true;
-      log(`added \`${RESTORE}\` after the server bundle in package.json build script, so the steps after it read the original files`);
+    const first = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
+    if (existingName === 'build' && bundled >= 0 && bundled > first && bundled < parts.length - 1) {
+      if (!RESTORE_STEP.test(parts[bundled + 1]!.trim())) {
+        parts.splice(bundled + 1, 0, RESTORE);
+        edited = true;
+        log(`added \`${RESTORE}\` after the server bundle in package.json build script, so the steps after it read the original files`);
+      }
+      if (bundled + 1 === parts.length - 1 || !NAMES_INSTRUMENT.test(parts[parts.length - 1]!)) {
+        const again = stepAfter(parts.join(' && '), command, base);
+        if (again === null) return folderLost(parts.join(' && '), command);
+        parts.push(again);
+        edited = true;
+        log('added the `probes instrument` step again at the end of package.json build script, for the packages the server bundle leaves out');
+      }
     }
     const after = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     // A step after the build, however it was written, gets the originals put back before the build.
@@ -907,10 +917,13 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       const before = bundle >= 0 ? parts.slice(0, bundle).join(' && ') : build;
       const after = before === '' ? command : stepAfter(before, command, base);
       if (after === null) return folderLost(before, command);
-      // Steps after the bundle (a browser build) read the originals, put back straight after it.
+      // Steps after the bundle (a browser build) read the originals, put back straight after it; the step
+      // runs again at the end, for the packages the bundle leaves out.
       const following = parts.slice(bundle + 1);
+      const again = following.length > 0 ? stepAfter(build, command, base) : null;
+      if (following.length > 0 && again === null) return folderLost(build, command);
       scripts.build = bundle >= 0
-        ? [RESTORE, ...parts.slice(0, bundle), after, parts[bundle]!, ...(following.length > 0 ? [RESTORE, ...following] : [])].join(' && ')
+        ? [RESTORE, ...parts.slice(0, bundle), after, parts[bundle]!, ...(following.length > 0 ? [RESTORE, ...following, again!] : [])].join(' && ')
         : `${RESTORE} && ${build} && ${after}`;
     }
   } else if (build === undefined) {
