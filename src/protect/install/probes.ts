@@ -37,6 +37,8 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
+import { deployPaths } from './deploy-paths.js';
+import { dockerfilesIn, dockerInstrumentLine, finalStage, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 const MODULE = '@patchstack/connect/probes';
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs', 'cjs', 'cts'];
@@ -453,6 +455,8 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     ...(config ? [config] : []),
     ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
     ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
+    // A Docker final stage installs (or copies) node_modules where no package.json step runs on them.
+    ...(include !== null && !pnp ? [{ changed: wireDockerfiles(cwd, include), hint: null }] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
     ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
   ];
@@ -1143,7 +1147,11 @@ function unwireInstrumentScript(cwd: string): string[] {
 // --- what `protect --check` says about probes --------------------------------------------------------------
 
 /** A dormant probes line of `protect --check`, with what `protect` says of it when it fails (`said`). */
-export type ProbeCheck = VerifyCheck & { said?: string };
+/**
+ * `deploy` marks a line about a deploy that runs the app without probes (a hosting config that skips the
+ * step, a Docker final stage that is never instrumented): `protect --check --strict` exits 1 on one.
+ */
+export type ProbeCheck = VerifyCheck & { said?: string; deploy?: true };
 
 /**
  * Whether the nearest yarn.lock above `cwd` is Yarn 1's: an install that changes nothing ("Already
@@ -1231,6 +1239,33 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
           : 'they are added by the next install or build; run `npx @patchstack/connect probes instrument` to add them now',
       // Said only where the build or install adds them: where nothing does, the line above says so.
       said: plugin || (step && !pnp) ? added() : undefined },
+    // Each hosting config that runs a build or install: whether it runs the step above where the app is deployed.
+    ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
+      ? deployPaths(cwd, stepIn, enclosingWorkspaceRoot(cwd)).map((found): ProbeCheck => {
+        const label = `the deploy runs the \`${stepIn}\` step (${found.file}: \`${found.command}\`)`;
+        if (found.problem === null) return { group: 'probes', label, ok: true };
+        // A Connect build plugin or the load-time hooks add the probes without the script: skipping it is a note.
+        if (plugin || hooks) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : 'load-time hooks in the start script'} still add${plugin ? 's' : ''} the probes` };
+        return { group: 'probes', label, ok: false, deploy: true, hint: found.problem, said: `${found.file} skips them on deploy: ${found.problem}.` };
+      })
+      : []),
+    // Each Dockerfile whose final stage installs or copies node_modules: whether it instruments them after.
+    ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
+      ? dockerfilesIn(cwd).flatMap((file): ProbeCheck[] => {
+        const stage = finalStage(read(join(cwd, file)));
+        if (stage === null) return [];
+        const label = `the final stage of ${file} instruments the dependencies it installs`;
+        if (stage.instrumented) return [{ group: 'probes', label, ok: true }];
+        const include = /--include\s+["']?([^"'\s]+)/.exec(String(scripts[stepIn] ?? ''))?.[1] ?? '*,profile:advisories';
+        const fix = `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`;
+        if (plugin || hooks) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : 'load-time hooks in the start script'} still add${plugin ? 's' : ''} the probes` }];
+        return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${file} starts the app with dependencies nothing instrumented: ${fix}.` }];
+      })
+      : []),
+    ...(stepIn !== undefined && ['postinstall', 'install', 'prepare'].includes(stepIn) && yarnClassic(cwd)
+      ? [{ group: 'probes' as const, label: 'Yarn 1 runs postinstall only on an install that changes something', ok: false, optional: true,
+        hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
+      : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),
     { group: 'probes', label: 'a TypeScript compiler the probe transform can use', ok: compiler() !== null, hint: NO_COMPILER,
@@ -1526,7 +1561,7 @@ function unwireSibling(dir: string, rel: string): ProbeWiring {
 }
 
 function unwireOne(cwd: string): ProbeWiring {
-  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
+  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
   // Whatever is still there after that is in a shape this did not write: say where, never "nothing found".
   const configs = ['vite.config', 'nuxt.config', 'next.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
   const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json'].filter((name) => {

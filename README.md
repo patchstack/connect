@@ -1351,6 +1351,7 @@ npx @patchstack/connect probes restore           # put the original files back
 npx @patchstack/connect probes verify [dir]      # check the built output: exits 1 where probes or the fallback rules are missing
 npx @patchstack/connect probes lint rules.json   # check probe rules before delivering them
 npx @patchstack/connect protect --check          # includes a section on the probes
+npx @patchstack/connect protect --check --strict # and fails where a deploy starts the app without them
 ```
 
 `probes verify` reads what ships (`.next`, `.vercel/output`, `.netlify/functions`, `dist`, `node_modules`,

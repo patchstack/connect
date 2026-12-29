@@ -1380,6 +1380,33 @@ function from mock versions of a vulnerable and a fixed function.
 - `npm install <pkg>` installs that package without running the app's own `postinstall`, so a package
   added that way carries no probes until the next full install or a build that runs `probes instrument`.
   The service lists its rules as uninstrumented until then.
+- Yarn 1 runs lifecycle scripts only on an install that changes something: after `yarn install` reports
+  "Already up-to-date", `postinstall` has not run. `node_modules` keeps the probes an earlier install
+  gave it, but a `node_modules` put in place without an install (a restored cache, a copied folder)
+  carries none until `npx @patchstack/connect probes instrument` runs. `protect --check` says so under
+  Yarn 1.
+- `protect --check` reads the hosting configs in the app's folder and the workspace root (`vercel.json`,
+  `netlify.toml`, `wrangler.toml`, `railway.json`/`railway.toml`, `render.yaml`, `.replit`, Dockerfiles,
+  `.npmrc`) and names each that skips the step `protect` wrote: a build command that calls the framework
+  directly instead of the package's build script, or an install with `--ignore-scripts`. A setting made
+  only in a host's dashboard is not in the repository, and is not checked. Where a Connect build plugin
+  or the load-time hooks add the probes, a config that skips the script is a note (`!`), not a failure.
+- A Docker image runs with the `node_modules` of its final stage, which that stage installs itself
+  (often `npm ci --omit=dev`, with or without `--ignore-scripts`) or copies from an earlier stage: no
+  package.json step of the app runs on those files. `protect` adds one line after the final stage's last
+  install (or `COPY` of `node_modules`) in each Dockerfile in the app's folder and two levels below it:
+
+  ```dockerfile
+  # Added by @patchstack/connect: instruments the installed dependencies for dormant probes.
+  RUN npx --offline @patchstack/connect probes instrument --include "*,profile:advisories,profile:express" --best-effort
+  ```
+
+  with the `--include` it wrote in package.json. A second run adds nothing, `--remove-probes` takes both
+  lines out, and `protect --check` names a final stage without the line, with the line to add. That
+  stage needs `@patchstack/connect` among the dependencies it installs (not only a devDependency).
+- `protect --check` exits 0 once the guard is wired, whatever the probe lines say. `protect --check
+  --strict` also exits 1 where a hosting config or a Docker final stage starts the app without probes
+  (the `✗` lines of the probes section): use it in CI, or after `protect` in an agent's loop.
 - Without the Node server seam, Express 4 answers a block in a sync route and only reports one after an
   `await`: serverless adapters such as `serverless-http`, which never go through Node's HTTP server, are
   in this case. A process manager or APM agent that adds its own `unhandledRejection` listener (PM2

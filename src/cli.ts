@@ -342,6 +342,9 @@ Usage:
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
+                                                     --check --strict also exits 1 where a deploy
+                                                     config or a Docker final stage starts the
+                                                     app without dormant probes.
                                                      --check --runtime additionally STARTS THE APP
                                                      on a loopback port and sends it one request,
                                                      to establish that a request reaches the
@@ -1451,6 +1454,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   // `--check`: verify the guard is wired (for the agent/CI loop). Non-zero exit if not.
   if (args.flags.get('check') === true) {
     const report = runVerify(process.cwd());
+    const strict = args.flags.get('strict') === true;
+    let deployGap = false;
     console.log(`patchstack protect --check (${report.stack}):`);
     const line = (c: (typeof report.checks)[number]) => {
       // Three states, not two. A check this machine cannot answer is marked `?` and always prints its
@@ -1482,9 +1487,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     if (report.applicable || separate.length > 0) {
       const { probeChecks } = await import('./protect/install/probes.js');
       const { instrumentedOnDisk } = await import('./probes/disk.js');
-      console.log('dormant probes (does not affect the verdict above):');
-      if (report.applicable) for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
+      const probes = report.applicable ? probeChecks(process.cwd(), instrumentedOnDisk(process.cwd())) : [];
+      console.log(strict ? 'dormant probes (with --strict, a deploy that skips them fails the check):' : 'dormant probes (does not affect the verdict above):');
+      for (const c of probes) line(c);
       for (const c of separate) line(c);
+      deployGap = probes.some((c) => c.deploy === true && !c.ok);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1495,6 +1502,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     // The structural verdict comes first either way: an app whose guard is not wired has nothing to
     // gain from being started, and its runtime result would only be a second way of saying the same no.
     if (!report.wired) return 1;
+    // `--strict`: a deploy known to start the app without probes fails too.
+    if (strict && deployGap) {
+      console.log('a deploy starts the app without dormant probes ✗ (see the ✗ lines above)');
+      return 1;
+    }
     if (runtimeUrl) {
       const activation = await checkActivation(runtimeUrl, await resolveCliConfig(args), process.cwd());
       console.log(activation.message);

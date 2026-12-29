@@ -1,0 +1,134 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { DOCKER_MARK, dockerInstrumentLine, finalStage } from '../../src/protect/install/docker.js';
+import { probeChecks, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
+
+// A Docker final stage installs (or copies) the node_modules the app runs with, where no package.json step
+// runs on them. `protect` adds a RUN line after it that instruments them, `protect --check` names a final
+// stage without one, and removal takes the line out again.
+
+const root = resolve(__dirname, '../..');
+const cli = join(root, 'dist', 'cli.js');
+const INCLUDE = '*,profile:advisories,profile:express';
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function app(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-docker-'));
+  dirs.push(dir);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', scripts: { start: 'node server.js' }, dependencies: { express: '5' } }, null, 2));
+  writeFileSync(join(dir, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  return dir;
+}
+
+const MULTI_STAGE = `FROM node:22 AS build
+WORKDIR /app
+COPY . .
+RUN npm ci
+RUN npm run build
+
+FROM node:22-slim
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev \\
+  && npm cache clean --force
+COPY --from=build /app/dist ./dist
+CMD ["node", "dist/server.js"]
+`;
+
+const lineAfter = (text: string, before: string) => {
+  const lines = text.split('\n');
+  return lines.slice(lines.indexOf(before) + 1, lines.indexOf(before) + 3);
+};
+
+describe('a Docker final stage', () => {
+  it('gets the instrument line after its own install, once, and nothing in the build stage', () => {
+    const dir = app({ Dockerfile: MULTI_STAGE });
+    expect(wireProbes(dir, 'express').changed).toEqual(expect.arrayContaining(['package.json', 'Dockerfile']));
+    const wired = readFileSync(join(dir, 'Dockerfile'), 'utf8');
+    expect(lineAfter(wired, '  && npm cache clean --force')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+    expect(wired.split(DOCKER_MARK).length).toBe(2);
+    expect(wired.indexOf(DOCKER_MARK)).toBeGreaterThan(wired.indexOf('FROM node:22-slim'));
+    expect(finalStage(wired)).toMatchObject({ instrumented: true });
+
+    // A second run changes nothing.
+    expect(wireProbes(dir, 'express').changed).not.toContain('Dockerfile');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(wired);
+
+    // Removal leaves the Dockerfile as it was.
+    expect(unwireProbes(dir).changed).toContain('Dockerfile');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(MULTI_STAGE);
+  });
+
+  it('gets the line after a COPY of node_modules from an earlier stage, in a folder below the app too', () => {
+    const copy = 'FROM node:22 AS deps\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --ignore-scripts\n\nFROM node:22-slim\nWORKDIR /app\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY . .\nCMD ["node", "server.js"]\n';
+    const dir = app({ 'deploy/Dockerfile': copy, 'Dockerfile.web': 'FROM node:22 AS build\nRUN npm ci && npm run build\nFROM nginx:alpine\nCOPY --from=build /app/dist /usr/share/nginx/html\n' });
+    const changed = wireProbes(dir, 'express').changed;
+    expect(changed).toContain('deploy/Dockerfile');
+    // A final stage that serves static files has no node_modules to instrument.
+    expect(changed).not.toContain('Dockerfile.web');
+    expect(lineAfter(readFileSync(join(dir, 'deploy/Dockerfile'), 'utf8'), 'COPY --from=deps /app/node_modules ./node_modules')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+  });
+
+  it('without the line is a ✗ that names the file and the fix, marked as a deploy gap', () => {
+    const dir = app({ Dockerfile: MULTI_STAGE });
+    wireProbes(dir, 'express');
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: 'the final stage of Dockerfile instruments the dependencies it installs', ok: true }));
+    writeFileSync(join(dir, 'Dockerfile'), MULTI_STAGE);
+    const failing = probeChecks(dir, false).find((c) => c.label === 'the final stage of Dockerfile instruments the dependencies it installs');
+    expect(failing).toMatchObject({ ok: false, deploy: true });
+    expect(failing?.optional).toBeUndefined();
+    expect(failing?.hint).toContain(`add \`${dockerInstrumentLine(INCLUDE)}\` after line 11 (\`npm ci --omit=dev && npm cache clean --force\`)`);
+    // A later install undoes the line before it.
+    writeFileSync(join(dir, 'Dockerfile'), `${MULTI_STAGE.replace('COPY --from', `${DOCKER_MARK}\n${dockerInstrumentLine(INCLUDE)}\nRUN npm install sharp\nCOPY --from`)}`);
+    expect(probeChecks(dir, false).find((c) => c.label.startsWith('the final stage of Dockerfile'))).toMatchObject({ ok: false });
+  });
+
+  it.skipIf(!existsSync(cli))('fails protect --check only under --strict', () => {
+    const dir = app({ Dockerfile: MULTI_STAGE });
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+    });
+    expect(run().status).toBe(0);
+    expect(run('--check', '--strict').status).toBe(0);
+    writeFileSync(join(dir, 'Dockerfile'), MULTI_STAGE);
+    const plain = run('--check');
+    expect(plain.status, plain.stdout).toBe(0);
+    expect(plain.stdout).toContain('✗ the final stage of Dockerfile instruments the dependencies it installs');
+    const strict = run('--check', '--strict');
+    expect(strict.status).toBe(1);
+    expect(strict.stdout).toContain('a deploy starts the app without dormant probes ✗');
+  }, 60_000);
+
+  it.skipIf(!existsSync(cli))('ends up instrumented when the line runs after an install that ran no scripts', () => {
+    // The final stage as the image runs it: node_modules from `npm ci --omit=dev --ignore-scripts` (no
+    // postinstall), Connect among them, then the RUN line through a shell.
+    const dir = app({});
+    const modules = join(dir, 'node_modules');
+    mkdirSync(join(modules, 'lib-a'), { recursive: true });
+    writeFileSync(join(modules, 'lib-a', 'package.json'), JSON.stringify({ name: 'lib-a', version: '1.0.0', main: 'index.js' }));
+    writeFileSync(join(modules, 'lib-a', 'index.js'), 'exports.parse = function parse(input) { return String(input).split("&"); };\n');
+    mkdirSync(join(modules, '@patchstack'), { recursive: true });
+    symlinkSync(root, join(modules, '@patchstack', 'connect'), 'dir');
+    mkdirSync(join(modules, '.bin'));
+    symlinkSync(cli, join(modules, '.bin', 'patchstack-connect'));
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...pkg, dependencies: { 'lib-a': '1.0.0', '@patchstack/connect': '*' } }, null, 2));
+    const result = spawnSync('sh', ['-c', dockerInstrumentLine(INCLUDE).replace(/^RUN /, '')], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: dir, npm_config_cache: join(dir, '.npm'), PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(readFileSync(join(modules, 'lib-a', 'index.js'), 'utf8')).toContain('__patchstack_probes');
+  }, 60_000);
+});
