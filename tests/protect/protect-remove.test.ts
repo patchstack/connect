@@ -273,4 +273,32 @@ describe('protect --remove', () => {
     expect(existsSync(join(dir, 'src/patchstack/protect-edits.json'))).toBe(true);
     expect(removal.manual.join('\n')).toContain('src/patchstack/guard.ts: edited since protect wrote it');
   });
+
+  it('removes a rules file an earlier release wrote', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' } }, null, 2)}\n`,
+      'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
+    });
+    runProtect(dir, { probes: false });
+    // The comment 0.6.1 wrote, with rules of its own.
+    writeFileSync(join(dir, 'patchstack/rules.json'), JSON.stringify({ _comment: 'Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset.', firewall: [] }));
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(existsSync(join(dir, 'patchstack'))).toBe(false);
+  });
+
+  it('keeps patchstack.rules.json while a file in another folder imports it', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '16.0.0', react: '19.0.0' } }, null, 2)}\n`,
+      'tsconfig.json': '{\n  "compilerOptions": {\n    "strict": true\n  }\n}\n',
+      'src/app/page.tsx': 'export default function Page() {\n  return <main />;\n}\n',
+    });
+    runProtect(dir, { probes: false });
+    expect(existsSync(join(dir, 'src/patchstack.rules.json'))).toBe(true);
+    writeFileSync(join(dir, 'src/app/rules-count.ts'), 'import rules from "../patchstack.rules.json";\nexport const count = rules.firewall.length;\n');
+    removeProtection(dir);
+    expect(existsSync(join(dir, 'src/patchstack.rules.json'))).toBe(true);
+  });
 });

@@ -44,6 +44,16 @@ const GET_ONLY = [
 ].join('\n');
 
 describe('an Express app with no body parser', () => {
+  it('is judged on its source: a comment naming a parser and a folder of images change nothing', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dir = app(GET_ONLY.replace("const app = express();", "// no express.json() here: req.body is never read\nconst app = express();"));
+    mkdirSync(join(dir, 'public'));
+    for (let i = 0; i < 2100; i++) writeFileSync(join(dir, 'public', `${i}.png`), '');
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'server.js'), 'utf8')).toContain('app.use(patchstackMiddleware);');
+  });
+
   it.each([
     ['on a route', [...GET_ONLY.split('\n').slice(0, 6), "app.post('/login', express.json(), (req, res) => res.json({}));", 'app.listen(3000);', ''].join('\n'), {}],
     ['held in a variable', GET_ONLY.replace('app.use(cors());', 'const parse = express.json();\napp.use(parse);'), {}],

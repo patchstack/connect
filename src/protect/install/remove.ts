@@ -11,7 +11,6 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { read, templatesDir } from './util.js';
-import { BUNDLED_RULES_COMMENT } from '../../bundled-rules.js';
 import { sourceCompiler } from './syntax.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
@@ -147,12 +146,14 @@ function compiledGuardOnly(dir: string): boolean {
   }
 }
 
+// How the comment of a rules file `protect` wrote or `setup` refreshed has begun, in this release and earlier ones.
+const WRITTEN_RULES = /^(?:Bundled fallback rules\.|Starter fallback rules|Demo fallback rules|DEMO sample rules|DEMO SCAFFOLD|Patchstack rules for this site, refreshed from the project's workspace)/;
+
 /** A rules file as `protect` wrote it or `setup` refreshed it: named by its comment, whatever rules it holds. */
 function writtenRulesFile(path: string): boolean {
   try {
     const comment = (JSON.parse(read(path)) as { _comment?: unknown })._comment;
-    const known = ['rules.json', 'demo-rules.json'].map((name) => (JSON.parse(read(join(templatesDir(), name))) as { _comment?: unknown })._comment);
-    return typeof comment === 'string' && (known.includes(comment) || comment === BUNDLED_RULES_COMMENT);
+    return typeof comment === 'string' && WRITTEN_RULES.test(comment);
   } catch {
     return false;
   }
@@ -287,8 +288,7 @@ export function removeProtection(cwd: string): RemovalResult {
   for (const file of files) {
     const full = join(cwd, file);
     if (basename(file) !== 'patchstack.rules.json' || !existsSync(full)) continue;
-    const siblings = readdirSync(dirname(full)).filter((name) => SOURCE.test(name));
-    if (siblings.some((name) => read(join(dirname(full), name)).includes('patchstack.rules.json'))) continue;
+    if (files.some((other) => SOURCE.test(other) && existsSync(join(cwd, other)) && read(join(cwd, other)).includes('patchstack.rules.json'))) continue;
     if (!writtenRulesFile(full)) {
       result.manual.push(`${file}: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
       continue;

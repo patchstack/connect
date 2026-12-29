@@ -4,6 +4,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { hasDependency } from '../util.js';
+import { stripComments } from '../source-scope.js';
 import { findAppInstance } from '../find-app.js';
 import { wireRegister, verifyRegister, type RegisterSpec } from '../register.js';
 import { passThroughMiddleware, splitParserFromHandlers } from '../use-call.js';
@@ -36,12 +37,15 @@ const bodyParserRe = (appVar: string) =>
 // name, or a handler reading `req.body`. Without one anywhere in the project's source the app reads no
 // body, and the guard (which screens the query, headers and path, and a body only once it is parsed) goes
 // straight after `express()`.
-const BODY_READER = /\.use\((?:[^()]|\([^()]*\))*?\b(?:json|urlencoded|text|raw)\s*\(|\bexpress\s*\.\s*(?:json|urlencoded|text|raw)\b|\{[^}]*\b(?:json|urlencoded|text|raw)\b[^}]*\}\s*=\s*(?:require\(\s*['"]express['"]\s*\)|express\b)|\bimport\s*\{[^}]*\b(?:json|urlencoded|text|raw)\b[^}]*\}\s*from\s*['"]express['"]|\bbody-?[pP]arser\b|\bmulter\b|\bbusboy\b|\bformidable\b|express-fileupload|\b(?:req|request)\s*\.\s*body\b/;
+const BODY_READER = /\.use\((?:[^()]|\([^()]*\))*?\b(?:json|urlencoded|text|raw)\s*\(|\bexpress\s*\.\s*(?:json|urlencoded|text|raw)\b|\{[^}]*\b(?:json|urlencoded|text|raw)\b[^}]*\}\s*=\s*(?:require\(\s*['"]express['"]\s*\)|express\b)|\bimport\s*\{[^}]*\b(?:json|urlencoded|text|raw)\b[^}]*\}\s*from\s*['"]express['"]|\bbody-?[pP]arser\b|\bmulter\b|\bbusboy\b|\bformidable\b|express-fileupload|\breq\s*\.\s*body\b/;
 
-const SOURCE_FILE = /\.(?:[cm]?[jt]s)$/;
+const SOURCE_FILE = /(?<!\.d)\.(?:[cm]?[jt]s)$/;
 const SKIPPED_DIRS = new Set(['node_modules', 'dist', 'build', 'out', 'coverage', '.next', '.nuxt', '.output', '.svelte-kit', 'vendor']);
 
-/** Whether any of the project's own source files reads a request body, as `BODY_READER` matches it. */
+/**
+ * Whether any of the project's own source files reads a request body, as `BODY_READER` matches it, comments
+ * left out. A project with more source files than this reads is judged on its entry file alone.
+ */
 function projectReadsBody(cwd: string): boolean {
   let seen = 0;
   const visit = (dir: string, depth: number): boolean => {
@@ -52,14 +56,14 @@ function projectReadsBody(cwd: string): boolean {
       return false;
     }
     for (const entry of entries) {
-      if (++seen > 5000) return true; // too large to read through: keep the guard after a parser
       if (entry.name.startsWith('.') || SKIPPED_DIRS.has(entry.name)) continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < 8 && visit(full, depth + 1)) return true;
       } else if (entry.isFile() && SOURCE_FILE.test(entry.name)) {
+        if (++seen > 2000) return false;
         try {
-          if (BODY_READER.test(readFileSync(full, 'utf8'))) return true;
+          if (BODY_READER.test(stripComments(readFileSync(full, 'utf8')))) return true;
         } catch {
           return true;
         }
