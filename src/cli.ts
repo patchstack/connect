@@ -245,7 +245,8 @@ Usage:
   patchstack-connect go-live [--host <name>]         Show how to deploy on the project's host. A
                                                      hosted builder (Lovable, Replit, Bolt) needs no
                                                      key; elsewhere adding the project's API key is
-                                                     an optional first step. The host is found from
+                                                     an optional first step. Says when the host also
+                                                     needs PATCHSTACK_ENVIRONMENT. The host is found from
                                                      project files (vercel.json, netlify.toml,
                                                      fly.toml, ...) or named with --host. Never
                                                      prints the key. Sends nothing. On Vercel it adds

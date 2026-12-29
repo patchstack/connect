@@ -1,5 +1,5 @@
-// `go-live`: how to deploy, for the host this project uses, and how to put the project's API key on a host
-// that takes one.
+// `go-live`: how to deploy, for the host this project uses, and which environment variables to set there:
+// the project's API key, and PATCHSTACK_ENVIRONMENT where the host does not say which build is production.
 //
 // The key is optional everywhere. A published app carries a read-only credential in its guard's rules file,
 // which is enough to fetch protection rules. A hosted builder publishes without the key, so its steps never
@@ -129,8 +129,18 @@ export function detectHost(cwd: string, env: EnvLike = process.env): Host | null
 interface HostGuide {
   /** One command that adds the key, or dashboard steps when the host has no command for it. */
   addKey: { command: string } | { steps: string };
+  /**
+   * How to label the production build, on a host whose build environment names neither a tier nor a branch
+   * (see `environment.ts`). Unlabelled, its builds report `local` and the live app never reads as deployed.
+   */
+  markProduction?: [when: string, setting: string];
+  /** The host names the branch it builds and no tier, so an unusual production branch needs the label. */
+  labelledByBranch?: true;
   deploy: string;
 }
+
+const BRANCH_NOTE =
+  'Is your live branch called something other than main, master, production, prod, release or live? Set PATCHSTACK_ENVIRONMENT=production for its builds too.';
 
 const DASHBOARD_VALUE = 'Use the apiKey value from .patchstackrc.local.json.';
 
@@ -163,10 +173,16 @@ const GUIDES: Record<Exclude<Host, keyof typeof BUILDER_PUBLISH>, HostGuide> = {
   },
   'cloudflare-pages': {
     addKey: { command: `${KEY_PIPE} npx wrangler pages secret put PATCHSTACK_API_KEY` },
+    labelledByBranch: true,
     deploy: 'Push to your production branch',
   },
   'cloudflare-workers': {
     addKey: { command: `${KEY_PIPE} npx wrangler secret put PATCHSTACK_API_KEY` },
+    markProduction: [
+      'Needed when you build on this computer. Put it in front of your build command, for example:',
+      'PATCHSTACK_ENVIRONMENT=production npm run build',
+    ],
+    labelledByBranch: true,
     deploy: 'Run: npx wrangler deploy',
   },
   render: {
@@ -179,14 +195,23 @@ const GUIDES: Record<Exclude<Host, keyof typeof BUILDER_PUBLISH>, HostGuide> = {
   },
   fly: {
     addKey: { command: `fly secrets set PATCHSTACK_API_KEY=${KEY_FROM_FILE}` },
-    deploy: 'Run: fly deploy',
+    markProduction: [
+      'Fly.io does not say which build is production. In your Dockerfile, add this line before the build step:',
+      'ARG PATCHSTACK_ENVIRONMENT',
+    ],
+    deploy: 'Run: fly deploy --build-arg PATCHSTACK_ENVIRONMENT=production',
   },
   heroku: {
     addKey: { command: `heroku config:set PATCHSTACK_API_KEY=${KEY_FROM_FILE}` },
+    markProduction: [
+      'Heroku does not say which build is production. Run:',
+      'heroku config:set PATCHSTACK_ENVIRONMENT=production',
+    ],
     deploy: 'Push to your Heroku remote: git push heroku main',
   },
   amplify: {
     addKey: { steps: 'In the Amplify console, open your app → Environment variables, and add PATCHSTACK_API_KEY.' },
+    labelledByBranch: true,
     deploy: 'Push to your production branch',
   },
 };
@@ -235,7 +260,8 @@ export function renderGoLive(host: Host | null, options: GoLiveOptions): string[
       ...hostMenu().map(({ command, name }) => `  ${paint('cyan', command)}  ${paint('dim', name)}`),
       '',
       paint('dim', 'Somewhere else? Deploy as you normally do. No key is needed.'),
-      paint('dim', 'On a host you manage yourself, adding PATCHSTACK_API_KEY to its environment variables is optional.'),
+      paint('dim', 'On a server you manage yourself, set PATCHSTACK_ENVIRONMENT=production where the live build runs, so Patchstack knows it is the live one.'),
+      paint('dim', 'Adding PATCHSTACK_API_KEY there too is optional.'),
     ];
   }
 
@@ -263,14 +289,18 @@ export function renderGoLive(host: Host | null, options: GoLiveOptions): string[
   } else {
     lines.push(`    ${guide.addKey.steps}`, `    ${paint('dim', DASHBOARD_VALUE)}`);
   }
-  lines.push(
-    '',
-    ` ${paint('cyan', '2.')} ${paint('bold', 'Commit your changes')}`,
-    `    ${paint('dim', 'Never commit .patchstackrc.local.json. It holds the key.')}`,
-    '',
-    ` ${paint('cyan', '3.')} ${paint('bold', 'Deploy')}`,
-    `    ${guide.deploy}`,
-  );
+  let step = 1;
+  const pushStep = (title: string, ...body: string[]): void => {
+    step += 1;
+    lines.push('', ` ${paint('cyan', `${step}.`)} ${paint('bold', title)}`, ...body.map((line) => `    ${line}`));
+  };
+  if (guide.markProduction !== undefined) {
+    const [when, setting] = guide.markProduction;
+    pushStep('Mark the live build as production', paint('dim', when), paint('cyan', setting));
+  }
+  pushStep('Commit your changes', paint('dim', 'Never commit .patchstackrc.local.json. It holds the key.'));
+  pushStep('Deploy', guide.deploy);
+  if (guide.labelledByBranch === true) lines.push(`    ${paint('dim', BRANCH_NOTE)}`);
   if (host === 'vercel') lines.push(`    ${vercelIgnoreLine(options, paint)}`);
   pushWidgetNote(lines, options, paint);
   return lines;
