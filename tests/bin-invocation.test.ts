@@ -1288,7 +1288,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         }
       });
 
-      it('names a non-default endpoint without --verbose, before the run and at its end', async () => {
+      it('names a non-default endpoint once without --verbose, before the run, and in the summary', async () => {
         const server = await acceptingServer();
         const dir = freshProject();
         try {
@@ -1299,11 +1299,27 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             encoding: 'utf8',
           });
           const notice = `patchstack: this run uses ${host} (set by --endpoint) instead of Patchstack's own api.patchstack.com.`;
-          expect(stderr.split('\n').filter((line) => line === notice)).toHaveLength(2);
+          expect(stderr.split('\n').filter((line) => line === notice)).toHaveLength(1);
           expect(stderr.split('\n')[0]).toBe(notice);
-          expect(stderr.trimEnd().split('\n').at(-1)).toBe(notice);
           const summary = stdout.slice(stdout.indexOf('──── Summary ────'));
           expect(summary).toContain(`This setup sent your project's details to **${host}** instead of Patchstack's own address, api.patchstack.com.`);
+        } finally {
+          await server.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
+      it.each(['next', 'doctor', 'status', 'vulns', 'scan', 'guide', 'summary'])('names a non-default endpoint once in %s', async (command) => {
+        const server = await acceptingServer();
+        const dir = freshProject();
+        try {
+          const env = { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: server.endpoint };
+          await promisify(execFile)('node', [bin, 'setup'], { cwd: dir, env });
+          // Only the notice is under test, so a command that exits 1 for its own reasons counts too.
+          const stderr = await new Promise<string>((resolve) => {
+            execFile('node', [bin, command], { cwd: dir, env }, (_error, _stdout, err) => resolve(err));
+          });
+          expect(stderr.match(/this run uses/g)).toHaveLength(1);
         } finally {
           await server.close();
           rmSync(dir, { recursive: true, force: true });
