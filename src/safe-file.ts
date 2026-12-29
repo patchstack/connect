@@ -45,6 +45,17 @@ function assertWritableTarget(target: string): Stats | null {
   return entry;
 }
 
+/**
+ * Rethrow `error` unless it says the file system has no sync. Yarn's Plug'n'Play patches `fs` with one whose
+ * handles do not implement it ("Method not implemented"), and some file systems answer ENOSYS or ENOTSUP.
+ * The write is complete without it; only its survival across a power loss is less certain.
+ */
+export function ignoreUnsupportedSync(error: unknown): void {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === 'ENOSYS' || code === 'ENOTSUP' || /not implemented/i.test(String((error as Error | null)?.message ?? ''))) return;
+  throw error;
+}
+
 /** Replace one regular file from a randomized sibling, preserving its current mode by default. */
 export function atomicWriteFileSync(
   target: string,
@@ -61,7 +72,11 @@ export function atomicWriteFileSync(
   try {
     descriptor = openSync(temporary, 'wx', exactMode ?? 0o666);
     writeFileSync(descriptor, content, options.encoding);
-    fsyncSync(descriptor);
+    try {
+      fsyncSync(descriptor);
+    } catch (error) {
+      ignoreUnsupportedSync(error);
+    }
     closeSync(descriptor);
     descriptor = null;
     if (exactMode !== undefined) chmodSync(temporary, exactMode);
