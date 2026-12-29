@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import type { PackageManager } from './guide.js';
+import { PACKAGE_CHANGE_SCRIPT } from './own-scripts.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { collectProtectLog } from './protect/install/util.js';
 import type { ProtectResult, VerifyReport } from './protect/install/types.js';
@@ -74,15 +75,12 @@ function appendHook(existing: string | undefined, command: string): string {
 /**
  * Report after every npm command that changes the installed packages. npm skips the project's `postinstall`
  * when it adds, updates or removes a named package; `dependencies` is the script it does run then.
- *
- * The scan may not fail that command: npm also runs the script after removing Connect itself, when the
- * binary is already gone. The parentheses keep an earlier command's failure visible, and `exit 0` works in
- * both sh and cmd.
  */
 function appendPackageChangeHook(existing: string | undefined): string {
   if (existing?.includes(SCAN_COMMAND)) return existing;
-  const command = `(${SCAN_COMMAND} || exit 0)`;
-  return existing === undefined || existing.trim().length === 0 ? command : `${existing} && ${command}`;
+  return existing === undefined || existing.trim().length === 0
+    ? PACKAGE_CHANGE_SCRIPT
+    : `${existing} && ${PACKAGE_CHANGE_SCRIPT}`;
 }
 
 /** Put a cleanup command first in an `&&` lifecycle chain without duplicating it. */

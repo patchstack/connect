@@ -28,6 +28,7 @@ import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js'
 import { type NextStepContext, type Progress } from './progress.js';
 import { renderStatus, type MissingItem } from './report.js';
 import type { Environment, EnvironmentSource } from './types.js';
+import { PACKAGE_CHANGE_SCRIPT } from './own-scripts.js';
 
 /** Global the widget reads to decide it is running on a published build. */
 const PROD_MARKER_NEEDLE = '__PATCHSTACK_PROD__';
@@ -621,7 +622,7 @@ function buildScriptLines(state: GuideState): string[] {
   const lines: string[] = [];
   if (!state.installScanWired) {
     lines.push('"postinstall": "patchstack-connect scan"');
-    if (state.packageManager === 'npm') lines.push('"dependencies": "(patchstack-connect scan || exit 0)"');
+    if (state.packageManager === 'npm') lines.push(`"dependencies": "${PACKAGE_CHANGE_SCRIPT}"`);
   }
   if (state.hasBuildScript && !(state.prebuildWired && state.postbuildWired)) {
     if (state.packageManager !== 'npm') {

@@ -5,7 +5,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { classifyArchitecture } from '../src/architecture.js';
-import { SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
+import { createSiteProject, SITE_BUILD_SCRIPT } from '../src/bootstrap.js';
+import { wireBuildScripts } from '../src/setup.js';
 
 describe('classifyArchitecture', () => {
   let cwd: string;
@@ -188,6 +189,17 @@ describe('classifyArchitecture: a hand-written HTML site', () => {
 
     expect(verdict.requestPath).toBe('none');
     expect(verdict.evidence).toEqual(['static build: plain HTML (index.html, no build step)']);
+  });
+
+  // `setup` runs again on a site it has already wired, so every script it writes has to read as its own.
+  it.each(['npm', 'pnpm', 'yarn', 'bun'] as const)('still has no request path once setup wired its scripts for %s', (manager) => {
+    wireBuildScripts(cwd, manager);
+    expect(classifyArchitecture(cwd).requestPath).toBe('none');
+
+    rmSync(path.join(cwd, 'package.json'));
+    createSiteProject(cwd);
+    wireBuildScripts(cwd, manager);
+    expect(classifyArchitecture(cwd).requestPath).toBe('none');
   });
 
   // Each of these serves without an import or a file name the entry-point lists would catch, so only the

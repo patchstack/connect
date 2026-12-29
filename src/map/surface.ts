@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative } from 'node:path';
 import { stripComments } from '../protect/install/source-scope.js';
+import { PACKAGE_CHANGE_SCRIPT } from '../own-scripts.js';
 import { SITE_BUILD_SCRIPT } from '../site-build.js';
 import type { DeploymentShape, ServerSurface, SurfaceSignal, TsModule } from './types.js';
 
@@ -97,6 +98,12 @@ const PLAIN_SITE_PACKAGES = /^(?:@patchstack\/connect|typescript|@types\/.+)$/;
 /** A script that runs only this package's own commands, as `setup` wires them. */
 const OWN_SCRIPT = /^\s*(?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;&|]*(?:(?:&&|;)\s*(?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;&|]*)*$/;
 
+/** Whether `setup` wrote this whole script, alone or chained with this package's other commands. */
+function isOwnScript(script: string): boolean {
+  // These two have shell syntax `OWN_SCRIPT` does not read, so each stands in as one plain command.
+  return OWN_SCRIPT.test(script.replace(SITE_BUILD_SCRIPT, 'patchstack-connect').replace(PACKAGE_CHANGE_SCRIPT, 'patchstack-connect'));
+}
+
 /** Platform configs that can declare a server runtime for a folder of files. */
 const RUNTIME_CONFIGS = ['sf.json', 'sf.jsonc'];
 
@@ -186,7 +193,7 @@ export function plainHtmlSite(cwd: string): boolean {
     const deps = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
     if (!deps.every((dep) => PLAIN_SITE_PACKAGES.test(dep))) return false;
     const scripts = Object.values(manifest.scripts ?? {});
-    if (!scripts.every((script) => script === SITE_BUILD_SCRIPT || OWN_SCRIPT.test(script))) return false;
+    if (!scripts.every(isOwnScript)) return false;
   }
 
   return noSourceServes(cwd);
