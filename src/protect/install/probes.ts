@@ -2,14 +2,14 @@
 //
 // Each app gets what reaches it without NODE_OPTIONS or a preload, which many hosts do not let an app set,
 // and never the load-time hooks, which cost start-up time and memory:
-//   - Vite, SvelteKit, React Router, TanStack Start, Nuxt: the build plugin or module.
+//   - Vite, SvelteKit, React Router, TanStack Start, Nuxt, Astro (its `vite` key): the build plugin or module.
 //   - Next.js: the config wrapper (its server and edge builds), `probes instrument` with the Next.js
 //     profile in the build script (Next.js's own server, which runs from node_modules), and
 //     `instrumentation.ts`, which installs the request seam for Next.js's server and creates the guard in
 //     the server's process so probe rules apply there.
 //   - Servers without a bundler (Express, Fastify, NestJS, Hono, Koa, or any other with a guard), Astro,
 //     React Router and SvelteKit: `probes instrument` in the build script, or in `postinstall` where there
-//     is no build script.
+//     is no build script (beside the plugin, for what the server build leaves external).
 // What `probes instrument` covers (`probeInclude`): on a Node server, every production dependency, the
 // packages with published advisories and the framework's profile, so a dependency has probes before an
 // advisory for it is published; for Next.js, its own server and the packages it leaves out of its build;
@@ -100,7 +100,7 @@ function mergeWirings(parts: ProbeWiring[]): ProbeWiring {
   };
 }
 
-type Kind = 'vite' | 'next' | 'nuxt';
+type Kind = 'vite' | 'next' | 'nuxt' | 'astro';
 
 const STACKS: Record<string, Kind> = {
   'tanstack-start': 'vite',
@@ -109,6 +109,7 @@ const STACKS: Record<string, Kind> = {
   sveltekit: 'vite',
   nextjs: 'next',
   nuxt: 'nuxt',
+  astro: 'astro',
 };
 
 const INSTRUMENT = 'patchstack-connect probes instrument';
@@ -250,6 +251,7 @@ const MANUAL: Record<Kind, string> = {
   vite: `add \`patchstackProbes()\` from '${MODULE}' to the Vite config's plugins`,
   next: `wrap the Next.js config: \`export default withPatchstackProbes(config)\`, from '${MODULE}'`,
   nuxt: `add \`patchstackProbesNuxt()\` from '${MODULE}' to the Nuxt config's modules`,
+  astro: `add \`patchstackProbes()\` from '${MODULE}' to the Astro config's vite.plugins`,
 };
 
 /**
@@ -463,7 +465,6 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     // wrangler bundles node_modules on every deploy: its own build command instruments them first.
     ...(worker && include !== null && deploysWorker(cwd) ? [wireWranglerBuild(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
-    ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
   ];
   return mergeWirings(parts);
 }
@@ -475,15 +476,6 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
  */
 function devServerOriginals(cwd: string, stack: string): boolean {
   return stack === 'express' && conventionalViteConfigs(cwd).length > 0 && hasDependency(cwd, 'vite');
-}
-
-/** Astro's Vite plugins sit under its `vite` key, which is not edited here: a step to do by hand until it is there. */
-function astroDevOriginals(cwd: string): ProbeWiring {
-  const file = EXTENSIONS.map((ext) => `astro.config.${ext}`).find((name) => existsSync(join(cwd, name)));
-  if (file === undefined || read(join(cwd, file)).includes(ORIGINALS_PLUGIN)) return { changed: [], hint: null };
-  const hint = `dormant probes: add \`${ORIGINALS_PLUGIN}()\` from '${MODULE}' to vite.plugins in ${file}, so \`astro dev\` sends the browser the original dependency files`;
-  log(hint);
-  return { changed: [], hint, manual: [hint] };
 }
 
 /**
@@ -509,7 +501,7 @@ export function wranglerWorker(cwd: string, stack: string): boolean {
 }
 
 function wireConfig(cwd: string, kind: Kind, plugin?: string): ProbeWiring {
-  const base = kind === 'vite' ? 'vite.config' : kind === 'next' ? 'next.config' : 'nuxt.config';
+  const base = `${kind}.config`;
   const vite = kind === 'vite' ? conventionalViteConfigs(cwd) : [];
   const file = kind === 'vite' ? vite[0] : EXTENSIONS.map((ext) => `${base}.${ext}`).find((name) => existsSync(join(cwd, name)));
   const ts = sourceCompiler(cwd);
@@ -652,15 +644,36 @@ function nextEdits(ts: Compiler, tree: tsType.SourceFile, file: string): Edit[] 
   ];
 }
 
-/** Vite and Nuxt: append to the `plugins` or `modules` array of the object the config exports. */
-function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt', plugin?: string): Edit[] | null {
+/** A property of an object literal by name: null where it is not there, undefined where it is there more than once or not plainly. */
+function namedProperty(ts: Compiler, node: tsType.ObjectLiteralExpression, key: string): tsType.PropertyAssignment | null | undefined {
+  const props = node.properties.filter(
+    (p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key,
+  );
+  if (props.length === 0) return null;
+  return props.length === 1 && ts.isPropertyAssignment(props[0]!) ? props[0] : undefined;
+}
+
+/**
+ * Vite and Nuxt: append to the `plugins` or `modules` array of the object the config exports. Astro: to
+ * the `plugins` of its `vite` key, which is added where there is none.
+ */
+function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt' | 'astro', plugin?: string): Edit[] | null {
   const found = exported(ts, tree);
   if (!found) return null;
-  const node = configObject(ts, tree, found.node);
+  let node = configObject(ts, tree, found.node);
   if (!node) return null;
-  const key = kind === 'vite' ? 'plugins' : 'modules';
-  const name = plugin ?? (kind === 'vite' ? 'patchstackProbes' : 'patchstackProbesNuxt');
+  const name = plugin ?? (kind === 'nuxt' ? 'patchstackProbesNuxt' : 'patchstackProbes');
   const call = `${name}()`;
+  if (kind === 'astro') {
+    if (node.properties.some((p) => ts.isSpreadAssignment(p))) return null;
+    const vite = namedProperty(ts, node, 'vite');
+    if (vite === undefined) return null;
+    if (vite === null) return [importEdit(ts, tree, name, found.commonjs), { at: node.getStart(tree) + 1, text: ` vite: { plugins: [${call}] },` }];
+    const inner = unwrap(ts, vite.initializer);
+    if (!ts.isObjectLiteralExpression(inner)) return null;
+    node = inner;
+  }
+  const key = kind === 'nuxt' ? 'modules' : 'plugins';
   const props = node.properties.filter(
     (p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key,
   );
@@ -1235,7 +1248,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     ?? (denoCommand !== null && NAMES_INSTRUMENT.test(denoCommand) ? 'deno.json start' : undefined);
   const step = stepIn !== undefined;
   // A config whose only Connect plugin is the one that reads the originals adds no probes.
-  const plugin = EXTENSIONS.flatMap((ext) => [`vite.config.${ext}`, `next.config.${ext}`, `nuxt.config.${ext}`])
+  const plugin = EXTENSIONS.flatMap((ext) => [`vite.config.${ext}`, `next.config.${ext}`, `nuxt.config.${ext}`, `astro.config.${ext}`])
     .some((file) => {
       const text = existsSync(join(cwd, file)) ? read(join(cwd, file)) : '';
       return text.includes(MODULE) && (!text.includes(ORIGINALS_PLUGIN) || /\b(?:patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(text));
@@ -1413,7 +1426,7 @@ function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: s
   const config = (base: string) => EXTENSIONS.map((ext) => `${base}.${ext}`).find((file) => existsSync(join(cwd, file)) && /\b(?:patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(read(join(cwd, file))));
   const script = stepIn !== undefined && stepIn !== 'deno.json start' ? stepIn : undefined;
   const skipped = (name: string) => `the \`${name}\` script (skipped by ${SKIPPED_BY[name] ?? BUILD_SKIPS})`;
-  const vite = config('vite.config');
+  const vite = config('vite.config') ?? config('astro.config');
   const next = config('next.config');
   const guard = nodeGuardWithHooks(cwd);
   let how: string | null = null;
@@ -1695,7 +1708,7 @@ function browserSiblingsLeft(cwd: string): string[] {
   const wired = others.filter((dir) => originalsConfigs(dir).length > 0);
   if (wired.length === 0) return [];
   const addsProbes = (dir: string) => hasInstrumentStep(dir)
-    || ['vite.config', 'next.config', 'nuxt.config'].flatMap((base) => EXTENSIONS.map((ext) => join(dir, `${base}.${ext}`)))
+    || ['vite.config', 'next.config', 'nuxt.config', 'astro.config'].flatMap((base) => EXTENSIONS.map((ext) => join(dir, `${base}.${ext}`)))
       .some((file) => existsSync(file) && /\b(patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(read(file)));
   if (others.some(addsProbes)) return [];
   return wired;
@@ -1718,7 +1731,7 @@ function unwireSibling(dir: string, rel: string): ProbeWiring {
 function unwireOne(cwd: string): ProbeWiring {
   const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwireWranglerBuild(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
   // Whatever is still there after that is in a shape this did not write: say where, never "nothing found".
-  const configs = ['vite.config', 'nuxt.config', 'next.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
+  const configs = ['vite.config', 'nuxt.config', 'next.config', 'astro.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
   const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json'].filter((name) => {
     if (!existsSync(join(cwd, name))) return false;
     return /\b(patchstackProbes|patchstackProbeOriginals|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam|installNodeServerSeam)\b|probes instrument|probes\/register/.test(read(join(cwd, name)));
@@ -1767,6 +1780,23 @@ function unwireOriginals(cwd: string): string[] {
   return unwireArrayConfig(cwd, ORIGINALS_PLUGIN);
 }
 
+/**
+ * `source` with `cuts` taken out, and the plugin's import: found in the syntax tree however it is
+ * formatted, an import or require of Connect's module that brings in `name` alone, with the line it is on.
+ */
+function removeImport(ts: Compiler, tree: tsType.SourceFile, source: string, name: string, cuts: Array<[number, number]>): string {
+  const statement = tree.statements.find((st) => importsOnly(ts, st, name));
+  const all = [...cuts];
+  if (statement) {
+    const start = statement.getStart(tree);
+    const end = source[statement.end] === '\n' ? statement.end + 1 : source.slice(statement.end, statement.end + 2) === '\r\n' ? statement.end + 2 : statement.end;
+    all.push([start, end]);
+  }
+  let out = source;
+  for (const [a, b] of all.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + out.slice(b);
+  return out;
+}
+
 /** Whether `st` imports or requires Connect's probes module for `name` and nothing else. */
 function importsOnly(ts: Compiler, st: tsType.Statement, name: string): boolean {
   const only = (elements: readonly { name: tsType.Node; propertyName?: tsType.Node }[]) =>
@@ -1796,7 +1826,10 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
   const ts = sourceCompiler(cwd);
   if (!ts) return [];
   const changed: string[] = [];
-  const all = [['vite.config', 'patchstackProbes', 'vite'], ['vite.config', ORIGINALS_PLUGIN, 'vite'], ['nuxt.config', 'patchstackProbesNuxt', 'nuxt']] as const;
+  const all = [
+    ['vite.config', 'patchstackProbes', 'vite'], ['vite.config', ORIGINALS_PLUGIN, 'vite'], ['nuxt.config', 'patchstackProbesNuxt', 'nuxt'],
+    ['astro.config', 'patchstackProbes', 'astro'], ['astro.config', ORIGINALS_PLUGIN, 'astro'],
+  ] as const;
   const plugins = all.filter(([, name]) => only === undefined || name === only);
   // Vite: every conventional config that carries the plugin, wherever it sits in Vite's order.
   const files = (base: string): string[] =>
@@ -1807,9 +1840,26 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     const tree = parsedSource(ts, file, source);
     const found = tree && exported(ts, tree);
     if (!tree || !found) continue;
-    const node = configObject(ts, tree, found.node);
+    let node = configObject(ts, tree, found.node);
     if (!node) continue;
-    const key = kind === 'vite' ? 'plugins' : 'modules';
+    // Astro: the `vite` key this added whole goes whole; in one the config had, its `plugins` as for Vite.
+    const vite = kind === 'astro' ? namedProperty(ts, node, 'vite') : null;
+    if (kind === 'astro') {
+      if (!vite) continue;
+      const after = source.slice(vite.end, vite.end + 1) === ',' ? vite.end + 1 : vite.end;
+      if (source.slice(vite.getFullStart(), after) === ` vite: { plugins: [${name}()] },`) {
+        const out = removeImport(ts, tree, source, name, [[vite.getFullStart(), after]]);
+        if (out !== null && !out.includes(name) && parsedSource(ts, file, out)) {
+          writeProjectFileSync(cwd, file, out);
+          changed.push(file);
+        }
+        continue;
+      }
+      const inner = unwrap(ts, vite.initializer);
+      if (!ts.isObjectLiteralExpression(inner)) continue;
+      node = inner;
+    }
+    const key = kind === 'nuxt' ? 'modules' : 'plugins';
     const prop = node.properties.find((p): p is tsType.PropertyAssignment => ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key);
     const array = prop && configArray(ts, prop.initializer);
     if (!prop || !array) continue;
@@ -1830,17 +1880,7 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     } else {
       [from, to] = [element.getStart(tree), elements[1]!.getStart(tree)];
     }
-    // Its import, found in the syntax tree however it is formatted: an import or require of Connect's
-    // module that brings in this name alone, with the line it is on.
-    const statement = tree.statements.find((st) => importsOnly(ts, st, name));
-    const cuts: Array<[number, number]> = [[from, to]];
-    if (statement) {
-      const start = statement.getStart(tree);
-      const end = source[statement.end] === '\n' ? statement.end + 1 : source.slice(statement.end, statement.end + 2) === '\r\n' ? statement.end + 2 : statement.end;
-      cuts.push([start, end]);
-    }
-    let out = source;
-    for (const [a, b] of cuts.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + out.slice(b);
+    const out = removeImport(ts, tree, source, name, [[from, to]]);
     // Only a file that still parses and no longer names the plugin is written.
     if (out.includes(name) || !parsedSource(ts, file, out)) continue;
     writeProjectFileSync(cwd, file, out);

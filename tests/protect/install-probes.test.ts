@@ -49,6 +49,38 @@ describe('protect --probes', () => {
     expect(wireProbes(block, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
   });
 
+  it('add the Vite plugin to an Astro config\'s vite key, which runs its server bundle through Vite, and take it out again', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const shapes = [
+        // No `vite` key: one is added.
+        ["export default defineConfig({ adapter: node({ mode: 'standalone' }) });\n", "export default defineConfig({ vite: { plugins: [patchstackProbes()] }, adapter: node({ mode: 'standalone' }) });\n"],
+        // A `vite` key with plugins of its own.
+        ["export default defineConfig({ vite: { plugins: [tailwind()] }, adapter: node({ mode: 'standalone' }) });\n", "export default defineConfig({ vite: { plugins: [tailwind(), patchstackProbes()] }, adapter: node({ mode: 'standalone' }) });\n"],
+        // A `vite` key without plugins.
+        ["export default defineConfig({ vite: { ssr: { noExternal: ['x'] } } });\n", "export default defineConfig({ vite: { plugins: [patchstackProbes()], ssr: { noExternal: ['x'] } } });\n"],
+        // The config exported through a constant.
+        ["const config = defineConfig({ adapter: node({ mode: 'standalone' }) });\nexport default config;\n", "const config = defineConfig({ vite: { plugins: [patchstackProbes()] }, adapter: node({ mode: 'standalone' }) });\nexport default config;\n"],
+      ];
+      const head = "import { defineConfig } from 'astro/config';\nimport node from '@astrojs/node';\n";
+      for (const [before, after] of shapes) {
+        const dir = app({ 'astro.config.mjs': head + before }, { astro: '5', '@astrojs/node': '9' }, { build: 'astro build', start: 'node dist/server/entry.mjs' });
+        try {
+          expect(wireProbes(dir, 'astro').manual ?? []).toEqual([]);
+          expect(text(dir, 'astro.config.mjs')).toBe(`${head}import { patchstackProbes } from '@patchstack/connect/probes';\n${after}`);
+          expect(wireProbes(dir, 'astro').changed).not.toContain('astro.config.mjs');
+          expect(probeChecks(dir, false).map((check) => check.label)).toContain('probes: added by the Vite build plugin in astro.config.mjs to the server bundle; the dependencies it leaves external by the `build` script (skipped by platform build commands of their own on Vercel, Netlify, Railway, Render and the like)');
+          expect(unwireProbes(dir).changed).toContain('astro.config.mjs');
+          expect(text(dir, 'astro.config.mjs')).toBe(head + before);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('edit a Vite or Nuxt config exported through a constant (`const config = defineConfig({...}); export default config`)', () => {
     const vite = "import { defineConfig } from 'vite'\nimport { tanstackStart } from '@tanstack/react-start/plugin/vite'\n\nconst config = defineConfig({\n  plugins: [\n    tanstackStart(),\n  ],\n})\n\nexport default config\n";
     const dir = app({ 'vite.config.ts': vite });

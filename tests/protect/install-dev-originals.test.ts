@@ -46,17 +46,16 @@ describe('a Vite dev server beside a server in one package', () => {
     }
   });
 
-  it('is a step to do by hand for Astro, whose Vite plugins sit under its vite key', () => {
+  it('is no step of its own for Astro: the build plugin in its vite key sends the browser the originals', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const config = "import { defineConfig } from 'astro/config';\nimport node from '@astrojs/node';\nexport default defineConfig({ output: 'server', adapter: node({ mode: 'standalone' }) });\n";
+    const config = "import { defineConfig } from 'astro/config';\nimport node from '@astrojs/node';\nexport default defineConfig({ output: 'server', vite: { plugins: [patchstackProbeOriginals()] }, adapter: node({ mode: 'standalone' }) });\n";
     const dir = app({ 'astro.config.mjs': config, 'src/pages/index.astro': '<h1>x</h1>\n' }, { astro: '5', '@astrojs/node': '9' }, { dev: 'astro dev', build: 'astro build', start: 'node dist/server/entry.mjs' });
     try {
       const wired = wireProbes(dir, 'astro');
-      expect(wired.manual).toEqual([expect.stringMatching(/patchstackProbeOriginals\(\).*vite\.plugins.*astro\.config\.mjs/)]);
-      expect(text(dir, 'astro.config.mjs')).toBe(config);
-      // Once it is there, the step is no longer listed.
-      writeFileSync(path.join(dir, 'astro.config.mjs'), config.replace("output: 'server',", "output: 'server', vite: { plugins: [patchstackProbeOriginals()] },"));
-      expect(wireProbes(dir, 'astro').manual ?? []).toEqual([]);
+      expect(wired.manual ?? []).toEqual([]);
+      // The plugin that only reads the originals gives way to the one that adds the probes.
+      expect(text(dir, 'astro.config.mjs')).toContain('vite: { plugins: [patchstackProbes()] }');
+      expect(text(dir, 'astro.config.mjs')).not.toContain('patchstackProbeOriginals');
     } finally {
       log.mockRestore();
       rmSync(dir, { recursive: true, force: true });
