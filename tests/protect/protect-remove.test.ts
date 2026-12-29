@@ -400,6 +400,24 @@ describe('protect --remove', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  it('lists a Supabase tunnel in an older layout, which it cannot take out', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', dependencies: { '@tanstack/react-start': '^1' } }, null, 2)}\n`,
+      'src/start.ts': 'import { createStart, createMiddleware } from "@tanstack/react-start";\nexport const startInstance = createStart(() => ({ functionMiddleware: [], requestMiddleware: [] }));\n',
+      'src/integrations/supabase/client.ts': "function createSupabaseFetch(supabaseKey: string) { return (input: RequestInfo, init?: RequestInit) => {\nconst headers = new Headers();\nheaders.set('apikey', supabaseKey);\nreturn fetch(input, { ...init, headers });\n}; }\n",
+    }, { typescript: true });
+    runProtect(dir, { probes: false });
+    const client = join(dir, 'src/integrations/supabase/client.ts');
+    // The tunnel as an earlier release wrote it: one line, its own comment.
+    writeFileSync(client, readFileSync(client, 'utf8').replace(/\n\n {4}\/\/ PATCHSTACK:[\s\S]*?return fetch\(forwarded\);\n {4}\}\n/, "\n    if (typeof window !== 'undefined') { const f = new Request(new URL('/_patchstack/guard', window.location.origin).toString(), new Request(input, init)); f.headers.set('x-ps-target', new Request(input, init).url); return fetch(f); }"));
+    expect(readFileSync(client, 'utf8')).not.toContain('PATCHSTACK:');
+    const removal = removeProtection(dir);
+    expect(readFileSync(client, 'utf8')).toContain('/_patchstack/guard');
+    // A line to do by hand: `protect --remove` exits 1.
+    expect(removal.manual).toEqual([expect.stringContaining("src/integrations/supabase/client.ts: still sends requests through the guard's `/_patchstack/guard` route")]);
+  });
+
   it('removes a guard a comment names, and keeps only the guard a file imports', () => {
     quiet();
     const dir = express();

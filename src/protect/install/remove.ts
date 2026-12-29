@@ -262,6 +262,11 @@ export function removeProtection(cwd: string): RemovalResult {
       return guards.length > 0 || /#region patchstack|from ["'][^"']*patchstack\.next["']/.test(line);
     });
     if (left.length > 0) result.manual.push(`${file}: still uses the guard; remove these lines and the calls they import: ${left.map((line) => line.trim()).join(' | ')}`);
+    // A tunnel to the guard in another layout than the one `protect` writes now (an earlier release's, or
+    // reformatted) sends browser requests to a route that is gone.
+    if (/x-ps-target|\/_patchstack\/guard/.test(code.join('\n'))) {
+      result.manual.push(`${file}: still sends requests through the guard's \`/_patchstack/guard\` route, which is removed; take that tunnel out by hand`);
+    }
   }
 
   // The files protect wrote.
