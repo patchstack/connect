@@ -7,6 +7,8 @@ import { instrumentedCodePresent, probesSwitchedOff } from './core.js';
 import { probeRuntime } from './load.js';
 import { PROBE_CONTRACT_VERSION } from './probe-version.js';
 import { currentRegistry } from './stub.js';
+import { recordedSelfTest } from './self-test.js';
+import { recordedStaleness } from './staleness.js';
 
 /** Sent on rule fetches while probes are installed and enabled: the probe rule format this guard reads. */
 export const PROBE_CAPABILITY = PROBE_CONTRACT_VERSION;
@@ -44,7 +46,8 @@ function digest(text) {
  * What instrumented code this process has loaded, for the rule fetch: `modules=N;packages=K;digest=…;
  * list=a@1.0.0,b@2.1.0`, the list cut to a bound (`truncated=1`) while the digest covers all of it; with
  * none, `modules=0;reason=…`. `list: false` leaves the names out (a guard that opted out of reporting);
- * the counts and the digest still let the service tell one build from another. `legacy=N` counts modules
+ * the counts and the digest still let the service tell one build from another. `selftest=` and `stale=`
+ * are the probe self-test's result and the stale package count, once known. `legacy=N` counts modules
  * an earlier version instrumented, and `blockonly=N` modules the build left out of its patch set: the
  * probes of either take no patch rules until a rebuild. `sourceread=N` counts modules with functions left
  * without a probe because the file reads their source text (the probe map lists them). Null while probes
@@ -53,7 +56,12 @@ function digest(text) {
  */
 export function probeCoverage({ list: withList = true, site: siteSources = null } = {}) {
   if (probesSwitchedOff()) return null;
-  if (!instrumentedCodePresent()) return 'modules=0;reason=no-instrumented-code';
+  // The probe self-test (`selftest=working|not_instrumented|hooks_missing`) once the guard ran it, and how
+  // many instrumented packages changed or were added on disk since `probes instrument` ran (`stale=N`).
+  const selfTest = recordedSelfTest();
+  const staleness = recordedStaleness();
+  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}`;
+  if (!instrumentedCodePresent()) return `modules=0;reason=no-instrumented-code${proof}`;
   let found = null;
   try {
     const ps = probeRuntime();
@@ -61,15 +69,15 @@ export function probeCoverage({ list: withList = true, site: siteSources = null 
   } catch {
     found = null;
   }
-  if (!found) return 'modules=0;reason=no-runtime';
-  if (found.modules === 0) return 'modules=0;reason=no-instrumented-code';
+  if (!found) return `modules=0;reason=no-runtime${proof}`;
+  if (found.modules === 0) return `modules=0;reason=no-instrumented-code${proof}`;
   const all = found.packages.join(',');
   // Which sources gave the site's hostnames and values (`site=bundle+vercel`), or `site=none`: with none, a
   // check on `$site.hosts` stays inconclusive, and the dashboard can ask for the domain.
   // A guard passes the sources it would merge now (`site`); otherwise those of the last rules applied.
   const sources = Array.isArray(siteSources) ? siteSources : found.site;
   const site = Array.isArray(sources) && sources.length > 0 ? sources.map((x) => String(x).replace(/[^A-Za-z0-9:_-]/g, '')).join('+') : 'none';
-  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''}${found.sourceRead > 0 ? `;sourceread=${found.sourceRead}` : ''};site=${site}`;
+  const head = `modules=${found.modules};packages=${found.packages.length};digest=${digest(all)}${found.legacy > 0 ? `;legacy=${found.legacy}` : ''}${found.blockOnly > 0 ? `;blockonly=${found.blockOnly}` : ''}${found.sourceRead > 0 ? `;sourceread=${found.sourceRead}` : ''}${proof};site=${site}`;
   if (!withList) return head;
   const entries = found.packages.map((p) => encodeURIComponent(p).replace(/%40/g, '@'));
   const room = MAX_STATE_CHARS - head.length - ';list='.length - ';truncated=1'.length;

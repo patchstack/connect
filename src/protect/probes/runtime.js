@@ -22,7 +22,7 @@ import { checkCostVaries, checkInheritedParts, checkKeepsState, checkReadsOneArg
 import { parseVersion, satisfies } from './semver.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
-import { instrumentedCodePresent, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
+import { instrumentedCodePresent, isProbeCanary, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
 import { PROVIDED_RUNTIME } from './stub.js';
 import { activationHeader, describeProbeEvent } from './state.js';
 
@@ -750,6 +750,8 @@ export function installProbeRuntime() {
   const addModule = (entry) => {
     const [key, count, prefix, flags, names, fingerprints] = entry;
     if (typeof key !== 'string' || !KEY.test(key) || !Number.isSafeInteger(count) || count < 0 || typeof prefix !== 'string') return;
+    // The self-test's canary is no module of the app's: nothing counts it, and no rule reaches it.
+    if (isProbeCanary(prefix)) return;
     const known = state.modules.get(key);
     if (known) {
       if (known.prefix !== prefix || known.count !== count) conflict(key, known.prefix, prefix);

@@ -37,6 +37,9 @@ const noEmbeddedSources = (options: { sourcesContent?: boolean }): void => {
   options.sourcesContent = false;
 };
 
+/** The probe self-test's canary, copied to `dist/probe-canary.cjs` by `scripts/copy-protect-templates.mjs`. */
+const PROBE_CANARY = '@patchstack/connect/probe-canary';
+
 export default defineConfig([
   {
     entry: { index: 'src/index.ts' },
@@ -80,6 +83,7 @@ export default defineConfig([
     // source with Connect's TypeScript dependency, which stays external. `shims` gives the CommonJS build an
     // `import.meta.url`, which it uses to find the compiler and the webpack loader beside it.
     entry: { probes: 'src/probes/index.ts' },
+    define,
     format: ['esm', 'cjs'],
     dts: true,
     clean: false,
@@ -92,6 +96,7 @@ export default defineConfig([
   {
     // The webpack loader the probes plugin installs, as CommonJS so every webpack version can load it.
     entry: { 'probes-webpack-loader': 'src/probes/webpack-loader.ts' },
+    define,
     format: ['cjs'],
     clean: false,
     shims: true,
@@ -103,6 +108,7 @@ export default defineConfig([
   {
     // `node --import @patchstack/connect/probes/register`: the load-time path on its own.
     entry: { 'probes-register': 'src/probes/register.ts' },
+    define,
     format: ['esm'],
     clean: false,
     sourcemap: true,
@@ -114,6 +120,7 @@ export default defineConfig([
     // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
     // the Next.js server's request seam.
     entry: { 'probes-next': 'src/probes/next.ts' },
+    define,
     format: ['esm'],
     clean: false,
     sourcemap: true,
@@ -166,6 +173,8 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     splitting: true,
+    // The probe self-test's canary stays a file of its own, so it is instrumented like a dependency's.
+    external: [PROBE_CANARY],
     esbuildOptions: (options: { sourcesContent?: boolean; chunkNames?: string }) => {
       noEmbeddedSources(options);
       options.chunkNames = 'protect-chunk-[hash]';
@@ -180,6 +189,7 @@ export default defineConfig([
     format: ['cjs'],
     clean: false,
     sourcemap: true,
+    external: [PROBE_CANARY],
     esbuildOptions: noEmbeddedSources,
     define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('require') },
     target: 'node22',

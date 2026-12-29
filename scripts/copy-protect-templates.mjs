@@ -26,5 +26,10 @@ mkdirSync('dist/protect/runtime', { recursive: true });
 copyFileSync('src/protect/install/runtime/report-listeners.cjs', 'dist/protect/runtime/report-listeners.cjs');
 console.log('copied listener reporter -> dist/protect/runtime/report-listeners.cjs');
 
+// The probe self-test's canary: a file of its own, which every probe path instruments like a dependency's,
+// imported by the protect runtime as `@patchstack/connect/probe-canary`.
+copyFileSync('src/protect/probe-canary.cjs', 'dist/probe-canary.cjs');
+console.log('copied probe canary -> dist/probe-canary.cjs');
+
 // Keep the loader and its ESM facade as separate files for Node resolution.
 cpSync('src/hosted', 'dist/hosted', { recursive: true });

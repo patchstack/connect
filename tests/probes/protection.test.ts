@@ -58,15 +58,18 @@ describe('probe rules delivered with the rule bundle', () => {
     delete (globalThis as any)[announced];
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     try {
+      // The probe self-test says its result once per process, whatever is instrumented.
+      const others = () => info.mock.calls.filter(([line]) => !String(line).startsWith('[patchstack] probe self-test: '));
       const none = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
       await none.stop();
-      expect(info).not.toHaveBeenCalled();
+      expect(others()).toEqual([]);
       loadLib();
       const first = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
       await first.stop();
       const again = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
       await again.stop();
-      expect(info.mock.calls).toEqual([['[patchstack] probe rules active (1 instrumented module)']]);
+      expect(others()).toEqual([['[patchstack] probe rules active (1 instrumented module)']]);
+      expect(info.mock.calls.filter(([line]) => String(line).startsWith('[patchstack] probe self-test: '))).toHaveLength(1);
     } finally {
       info.mockRestore();
       delete (globalThis as any)[announced];

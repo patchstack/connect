@@ -50,6 +50,8 @@ import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
+import { probeSelfTest, recordSelfTest, recordedSelfTest } from './probes/self-test.js';
+import { startStalenessCheck } from './probes/staleness.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
@@ -901,6 +903,7 @@ export async function createProtection(options = {}) {
   };
 
   applyBundle(bundle);
+  if (options.probes !== false) runProbeSelfTest();
   // Where instrumented code loaded with probe rules switched off, nothing links them: said here instead.
   if (probesSwitchedOff() && instrumentedCodeRegistered() && await loadProbeRuntime().then(() => true, () => false)) announceProbes();
 
@@ -4005,6 +4008,33 @@ function announceProbes() {
     // A global scope that takes no new property says it each time a guard is created: still rare.
   }
   console.info(`[patchstack] probe rules active (${modules} instrumented module${modules === 1 ? '' : 's'})`);
+}
+
+const SELF_TEST_NOTES = {
+  working: 'dormant probes in dependency code can fire',
+  not_instrumented: "no dormant probes in this app's dependency code: run the install or build step `protect` added, or `npx @patchstack/connect probes instrument`",
+  hooks_missing: 'dependency code carries probes, but they cannot reach the probe runtime in this process',
+};
+
+/**
+ * The probe self-test, once per Node process, with one line in the app's log, then the check for
+ * dependency code installed since `probes instrument` ran, with a line where it found any. Not during a
+ * Next.js build, and not off Node.
+ */
+function runProbeSelfTest() {
+  if (typeof process === 'undefined' || typeof process.versions?.node !== 'string') return;
+  if (process.env?.NEXT_PHASE === 'phase-production-build' || recordedSelfTest() !== null) return;
+  const result = probeSelfTest();
+  if (!recordSelfTest(result)) return;
+  console.info(`[patchstack] probe self-test: ${result} (${SELF_TEST_NOTES[result]})`);
+  startStalenessCheck(typeof process.cwd === 'function' ? process.cwd() : undefined).then((found) => {
+    const count = found === null ? 0 : found.stale + found.missing;
+    if (count === 0) return;
+    console.warn(
+      `[patchstack] probes stale: ${count} package${count === 1 ? '' : 's'} changed or added since \`probes instrument\` ran (${found.names.join(', ')}${count > found.names.length ? ', …' : ''}); ` +
+        'probe rules do not reach them until the install or build step runs again, or `npx @patchstack/connect probes instrument`',
+    );
+  }, () => {});
 }
 
 /** The answer to a request a probe rule blocked, with no detail. */

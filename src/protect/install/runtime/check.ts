@@ -84,6 +84,16 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
 }
 
 /** The lines the CLI prints. Kept here so what the command says is covered by tests. */
+/**
+ * What the started app's guard said about its dormant probes, read from its log: the probe self-test's
+ * result and how many instrumented packages are stale. Null for either the app did not print.
+ */
+export function probeProof(output: string): { selfTest: string | null; stale: number | null } {
+  const selfTest = /\[patchstack\] probe self-test: (working|not_instrumented|hooks_missing)\b/.exec(output)?.[1] ?? null;
+  const stale = /\[patchstack\] probes stale: (\d+) package/.exec(output)?.[1];
+  return { selfTest, stale: stale === undefined ? null : Number(stale) };
+}
+
 export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
   const lines = ['runtime traversal (--runtime):'];
   if (report.notApplicable !== undefined) return [...lines, `  ${report.notApplicable}`];
@@ -112,6 +122,17 @@ export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
     // is the kind of line people learn to scroll past.
     lines.push(`? runtime traversal could not be established — ${report.reason ?? 'no reason given'}`);
     lines.push('  This is not a failure. The structural checks above still stand on their own.');
+  }
+
+  // The probe self-test runs as the guard starts; it says nothing where the guard did not start, or
+  // where probes are off.
+  const proof = probeProof(report.output);
+  if (proof.selfTest !== null) {
+    const mark = proof.selfTest === 'working' ? '✓' : '✗';
+    lines.push(`probe self-test: ${proof.selfTest} ${mark}`);
+  }
+  if (proof.stale !== null && proof.stale > 0) {
+    lines.push(`probes stale: ${proof.stale} package${proof.stale === 1 ? '' : 's'} changed or added since \`probes instrument\` ran ✗`);
   }
 
   if (report.outcome !== 'proven' && report.output.trim() !== '') {

@@ -278,6 +278,8 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   reads their source text (listed in the probe map with `reason: "source-read"`). `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
   `values:bundle`, `values:local`), or `site=none`: with none, a check on `$site.hosts` is inconclusive.
   A guard created with `reportDetections: false` sends the counts and the digest without the list.
+  `selftest=working|not_instrumented|hooks_missing` and `stale=N` follow the counts (and `reason=`)
+  once the guard has them (see Proof that probes are in place); a reader ignores keys it does not know.
 - An update the guard refuses for its request rules still applies its probe rules (validated one by one),
   its site values and its `probes_off` switch. The guard keeps them in its rule cache beside the request
   rules it kept, apart from those rules' ETag, so the next request still revalidates the kept rules.
@@ -355,6 +357,33 @@ change probes apply once it has loaded, `installProbeRuntime()` and `probeStatus
 a block may reject `fn`'s promise in its own promise chain; pass `awaited: false` in `request` where the
 caller does not. `onBlock(error)` in `request` is called before a block is thrown inside the request, for a
 server that catches errors itself and would otherwise answer something else.
+
+### Proof that probes are in place
+
+Connect ships one file that every probe path instruments like a dependency's, whatever `include` says:
+the canary `dist/probe-canary.cjs`, which the Node guard imports. As it starts, the guard calls the
+canary once with an observer on its probe and logs one line, `[patchstack] probe self-test: <result>`:
+
+- `working`: the canary as this process loaded it carries a probe, and the probe reached the probe runtime.
+- `not_instrumented`: it carries none. The build or install that should add probes did not run on this
+  path (no build plugin in the server bundle, no `probes instrument`, no load-time hooks).
+- `hooks_missing`: it carries a probe, but the probe globals were never set up in this process.
+
+The canary counts as no instrumented module, takes no probe rule, and is called once per process. It
+is not run during a Next.js build or off Node.
+
+`probes instrument` also writes `node_modules/.patchstack-probes/inventory.json`: the Connect version
+that ran, each instrumented package's folder and version, and the app's direct dependencies. In the
+background after the self-test, the guard compares it with what is installed (one read of each listed
+`package.json`, at most 5000) and, when packages were reinstalled at another version, removed, or added
+as dependencies since (where the run covered every dependency), logs
+`[patchstack] probes stale: N packages changed or added since \`probes instrument\` ran (…)`.
+`protect --check --runtime` prints both lines from the started app's log, and the rule fetch's
+`X-Patchstack-Probe-Coverage` header carries them as `selftest=` and `stale=` (below).
+
+A run of `probes instrument` under another Connect version than the one that instrumented the files
+plans every instrumented file again from its kept original, so an upgrade of Connect re-instruments on
+the next install or build (`reinstrumented` in the result lists the packages).
 
 ### The Node server seam
 

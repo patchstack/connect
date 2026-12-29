@@ -49,11 +49,32 @@ import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
 import type { AdvisoryList } from './advisory-list.js';
 
+/** The Connect version, defined by the builds and the test runner from package.json. */
+declare const __PATCHSTACK_CONNECT_VERSION__: string | undefined;
+const CONNECT_VERSION = typeof __PATCHSTACK_CONNECT_VERSION__ === 'string' && __PATCHSTACK_CONNECT_VERSION__ !== '' ? __PATCHSTACK_CONNECT_VERSION__ : 'unknown';
+
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
 const JOURNAL_FILE = 'journal.ndjson';
 /** The settings the files in the journal were instrumented with. */
 const SETTINGS_FILE = 'settings.json';
+/**
+ * What the last run left instrumented, for the guard to compare with what is installed when it starts
+ * (`protect/probes/staleness.js`): the Connect version that ran, each instrumented package's folder and
+ * version, and the application's direct dependencies at the time.
+ */
+export const INVENTORY_FILE = 'inventory.json';
+
+export interface ProbeInventory {
+  /** The Connect version whose transform the files carry. */
+  connect: string;
+  /** Each instrumented package, by its folder relative to `node_modules`: `name@version`. */
+  packages: Record<string, string>;
+  /** The application's direct runtime dependencies when it ran. */
+  dependencies: string[];
+  /** Whether a direct dependency added since would have been instrumented by the run's settings. */
+  everyDependency: boolean;
+}
 // The lock sits beside the journal's folder, not in it: `restore` removes that folder while it still
 // holds the lock, so no other run can start in between and lose its journal.
 const LOCK_FILE = `${DISK_JOURNAL_DIR}.lock`;
@@ -96,6 +117,11 @@ export interface DiskProbeOptions {
   /** Report what would change without writing anything. */
   dryRun?: boolean;
   /**
+   * The Connect version the run records, and compares with the version the files already carrying probes
+   * were instrumented by. Default: this package's version.
+   */
+  connectVersion?: string;
+  /**
    * The packages the API's advisory lookup added to the bundled advisory list (`resolveAdvisoryList`):
    * they join `profile:advisories` and the default patch sites, and those of the `return` tier get return
    * probes. Unset is the bundled list alone.
@@ -133,6 +159,8 @@ export interface DiskProbeResult {
    * (or put back as they were, where they no longer get probes).
    */
   repaired: number;
+  /** Packages re-instrumented from their originals because another Connect version instrumented them. */
+  reinstrumented: string[];
 }
 
 /**
@@ -143,7 +171,8 @@ export interface DiskProbeResult {
  */
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
-  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [], repaired: 0 };
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [], repaired: 0, reinstrumented: [] };
+  const version = options.connectVersion ?? CONNECT_VERSION;
   // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
   // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
   // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
@@ -191,6 +220,16 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     // probes and the next run tries again.
     const sameSettings = earlier === null || earlier === settings;
     let journal: Map<string, JournalEntry> | null = null;
+    // Files another Connect version instrumented (a journal with no inventory is from a version that kept
+    // none) are planned again from their originals with this version's transform.
+    const before = readInventory(root);
+    const upgraded = before !== null ? before.connect !== version : existsSync(join(root, DISK_JOURNAL_DIR, JOURNAL_FILE));
+    // The folder of each package whose files carry probes after this run, for the inventory.
+    const carried = new Map<string, string>();
+    const carries = (file: string, rel: string) => {
+      const folder = relative(root, file.slice(0, file.length - rel.length - 1)).split(sep).join('/');
+      if (folder !== '' && !folder.startsWith('..')) carried.set(folder, '');
+    };
     try {
       // Files an earlier version instrumented with another stub, before anything else.
       result.repaired += repairStubs(root, options, (name, rel) => (selects(name, rel)
@@ -209,7 +248,32 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         }
         const returnProbes = returnProbesFor(name, options.returnProbes, options.advisoryList?.returnProbes);
         const sites = patches(found.name, found.rel);
+        if (bytes.includes(MARKER) && upgraded) {
+          const rel = relative(root, file).split(sep).join('/');
+          const had = (journal ??= readJournal(root)).get(rel);
+          const tier = had === undefined ? null : { patchSites: sites || had.patchSites, returnProbes: returnProbes || had.returnProbes };
+          const again = had === undefined || tier === null ? null : planFromOriginal(root, file, had.hash, { ...tier, trivialFunctions: options.trivialFunctions === true });
+          if (again !== null && had !== undefined && tier !== null) {
+            carries(file, found.rel);
+            if (again.code === bytes.toString('utf8')) {
+              result.already++;
+              continue;
+            }
+            result.instrumented++;
+            result.probes += again.probes;
+            if (!result.reinstrumented.includes(name)) result.reinstrumented.push(name);
+            if (options.dryRun) continue;
+            try {
+              replaceFile(file, again.code);
+              journalLine(root, rel, had.hash, tier);
+            } catch {
+              result.failed.push(file);
+            }
+            continue;
+          }
+        }
         if (bytes.includes(MARKER)) {
+          carries(file, found.rel);
           // Carrying an earlier stub still, its original gone (`repairStubs` did the rest): the stub alone
           // is swapped, the probes and their registration do not depend on its text.
           const swapped = swapEarlierStub(bytes);
@@ -263,6 +327,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           continue;
         }
         const code = renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code;
+        carries(file, found.rel);
         result.instrumented++;
         result.probes += plan.probes.length;
         if (options.dryRun) continue;
@@ -277,6 +342,17 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         }
       }
       if (earlier !== null && earlier !== settings && result.already > alreadyBefore) result.settingsChanged = true;
+      if (!options.dryRun && existsSync(join(root, DISK_JOURNAL_DIR))) {
+        writeInventory(root, {
+          connect: version,
+          packages: Object.fromEntries([...carried.keys()].sort().flatMap((folder) => {
+            const id = installedPackage(join(root, ...folder.split('/')));
+            return id === null ? [] : [[folder, id]];
+          })),
+          dependencies: directDependencies(root, options.appDir),
+          everyDependency: include === undefined || include === '*' || include.includes('*'),
+        });
+      }
       if (!options.dryRun && (earlier === null || (earlier !== settings && !result.settingsChanged)) && existsSync(join(root, DISK_JOURNAL_DIR))) {
         // What the files here were instrumented with, for a later run to compare with. Kept as it was while
         // files with the earlier settings remain: `probes restore` clears it.
@@ -932,3 +1008,46 @@ function readJournal(root: string): Map<string, JournalEntry> {
 function sha256(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
+
+/** The inventory the last run here wrote, or null. */
+export function readInventory(root: string): ProbeInventory | null {
+  try {
+    const found = JSON.parse(readFileSync(join(root, DISK_JOURNAL_DIR, INVENTORY_FILE), 'utf8')) as Partial<ProbeInventory>;
+    return typeof found.connect === 'string' && found.packages !== null && typeof found.packages === 'object' ? (found as ProbeInventory) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeInventory(root: string, inventory: ProbeInventory): void {
+  try {
+    writeFileSync(join(root, DISK_JOURNAL_DIR, INVENTORY_FILE), `${JSON.stringify(inventory)}\n`);
+  } catch {
+    // The guard then reports no staleness: the files themselves are instrumented as they should be.
+  }
+}
+
+/** `name@version` of the package in `folder`, or null. */
+function installedPackage(folder: string): string | null {
+  try {
+    const manifest = JSON.parse(readFileSync(join(folder, 'package.json'), 'utf8')) as { name?: unknown; version?: unknown };
+    return typeof manifest.name === 'string' && typeof manifest.version === 'string' ? `${manifest.name}@${manifest.version}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The direct runtime dependencies of the application(s) a run instruments for. */
+function directDependencies(root: string, appDir?: string | readonly string[]): string[] {
+  const bases = typeof appDir === 'object' ? [...appDir] : [appDir ?? dirname(root)];
+  const names = new Set<string>();
+  for (const base of bases) {
+    try {
+      for (const name of runtimeDependencies(JSON.parse(readFileSync(join(base, 'package.json'), 'utf8')) as Record<string, unknown>)) names.add(name);
+    } catch {
+      // No manifest: nothing to compare later.
+    }
+  }
+  return [...names].sort();
+}
+
