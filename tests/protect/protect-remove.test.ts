@@ -320,6 +320,41 @@ describe('protect --remove', () => {
     expect(removal.manual).toEqual([expect.stringContaining('patchstack/rules.json: there is no record of what protect or setup wrote to it')]);
   });
 
+  it.each([
+    ['commonjs', "const express = require('express');", 'const { patchstackMiddleware } = require("./patchstack/guard.cjs");', "const {patchstackMiddleware} = require('./patchstack/guard.cjs')"],
+    ['module', "import express from 'express';", 'import { patchstackMiddleware } from "./patchstack/guard.js";', "import {patchstackMiddleware} from './patchstack/guard.js'"],
+  ])('takes out a guard import written without spaces inside the braces (%s)', (type, head, written, reformatted) => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', type, dependencies: { express: '^5.0.0' } }, null, 2)}\n`,
+      'server.js': `${head}\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n`,
+    });
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    const server = join(dir, 'server.js');
+    expect(readFileSync(server, 'utf8')).toContain(written);
+    writeFileSync(server, readFileSync(server, 'utf8').replace(written, reformatted));
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('keeps the guard while a file still imports it, and says which', () => {
+    quiet();
+    const dir = express();
+    runProtect(dir, { probes: false });
+    writeFileSync(join(dir, 'worker.js'), "const guard = require('./patchstack/guard.cjs');\nmodule.exports = guard;\n");
+    const removal = removeProtection(dir);
+    expect(existsSync(join(dir, 'patchstack/guard.cjs'))).toBe(true);
+    expect(existsSync(join(dir, 'patchstack/rules.json'))).toBe(true);
+    expect(readFileSync(join(dir, 'server.js'), 'utf8')).not.toContain('patchstack');
+    // Lines to do by hand: `protect --remove` exits 1.
+    expect(removal.manual).toEqual([
+      expect.stringContaining("worker.js: still uses the guard; remove these lines and the calls they import: const guard = require('./patchstack/guard.cjs');"),
+      expect.stringContaining('patchstack/guard.cjs: left in place while the files above still import it'),
+    ]);
+  });
+
   it('keeps patchstack.rules.json while a file in another folder imports it', () => {
     quiet();
     const dir = project({

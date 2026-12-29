@@ -94,7 +94,9 @@ function unchangedNextGuard(cwd: string, file: string, ts: typeof tsType | null)
 // The registration block `protect` puts after the app's body parser ends in a line break of its own.
 const REGISTRATION = /\n\/\/ #region patchstack \(managed by patchstack-connect protect[^\n]*\n[^\n]*\n\/\/ #endregion patchstack\n(?=\n)/g;
 const REGION = /\n[ \t]*\/\/ #region (patchstack(?:-guard|-function-guard)?) \(managed by patchstack-connect protect[^\n]*\n[\s\S]*?\n[ \t]*\/\/ #endregion \1(?=\n|$)/g;
-const IMPORT_LINE = /^(?:import \{ ([\w$, ]+) \} from |const \{ ([\w$, ]+) \} = require\()["']([^"']+)["']\)?;?[ \t]*$/;
+const IMPORT_LINE = /^(?:import\s*\{\s*([\w$,\s]+?)\s*\}\s*from\s*|const\s*\{\s*([\w$,\s]+?)\s*\}\s*=\s*require\(\s*)["']([^"']+)["']\s*\)?;?[ \t]*$/;
+// Any module specifier on a line: an import, an export from, a require or a dynamic import.
+const SPECIFIER = /(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*|^\s*import\s*)["']([^"']+)["']/g;
 
 /** The source without the managed blocks and the guard imports nothing else in it uses any more. */
 function unwireRegions(source: string, isGuard: (specifier: string) => boolean): string {
@@ -205,6 +207,7 @@ export function removeProtection(cwd: string): RemovalResult {
   };
 
   // The app's own files: the wiring comes out first, so the files it pointed at can go after.
+  let referenced = false;
   for (const file of files) {
     if (!SOURCE.test(file) || [...guardFiles].includes(file) || /(^|\/)patchstack\.next\.[jt]s$/.test(file)) continue;
     const full = join(cwd, file);
@@ -241,8 +244,9 @@ export function removeProtection(cwd: string): RemovalResult {
       result.changed.push(file);
     }
     const left = next.split('\n').filter((line) => {
-      const imported = IMPORT_LINE.exec(line);
-      return (imported && isGuardIn(file)(imported[3]!)) || /#region patchstack|from ["'][^"']*patchstack\.next["']/.test(line);
+      const guard = [...line.matchAll(SPECIFIER)].some((match) => isGuardIn(file)(match[1]!));
+      if (guard) referenced = true;
+      return guard || /#region patchstack|from ["'][^"']*patchstack\.next["']/.test(line);
     });
     if (left.length > 0) result.manual.push(`${file}: still uses the guard; remove these lines and the calls they import: ${left.map((line) => line.trim()).join(' | ')}`);
   }
@@ -252,7 +256,11 @@ export function removeProtection(cwd: string): RemovalResult {
   const guardDirs = new Set<string>();
   for (const guard of guardFiles) {
     const templates = GUARD_TEMPLATES[basename(guard)]!;
-    if (unchangedTemplate(cwd, guard, templates)) {
+    // A file the wiring did not come out of still imports the guard: it stays until that line goes.
+    if (referenced) {
+      keptDirs.add(dirname(guard));
+      result.manual.push(`${guard}: left in place while the files above still import it; delete it after them`);
+    } else if (unchangedTemplate(cwd, guard, templates)) {
       rmSync(join(cwd, guard));
       result.removed.push(guard);
       guardDirs.add(dirname(guard));
