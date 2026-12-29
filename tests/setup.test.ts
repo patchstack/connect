@@ -97,6 +97,29 @@ describe('wireBuildScripts', () => {
     );
   });
 
+  it('runs the scan and map once a build where protect put its probe steps around an npm build', () => {
+    writePackage({ scripts: { build: 'patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument' } });
+    wireBuildScripts(cwd, 'npm');
+    const scripts = readPackage().scripts;
+    expect(scripts.build).toBe('patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument');
+    expect(scripts.prebuild).toBe('patchstack-connect scan && patchstack-connect map --upload');
+  });
+
+  it('runs the scan and map only inline where an npm build generates code before the bundler', () => {
+    writePackage({ scripts: { build: 'node generate.js && vite build' } });
+    wireBuildScripts(cwd, 'npm');
+    expect(readPackage().scripts.build).toBe('patchstack-connect scan && node generate.js && patchstack-connect map --upload && vite build');
+    expect(readPackage().scripts.prebuild).toBeUndefined();
+    expect(wireBuildScripts(cwd, 'npm').changed).toBe(false);
+  });
+
+  it('adds no inline scan where an npm prebuild already runs it', () => {
+    writePackage({ scripts: { build: 'node generate.js && vite build', prebuild: 'patchstack-connect scan && patchstack-connect map --upload' } });
+    wireBuildScripts(cwd, 'npm');
+    expect(readPackage().scripts.build).toBe('node generate.js && vite build');
+    expect(readPackage().scripts.prebuild).toBe('patchstack-connect scan && patchstack-connect map --upload');
+  });
+
   it('is idempotent', () => {
     writePackage({ scripts: { build: 'vite build' } });
 

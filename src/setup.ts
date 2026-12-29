@@ -201,15 +201,17 @@ export function wireBuildScripts(
     Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
   } else {
-    // The scan clears a previous map identity. It has to precede any existing prebuild command because
-    // that command may create and upload the new map which the bundled guard should retain.
-    const prebuild = finishWithMap(prependHook(scripts.prebuild, SCAN_COMMAND));
+    // The scan and map run once a build. Where the build script runs steps of its own before the bundler
+    // (a code generator), they go inline: scan first, map immediately before the bundler. Otherwise they
+    // go in prebuild, the scan ahead of any existing prebuild command, which may create and upload the
+    // map the bundled guard should retain. The probe steps the installer added do not make the build a
+    // chain of its own, and wherever a previous run put them, they stay.
+    const inline = build.includes(SCAN_COMMAND) || (!scripts.prebuild?.includes(SCAN_COMMAND)
+      && splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes (?:instrument|restore)\b/.test(part)).length > 1);
+    const chained = inline ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) : null;
+    const nextBuild = chained ?? build;
+    const prebuild = chained !== null ? scripts.prebuild : finishWithMap(prependHook(scripts.prebuild, SCAN_COMMAND));
     const postbuild = appendHook(scripts.postbuild, MARK_BUILD_COMMAND);
-    // npm's prebuild runs before an inline code generator. Re-map immediately before the known
-    // bundler as well; the scan prefix makes this explicit build chain a binding lifecycle.
-    // A `probes instrument` step the installer added does not make the build a chain of its own.
-    const nextBuild = splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes instrument\b/.test(part)).length > 1
-      ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) ?? build : build;
     if (
       prebuild === scripts.prebuild &&
       postbuild === scripts.postbuild &&
@@ -224,7 +226,7 @@ export function wireBuildScripts(
     }
     Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
-    scripts.prebuild = prebuild;
+    if (prebuild !== undefined) scripts.prebuild = prebuild;
     scripts.postbuild = postbuild;
   }
 
