@@ -14,6 +14,7 @@ import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { recordTsconfigEdit } from './remove.js';
+import { recordRulesFile } from './rules-record.js';
 import {
   stripComments,
   maskStringContents,
@@ -141,6 +142,7 @@ export function scaffoldGeneric(
   const rulesDst = join(dst, 'rules.json');
   if (opts.demo || !existsSync(rulesDst)) {
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), rulesDst);
+    recordRulesFile(cwd, rulesDst);
     changed.push(`${dir}/rules.json`);
   }
   if (guardFile.endsWith('.ts')) {

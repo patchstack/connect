@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import { runProtect } from '../../src/protect/install/index.js';
 import { unwireProbes } from '../../src/protect/install/probes.js';
 import { removeProtection } from '../../src/protect/install/remove.js';
+import { writeBundledRules } from '../../src/bundled-rules.js';
+import { applyBuildStamp, applyManifestChecksum } from '../../src/build-stamp.js';
 
 // `protect --remove` takes out what `protect` put in: the tree afterwards is the tree before, byte for byte.
 
@@ -254,7 +256,7 @@ describe('protect --remove', () => {
     expect(readFileSync(join(dir, 'config/patchstack/rules.json'), 'utf8')).toBe(own);
     expect(readFileSync(rules, 'utf8')).toBe(own);
     expect(existsSync(join(dir, 'patchstack/guard.cjs'))).toBe(false);
-    expect(removal.manual.join('\n')).toContain('patchstack/rules.json: not as protect or setup wrote it');
+    expect(removal.manual.join('\n')).toContain('patchstack/rules.json: edited since protect or setup wrote it');
   });
 
   it('keeps resolveJsonModule while an edited TypeScript guard that needs it stays', () => {
@@ -274,18 +276,48 @@ describe('protect --remove', () => {
     expect(removal.manual.join('\n')).toContain('src/patchstack/guard.ts: edited since protect wrote it');
   });
 
-  it('removes a rules file an earlier release wrote', () => {
+  const express = (): string => project({
+    'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' } }, null, 2)}\n`,
+    'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
+  });
+
+  it('keeps a rules file edited since protect wrote it, and says so', () => {
     quiet();
-    const dir = project({
-      'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' } }, null, 2)}\n`,
-      'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
-    });
+    const dir = express();
     runProtect(dir, { probes: false });
-    // The comment 0.6.1 wrote, with rules of its own.
-    writeFileSync(join(dir, 'patchstack/rules.json'), JSON.stringify({ _comment: 'Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset.', firewall: [] }));
+    const rules = join(dir, 'patchstack/rules.json');
+    const edited = JSON.parse(readFileSync(rules, 'utf8')) as { firewall: unknown[] };
+    edited.firewall.push({ id: 'own-rule', title: 'The project\'s own rule' });
+    writeFileSync(rules, JSON.stringify(edited, null, 2));
+    const removal = removeProtection(dir);
+    expect(existsSync(rules)).toBe(true);
+    expect(existsSync(join(dir, 'patchstack/guard.cjs'))).toBe(false);
+    // A line to do by hand: `protect --remove` exits 1.
+    expect(removal.manual).toEqual([expect.stringContaining('patchstack/rules.json: edited since protect or setup wrote it')]);
+  });
+
+  it('removes a rules file as protect wrote it, with build stamps and after setup refreshed it', () => {
+    quiet();
+    const dir = express();
+    runProtect(dir, { probes: false });
+    expect(writeBundledRules(dir, { firewall: [{ id: 'site-rule', title: 'A site rule' }] }, null, Date.now())).toBe('written');
+    expect(applyBuildStamp(dir, 'abc1234').kind).toBe('stamped');
+    expect(applyManifestChecksum(dir, '0123456789ab').kind).toBe('stamped');
     const removal = removeProtection(dir);
     expect(removal.manual).toEqual([]);
     expect(existsSync(join(dir, 'patchstack'))).toBe(false);
+  });
+
+  it('keeps a rules file an earlier release wrote, which has no record to check it against', () => {
+    quiet();
+    const dir = express();
+    runProtect(dir, { probes: false });
+    // As 0.6.1 left it: its comment, rules of its own, and no record of them.
+    rmSync(join(dir, 'patchstack/protect-edits.json'));
+    writeFileSync(join(dir, 'patchstack/rules.json'), JSON.stringify({ _comment: 'Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset.', firewall: [] }));
+    const removal = removeProtection(dir);
+    expect(existsSync(join(dir, 'patchstack/rules.json'))).toBe(true);
+    expect(removal.manual).toEqual([expect.stringContaining('patchstack/rules.json: there is no record of what protect or setup wrote to it')]);
   });
 
   it('keeps patchstack.rules.json while a file in another folder imports it', () => {

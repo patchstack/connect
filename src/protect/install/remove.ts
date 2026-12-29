@@ -12,15 +12,9 @@ import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { read, templatesDir } from './util.js';
 import { sourceCompiler } from './syntax.js';
+import { EDITS_FILE, readEdits, rulesDigest, updateEdits } from './rules-record.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
-
-/** Where `protect` records an edit to a file it did not write, so that removal can take back exactly that. */
-const EDITS_FILE = 'protect-edits.json';
-
-interface Edits {
-  tsconfig?: { inserted: string; at: number };
-}
 
 export interface RemovalResult {
   /** Files edited back to what they were. */
@@ -37,8 +31,7 @@ export function recordTsconfigEdit(cwd: string, guardDir: string, before: string
   while (at < before.length && before[at] === after[at]) at++;
   const inserted = after.slice(at, at + after.length - before.length);
   if (after.slice(0, at) + after.slice(at + inserted.length) !== before) return;
-  const file = join(cwd, guardDir, EDITS_FILE);
-  writeProjectFileSync(cwd, file, `${JSON.stringify({ tsconfig: { inserted, at } } satisfies Edits, null, 2)}\n`);
+  updateEdits(cwd, join(cwd, guardDir), (edits) => ({ ...edits, tsconfig: { inserted, at } }));
 }
 
 const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.svelte-kit', '.vercel', '.netlify', '.turbo', '.cache', 'coverage', 'dist', 'build', 'out']);
@@ -159,6 +152,32 @@ function writtenRulesFile(path: string): boolean {
   }
 }
 
+/**
+ * Whether the rules file at `rel` can go: deleted only where its digest is the one recorded when `protect`
+ * or `setup` last wrote it; otherwise the line to do by hand. A file in a `patchstack` directory without a
+ * record (earlier releases kept none) could have been edited since, so it is kept. Elsewhere, where no
+ * record is kept, the file's comment names it.
+ */
+function removeRulesFile(cwd: string, rel: string, recorded: Map<string, string>, result: RemovalResult): void {
+  const full = join(cwd, rel);
+  if (basename(dirname(rel)) !== 'patchstack') {
+    if (writtenRulesFile(full)) {
+      rmSync(full);
+      result.removed.push(rel);
+    } else result.manual.push(`${rel}: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
+    return;
+  }
+  const digest = recorded.get(rel);
+  if (digest !== undefined && rulesDigest(read(full)) === digest) {
+    rmSync(full);
+    result.removed.push(rel);
+  } else if (digest !== undefined) {
+    result.manual.push(`${rel}: edited since protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
+  } else {
+    result.manual.push(`${rel}: there is no record of what protect or setup wrote to it (earlier releases kept none), so it was left in place; delete it if you have not edited it and nothing uses it`);
+  }
+}
+
 function removeEmptyDir(path: string): boolean {
   try {
     if (readdirSync(path).length > 0) return false;
@@ -243,12 +262,21 @@ export function removeProtection(cwd: string): RemovalResult {
     }
   }
   const tsconfig = join(cwd, 'tsconfig.json');
+  // The rules files' digests, by path, read before their records go.
+  const recorded = new Map<string, string>();
+  for (const dir of dirs) {
+    try {
+      for (const [name, digest] of Object.entries(readEdits(join(cwd, dir, EDITS_FILE)).rules ?? {})) recorded.set(`${dir}/${name}`, digest);
+    } catch {
+      // An unreadable record names no file: the rules files there are kept.
+    }
+  }
   for (const dir of dirs) {
     const record = join(cwd, dir, EDITS_FILE);
     // An edited guard kept here still imports its rules, which needs the option it turned on.
     if (existsSync(record) && !keptDirs.has(dir)) {
       try {
-        const edits = JSON.parse(read(record)) as Edits;
+        const edits = readEdits(record);
         const edit = edits.tsconfig;
         if (edit && existsSync(tsconfig)) {
           const text = read(tsconfig);
@@ -267,12 +295,7 @@ export function removeProtection(cwd: string): RemovalResult {
       result.removed.push(`${dir}/${EDITS_FILE}`);
     }
     const rules = join(cwd, dir, 'rules.json');
-    if (guardDirs.has(dir) && !keptDirs.has(dir) && existsSync(rules)) {
-      if (writtenRulesFile(rules)) {
-        rmSync(rules);
-        result.removed.push(`${dir}/rules.json`);
-      } else result.manual.push(`${dir}/rules.json: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
-    }
+    if (guardDirs.has(dir) && !keptDirs.has(dir) && existsSync(rules)) removeRulesFile(cwd, `${dir}/rules.json`, recorded, result);
     removeEmptyDir(join(cwd, dir));
   }
   for (const file of files) {
@@ -289,12 +312,8 @@ export function removeProtection(cwd: string): RemovalResult {
     const full = join(cwd, file);
     if (basename(file) !== 'patchstack.rules.json' || !existsSync(full)) continue;
     if (files.some((other) => SOURCE.test(other) && existsSync(join(cwd, other)) && read(join(cwd, other)).includes('patchstack.rules.json'))) continue;
-    if (!writtenRulesFile(full)) {
-      result.manual.push(`${file}: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
-      continue;
-    }
-    rmSync(full);
-    result.removed.push(file);
+    removeRulesFile(cwd, file, recorded, result);
+    if (basename(dirname(file)) === 'patchstack') removeEmptyDir(join(cwd, dirname(file)));
   }
 
   // A compiled copy of a guard that is gone, left in build output by a build that does not clean it.

@@ -15,6 +15,7 @@ import {
 import { matchesGuardTemplate } from '../template-match.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
+import { recordRulesFile } from '../rules-record.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 
 const TEMPLATE = 'react-router-guard.server.ts';
@@ -115,6 +116,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const rulesAbs = join(cwd, rulesRel(rootRel));
   if (opts.demo || !existsSync(rulesAbs)) {
     copyProjectFileSync(cwd, join(templatesDir(), opts.demo ? 'demo-rules.json' : 'rules.json'), rulesAbs);
+    recordRulesFile(cwd, rulesAbs);
     changed.push(rulesRel(rootRel));
   }
 
