@@ -170,6 +170,12 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     const { dir, remove } = scratchDir('verify-hooks');
     try {
       app(dir, readFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.js'), 'utf8'));
+      // No `probes instrument` step and no record: the guard installs no hooks, and missing probes fail.
+      expect(verifyProbes(dir).loadTimeHooks).toBe(false);
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      // The step `protect` writes into the scripts turns the hooks on, whether or not it ever ran.
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { postinstall: 'patchstack-connect probes instrument --best-effort' } }));
       const report = verifyProbes(dir);
       expect(report.packages.size).toBe(0);
       expect(report.loadTimeHooks).toBe(true);
@@ -187,6 +193,12 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
       writeFileSync(join(dir, '.patchstackrc.json'), JSON.stringify({ probes: { enabled: false } }));
       expect(verifyProbes(dir).loadTimeHooks).toBe(false);
       expect(cli(['probes', 'verify', dir]).status).toBe(1);
+
+      // A record that turns them on, with no step, counts too.
+      writeFileSync(join(dir, 'package.json'), JSON.stringify(manifest));
+      writeFileSync(join(dir, '.patchstackrc.json'), JSON.stringify({ probes: { enabled: true } }));
+      expect(verifyProbes(dir).loadTimeHooks).toBe(true);
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
     } finally {
       remove();
     }

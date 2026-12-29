@@ -32,7 +32,8 @@ export interface ProbeVerifyReport {
   truncated: boolean;
   /**
    * An unbundled guard here imports the protect build, which installs the load-time hooks as it loads
-   * (`probes-guard.cjs` ships beside it), and the project has not turned probes off: the dependencies get
+   * (`probes-guard.cjs` ships beside it), and the project turns them on (a `probes instrument` step, or
+   * `probes.enabled` in .patchstackrc.json) and not off: the dependencies get
    * their probes as the server loads them, so files without probes on disk are expected.
    */
   loadTimeHooks: boolean;
@@ -56,14 +57,20 @@ const GUARD_HOOKS = /\bstartGuardProbeRules\b/;
 /** Imported from the installed package, not inlined by a bundler (a bundle starts without the hooks). */
 const CONNECT_IMPORT = /(?:from\s*|require\(\s*)["']@patchstack\/connect\/protect["']/;
 
-/** `"probes": { "enabled": false }` in .patchstackrc.json, which `protect --no-probes` records and the hooks honour. */
-function probesTurnedOff(dir: string): boolean {
+/**
+ * Whether the guard's hooks run for the app in `dir`: they need a `probes instrument` step in its
+ * package.json or `"probes": { "enabled": true }` in .patchstackrc.json (`PATCHSTACK_PROBES=1`, the third
+ * way, is the deployment's environment, which this cannot see), and `"enabled": false` turns them off.
+ */
+function hooksEnabled(dir: string): boolean {
+  let enabled: unknown;
   try {
-    const rc = JSON.parse(readFileSync(join(dir, '.patchstackrc.json'), 'utf8')) as { probes?: { enabled?: unknown } };
-    return rc.probes?.enabled === false;
+    enabled = (JSON.parse(readFileSync(join(dir, '.patchstackrc.json'), 'utf8')) as { probes?: { enabled?: unknown } }).probes?.enabled;
   } catch {
-    return false;
+    enabled = undefined;
   }
+  if (enabled === false) return false;
+  return enabled === true || ownInstrumentStep(dir) !== null;
 }
 
 function packageOfPrefix(prefix: string): { name: string; rel: string } | null {
@@ -181,7 +188,7 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
   };
   visit(dir);
   report.canary = canaryInstrumented ? 'instrumented' : canarySeen ? 'not_instrumented' : 'absent';
-  report.loadTimeHooks = guardWithHooks && hooksShipped && !probesTurnedOff(dir);
+  report.loadTimeHooks = guardWithHooks && hooksShipped && hooksEnabled(dir);
   report.includedMissing = includedDependencies(dir).filter((name) => !report.packages.has(name));
   return report;
 }
