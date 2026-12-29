@@ -50,7 +50,7 @@ import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
-import { probeSelfTest, recordSelfTest, recordedSelfTest } from './probes/self-test.js';
+import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
 import { startStalenessCheck } from './probes/staleness.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
@@ -4045,8 +4045,11 @@ function runProbeSelfTest() {
   if (result === 'working' && typeof countPreloaded === 'function' && countPreloaded() > 0) result = 'partial';
   // And those the probe rules target that loaded without probes.
   if (result === 'working' && globalThis[Symbol.for('@patchstack/connect.unprobedRulePackages')] > 0) result = 'partial';
+  // And the code that serves requests, where it runs from a bundle the canary is not in.
+  const bundle = result === 'working' ? uninstrumentedEntryBundle() : null;
+  if (bundle !== null) result = 'partial';
   if (!recordSelfTest(result)) return;
-  console.info(`[patchstack] probe self-test: ${result} (${SELF_TEST_NOTES[result]})`);
+  console.info(`[patchstack] probe self-test: ${result} (${bundle === null ? SELF_TEST_NOTES[result] : `the start entry ${bundle} bundles dependency code with no probes: build it with the Connect build plugin, or run \`probes instrument\` before the bundler`})`);
   // The guard's load-time hooks instrument dependencies as they load: nothing on disk is stale for them.
   if (globalThis[Symbol.for('@patchstack/connect.probeHooksInstalled')] === true) return;
   startStalenessCheck(typeof proc.cwd === 'function' ? proc.cwd() : undefined).then((found) => {

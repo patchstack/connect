@@ -373,7 +373,11 @@ canary once with an observer on its probe and logs one line, `[patchstack] probe
 - `partial`: working, but the guard's load-time hooks counted packages that loaded before them and carry
   no probes, or that probe rules target and loaded without probes (see "How probes get into the
   production build"): the guard's import is not first in the entry, an ES module entry imports them
-  statically, or a rule arrived after its package loaded.
+  statically, or a rule arrived after its package loaded. Also where the start entry (`node <file>`) is a
+  bundle of dependency code outside node_modules (128 KiB or more, or with a bundler's notes on the
+  `node_modules` files it inlines) with no instrumented function in it: the canary loads from
+  node_modules, so it can carry a probe while the code that serves requests carries none, as after a
+  rollup or webpack build the step ran after, or a bundler run without the step.
 
 The canary counts as no instrumented module, takes no probe rule, and is called once per process. It
 is not run during a Next.js build or off Node.

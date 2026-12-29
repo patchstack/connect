@@ -1,0 +1,105 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
+import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
+import { repoRoot, scratchDir } from './helpers.js';
+
+// The self-test where the server runs from a bundle of its dependencies. The canary loads from
+// node_modules, where `probes instrument` gave it a probe, so on its own it says `working` whatever the
+// bundle carries: a bundle with no probe in it must make that `partial`, minified or not, with the guard
+// inside the bundle or outside it; a bundle the build plugin instrumented stays `working`.
+//
+// Needs `npm run build` first (the package's `dist`).
+const built = existsSync(join(repoRoot, 'dist', 'protect.js')) && existsSync(join(repoRoot, 'dist', 'probe-canary.cjs'));
+
+const GUARD = [
+  "import { createProtection } from '@patchstack/connect/protect';",
+  "import rules from './rules.json' with { type: 'json' };",
+  "export const protection = await createProtection({ rules, mode: 'block' });",
+].join('\n');
+
+const SERVER = [
+  "import { protection } from './patchstack/guard.mjs';",
+  "import { run } from 'big-dep';",
+  'console.log(run(3));',
+  'await protection.stop();',
+].join('\n');
+
+/** A dependency large enough that a bundle of it is one by size alone: many small functions, as a framework is. */
+function bigDep(): string {
+  const lines = ["'use strict';"];
+  for (let i = 0; i < 2500; i++) lines.push(`function step${i}(value) { if (typeof value !== 'number') throw new TypeError('step${i}: ' + typeof value); return value + ${i % 7}; }`);
+  lines.push(`exports.run = function run(value) { let out = value; ${Array.from({ length: 2500 }, (_, i) => `out = step${i}(out);`).join(' ')} return out; };`);
+  return lines.join('\n');
+}
+
+describe.skipIf(!built)('the probe self-test where the server runs from a bundle', () => {
+  const scratch = scratchDir('self-test-bundle');
+  const dir = scratch.dir;
+
+  beforeAll(() => {
+    const connect = join(dir, 'node_modules', '@patchstack', 'connect');
+    mkdirSync(connect, { recursive: true });
+    cpSync(join(repoRoot, 'package.json'), join(connect, 'package.json'));
+    cpSync(join(repoRoot, 'dist'), join(connect, 'dist'), { recursive: true, filter: (src) => !src.endsWith('.map') });
+    symlinkSync(join(repoRoot, 'node_modules', 'typescript'), join(dir, 'node_modules', 'typescript'));
+    const dep = join(dir, 'node_modules', 'big-dep');
+    mkdirSync(dep, { recursive: true });
+    writeFileSync(join(dep, 'package.json'), JSON.stringify({ name: 'big-dep', version: '1.0.0', main: 'index.js' }));
+    writeFileSync(join(dep, 'index.js'), bigDep());
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, type: 'module', dependencies: { '@patchstack/connect': '*', 'big-dep': '1.0.0' } }));
+    mkdirSync(join(dir, 'patchstack'), { recursive: true });
+    writeFileSync(join(dir, 'patchstack', 'guard.mjs'), GUARD);
+    cpSync(join(repoRoot, 'src', 'protect', 'templates', 'rules.json'), join(dir, 'patchstack', 'rules.json'));
+    writeFileSync(join(dir, 'server.mjs'), SERVER);
+  });
+  afterAll(() => scratch.remove());
+
+  /** Bundle the server from the original files (with the plugin or without it), then instrument node_modules, as `protect` wires the step after a bundler. */
+  async function bundle(name: string, options: { minify?: boolean; plugin?: boolean; guardExternal?: boolean }): Promise<string> {
+    const esbuild = await import('esbuild');
+    const outfile = join(dir, `${name}.mjs`);
+    // `probes restore` before the bundler, as the build script runs it.
+    restoreOnDisk(dir);
+    await esbuild.build({
+      entryPoints: [join(dir, 'server.mjs')], bundle: true, platform: 'node', format: 'esm', target: 'node22', outfile,
+      absWorkingDir: dir, logLevel: 'silent', minify: options.minify === true,
+      external: ['typescript', '@patchstack/connect', ...(options.guardExternal ? ['./patchstack/*'] : [])],
+      plugins: options.plugin ? [patchstackProbesEsbuild({ include: ['*'] }) as never] : [],
+    });
+    instrumentOnDisk(dir);
+    return outfile;
+  }
+
+  /** The self-test line the started bundle logs. */
+  function selfTest(file: string): string {
+    const run = spawnSync(process.execPath, [file], {
+      cwd: dir, encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, PATCHSTACK_TELEMETRY: 'off', PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', NODE_OPTIONS: '' },
+    });
+    const out = `${run.stdout}${run.stderr}`;
+    return /\[patchstack\] probe self-test: [^\n]*/.exec(out)?.[0] ?? out;
+  }
+
+  it('is partial for a minified bundle with no probes, the guard inside it', async () => {
+    const line = selfTest(await bundle('plain-min', { minify: true }));
+    expect(line).toMatch(/^\[patchstack\] probe self-test: partial \(the start entry .*plain-min\.mjs bundles dependency code with no probes/);
+  }, 120_000);
+
+  it('is partial for a bundle with no probes, the guard outside it, minified or not', async () => {
+    expect(selfTest(await bundle('external-min', { minify: true, guardExternal: true }))).toMatch(/probe self-test: partial \(the start entry/);
+    expect(selfTest(await bundle('external', { guardExternal: true }))).toMatch(/probe self-test: partial \(the start entry/);
+  }, 120_000);
+
+  it('is working for the same bundle the build plugin instrumented, minified included', async () => {
+    expect(selfTest(await bundle('plugin-min', { minify: true, plugin: true }))).toMatch(/probe self-test: working/);
+    expect(selfTest(await bundle('plugin', { plugin: true }))).toMatch(/probe self-test: working/);
+  }, 120_000);
+
+  it('is working for the server run unbundled from node_modules', () => {
+    instrumentOnDisk(dir);
+    expect(selfTest(join(dir, 'server.mjs'))).toMatch(/probe self-test: working/);
+  }, 120_000);
+});

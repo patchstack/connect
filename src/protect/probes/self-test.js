@@ -4,7 +4,8 @@
 // Connect is. Called once with a known value while an observer sits on its entry probe, it gives one of:
 //   - `working`: the canary carries a probe and the observer saw the call;
 //   - `partial` (recorded by the guard, never returned here): working, but the guard's load-time hooks
-//     counted packages that loaded before them and carry no probes;
+//     counted packages that loaded before them and carry no probes, or the start entry is a bundle of
+//     dependency code with no probe in it (`uninstrumentedEntryBundle`);
 //   - `not_instrumented`: the canary as loaded carries no probe, so neither, most likely, does the rest of
 //     the app's dependency code on this path (no `probes instrument`, no build plugin, no load-time hooks);
 //   - `hooks_missing`: the canary carries a probe, but its probe global was never defined (the registry
@@ -77,6 +78,36 @@ export function probeSelfTest(fn = canaryFunction()) {
     }
   }
   return fired ? 'working' : 'hooks_missing';
+}
+
+/** Size from which a start entry outside node_modules is taken for a bundle of dependency code. */
+const BUNDLE_SIZE = 128 * 1024;
+/** Bundler notes on inlined dependency files: esbuild's `// node_modules/…`, webpack's `./node_modules/…` ids. */
+const BUNDLE_NOTES = /\/\/ node_modules\/|["'(\s]\.\/node_modules\//;
+
+/**
+ * The start entry (`node <file>`), where it is a bundle of dependency code that carries no probe: a file
+ * outside node_modules of at least `BUNDLE_SIZE`, or with a bundler's notes on the dependency files it
+ * inlines, with no instrumented function in it. The canary loads from node_modules, so it can pass while
+ * the code that serves requests runs from such a bundle without probes. Its path, or null (on Node
+ * without `process.getBuiltinModule`, too). Reads the file once; never throws.
+ */
+export function uninstrumentedEntryBundle() {
+  try {
+    const proc = globalThis.process;
+    const entry = proc?.argv?.[1];
+    const fs = typeof proc?.getBuiltinModule === 'function' ? proc.getBuiltinModule('node:fs') : null;
+    if (typeof entry !== 'string' || !fs) return null;
+    const file = fs.realpathSync(entry);
+    if (/[\\/]node_modules[\\/]/.test(file)) return null;
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024 * 1024) return null;
+    const text = fs.readFileSync(file, 'utf8');
+    if (ENTRY_FLAG.test(text)) return null;
+    return stat.size >= BUNDLE_SIZE || BUNDLE_NOTES.test(text) ? file : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The self-test result this process recorded, or null before one ran. */
