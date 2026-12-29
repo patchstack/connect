@@ -97,6 +97,15 @@ function tomlBuild(lines: string[]): { header: number; line: number; value: stri
  */
 const tomlString = (value: string, literal: boolean) => (literal && !/['\n\r]/.test(value) ? `'${value}'` : JSON.stringify(value));
 
+/**
+ * The line of a top-level dotted `build.command = …` or inline `build = { … }` before the first table, or
+ * -1. Such a build is not edited: a `[build]` table beside it would not be valid TOML.
+ */
+function tomlTopLevelBuild(lines: string[]): number {
+  const firstTable = lines.findIndex((line) => TOML_TABLE.test(line));
+  return lines.slice(0, firstTable < 0 ? lines.length : firstTable).findIndex((line) => /^\s*build\s*[.=]/.test(line));
+}
+
 /** A Worker: a wrangler config that names a `main` script. */
 export function deploysWorker(cwd: string): boolean {
   const file = wranglerConfig(cwd);
@@ -120,6 +129,8 @@ export function wranglerBuildCommand(cwd: string): string | null {
   const text = read(join(cwd, file));
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
+    const topLevel = tomlTopLevelBuild(lines);
+    if (topLevel >= 0) return lines[topLevel]!;
     const found = tomlBuild(lines);
     if (!found || found.line < 0) return null;
     if (found.value !== null) return found.value;
@@ -174,6 +185,8 @@ export function wireWranglerBuild(cwd: string, include: string): { changed: stri
   let out: string | null;
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
+    const topLevel = tomlTopLevelBuild(lines);
+    if (topLevel >= 0) return STEP.test(lines[topLevel]!) ? { changed: [], hint: null } : manual(file, step);
     const found = tomlBuild(lines);
     if (found && found.line >= 0) {
       if (found.value === null) return STEP.test(lines.slice(found.line).join('\n')) ? { changed: [], hint: null } : manual(file, step);
@@ -221,7 +234,10 @@ export function unwireWranglerBuild(cwd: string): string[] {
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
     const at = tomlBuild(lines);
-    if (!at || at.line < 0 || at.value === null) return [];
+    if (tomlTopLevelBuild(lines) >= 0 || !at || at.line < 0 || at.value === null) {
+      log(`dormant probes: remove \`${found[0]}\` from the build command in ${file} by hand`);
+      return [];
+    }
     if (rest) lines[at.line] = `command = ${tomlString(rest, at.literal)}`;
     else {
       lines.splice(at.line, 1);

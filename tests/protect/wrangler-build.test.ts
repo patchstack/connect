@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -76,6 +76,47 @@ describe("wrangler's build command", () => {
     expect(wired.changed).not.toContain('wrangler.toml');
     expect(text(dir, 'wrangler.toml')).toBe(original);
     expect(wired.hint).toContain('wrangler.toml has a build command this cannot edit safely');
+  });
+
+  it.each([
+    ['a dotted build.command', 'name = "app"\nmain = "src/index.ts"\nbuild.command = "npm run codegen"\n\n[vars]\nA = "1"\n'],
+    ['an inline build table', 'name = "app"\nmain = "src/index.ts"\nbuild = { command = "npm run codegen" }\n\n[vars]\nA = "1"\n'],
+  ])('leaves alone a wrangler.toml whose build is %s before the first table, says what to add, and reads it', (_name, original) => {
+    const dir = worker({ 'wrangler.toml': original });
+    const wired = wireProbes(dir, 'generic');
+    expect(wired.changed).not.toContain('wrangler.toml');
+    expect(text(dir, 'wrangler.toml')).toBe(original);
+    expect(wired.hint).toContain('wrangler.toml has a build command this cannot edit safely');
+    expect(wranglerBuildCommand(dir)).toContain('npm run codegen');
+    // Added there by hand, the step is found by --check and left alone by a second run.
+    const byHand = original.replace('"npm run codegen"', `'${STEP} && npm run codegen'`);
+    writeFileSync(join(dir, 'wrangler.toml'), byHand);
+    expect(wireProbes(dir, 'generic').changed).not.toContain('wrangler.toml');
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: '`wrangler deploy` bundles instrumented dependencies (wrangler.toml)', ok: true }));
+    // Removal leaves it too, and says so.
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
+    try {
+      expect(unwireProbes(dir).changed).not.toContain('wrangler.toml');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(text(dir, 'wrangler.toml')).toBe(byHand);
+    expect(logs.join('\n')).toContain('from the build command in wrangler.toml by hand');
+  });
+
+  it('says what to remove by hand from a multi-line TOML build command', () => {
+    const original = `name = "app"\nmain = "src/index.ts"\n[build]\ncommand = \"\"\"\n${STEP} && npm run codegen\n\"\"\"\n`;
+    const dir = worker({ 'wrangler.toml': original });
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { logs.push(String(line)); });
+    try {
+      expect(unwireProbes(dir).changed).not.toContain('wrangler.toml');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(text(dir, 'wrangler.toml')).toBe(original);
+    expect(logs.join('\n')).toContain('from the build command in wrangler.toml by hand');
   });
 
   it('leaves a wrangler config with no Worker (no main) alone', () => {
