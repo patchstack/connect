@@ -64,7 +64,7 @@ import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 export const INSTRUMENTED_HEADER = ['/*patchstack', 'instrumented*/'].join(':');
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 12;
+export const TRANSFORM_VERSION = 13;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
