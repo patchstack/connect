@@ -208,7 +208,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     `  • Node / Connect:   app.use(patchstackMiddleware)                          // before any body parser`,
     `  • Koa:              app.use(bodyParser()); app.use(patchstackKoa);   // after the body parser, before the routes`,
     `  • Node http:        http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))`,
-    '    (patchstackHeadersMiddleware leaves the body to the app: rules on the request body do not apply there;',
+    '    (patchstackHeadersMiddleware leaves the body to the app: rule conditions on the request body do not apply there;',
     '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
     entries.length

@@ -234,7 +234,7 @@ describe('what counts as the generic guard being wired', () => {
     const plan = wiringPlan(cwd, 'src/patchstack');
     expect(plan).toContain('http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))');
     expect(plan).toContain('app.use(bodyParser()); app.use(patchstackKoa);');
-    expect(plan).toContain('rules on the request body do not apply there');
+    expect(plan).toContain('rule conditions on the request body do not apply there');
     expect(genericVerify(cwd).wired).toBe(true);
     // Building the policy alone screens nothing.
     const startupOnly = scaffolded({
