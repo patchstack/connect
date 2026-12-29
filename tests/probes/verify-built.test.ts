@@ -99,6 +99,28 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     expect(run.stdout).toContain('probes NOT verified ✗');
   });
 
+  it('judges the built output, not the installed canary, where a build beside node_modules carries probes', async () => {
+    const { dir, remove } = scratchDir('verify-output');
+    try {
+      app(dir, GUARD_INLINED);
+      const esbuild = await import('esbuild');
+      await esbuild.build({
+        entryPoints: [join(dir, 'server.mjs')], bundle: true, platform: 'node', format: 'esm', target: 'node22',
+        outfile: join(dir, '.output', 'server', 'index.mjs'), absWorkingDir: dir, logLevel: 'silent',
+        external: ['typescript', '@patchstack/connect/*'], plugins: [patchstackProbesEsbuild({ include: ['*'] })] as never[],
+      });
+      // node_modules was not instrumented: its canary carries no probe, and the build does not hold it.
+      const report = verifyProbes(dir);
+      expect(report.canary).toBe('absent');
+      expect(probeVerifyPassed(report)).toBe(true);
+      // Where no built output carries probes, the installed canary is the one the app calls.
+      rmSync(join(dir, '.output'), { recursive: true });
+      expect(verifyProbes(dir).canary).toBe('not_instrumented');
+    } finally {
+      remove();
+    }
+  });
+
   it('passes on an unbundled app after `probes instrument`, and fails once its rules file is gone', () => {
     const { dir, remove } = scratchDir('verify-disk');
     try {

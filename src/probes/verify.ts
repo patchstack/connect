@@ -324,6 +324,10 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
   const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
   let canaryInstrumented = false;
   let canarySeen = false;
+  // The installed copy (`node_modules` at the top of the folder), and whether built output beside it carries
+  // probes: where it does, the app runs that output, and the installed canary is not the one it calls.
+  let canaryInstalled = false;
+  let builtInstrumented = false;
   let guardWithHooks = false;
   let hooksShipped = false;
   const guards: string[] = [];
@@ -355,7 +359,11 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
     if (rel.endsWith(HOOKS_FILE)) hooksShipped = true;
     // Dependency code: a node_modules, or a bundle whose bundler noted the packages in it.
     if (!dependencyCode && (IN_NODE_MODULES.test(rel) || BUNDLED_NOTE.test(source))) dependencyCode = true;
-    if (source.includes(CANARY_FUNCTION) || basename(rel) === basename(PROBE_CANARY.rel)) canarySeen = true;
+    const installed = rel.startsWith('node_modules/');
+    if (source.includes(CANARY_FUNCTION) || basename(rel) === basename(PROBE_CANARY.rel)) {
+      if (installed) canaryInstalled = true;
+      else canarySeen = true;
+    }
     if (isInstrumented(source)) {
       const seen = new Set<string>();
       for (const match of source.matchAll(REGISTRATION)) {
@@ -367,6 +375,7 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
         }
         // A bundle registers many files of one package: count files, not bundles.
         const key = `${pkg.name}\u0000${pkg.rel}`;
+        if (!installed) builtInstrumented = true;
         if (seen.has(key)) continue;
         seen.add(key);
         report.packages.set(pkg.name, (report.packages.get(pkg.name) ?? 0) + 1);
@@ -465,7 +474,7 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
     }
   };
   visit(dir);
-  report.canary = canaryInstrumented ? 'instrumented' : canarySeen ? 'not_instrumented' : 'absent';
+  report.canary = canaryInstrumented ? 'instrumented' : canarySeen || (canaryInstalled && !builtInstrumented) ? 'not_instrumented' : 'absent';
   // Node's module hooks: Bun and Deno run none.
   report.loadTimeHooks = report.runtime === null && ((guardWithHooks && hooksShipped && hooksEnabled(dir)) || startsWithHooks(dir));
   // A walk stopped at its limit may not have reached the importing file.
