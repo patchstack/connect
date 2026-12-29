@@ -3110,7 +3110,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     return 0;
   }
   if (action === 'verify') {
-    const { formatProbeVerify, probeVerifyPassed, probeVerifyVerdict, verifyProbes } = await import('./probes/verify.js');
+    const { formatProbeVerify, probeVerifyOutcome, probeVerifyVerdict, verifyProbes } = await import('./probes/verify.js');
     const report = verifyProbes(dir);
     // With --runtime the started app's self-test decides the probes: only `working` passes. The static
     // lines are read in its light, since probes the guard adds as the app loads are on no file.
@@ -3133,7 +3133,10 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       }
     }
     for (const line of [...formatProbeVerify(report, selfTest), ...runtimeLines, probeVerifyVerdict(report, selfTest)]) console.log(line);
-    if (!probeVerifyPassed(report, selfTest)) return 1;
+    // `unknown`: nothing here showed probes or their absence; `2`, could not be established.
+    const outcome = probeVerifyOutcome(report, selfTest);
+    if (outcome === 'failed') return 1;
+    if (outcome === 'unknown') return 2;
     console.log('This shows the probes are in these files. Verify the folder you deploy after its final install; to confirm one rule, send a request to a route that uses its package.');
     return unestablished ?? 0;
   }

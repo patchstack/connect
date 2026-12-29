@@ -1047,13 +1047,16 @@ function wirePnpStart(cwd: string, stack: string): ProbeWiring {
 // --- Deno: `probes instrument` before the start task ------------------------------------------------------
 
 /**
- * The step before the start task, pinned to the Connect version the app has installed (or, where none is
- * there yet, the one running this), so a start never fetches a newer, unreviewed release to run with
- * every permission.
+ * The step before the start task: the CLI the app installed in node_modules (`denoInstalledStep`), or,
+ * before it is there, `npm:` pinned to the version the app lists (else the one running this), so a start
+ * never fetches a newer, unreviewed release to run with every permission.
  */
 const denoStep = (version: string) => `deno run -A npm:@patchstack/connect@${version} probes instrument --best-effort`;
+/** Connect's CLI as the app installed it: run from there, the step is the code installed, not a published copy. */
+const INSTALLED_CLI = './node_modules/@patchstack/connect/dist/cli.js';
+const denoInstalledStep = `deno run -A ${INSTALLED_CLI} probes instrument --best-effort`;
 /** The step as this, or an earlier unpinned version, wrote it, at the start of the task. */
-const DENO_WRITTEN = /^deno run -A npm:@patchstack\/connect(?:@[0-9A-Za-z.+-]+)? probes instrument --best-effort && /;
+const DENO_WRITTEN = /^deno run -A (?:npm:@patchstack\/connect(?:@[0-9A-Za-z.+-]+)?|\.\/node_modules\/@patchstack\/connect\/dist\/cli\.js) probes instrument --best-effort && /;
 const DENO_HINT =
   'dormant probes for Deno: with `"nodeModulesDir": "auto"` (or "manual") in deno.json, run ' +
   `\`${denoStep('<version>')}\` (the installed @patchstack/connect version) after each \`deno install\` and before the ` +
@@ -1133,7 +1136,7 @@ function wireDenoStart(cwd: string): ProbeWiring {
   if (!config) return manual();
   const command = denoStartCommand(config);
   const version = connectVersion(cwd);
-  const step = version !== null ? denoStep(version) : null;
+  const step = existsSync(join(cwd, INSTALLED_CLI)) ? denoInstalledStep : version !== null ? denoStep(version) : null;
   if (command !== null && NAMES_INSTRUMENT.test(command)) {
     // A step this or an earlier version wrote, unpinned or pinned to another version, takes today's pin.
     const written = DENO_WRITTEN.exec(command);
@@ -1298,6 +1301,13 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       hint: 'the probes must be on disk: run `npx @patchstack/connect probes instrument` after the final install (an install with `--ignore-scripts` skips a postinstall step)',
       said: `the start command runs ${runtimeName}, where the guard's load-time hooks do not run. Run \`npx @patchstack/connect probes instrument\` after the final install.` }]
     : [];
+  // package.json's own start script running Deno skips the deno.json start task and the step in it.
+  const pkgStart = [scripts.start, scripts.serve].find((v): v is string => typeof v === 'string' && v.trim() !== '');
+  if (runtime === 'deno' && stepIn === 'deno.json start' && pkgStart !== undefined && !/\bdeno\s+task\s+start\b/.test(pkgStart) && !instrumented && !plugin) {
+    runtimeGap.push({ group: 'probes', label: 'the start script runs the deno.json start task, which runs `probes instrument`', ok: false, deploy: true,
+      hint: `package.json's start script runs \`${pkgStart}\` itself, so the step in the deno.json start task never runs and nothing on disk carries probes: start with \`deno task start\`, or run \`npx @patchstack/connect probes instrument\` after the install`,
+      said: 'package.json\'s start script skips the deno.json start task, and its `probes instrument` step. Start with `deno task start`.' });
+  }
   // In an ES module entry, the hooks come after the static imports: a deploy that skips the step still misses those.
   const guardCovers = guardFile !== undefined && !esmGuard(cwd, guardFile);
   // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
@@ -1353,15 +1363,15 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       if (!bundle) return [];
       const label = `the start script's entry ${bundle.file} carries probes for what it bundles`;
       if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
-      const fix = `it bundles ${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
-      // A bundle from before the wiring: the build script now instruments before it bundles, or the
-      // bundle is older than package.json. The next build answers it.
-      const parts = typeof scripts.build === 'string' ? scripts.build.split(' && ') : [];
-      const stepAt = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
-      const bundleAt = parts.findIndex(NODE_BUNDLE);
-      const stale = (stepAt >= 0 && bundleAt > stepAt) || mtimeMs(join(cwd, bundle.file)) < mtimeMs(join(cwd, 'package.json'));
-      if (stale) return [{ group: 'probes', label, ok: false, optional: true, hint: `${bundle.file} was built before the probe step was wired: rebuild to confirm` }];
-      return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${bundle.file} ${fix.slice(3)}.` }];
+      const what = bundle.packages.length > 0 ? `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}` : 'the guard and its dependencies';
+      const fix = bundle.unreadable === true
+        ? 'it is a bundle with no notes of what it holds (minified or webpack production output) and no probes, and the server runs that file, not node_modules: build it with a Connect build plugin, or run `npx @patchstack/connect probes verify --runtime`'
+        : `it bundles ${what} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
+      // What ships until the next build: a bundle older than package.json (built before the wiring) fails
+      // too, with a note to rebuild.
+      const stale = mtimeMs(join(cwd, bundle.file)) < mtimeMs(join(cwd, 'package.json'));
+      const hint = stale ? `${fix}; it was built before package.json last changed, so rebuild and check again` : fix;
+      return [{ group: 'probes', label, ok: false, deploy: true, ...(bundle.unreadable === true ? { unverifiable: true } : {}), hint, said: `${bundle.file} ${fix.slice(3)}.` }];
     })(),
     // Worded for the state it reports, so a `!` line says what is missing rather than what is there.
     { group: 'probes', label: carriesNow ? 'node_modules carries probes now' : 'node_modules carries no probes yet', ok: carriesNow, optional: true,

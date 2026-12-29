@@ -918,6 +918,14 @@ describe('protect --probes', () => {
     wireProbes(fresh, 'generic');
     const own = JSON.parse(readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8')).version;
     expect(JSON.parse(text(fresh, 'deno.json')).tasks.start).toBe(`deno run -A npm:@patchstack/connect@${own} probes instrument --best-effort && deno run -A main.ts`);
+    // Once installed, the step runs the installed CLI, not a published copy of the same version; the pinned step moves to it.
+    mkdirSync(path.join(fresh, 'node_modules', '@patchstack', 'connect', 'dist'), { recursive: true });
+    writeFileSync(path.join(fresh, 'node_modules', '@patchstack', 'connect', 'dist', 'cli.js'), '');
+    expect(wireProbes(fresh, 'generic').changed).toEqual(['deno.json']);
+    expect(JSON.parse(text(fresh, 'deno.json')).tasks.start).toBe('deno run -A ./node_modules/@patchstack/connect/dist/cli.js probes instrument --best-effort && deno run -A main.ts');
+    expect(wireProbes(fresh, 'generic').changed).toEqual([]);
+    expect(unwireProbes(fresh).changed).toEqual(['deno.json']);
+    expect(JSON.parse(text(fresh, 'deno.json')).tasks.start).toBe('deno run -A main.ts');
   });
 
   it('merge the hook into an existing register(), and take it out again', () => {

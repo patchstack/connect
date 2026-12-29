@@ -410,6 +410,17 @@ describe('zip archives in probes verify', () => {
     }
   });
 
+  it('does not hold more than its cap of inflated text from one archive', () => {
+    const { dir, remove } = scratchDir('verify-zip-cap');
+    try {
+      writeFileSync(join(dir, 'big.zip'), zip({ 'a.js': 'x'.repeat(600), 'b.js': 'y'.repeat(600) }, true));
+      expect(readZip(join(dir, 'big.zip'), Infinity, 1000)).toBeNull();
+      expect(readZip(join(dir, 'big.zip'), Infinity, 2000)!.size).toBe(2);
+    } finally {
+      remove();
+    }
+  });
+
   it('inflates no more JavaScript entries than it is asked for', () => {
     const { dir, remove } = scratchDir('verify-zip-limit');
     try {
@@ -492,7 +503,9 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       expect(report.rules).toEqual([{ file: 'patchstack/guard.js', ok: true, how: './rules.json beside it' }]);
       const run = cli(['probes', 'verify', dir]);
       expect(run.stdout).toContain('? no dependency code in this folder');
-      expect(run.status).toBe(0);
+      // Nothing here shows probes, or their absence: could not be established.
+      expect(run.stdout).toContain('probes could not be established ?');
+      expect(run.status).toBe(2);
       // A bundle whose bundler noted the dependencies in it is dependency code: without probes it fails.
       writeFileSync(join(dir, 'main.js'), '// node_modules/tiny-dep/index.js\nfunction start() {}\nimport "./patchstack/guard.js";\n');
       expect(verifyProbes(dir).dependenciesElsewhere).toBe(false);
@@ -544,6 +557,43 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       // On disk, the probes run under any runtime.
       instrumentOnDisk(dir, {});
       expect(cli(['probes', 'verify', dir]).status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
+  it('fails a folder that is not there, or holds no JavaScript', () => {
+    const { dir, remove } = scratchDir('verify-empty');
+    try {
+      const missing = cli(['probes', 'verify', join(dir, 'nope')]);
+      expect(missing.stdout).toContain('no such folder');
+      expect(missing.status).toBe(1);
+      const empty = cli(['probes', 'verify', dir]);
+      expect(empty.stdout).toContain('no JavaScript files here');
+      expect(empty.status).toBe(1);
+    } finally {
+      remove();
+    }
+  });
+
+  it('cannot pass a start bundle it cannot read, and fails one that inlines the guard without probes', () => {
+    const { dir, remove } = scratchDir('verify-unnoted-bundle');
+    try {
+      app(dir, GUARD_BESIDE);
+      instrumentOnDisk(dir, {});
+      withScripts(dir, { start: 'NODE_ENV=production node dist/server.cjs' });
+      mkdirSync(join(dir, 'dist'), { recursive: true });
+      // Webpack production output: no notes of the packages in it, and no probes.
+      writeFileSync(join(dir, 'dist', 'server.cjs'), `(()=>{var __webpack_modules__={1:e=>{e.exports=function(t){return String(t).toUpperCase()}}};${'var x=1;'.repeat(300)}})();\n`);
+      const report = verifyProbes(dir);
+      expect(report.entryBundle).toEqual({ file: 'dist/server.cjs', packages: [], instrumented: false, unreadable: true });
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("? the start script's entry dist/server.cjs is a bundle with no notes");
+      expect(run.status).toBe(2);
+      // The guard inlined in it, without probes: the dependencies are in it too, and carry none.
+      writeFileSync(join(dir, 'dist', 'server.cjs'), `const rules = { rules: [{ id: "ps-fallback-sql" }] };\nmodule.exports = rules;\n`);
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/server.cjs', packages: [], instrumented: false });
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
     } finally {
       remove();
     }

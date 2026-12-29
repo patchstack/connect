@@ -38,31 +38,43 @@ describe('the start script\'s bundled entry in protect --check', () => {
   });
 });
 
-describe('a bundled entry built before the probe step was wired', () => {
+describe('a bundled entry and when it was built', () => {
   const ESBUILD = 'esbuild server.js --bundle --platform=node --outfile=dist/server.js';
   const ENTRY_LINE = (dir: string) => probeChecks(dir, true).find((c) => c.label.startsWith("the start script's entry"));
-
-  it('is a note to rebuild where the build script instruments before it bundles', () => {
-    const dir = project({ build: `patchstack-connect probes restore --best-effort && patchstack-connect probes instrument --best-effort && ${ESBUILD}`, start: 'node dist/server.js' });
+  const built = (scripts: Record<string, string>, entry = ENTRY) => {
+    const dir = project(scripts);
     mkdirSync(join(dir, 'dist'), { recursive: true });
-    writeFileSync(join(dir, 'dist', 'server.js'), ENTRY);
-    const line = ENTRY_LINE(dir);
-    expect(line).toMatchObject({ ok: false, optional: true });
-    expect(line?.deploy).toBeUndefined();
-    expect(line?.hint).toContain('rebuild to confirm');
-  });
+    writeFileSync(join(dir, 'dist', 'server.js'), entry);
+    return dir;
+  };
 
-  it('is a note to rebuild where the bundle is older than package.json', () => {
-    const dir = project({ build: ESBUILD, start: 'node dist/server.js' });
-    mkdirSync(join(dir, 'dist'), { recursive: true });
-    writeFileSync(join(dir, 'dist', 'server.js'), ENTRY);
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(join(dir, 'dist', 'server.js'), old, old);
-    expect(ENTRY_LINE(dir)).toMatchObject({ ok: false, optional: true });
-    // Built after it, the bundle is current: a deploy line.
+  it('fails a bundle built after the wiring without probes, though the build script instruments before it bundles', () => {
+    const dir = built({ build: `patchstack-connect probes restore --best-effort && patchstack-connect probes instrument --best-effort && ${ESBUILD}`, start: 'node dist/server.js' });
     const now = new Date(Date.now() + 60_000);
     utimesSync(join(dir, 'dist', 'server.js'), now, now);
-    expect(ENTRY_LINE(dir)).toMatchObject({ ok: false, deploy: true });
+    const line = ENTRY_LINE(dir);
+    expect(line).toMatchObject({ ok: false, deploy: true });
+    expect(line?.hint).not.toContain('rebuild');
+  });
+
+  it('fails a bundle older than package.json too, with a note to rebuild', () => {
+    const dir = built({ build: ESBUILD, start: 'node dist/server.js' });
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(join(dir, 'dist', 'server.js'), old, old);
+    const line = ENTRY_LINE(dir);
+    expect(line).toMatchObject({ ok: false, deploy: true });
+    expect(line?.hint).toContain('rebuild and check again');
+  });
+
+  it('cannot pass a bundle with no notes to read and no probes, and reads the file behind an environment prefix', () => {
+    const minified = `${'var a=1;'.repeat(400)}\nmodule.exports=a;\n`;
+    const dir = built({ build: 'webpack --mode production --target node', start: 'NODE_ENV=production node dist/server.js' }, minified);
+    expect(ENTRY_LINE(dir)).toMatchObject({ ok: false, deploy: true, unverifiable: true });
+    writeFileSync(join(dir, 'dist', 'server.js'), `${minified}__patchstack_probes.r("k", 1, "lodash@4.17.21:lodash.js:");\n`);
+    expect(ENTRY_LINE(dir)).toMatchObject({ ok: true });
+    // A plain server file that is not a bundle says nothing here.
+    writeFileSync(join(dir, 'dist', 'server.js'), "const express = require('express');\nexpress().listen(3000);\n");
+    expect(ENTRY_LINE(dir)).toBeUndefined();
   });
 });
 
@@ -79,6 +91,16 @@ describe('a start command under Bun or Deno in protect --check', () => {
     for (const [start, name] of [['bun server.js', 'Bun'], ['bun run server.js', 'Bun'], ['deno run -A server.js', 'Deno']] as const) {
       expect(gap(guarded(start), false)).toMatchObject({ label: `the start command runs ${name}, where the guard's load-time hooks do not run`, ok: false, deploy: true });
     }
+  });
+
+  it('is a deploy line where package.json starts Deno itself, skipping the deno.json task\'s step', () => {
+    const dir = project({ start: 'deno run -A main.ts' });
+    writeFileSync(join(dir, 'deno.json'), JSON.stringify({ nodeModulesDir: 'auto', tasks: { start: 'deno run -A ./node_modules/@patchstack/connect/dist/cli.js probes instrument --best-effort && deno run -A main.ts' } }));
+    const skipped = (instrumented: boolean) => probeChecks(dir, instrumented).find((c) => c.label.startsWith('the start script runs the deno.json start task'));
+    expect(skipped(false)).toMatchObject({ ok: false, deploy: true });
+    expect(skipped(true)).toBeUndefined();
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', scripts: { start: 'deno task start' } }));
+    expect(skipped(false)).toBeUndefined();
   });
 
   it('says nothing where node_modules carries the probes, or where Node starts the app', () => {

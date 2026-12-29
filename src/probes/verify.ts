@@ -24,7 +24,9 @@ export interface ProbeVerifyReport {
    * The file the start script runs (`node <file>`), where it is a bundle of dependencies outside
    * node_modules: the server runs that, so probes in node_modules do not reach the packages inside it.
    */
-  entryBundle?: { file: string; packages: string[]; instrumented: boolean };
+  entryBundle?: { file: string; packages: string[]; instrumented: boolean; unreadable?: true };
+  /** `dir` is not a folder that exists. */
+  missing?: true;
   /** Files read (JavaScript only). */
   files: number;
   /** Instrumented packages, Connect's canary left out, with the number of instrumented files of each. */
@@ -71,6 +73,8 @@ const SKIP_DIRS = new Set(['.git', '.cache']);
 const MAX_FILES = 200_000;
 const MAX_BYTES = 32 * 1024 * 1024;
 const MAX_ZIP_BYTES = 512 * 1024 * 1024;
+/** The most text inflated out of one archive. */
+const MAX_ZIP_INFLATED = 256 * 1024 * 1024;
 /** The ID prefix argument of a probe registration: `__patchstack_probes.r("<key>", <count>, "<prefix>"`. */
 const REGISTRATION = /__patchstack_probes\.r\(\s*(["'`])[^"'`]*\1\s*,\s*\d+\s*,\s*(["'`])([^"'`]+)\2/g;
 /** A guard reading its fallback rules from a file beside it. */
@@ -160,9 +164,9 @@ function rulesTextLoads(text: string): boolean {
 /**
  * The entries of a zip archive, by path, as text: stored and deflated entries, read from the central
  * directory, names with `/` between folders. Stops after `maxScripts` JavaScript entries. Null where the
- * file is not a zip this reads (Zip64, encrypted, damaged) or is too large.
+ * file is not a zip this reads (Zip64, encrypted, damaged), is too large, or inflates to more than `maxInflated` bytes (256 MB).
  */
-export function readZip(path: string, maxScripts = Infinity): Map<string, string> | null {
+export function readZip(path: string, maxScripts = Infinity, maxInflated = MAX_ZIP_INFLATED): Map<string, string> | null {
   let buf: Buffer;
   try {
     if (statSync(path).size > MAX_ZIP_BYTES) return null;
@@ -183,6 +187,7 @@ export function readZip(path: string, maxScripts = Infinity): Map<string, string
   let at = buf.readUInt32LE(eocd + 16);
   const out = new Map<string, string>();
   let scripts = 0;
+  let total = 0;
   try {
     for (let i = 0; i < count; i++) {
       if (buf.readUInt32LE(at) !== 0x02014b50) return null;
@@ -205,6 +210,9 @@ export function readZip(path: string, maxScripts = Infinity): Map<string, string
       const raw = buf.subarray(data, data + compressed);
       const bytes = method === 0 ? raw : method === 8 ? inflateRawSync(raw, { maxOutputLength: MAX_BYTES }) : null;
       if (bytes === null) continue;
+      // All of it is held at once: past the cap, the archive is reported as not read.
+      total += bytes.length;
+      if (total > maxInflated) return null;
       out.set(name, bytes.toString('utf8'));
       // No more is inflated than the walk would read: it stops at its file limit.
       if (JS_FILE.test(name) && ++scripts >= maxScripts) break;
@@ -219,26 +227,46 @@ export function readZip(path: string, maxScripts = Infinity): Map<string, string
 const BUNDLED_FROM = /(?:^\s*\/\/ |["'`]\.\/)node_modules\/((?:@[^/\s"'`]+\/)?[^/\s"'`]+)\//gm;
 const BUNDLED_NOTE = new RegExp(BUNDLED_FROM.source, 'm');
 
+/** Signs of a bundle whose bundler left no notes of what is in it: bundler runtimes, minified lines. */
+const UNNOTED_BUNDLE = /__webpack_require__|__webpack_modules__|\b__commonJS\(|\b__toESM\(|\bgetDefaultExportFromCjs\b|^.{2000}/m;
+
 /**
- * The start script's entry, where it is a bundle that carries dependencies (named by the bundler's notes)
- * outside node_modules; null for any other entry, or where the bundler left no notes (minified output).
+ * The file the start script runs: `resolveEntry`'s, or, where it refuses the script, the file of a `node <file>`
+ * behind environment assignments or `cross-env` (`NODE_ENV=production node dist/server.cjs`). Only read here.
+ */
+function startFile(dir: string): string | null {
+  const entry = resolveEntry(dir);
+  if (entry.kind === 'entry') return entry.file;
+  const scripts = packageScripts(dir);
+  const start = [scripts.start, scripts.serve].find((s): s is string => typeof s === 'string' && s.trim() !== '');
+  const file = /^\s*(?:cross-env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+node\s+(?:-\S+\s+)*([^\s&|;]+\.[cm]?js)(?:\s|$)/.exec(start ?? '')?.[1];
+  return file === undefined ? null : join(dir, file);
+}
+
+/**
+ * The start script's entry, where it is a bundle outside node_modules: one whose bundler's notes name the
+ * dependencies in it, one that inlines the guard or the canary, or one with no notes to read
+ * (`unreadable`, as minified or webpack production output is). Null for any other entry.
  */
 export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
   try {
-    const entry = resolveEntry(dir);
-    if (entry.kind !== 'entry') return null;
-    const rel = relative(dir, entry.file).split('\\').join('/');
-    if (rel.startsWith('..') || rel.split('/').includes('node_modules') || statSync(entry.file).size > MAX_BYTES) return null;
-    const source = readFileSync(entry.file, 'utf8');
+    const file = startFile(dir);
+    if (file === null) return null;
+    const rel = relative(dir, file).split('\\').join('/');
+    if (rel.startsWith('..') || rel.split('/').includes('node_modules') || statSync(file).size > MAX_BYTES) return null;
+    const source = readFileSync(file, 'utf8');
     // Only packages `probes instrument` would give probes count: never Connect or the compiler, and
     // framework internals only where the app's include names them.
     const named = new Set(includedPackageNames(includeEntries(dir)));
     const packages = [...new Set([...source.matchAll(BUNDLED_FROM)].map((m) => m[1]!))]
       .filter((name) => !ALWAYS_EXCLUDED.includes(name) && (!FRAMEWORK_PACKAGES.includes(name) || named.has(name)))
       .sort();
-    if (packages.length === 0) return null;
     const registered = [...source.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
-    return { file: rel, packages, instrumented: registered };
+    if (packages.length > 0) return { file: rel, packages, instrumented: registered };
+    // A guard or canary inlined in it: the bundle carries its dependencies too.
+    if (source.includes(CANARY_FUNCTION) || INLINED_RULES.test(source)) return { file: rel, packages: [], instrumented: registered };
+    if (UNNOTED_BUNDLE.test(source)) return registered ? { file: rel, packages: [], instrumented: true } : { file: rel, packages: [], instrumented: false, unreadable: true };
+    return null;
   } catch {
     return null;
   }
@@ -289,6 +317,11 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
   let guardImported = launchers.some((text) => text.split(/[\s"'=,[\]]+/).some((word) => GUARD_SPECIFIER.test(`"${word}"`)));
   let dependencyCode = false;
   const root = resolve(dir);
+  try {
+    if (!statSync(dir).isDirectory()) report.missing = true;
+  } catch {
+    report.missing = true;
+  }
 
   /** The checks on one JavaScript file; `sibling` gives the text of a file beside it, or null. */
   const examine = (rel: string, source: string, sibling: (name: string) => string | null): void => {
@@ -420,27 +453,41 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
 }
 
 /**
- * Whether the artefact ships working probes and loadable fallback rules. With `selfTest` (what the started
- * app logged, `--runtime`), that decides the probes: only `working` passes, whatever is on disk.
+ * Whether the artefact ships working probes and loadable fallback rules: `passed`, `failed`, or `unknown`
+ * where nothing here shows either (no dependency code in the folder, a server bundle with no notes to read,
+ * an archive it could not read). With `selfTest` (what the started app logged, `--runtime`), that decides
+ * the probes: only `working` passes, whatever is on disk.
  */
-export function probeVerifyPassed(report: ProbeVerifyReport, selfTest?: string | null): boolean {
+export function probeVerifyOutcome(report: ProbeVerifyReport, selfTest?: string | null): 'passed' | 'failed' | 'unknown' {
+  if (report.missing === true || (report.files === 0 && report.zips.length === 0)) return 'failed';
   // A bundled entry without probes fails whatever else passes: the canary the self-test calls can come
   // from node_modules while the server runs the bundle.
-  const rules = report.rules.every((r) => r.ok) && report.entryBundle?.instrumented !== false && report.unimportedGuards.length === 0;
-  if (selfTest !== undefined) return rules && selfTest === 'working';
+  const bundle = report.entryBundle;
+  const rules = report.rules.every((r) => r.ok) && report.unimportedGuards.length === 0 && (bundle === undefined || bundle.instrumented || bundle.unreadable === true);
+  if (!rules) return 'failed';
+  const unread = bundle?.unreadable === true || report.zips.some((zip) => !zip.read);
+  if (selfTest !== undefined) return selfTest !== 'working' ? 'failed' : unread ? 'unknown' : 'passed';
   const onDisk = report.packages.size > 0 && report.canary !== 'not_instrumented';
-  return (onDisk || report.loadTimeHooks || report.dependenciesElsewhere) && rules;
+  if (onDisk || report.loadTimeHooks) return unread ? 'unknown' : 'passed';
+  return report.dependenciesElsewhere ? 'unknown' : 'failed';
+}
+
+export function probeVerifyPassed(report: ProbeVerifyReport, selfTest?: string | null): boolean {
+  return probeVerifyOutcome(report, selfTest) === 'passed';
 }
 
 export function probeVerifyVerdict(report: ProbeVerifyReport, selfTest?: string | null): string {
-  return probeVerifyPassed(report, selfTest) ? 'probes verified ✓' : 'probes NOT verified ✗';
+  const outcome = probeVerifyOutcome(report, selfTest);
+  return outcome === 'passed' ? 'probes verified ✓' : outcome === 'failed' ? 'probes NOT verified ✗' : 'probes could not be established ? (see the ? lines above)';
 }
 
 /** The report's lines, without the verdict (`probeVerifyVerdict`); `selfTest` as for `probeVerifyPassed`. */
 export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string | null): string[] {
   const zipped = report.zips.filter((zip) => zip.read).length;
+  if (report.missing === true) return [`patchstack probes verify (${report.dir}): ✗ no such folder`];
   const lines = [`patchstack probes verify (${report.dir}): ${report.files} JavaScript file${report.files === 1 ? '' : 's'} read${zipped > 0 ? `, inside ${zipped} zip archive${zipped === 1 ? '' : 's'} too` : ''}${report.truncated ? ', stopped at the file limit' : ''}`];
-  for (const zip of report.zips.filter((z) => !z.read)) lines.push(`  ? ${zip.file}: a zip archive this cannot read (Zip64, encrypted or damaged); not checked`);
+  if (report.files === 0 && report.zips.length === 0) return [...lines, '  ✗ no JavaScript files here: run verify on the folder you deploy'];
+  for (const zip of report.zips.filter((z) => !z.read)) lines.push(`  ? ${zip.file}: a zip archive this cannot read (Zip64, encrypted, damaged, or over 256 MB inflated); not checked`);
   const packages = [...report.packages.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   const onDisk = packages.length > 0 && report.canary !== 'not_instrumented';
   if (selfTest === 'working' && !onDisk) {
@@ -481,9 +528,11 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
   const bundle = report.entryBundle;
   if (bundle !== undefined) {
     const shown = `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}`;
-    lines.push(bundle.instrumented
-      ? `  ✓ the start script's entry ${bundle.file} is a bundle, and carries probes (${shown})`
-      : `  ✗ the start script's entry ${bundle.file} bundles ${shown} without probes: the server runs that file, not node_modules — add a Connect build plugin to the bundler config`);
+    lines.push(bundle.unreadable === true
+      ? `  ? the start script's entry ${bundle.file} is a bundle with no notes of what it holds (minified or webpack production output) and no probes: the server runs that file, not node_modules; run \`probes verify --runtime\`, or build it with a Connect build plugin`
+      : bundle.instrumented
+        ? `  ✓ the start script's entry ${bundle.file} is a bundle, and carries probes${shown === '' ? '' : ` (${shown})`}`
+        : `  ✗ the start script's entry ${bundle.file} bundles ${shown === '' ? 'the guard and its dependencies' : shown} without probes: the server runs that file, not node_modules — add a Connect build plugin to the bundler config`);
   }
   return lines;
 }

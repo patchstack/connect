@@ -1363,7 +1363,8 @@ adds the probes at load time is named instead of failing, since its files carry 
 confirms it. Run it as the last
 build step; `--runtime` also starts the app (where it can, as `protect --check --runtime` does), and then its `probe self-test` line decides: only `working`
 passes, whatever the files carry on disk. Zipped functions (`.netlify/functions/*.zip`) are read inside. A generated guard
-that no file imports fails; a folder with no dependency code (a `tsc` output) gets a `?` line instead. Under
+that no file imports fails; a folder with no dependency code (a `tsc` output), or a start bundle with no
+notes to read and no probes, gets a `?` line and exits 2 (could not be established). Under
 a Bun or Deno start command only probes on disk count, since Node's load-time hooks do not run there.
 It checks the folder it runs in, so in a multi-stage image it belongs in the final stage. In a Dockerfile, after
 the final install and the instrument step:
