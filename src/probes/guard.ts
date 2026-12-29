@@ -21,11 +21,11 @@
 // an entry's static imports before the guard runs). Once the entry has run, the packages that loaded
 // before the hooks and carry no probes are counted (`preloaded=N` in the probe coverage) and named in one
 // line of the log, and the probe self-test says `partial`. Never throws: a server starts whatever happens here.
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { addProbePackages, includedName, installProbeHooks, seenByProbeHooks, seenFiles, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
+import { addProbePackages, includedName, installProbeHooks, loadedFiles, seenByProbeHooks, seenFiles, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
 import { packageFileOf } from './build.js';
 import { loadTimeCacheDir } from './plan-cache.js';
 import { probeSettings } from './settings.js';
@@ -113,7 +113,8 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
     patchSites: settings.patchSites,
   };
   // The packages the probe rules of earlier starts targeted, from the start.
-  addProbePackages(readRulePackages(dir));
+  for (const name of readRulePackages(dir)) rulePackages.add(name);
+  addProbePackages(rulePackages);
   const result = installProbeHooks(options);
   if (!result.installed) return result;
   Object.defineProperty(globalThis, RULE_PACKAGES, { value: (names: unknown) => noteRulePackages(names, dir), configurable: true });
@@ -220,7 +221,8 @@ function unprobedPackages(wanted: (file: string) => string | null): string[] {
   }
   const missed = new Map<string, string>();
   const cache = createRequire(join(process.cwd(), 'noop.js')).cache;
-  for (const file of Object.keys(cache)) {
+  // The CommonJS cache, and every file the load hook saw (ES modules among them).
+  for (const file of new Set([...Object.keys(cache), ...loadedFiles()])) {
     if (!/[\\/]node_modules[\\/]/.test(file) || !/\.(?:c|m)?js$/.test(file) || seenByProbeHooks(file)) continue;
     const found = packageRoot(file);
     if (found && !covered.has(found.root) && wanted(file) !== null) missed.set(found.root, found.name);
@@ -267,6 +269,7 @@ function readRulePackages(dir: string): string[] {
   }
 }
 
+/** The packages probe rules targeted, this start's and those kept from earlier ones. */
 const rulePackages = new Set<string>();
 const saidUnprobed = new Set<string>();
 
@@ -282,10 +285,14 @@ function noteRulePackages(names: unknown, dir: string): number {
     if (fresh.length > 0) {
       for (const name of fresh) rulePackages.add(name);
       addProbePackages(fresh);
-      const kept = new Set([...readRulePackages(dir), ...fresh]);
+      // Written only when the set grew, through a temporary file and a rename, so a reader never sees
+      // half of it. Nothing is ever taken out: a package no rule targets any more stays instrumented.
       try {
         mkdirSync(loadTimeCacheDir(dir), { recursive: true });
-        writeFileSync(rulePackagesFile(dir), JSON.stringify([...kept].sort()));
+        const file = rulePackagesFile(dir);
+        const temporary = `${file}.${process.pid}.tmp`;
+        writeFileSync(temporary, JSON.stringify([...rulePackages].sort()));
+        renameSync(temporary, file);
       } catch {
         // Kept for this process only.
       }

@@ -140,20 +140,44 @@ export function seenFiles(): ReadonlySet<string> {
   return seen;
 }
 
+/** Every dependency file the load hook in this thread saw load, instrumented or not (ES modules too). */
+const loaded = new Set<string>();
+
+export function loadedFiles(): ReadonlySet<string> {
+  return loaded;
+}
+
 /** Packages the hooks instrument whatever the include says: those the probe rules the guard holds target. */
 const rulePackages = new Set<string>();
 
 /** Instrument these packages too, as they load from now on. */
 export function addProbePackages(names: Iterable<string>): void {
-  for (const name of names) if (typeof name === 'string' && name !== '' && !name.startsWith('.')) rulePackages.add(name);
+  const added: string[] = [];
+  for (const name of names) {
+    if (typeof name !== 'string' || name === '' || name.startsWith('.') || rulePackages.has(name)) continue;
+    rulePackages.add(name);
+    added.push(name);
+  }
+  // Before Node 24, ES modules load in the off-thread loader: it gets them too.
+  if (added.length > 0) loaderPort?.postMessage(added);
 }
+
+/** Before Node 24: the port to the off-thread loader, in the thread that registered it. */
+let loaderPort: import('node:worker_threads').MessagePort | null = null;
 
 /** The dependency a file belongs to, when this run instruments it. */
 export function wantedName(file: string, options: ProbeHookOptions): string | null {
+  const included = includedName(file, options);
+  if (included !== null || rulePackages.size === 0) return included;
+  // A package a probe rule targets, unless excluded: Connect itself, its compiler, and the app's exclude.
   const found = packageFileOf(file);
-  if (found !== null && rulePackages.has(found.name)) return found.name;
-  return includedName(file, options);
+  if (found === null || !rulePackages.has(found.name)) return null;
+  let allowed = notExcluded.get(options);
+  if (!allowed) notExcluded.set(options, (allowed = fileFilter('*', options.exclude)));
+  return allowed(found.name, found.rel) ? found.name : null;
 }
+
+const notExcluded = new WeakMap<ProbeHookOptions, (name: string, rel: string) => boolean>();
 
 /** The dependency a file belongs to, when the include and exclude of `options` select it. */
 export function includedName(file: string, options: ProbeHookOptions): string | null {
@@ -197,6 +221,7 @@ export function installProbeHooks(options: ProbeHookOptions = {}): ProbeHookResu
         if (format != null && format !== 'commonjs' && format !== 'module') return result;
         if (format == null && !/\.(c|m)?js$/.test(new URL(url).pathname)) return result;
         const file = fileURLToPath(url);
+        loaded.add(file);
         const name = wantedName(file, options);
         if (name === null) return result;
         seen.add(file);
@@ -234,10 +259,15 @@ function installCompilePath(options: ProbeHookOptions, ps: Registry): void {
   try {
     const { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } = options;
     const loader = options.loader ?? new URL('./probes-loader.js', import.meta.url).href;
-    (nodeModule as unknown as { register: (specifier: string, options: { parentURL: string; data: unknown }) => void }).register(loader, {
+    // The rule packages known now, and through the port those of rules that arrive later.
+    const { port1, port2 } = new workerThreads.MessageChannel();
+    port1.unref();
+    (nodeModule as unknown as { register: (specifier: string, options: { parentURL: string; data: unknown; transferList: unknown[] }) => void }).register(loader, {
       parentURL: import.meta.url,
-      data: { options: { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } },
+      data: { options: { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites }, rulePackages: [...rulePackages], port: port2 },
+      transferList: [port2],
     });
+    loaderPort = port1;
   } catch {
     // No off-thread loader: CommonJS still gets probes; ES modules load as they are.
   }
@@ -279,8 +309,13 @@ let loaderTransform: Transform | null = null;
 let loaderOptions: ProbeHookOptions = {};
 
 /** Loader thread: receives the options `installCompilePath` registered with. */
-export function initialize(data: { options?: ProbeHookOptions } | undefined): void {
+export function initialize(data: { options?: ProbeHookOptions; rulePackages?: string[]; port?: import('node:worker_threads').MessagePort } | undefined): void {
   loaderOptions = data?.options ?? {};
+  if (Array.isArray(data?.rulePackages)) addProbePackages(data.rulePackages);
+  data?.port?.on('message', (names: unknown) => {
+    if (Array.isArray(names)) addProbePackages(names as string[]);
+  });
+  data?.port?.unref();
   loaderTransform = createTransform(loaderOptions, null);
 }
 

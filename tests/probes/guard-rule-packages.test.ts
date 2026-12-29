@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { repoRoot, scratchDir } from './helpers.js';
@@ -68,6 +68,18 @@ describe.skipIf(!built)('the packages the guard\'s probe rules target, and packa
       `createProtection({ rules: { firewall: [], probes: [${JSON.stringify(RULE)}] }, mode: "block", probes: true });`,
       REPORT,
     ].join('\n'));
+    // A pure ES module package, imported once the guard is in.
+    mkdirSync(join(modules, 'esm-rule'));
+    writeFileSync(join(modules, 'esm-rule', 'package.json'), JSON.stringify({ name: 'esm-rule', version: '1.0.0', type: 'module', exports: './index.js' }));
+    writeFileSync(join(modules, 'esm-rule', 'index.js'), 'export function parse(s) { if (typeof s !== "string") throw new TypeError("s"); return s.split("&"); }\n');
+    writeFileSync(join(dir, 'esm.mjs'), ['import "./patchstack/guard.mjs";', 'await import("esm-rule");', ESM_REPORT].join('\n'));
+    writeFileSync(join(dir, 'esm-later.mjs'), [
+      'import { createProtection, startGuardProbeRules } from "@patchstack/connect/protect";',
+      'startGuardProbeRules({});', 'await import("esm-rule");',
+      `createProtection({ rules: { firewall: [], probes: [${JSON.stringify({ ...RULE, id: 'esm', probe: { package: 'esm-rule', function: 'parse' } })}] }, mode: "block", probes: true });`,
+      ESM_REPORT,
+    ].join('\n'));
+    writeFileSync(join(dir, 'excluded.cjs'), ['require("./patchstack/guard.cjs");', 'require("typescript");', 'require("plain-lib");', REPORT].join('\n'));
     writeFileSync(join(dir, 'dup.mjs'), ['import "./patchstack/guard.mjs";', 'import dup from "dup-lib";', 'import other from "other";', 'dup.f(1); other.g(1);', ESM_REPORT].join('\n'));
     writeFileSync(join(dir, 'dup-late.cjs'), ['require("dup-lib");', 'require("./patchstack/guard.cjs");', 'require("other").g(1);', REPORT].join('\n'));
   });
@@ -117,6 +129,59 @@ describe.skipIf(!built)('the packages the guard\'s probe rules target, and packa
       // The next start instruments it from the beginning, with no rule held.
       const next = start('plain.cjs');
       expect(next.report.ids).toContain('plain-lib@1.0.0');
+    } finally {
+      clean();
+    }
+  }, 120_000);
+
+  it('never a package the excludes leave out, Connect\'s compiler or the app\'s own exclude', () => {
+    clean();
+    try {
+      rules([RULE, { ...RULE, id: 'ts', probe: { package: 'typescript', function: 'createSourceFile' } }]);
+      const { report } = start('excluded.cjs', { PATCHSTACK_PROBES_EXCLUDE: 'plain-lib' });
+      expect(report.ids.filter((id) => /^(typescript|plain-lib)@/.test(id))).toEqual([]);
+    } finally {
+      clean();
+    }
+  }, 120_000);
+
+  it('an ES module package a held rule targets gets probes, on Node 22 through the off-thread loader too', () => {
+    clean();
+    try {
+      rules([{ ...RULE, id: 'esm', probe: { package: 'esm-rule', function: 'parse' } }]);
+      expect(start('esm.mjs').report.ids).toContain('esm-rule@1.0.0');
+    } finally {
+      clean();
+    }
+  }, 120_000);
+
+  it.skipIf(Number(process.versions.node.split('.')[0]) < 24)('counts an ES module package that loaded before its rule arrived (Node 24, where the hooks run in this thread)', () => {
+    clean();
+    try {
+      const { out, report } = start('esm-later.mjs');
+      expect(report.ids).not.toContain('esm-rule@1.0.0');
+      expect(report.unprobed).toBe(1);
+      expect(out).toMatch(/probe rules target 1 package loaded without probes \(esm-rule\)/);
+    } finally {
+      clean();
+    }
+  }, 120_000);
+
+  it('keeps the list: not rewritten when nothing new, and a corrupt one is replaced', () => {
+    clean();
+    try {
+      mkdirSync(join(modules, '.cache', 'patchstack-probes'), { recursive: true });
+      writeFileSync(cache(), JSON.stringify(['plain-lib']));
+      const old = new Date(Date.now() - 3_600_000);
+      utimesSync(cache(), old, old);
+      rules([RULE]);
+      expect(start('plain.cjs').report.ids).toContain('plain-lib@1.0.0');
+      expect(statSync(cache()).mtimeMs).toBeLessThan(Date.now() - 60_000);
+      writeFileSync(cache(), '{ not json');
+      const { report } = start('plain.cjs');
+      expect(report.ids).toContain('plain-lib@1.0.0');
+      expect(report.blocked).toBe(true);
+      expect(JSON.parse(readFileSync(cache(), 'utf8'))).toEqual(['plain-lib']);
     } finally {
       clean();
     }

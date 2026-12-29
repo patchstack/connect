@@ -576,12 +576,13 @@ frameworks among the production dependencies. Planning a file parses it, and on 
 cold start plans again, so `*` would cost seconds and hundreds of MB on an app with a few dozen
 dependencies. `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override it, `*`
 included. They also instrument every package the probe rules the guard holds or fetches target
-(`probe.package`), as it loads from then on, and keep that list beside the plan cache
-(`rule-packages.json`), so the next start instruments those packages from the beginning. A rule whose
-package already loaded without probes is named once in the log (`[patchstack] probes: probe rules target
-N packages loaded without probes (…)`), counted as `unprobed_rule_pkgs=N` in the probe coverage, and
-turns the self-test to `partial`. On Node before 24, ES modules are instrumented off-thread from the
-include alone. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes
+(`probe.package`), as it loads from then on, unless an exclude leaves it out (Connect itself, its
+compiler, `PATCHSTACK_PROBES_EXCLUDE`). They keep that list beside the plan cache (`rule-packages.json`,
+rewritten only when it grows, never pruned: a package no rule targets any more stays instrumented), so
+the next start instruments those packages from the beginning. A rule whose package already loaded without
+probes is named once in the log (`[patchstack] probes: probe rules target N packages loaded without probes
+(…)`), counted as `unprobed_rule_pkgs=N` in the probe coverage, and turns the self-test to `partial`; on
+Node before 24 that count covers CommonJS packages only, since ES modules load in the off-thread loader. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes
 set up, nothing instrumented on disk), `protect --check` names a CommonJS entry that loads a module above
 the guard: a ✗ that `--strict` fails on. Type-only imports, declarations and statements that load nothing
 do not count, nor do the environment loaders that stay above the guard. They cover the dependencies
