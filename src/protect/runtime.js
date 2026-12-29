@@ -741,8 +741,9 @@ export async function createProtection(options = {}) {
     }
   };
   await installSeam();
-  // Instrumented code that loaded after this guard was built (a route imported lazily, a worker that
-  // requires its dependencies on first use) links probes at the next refresh, with the rules held so far.
+  // Instrumented code that loaded after this guard was built (a route imported lazily, a Worker that
+  // loads a dependency with its route) links probes on the next request, or the next refresh, whichever
+  // comes first, with the rules held so far.
   const linkAwaitedProbes = async () => {
     if (!probesAwaited || probes || refreshStopped) return;
     if (!instrumentedCodePresent()) return;
@@ -764,8 +765,14 @@ export async function createProtection(options = {}) {
     await loadSiteMerge();
     if (probes || refreshStopped) return;
     probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
+    // The probe rules of the bundle held so far apply now, not at the next refresh.
+    applyBundle(appliedBundle);
     await installSeam();
   };
+  // Run before a request is screened: null unless instrumented code has loaded since the guard was built.
+  const linkOnRequest = () => (probesAwaited && !probes && !refreshStopped && instrumentedCodePresent()
+    ? linkAwaitedProbes().catch((err) => notify(onError, err, 'onError'))
+    : null);
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -1271,6 +1278,7 @@ export async function createProtection(options = {}) {
     // What runs before the screen (the activation answer, a due rule refresh) failing is reported, and the
     // request is screened all the same.
     try {
+      await linkOnRequest();
       const activated = await answerActivation(request);
       if (activated) return {blocked:activated, client:undefined};
     } catch (err) {
@@ -2204,6 +2212,11 @@ export async function createProtection(options = {}) {
     ...runtimeStatus(), manifestChecksum: options.manifestChecksum ?? null,
   }));
   const withRequestSync = handler => (req, res, next) => {
+    const linking = linkOnRequest();
+    if (linking) {
+      linking.then(() => withRequestSync(handler)(req, res, next));
+      return;
+    }
     const screen = () => {
       const refresh = requestRefresher?.check(Boolean(req.headers?.[SYNC_HEADER]));
       if (refresh?.wait) refresh.promise.then(() => handler(req, res, next)).catch(next);

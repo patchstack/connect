@@ -620,6 +620,41 @@ describe('probe rule delivery', () => {
     }
   });
 
+  it('link instrumented code that loads after the guard on the next request, before any refresh', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-late-request-'));
+    const calls: Array<Record<string, string>> = [];
+    try {
+      const protection = await createProtection(pulse(() => ({ firewall: [], probes: [probeRule] }), calls, cacheDir));
+      expect(protection.probeStatus()).toBeNull();
+      // Loaded with a route, as a Worker or a lazily imported module does: the next request links it.
+      const lib = loadLib();
+      expect((await inRequest(protection, () => lib.parse('too long'))).status).toBe(403);
+      expect(calls).toHaveLength(1);
+      expect(protection.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1', probes: 1 })]);
+      // On the Node path too.
+      await protection.stop();
+      resetProbeGlobals();
+      const node: any = await createProtection(pulse(() => ({ firewall: [], probes: [probeRule] }), calls, cacheDir));
+      const again = loadLib();
+      const outcome = await new Promise<string>((resolve) => {
+        const req: any = { method: 'GET', url: '/', headers: { host: 'app.test' }, on() { return this; } };
+        const res: any = { statusCode: 200, setHeader() {}, end: () => resolve(`status ${res.statusCode}`), on() { return this; }, once() { return this; } };
+        node.node({ inspectBody: false })(req, res, () => {
+          try {
+            again.parse('too long');
+            resolve('passed');
+          } catch (error) {
+            resolve((error as { code?: string }).code ?? String(error));
+          }
+        });
+      });
+      expect(outcome).not.toBe('passed');
+      await node.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
   it('do not revalidate a cache fetched without the same probe claim', async () => {
     loadLib();
     const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-etag-'));
