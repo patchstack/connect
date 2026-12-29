@@ -647,6 +647,32 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('says the existing site could not be updated when Patchstack cannot be reached on a rerun', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', scripts: { start: 'node server.js' }, dependencies: { '@patchstack/connect': '^0.6.0', express: '^5.0.0' } }, null, 2));
+      copyFileSync(path.join(root, 'tests', 'fixtures', 'package-lock-v3.json'), path.join(project, 'package-lock.json'));
+      mkdirSync(path.join(project, 'node_modules', '@patchstack', 'connect'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '@patchstack', 'connect', 'package.json'), JSON.stringify({ name: '@patchstack/connect', version: '0.6.1' }));
+      const server = "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/todos', (req, res) => res.json([]));\napp.listen(3000);\n";
+      writeFileSync(path.join(project, 'server.js'), server);
+      writeFileSync(path.join(project, '.patchstackrc.json'), JSON.stringify({ siteUuid: '00000000-0000-4000-8000-000000000001' }));
+      const result = spawnSync(process.execPath, [bin, 'setup', '--no-probes'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+
+      expect(result.status).toBe(1);
+      // A site on record needs the project's API key, so the run stops there rather than at the network.
+      expect(result.stderr).toContain("Setup could not update this project's site on Patchstack: Patchstack needs this project's API key");
+      expect(result.stderr).not.toContain('did not create a site');
+      expect(result.stderr).toContain('(again, once the API key is set, to finish)');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('says plainly that setup did not finish when Patchstack cannot be added at all', () => {
     // An assistant reads this output and tells the person how it went. The install error can scroll past
     // in a long log, so the last line is the one that says it did not finish.

@@ -105,7 +105,7 @@ export interface RegisterSpec {
    * The source (comments removed) registers nothing the anchor stands for, so there is nothing to wait
    * for: the registration goes straight after the app instance, and counts as ordered there.
    */
-  withoutAnchor?: (code: string) => boolean;
+  withoutAnchor?: (code: string, cwd: string) => boolean;
   /**
    * Rewrite the source so the anchor stands in a statement of its own, when it shares one with handlers
    * the guard must come before. Returns null when there is nothing it can safely rewrite.
@@ -220,7 +220,7 @@ function wiringState(
   return {
     importAtTopLevel: importIndex !== -1 && isTopLevelLine(code, importIndex),
     callInAppScope: callIndex !== -1 && inSameBlockAfter(code, appIndex, callIndex),
-    ordered: anchor && !(anchorIndex === -1 && spec.withoutAnchor?.(code)) ? anchorIndex !== -1 && callIndex > anchorIndex : callIndex !== -1,
+    ordered: anchor && !(anchorIndex === -1 && spec.withoutAnchor?.(code, guard.cwd)) ? anchorIndex !== -1 && callIndex > anchorIndex : callIndex !== -1,
     callIndex,
     appIndex,
   };
@@ -383,7 +383,7 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   };
   // `source` is what gets patched: the file as written, or with the anchor moved into its own statement.
   let source = s;
-  const anchorless = !anchored(source) && spec.withoutAnchor?.(stripComments(source)) === true;
+  const anchorless = !anchored(source) && spec.withoutAnchor?.(stripComments(source), cwd) === true;
   if (spec.requireCallAfter && !anchored(source) && !anchorless) {
     const isolated = state.callInAppScope ? null : spec.isolateAnchor?.(compiler, entry.relPath, source, entry.appVar);
     if (!isolated || !anchored(isolated) || !parsedSource(compiler, entry.relPath, isolated)) {

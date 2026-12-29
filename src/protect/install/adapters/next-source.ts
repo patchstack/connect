@@ -404,8 +404,9 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
   const names = route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']);
   // The managed prelude, the probe-request wrapper and the fall-through return, per handler.
   const edits: Edit[] = [];
+  // Keyed by the handler's place among the file's handlers: the edits below move every later one.
   const restores: Array<{ fn: number; async?: boolean; matcher?: string }> = [];
-  for (const fn of handlers(ts, sf, names)) {
+  for (const [index, fn] of handlers(ts, sf, names).entries()) {
     const body = fn.body;
     if (!body || !ts.isBlock(body)) continue;
     const start = body.getStart(sf) + 1;
@@ -416,7 +417,7 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
     if (head[1] && !info) return null;
     let restore: { async?: boolean; matcher?: string } = {};
     try { if (info) restore = JSON.parse(info[1]!); } catch { return null; }
-    restores.push({ fn: fn.getStart(sf), ...restore });
+    restores.push({ fn: index, ...restore });
     inner = inner.slice(head[0].length);
     for (let i = 0; i < 2; i++) {
       const found = SCOPE_RE.exec(inner) ?? OPEN_RE.exec(inner);
@@ -457,8 +458,8 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
   sf = parse(ts, file, source);
   if (!sf) return null;
   const last: Edit[] = [];
-  for (const fn of handlers(ts, sf, names)) {
-    const restore = restores.find((r) => r.fn === fn.getStart(sf));
+  for (const [index, fn] of handlers(ts, sf, names).entries()) {
+    const restore = restores.find((r) => r.fn === index);
     if (!restore) continue;
     const param = fn.parameters[0];
     if (fn.parameters.length === 1 && param && ts.isIdentifier(param.name) && param.name.text === 'psRequest'
@@ -490,7 +491,7 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
     else last.push({ start: at, end: s.end, text: '' });
   }
   source = apply(source, last);
-  if (/\b(?:psProtection|psBlocked|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse|forwardPatchstackScreened)\b/.test(source)) return null;
+  if (/\b(?:psRequest|psProtection|psBlocked|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse|forwardPatchstackScreened)\b/.test(source)) return null;
   return parse(ts, file, source) ? source : null;
 }
 

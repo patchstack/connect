@@ -156,4 +156,14 @@ describe('a Next.js app', () => {
       expect.stringMatching(/^  not available for Next\.js, .*`npx @patchstack\/connect protect --check --runtime-url http:\/\/localhost:3000`\.$/),
     ]);
   });
+
+  it('with a custom server it can start is checked like any other server', async () => {
+    const dir = project({
+      'package.json': JSON.stringify({ name: 'web', scripts: { start: 'node server.js' }, dependencies: { next: '16.0.0' } }),
+      'server.js': 'process.exit(3);\n',
+    });
+    const report = await runRuntimeCheck(dir);
+    expect(report.notApplicable).toBeUndefined();
+    expect(runtimeExitCode(report)).not.toBe(0);
+  });
 });

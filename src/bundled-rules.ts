@@ -8,7 +8,7 @@ import { siteFieldProblem } from './protect/probes/site.js';
 /** Starter signatures shipped with every guard. They stay in the file whatever the site's rules are. */
 const STARTER_PREFIX = 'ps-fallback-';
 
-const COMMENT =
+export const BUNDLED_RULES_COMMENT =
   "Patchstack rules for this site, refreshed from the project's workspace, used until the running guard " +
   "fetches live ones. _patchstack.rules_reader is a read-only credential for that fetch: it can read this " +
   "site's rules and nothing else. Server-side only — never import this file into browser code.";
@@ -79,7 +79,7 @@ export function writeBundledRules(
 
   const next: Record<string, unknown> = {
     ...current,
-    _comment: COMMENT,
+    _comment: BUNDLED_RULES_COMMENT,
     firewall: [...starter, ...liveRules],
     whitelists: Array.isArray(live.whitelists) ? live.whitelists : [],
     whitelist_keys: live.whitelist_keys !== null && typeof live.whitelist_keys === 'object' ? live.whitelist_keys : {},

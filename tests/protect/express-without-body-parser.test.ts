@@ -44,6 +44,20 @@ const GET_ONLY = [
 ].join('\n');
 
 describe('an Express app with no body parser', () => {
+  it.each([
+    ['on a route', [...GET_ONLY.split('\n').slice(0, 6), "app.post('/login', express.json(), (req, res) => res.json({}));", 'app.listen(3000);', ''].join('\n'), {}],
+    ['held in a variable', GET_ONLY.replace('app.use(cors());', 'const parse = express.json();\napp.use(parse);'), {}],
+    ['in a router file', GET_ONLY.replace('app.use(cors());', "app.use('/api', require('./api'));"), { 'api.js': "const r = require('express').Router();\nr.use(require('express').json());\nr.post('/x', (req, res) => res.json(req.body));\nmodule.exports = r;\n" }],
+  ])('keeps the guard for a parser it must follow when the parser is %s: wired by hand, not before it', (_shape, server, extra) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const dir = app(server);
+    for (const [name, text] of Object.entries(extra as Record<string, string>)) writeFileSync(join(dir, name), text);
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'server.js'), 'utf8')).not.toContain('app.use(patchstackMiddleware);');
+    expect(runVerify(dir).wired).toBe(false);
+  });
+
   it('gets the guard after express(), before every route, and --check passes', () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});

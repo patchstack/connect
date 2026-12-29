@@ -203,4 +203,74 @@ describe('protect --remove', () => {
     expect(removal.manual.join('\n')).toContain('patchstack/guard.cjs: edited since protect wrote it');
     expect(readFileSync(join(dir, 'server.js'), 'utf8')).not.toContain('patchstack');
   });
+
+  it('gives back every handler of a route file, not only the first', () => {
+    quiet();
+    const route = [
+      "import { NextResponse } from 'next/server';",
+      '',
+      'export async function POST(request: Request) {',
+      '  const body = await request.json();',
+      '  return NextResponse.json(body, { status: 201 });',
+      '}',
+      '',
+      'export async function GET() {',
+      '  return NextResponse.json([]);',
+      '}',
+      '',
+      'export async function DELETE() {',
+      '  return new Response(null, { status: 204 });',
+      '}',
+      '',
+    ].join('\n');
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '16.0.0', react: '19.0.0' }, scripts: { build: 'next build', start: 'next start' } }, null, 2)}\n`,
+      'next.config.ts': 'const nextConfig = {};\n\nexport default nextConfig;\n',
+      'tsconfig.json': '{\n  "compilerOptions": {\n    "strict": true\n  }\n}\n',
+      'src/app/page.tsx': 'export default function Page() {\n  return <main />;\n}\n',
+      'src/app/api/items/route.ts': route,
+    });
+    const before = tree(dir);
+    runProtect(dir, { probes: true });
+    const wired = readFileSync(join(dir, 'src/app/api/items/route.ts'), 'utf8');
+    expect(wired.match(/screenPatchstackResponse\(/g)?.length).toBe(3);
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('leaves a rules.json protect did not write, and a patchstack folder that never held a guard', () => {
+    quiet();
+    const own = '{ "rules": ["the project\'s own"] }\n';
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' } }, null, 2)}\n`,
+      'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
+      'config/patchstack/rules.json': own,
+    });
+    runProtect(dir, { probes: false });
+    const rules = join(dir, 'patchstack/rules.json');
+    writeFileSync(rules, own);
+    const removal = removeProtection(dir);
+    expect(readFileSync(join(dir, 'config/patchstack/rules.json'), 'utf8')).toBe(own);
+    expect(readFileSync(rules, 'utf8')).toBe(own);
+    expect(existsSync(join(dir, 'patchstack/guard.cjs'))).toBe(false);
+    expect(removal.manual.join('\n')).toContain('patchstack/rules.json: not as protect or setup wrote it');
+  });
+
+  it('keeps resolveJsonModule while an edited TypeScript guard that needs it stays', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'links', type: 'module', dependencies: { hono: '^4.0.0', '@hono/node-server': '^1.0.0' } }, null, 2)}\n`,
+      'tsconfig.json': '{\n  "compilerOptions": {\n    "module": "NodeNext",\n    "strict": true\n  }\n}\n',
+      'src/index.ts': "import { serve } from '@hono/node-server';\nimport { Hono } from 'hono';\n\nconst app = new Hono();\napp.get('/health', (c) => c.text('ok'));\n\nserve({ fetch: app.fetch, port: 3000 });\n",
+    }, { typescript: true });
+    runProtect(dir, { probes: false });
+    const guard = join(dir, 'src/patchstack/guard.ts');
+    writeFileSync(guard, `${readFileSync(guard, 'utf8')}\nexport const extra = 1;\n`);
+    const removal = removeProtection(dir);
+    expect(existsSync(guard)).toBe(true);
+    expect(readFileSync(join(dir, 'tsconfig.json'), 'utf8')).toContain('"resolveJsonModule": true');
+    expect(existsSync(join(dir, 'src/patchstack/protect-edits.json'))).toBe(true);
+    expect(removal.manual.join('\n')).toContain('src/patchstack/guard.ts: edited since protect wrote it');
+  });
 });

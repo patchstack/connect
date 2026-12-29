@@ -34,6 +34,7 @@ function packageIsEsm(cwd: string): boolean {
 export function genericDir(cwd: string): string {
   // Where an earlier run put it, it stays.
   if (existsSync(join(cwd, 'src', 'patchstack'))) return 'src/patchstack';
+  if (existsSync(join(cwd, 'patchstack'))) return 'patchstack';
   // A Vite app with its server beside it: src/ is the browser's source, so the guard goes with the server.
   if (existsSync(join(cwd, 'server')) && ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].some((ext) => existsSync(join(cwd, `vite.config.${ext}`)))) {
     return 'server/patchstack';

@@ -50,9 +50,12 @@ function nextApp(cwd: string): boolean {
 }
 
 export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions = {}): Promise<RuntimeCheckReport> {
-  if (nextApp(cwd)) return { outcome: 'unavailable', reason: NEXT_RUNTIME_NOTE, notApplicable: NEXT_RUNTIME_NOTE, listeners: [], output: '' };
   const entry = resolveEntry(cwd);
-  if (entry.kind === 'unavailable') return { outcome: 'unavailable', reason: entry.reason, listeners: [], output: '' };
+  if (entry.kind === 'unavailable') {
+    // `next start` is not an entry this can launch; a custom Next.js server file is, and is checked as one.
+    if (nextApp(cwd)) return { outcome: 'unavailable', reason: NEXT_RUNTIME_NOTE, notApplicable: NEXT_RUNTIME_NOTE, listeners: [], output: '' };
+    return { outcome: 'unavailable', reason: entry.reason, listeners: [], output: '' };
+  }
 
   const result = await probeRuntimeTraversal({
     cwd,

@@ -50,4 +50,12 @@ describe('a Vite app with an Express server in one package', () => {
     expect(existsSync(join(dir, 'src/patchstack/guard.js'))).toBe(true);
     expect(existsSync(join(dir, 'server/patchstack'))).toBe(false);
   });
+
+  it('keeps a guard an earlier run put in patchstack/ at the root where it is', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const dir = app({ ...files, 'patchstack/.keep': '' });
+    runProtect(dir, { probes: false });
+    expect(existsSync(join(dir, 'patchstack/guard.js'))).toBe(true);
+    expect(existsSync(join(dir, 'server/patchstack'))).toBe(false);
+  });
 });

@@ -1933,7 +1933,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   detail(`Build hooks: ${wired.detail}`);
 
   if (unreachable !== null) {
-    for (const line of siteNotCreatedLines(unreachable, report, noServer)) console.error(line);
+    for (const line of siteNotCreatedLines(unreachable, report, noServer, before.siteUuid !== null)) console.error(line);
     return 1;
   }
 
@@ -2710,18 +2710,18 @@ function hasConnectBuildPlugin(dir: string): boolean {
 const SITE_NOT_CREATED: ReadonlySet<string> = new Set(['NETWORK_ERROR', 'NETWORK_TIMEOUT', 'SERVER_ERROR', 'UNAUTHORIZED']);
 
 /** What setup says when it installed protection but could not create the site. */
-function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean): string[] {
+function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean, hasSite: boolean): string[] {
   const changed = [...new Set((report.changed ?? []).map((change) => change.file))];
   return [
-    `Patchstack did not create a site for this project: ${plainErrorMessage(err) ?? err.message} (${err.code})`,
+    `${hasSite ? 'Setup could not update this project\'s site on Patchstack' : 'Patchstack did not create a site for this project'}: ${plainErrorMessage(err) ?? err.message} (${err.code})`,
     ...(verbose && plainErrorMessage(err) !== null ? [`Detail: ${err.message}`] : []),
     ...(noServer
       ? ['This project has no server, so there is no runtime protection to install.']
-      : ['Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.']),
+      : [hasSite ? 'Runtime protection is installed anyway.' : 'Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.']),
     ...(changed.length > 0 ? [`Setup changed: ${changed.join(', ')}`] : []),
     'Next:',
     ...(noServer ? [] : ['  npx @patchstack/connect protect --check   (reads the source only)', '  then run the project\'s build and tests']),
-    '  npx @patchstack/connect setup   (again, once Patchstack is reachable, to create and connect the site)',
+    `  npx @patchstack/connect setup   (again, once ${err.code === 'UNAUTHORIZED' ? 'the API key is set' : 'Patchstack is reachable'}, to ${hasSite ? 'finish' : 'create and connect the site'})`,
   ];
 }
 

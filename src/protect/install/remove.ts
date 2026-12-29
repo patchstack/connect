@@ -11,6 +11,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { read, templatesDir } from './util.js';
+import { BUNDLED_RULES_COMMENT } from '../../bundled-rules.js';
 import { sourceCompiler } from './syntax.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
@@ -139,7 +140,19 @@ function outputDirs(cwd: string): string[] {
 function compiledGuardOnly(dir: string): boolean {
   try {
     const entries = readdirSync(dir, { withFileTypes: true });
-    return entries.length > 0 && entries.every((entry) => entry.isFile() && /^(?:guard(?:\.server)?\.(?:[cm]?js|d\.[cm]?ts)(?:\.map)?|rules\.json|protect-edits\.json)$/.test(entry.name));
+    return entries.some((entry) => /^guard(?:\.server)?\.[cm]?js$/.test(entry.name))
+      && entries.every((entry) => entry.isFile() && /^(?:guard(?:\.server)?\.(?:[cm]?js|d\.[cm]?ts)(?:\.map)?|rules\.json|protect-edits\.json)$/.test(entry.name));
+  } catch {
+    return false;
+  }
+}
+
+/** A rules file as `protect` wrote it or `setup` refreshed it: named by its comment, whatever rules it holds. */
+function writtenRulesFile(path: string): boolean {
+  try {
+    const comment = (JSON.parse(read(path)) as { _comment?: unknown })._comment;
+    const known = ['rules.json', 'demo-rules.json'].map((name) => (JSON.parse(read(join(templatesDir(), name))) as { _comment?: unknown })._comment);
+    return typeof comment === 'string' && (known.includes(comment) || comment === BUNDLED_RULES_COMMENT);
   } catch {
     return false;
   }
@@ -216,11 +229,13 @@ export function removeProtection(cwd: string): RemovalResult {
 
   // The files protect wrote.
   const keptDirs = new Set<string>();
+  const guardDirs = new Set<string>();
   for (const guard of guardFiles) {
     const templates = GUARD_TEMPLATES[basename(guard)]!;
     if (unchangedTemplate(cwd, guard, templates)) {
       rmSync(join(cwd, guard));
       result.removed.push(guard);
+      guardDirs.add(dirname(guard));
     } else {
       keptDirs.add(dirname(guard));
       result.manual.push(`${guard}: edited since protect wrote it, so it was left in place; delete it once nothing imports it`);
@@ -229,7 +244,8 @@ export function removeProtection(cwd: string): RemovalResult {
   const tsconfig = join(cwd, 'tsconfig.json');
   for (const dir of dirs) {
     const record = join(cwd, dir, EDITS_FILE);
-    if (existsSync(record)) {
+    // An edited guard kept here still imports its rules, which needs the option it turned on.
+    if (existsSync(record) && !keptDirs.has(dir)) {
       try {
         const edits = JSON.parse(read(record)) as Edits;
         const edit = edits.tsconfig;
@@ -249,9 +265,12 @@ export function removeProtection(cwd: string): RemovalResult {
       rmSync(record);
       result.removed.push(`${dir}/${EDITS_FILE}`);
     }
-    if (!keptDirs.has(dir) && existsSync(join(cwd, dir, 'rules.json'))) {
-      rmSync(join(cwd, dir, 'rules.json'));
-      result.removed.push(`${dir}/rules.json`);
+    const rules = join(cwd, dir, 'rules.json');
+    if (guardDirs.has(dir) && !keptDirs.has(dir) && existsSync(rules)) {
+      if (writtenRulesFile(rules)) {
+        rmSync(rules);
+        result.removed.push(`${dir}/rules.json`);
+      } else result.manual.push(`${dir}/rules.json: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
     }
     removeEmptyDir(join(cwd, dir));
   }
@@ -270,6 +289,10 @@ export function removeProtection(cwd: string): RemovalResult {
     if (basename(file) !== 'patchstack.rules.json' || !existsSync(full)) continue;
     const siblings = readdirSync(dirname(full)).filter((name) => SOURCE.test(name));
     if (siblings.some((name) => read(join(dirname(full), name)).includes('patchstack.rules.json'))) continue;
+    if (!writtenRulesFile(full)) {
+      result.manual.push(`${file}: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
+      continue;
+    }
     rmSync(full);
     result.removed.push(file);
   }
