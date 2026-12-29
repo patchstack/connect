@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import { transformProbes } from '../../src/probes/transform.js';
 import { activateProbeRules, configureProbes, deactivateProbeRules, probeStatus, runInProbeRequest } from '../../src/protect/probes/runtime.js';
 import { checkProblem, compileCheck } from '../../src/protect/probes/checks.js';
-import { mergeSite } from '../../src/protect/probes/site.js';
+import { mergeSite } from '../../src/protect/probes/site-merge.js';
 import { resetProbeGlobals } from './helpers.js';
 
 // Block rules whose check compares two values, tests what kind of object a value is, counts the entries

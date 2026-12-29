@@ -109,7 +109,7 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
   if (ps) configureLinks(ps, table, config && typeof config === 'object' && config.manifest !== undefined ? { manifest: config.manifest } : {});
 
   return {
-    apply(rules, mode, { site, trustProxy } = {}) {
+    apply(rules, mode, { site, trustProxy, rejected } = {}) {
       if (!ps) return last;
       // The site's values and the proxy trust come before the rules that read them. This protection's own,
       // kept on its link: the runtime holds the last link's (`configureShared`).
@@ -124,6 +124,9 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
         // A runtime without them leaves checks that need them inconclusive.
         fault(error);
       }
+      // No probe rules at all (`undefined`) says nothing about them: the ones running stay as they are, and
+      // so does what was said about them. Only a list, `[]` too, replaces them.
+      if (rules === undefined) return last;
       // A guard in dry-run detects and never blocks; that holds for probes too.
       // Without `onProbe` or logging, events only feed the detection report, one per rule and probe a
       // minute: the runtime then skips building the rest.
@@ -146,6 +149,10 @@ export function linkProbes(config, { onError, record, now = Date.now } = {}) {
       for (const entry of [...last.rejected, ...last.unsupported]) {
         notify(onError, new Error(`Patchstack probe rule ${entry.id} is not active: ${entry.reason}`), 'onError');
       }
+      // Rules refused before they reached the runtime (as the bundle was read), already reported there,
+      // are listed with the runtime's own, so the rule-state header names every rule that is not running.
+      const before = Array.isArray(rejected) ? rejected.filter((e) => e && typeof e === 'object' && typeof e.id === 'string') : [];
+      if (before.length > 0) last = { ...last, rejected: [...before, ...last.rejected] };
       return last;
     },
     /** Run part of a request — a downstream handler — where a blocking probe rule may throw. */

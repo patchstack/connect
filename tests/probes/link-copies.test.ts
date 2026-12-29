@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { runInThisContext } from 'node:vm';
 import { transformProbes } from '../../src/probes/transform.js';
 import { deactivateProbeRules, installProbeRuntime } from '../../src/protect/probes/runtime.js';
@@ -253,3 +253,162 @@ describe('several copies of the probe link in one process', () => {
   });
 });
 
+describe('startup rules read once something has loaded (startProbeRulesAfter)', () => {
+  let lib: any;
+  const patchRule = (id: string) => ({
+    id,
+    probe: { package: 'shared-lib', function: 'exports.parse' },
+    check: { on: 'arg:0', type: 'regex', value: '/^x/' },
+    action: 'patch',
+    mode: 'block',
+    patch: [{ op: 'rewrite', at: 'arg:0', steps: [{ fn: 'upper' }] }],
+  });
+  const later = (id = 'P1') => ({ bundles: { firewall: [], probes: [patchRule(id)] }, options: { mode: 'block' } });
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const deferred = () => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((yes, no) => {
+      resolve = yes;
+      reject = no;
+    });
+    return { promise, resolve, reject };
+  };
+  let faults: unknown[];
+  let one: Link;
+
+  beforeEach(async () => {
+    resetProbeGlobals();
+    deactivateProbeRules();
+    lib = load('exports.parse = function parse(s) { return s; };', 'shared-lib', 'index.js');
+    installProbeRuntime();
+    one = await copy();
+    faults = [];
+    one.onProbeLinkFault((error: unknown) => faults.push(error));
+  });
+
+  afterEach(() => {
+    one.endStartupProbes();
+  });
+
+  it('start them once ready settles, and the rule changes calls of the instrumented function', async () => {
+    const ready = deferred();
+    const read = vi.fn(() => later());
+    expect(one.startProbeRulesAfter(ready.promise, read)).toBe(true);
+    expect(lib.parse('xy')).toBe('xy');
+    ready.resolve();
+    await settled();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(lib.parse('xy')).toBe('XY');
+    expect(lib.parse('ab')).toBe('ab');
+    expect(faults).toEqual([]);
+  });
+
+  it('start nothing where a protection of another copy is linked already', async () => {
+    const two = await copy();
+    const b = two.linkProbes(true);
+    b.apply([], 'block');
+    const read = vi.fn(() => later());
+    expect(one.startProbeRulesAfter(Promise.resolve(), read)).toBe(false);
+    await settled();
+    expect(read).not.toHaveBeenCalled();
+    b.detach();
+  });
+
+  it('hold the rules from the start the first time startup rules apply in the process, and only then', async () => {
+    const ps = installProbeRuntime() as any;
+    // The package loaded before the validator did: the guard's first startup rules are still held.
+    expect(one.startProbeRulesAfter(Promise.resolve(), () => later('P1'))).toBe(true);
+    await settled();
+    expect(ids(ps.activation('startup-patch'))).toEqual(['P1']);
+    expect(ps.activation('startup-patch').restart).toEqual([]);
+    one.endStartupProbes();
+    // Started again later, by another copy: the package ran without them, so a restart is said.
+    const two = await copy();
+    expect(two.startProbeRulesAfter(Promise.resolve(), () => later('P2'))).toBe(true);
+    await settled();
+    expect(ids(ps.activation('startup-patch'))).toEqual(['P2']);
+    expect(ps.activation('startup-patch').restart).toEqual(['P2']);
+    two.endStartupProbes();
+  });
+
+  it('are cancelled when another copy ends the startup rules before ready settles', async () => {
+    const two = await copy();
+    const ready = deferred();
+    const read = vi.fn(() => later());
+    expect(one.startProbeRulesAfter(ready.promise, read)).toBe(true);
+    two.endStartupProbes();
+    ready.resolve();
+    await settled();
+    expect(read).not.toHaveBeenCalled();
+    expect(lib.parse('xy')).toBe('xy');
+  });
+
+  it('are cancelled when a protection of another copy takes over before ready settles', async () => {
+    const two = await copy();
+    const ready = deferred();
+    const read = vi.fn(() => later());
+    expect(one.startProbeRulesAfter(ready.promise, read)).toBe(true);
+    const b = two.linkProbes(true);
+    b.apply([], 'block');
+    ready.resolve();
+    await settled();
+    expect(read).not.toHaveBeenCalled();
+    expect(lib.parse('xy')).toBe('xy');
+    b.detach();
+  });
+
+  it('give way to startup rules started meanwhile, which apply as given', async () => {
+    const ready = deferred();
+    const read = vi.fn(() => later('P1'));
+    expect(one.startProbeRulesAfter(ready.promise, read)).toBe(true);
+    expect(one.startProbeRules(later('P2').bundles, later('P2').options)).toBe(true);
+    ready.resolve();
+    await settled();
+    // The rules already on are not started a second time.
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(ids((installProbeRuntime() as any).activation('startup-patch'))).toEqual(['P2']);
+  });
+
+  it('start nothing where ready rejects, and leave nothing waiting', async () => {
+    const ready = deferred();
+    const read = vi.fn(() => later());
+    expect(one.startProbeRulesAfter(ready.promise, read)).toBe(true);
+    ready.reject(new Error('did not load'));
+    await settled();
+    expect(read).not.toHaveBeenCalled();
+    expect(lib.parse('xy')).toBe('xy');
+    // A later start is not held back by the one that never settled well.
+    expect(one.startProbeRulesAfter(Promise.resolve(), () => later())).toBe(true);
+    await settled();
+    expect(lib.parse('xy')).toBe('XY');
+    expect(faults).toEqual([]);
+  });
+
+  it('say what reading the rules threw, and never throw', async () => {
+    expect(one.startProbeRulesAfter(Promise.resolve(), () => {
+      throw new Error('cannot read');
+    })).toBe(true);
+    await settled();
+    expect(String(faults[0])).toMatch(/cannot read/);
+    // Nothing to read is no fault.
+    expect(one.startProbeRulesAfter(Promise.resolve(), () => null)).toBe(true);
+    await settled();
+    expect(faults).toHaveLength(1);
+    expect(lib.parse('xy')).toBe('xy');
+  });
+
+  it('keep the site of the startup rules their own, until they end', async () => {
+    const ps = installProbeRuntime() as any;
+    const site = { hosts: ['start.example'], values: { tenant: 'acme' }, sources: ['local'] };
+    expect(one.startProbeRulesAfter(Promise.resolve(), () => ({ ...later(), options: { mode: 'block', site } }))).toBe(true);
+    await settled();
+    expect(ps.status().site.hosts).toEqual(['start.example']);
+    const a = one.linkProbes(true);
+    a.apply([], 'block', { site: { hosts: ['own.example'], values: {}, sources: ['bundle'] } });
+    // The protection took the startup rules over: their site went with them.
+    expect(ps.status().site.hosts).toEqual(['own.example']);
+    a.detach();
+    expect(ps.status().site.hosts).toEqual([]);
+  });
+});

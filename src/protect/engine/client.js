@@ -107,6 +107,8 @@ export class PatchstackRuleClient {
         ...(data.site !== undefined ? { site: data.site } : {}),
         // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
         ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
+        // The switch that turns every probe rule off, carried only when it is on.
+        ...(data.probes_off === true ? { probes_off: true } : {})
       };
 
       this.#cache = result;

@@ -31,6 +31,10 @@ const NODE_SERVERS_EDGE = fileURLToPath(new URL('../src/protect/node-servers.edg
 // The probe runtime's Node HTTP server seam, likewise: the edge build takes `server-seam.edge.js`.
 const SERVER_SEAM = /^\.\/(?:probes\/)?server-seam(\.js)?$/;
 const SERVER_SEAM_EDGE = fileURLToPath(new URL('../src/protect/probes/server-seam.edge.js', import.meta.url));
+// The startup reader of generated Node guards reads the rule cache from disk: the edge build takes
+// `startup.edge.js`, which applies nothing.
+const STARTUP = /^\.\/rules\/startup(\.js)?$/;
+const STARTUP_EDGE = fileURLToPath(new URL('../src/protect/rules/startup.edge.js', import.meta.url));
 // The module every Node-only import resolves to: it has no exports.
 const NODE_ONLY_EDGE = fileURLToPath(new URL('../src/protect/node-only.edge.js', import.meta.url));
 
@@ -43,6 +47,7 @@ const stubNodeOnly = {
     build.onResolve({ filter: NODE_ONLY_LOCAL }, toStub);
     build.onResolve({ filter: NODE_SERVERS }, () => ({ path: NODE_SERVERS_EDGE }));
     build.onResolve({ filter: SERVER_SEAM }, () => ({ path: SERVER_SEAM_EDGE }));
+    build.onResolve({ filter: STARTUP }, () => ({ path: STARTUP_EDGE }));
   },
 };
 
