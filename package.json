@@ -163,7 +163,7 @@
     "got-14": "npm:got@14.6.6",
     "got-15": "npm:got@15.1.0",
     "got-16": "npm:got@16.3.2",
-    "graphql": "16.15.0",
+    "graphql": "17.1.0",
     "tsup": "^8.0.0",
     "undici-6": "npm:undici@6.29.2",
     "undici-7": "npm:undici@7.30.5",
