@@ -208,6 +208,27 @@ export function composeTanstackEntry(ts: Compiler, source: string): string | nul
   return parsedSource(ts, ENTRY, result) ? result : null;
 }
 
+/**
+ * The entry without the wiring `protect` added: the `protectFetch(…)` around its fetch handler and the
+ * import. Null where `protect` did not write it so (the wiring would not compose back to the same text).
+ * `DEFAULT` comes back where `protect` created the entry, which is then not the app's to keep.
+ */
+export function unwireTanstackEntry(ts: Compiler, source: string): { source: string; created: boolean } | null {
+  const tree = parsedSource(ts, ENTRY, source);
+  if (!tree || !source.includes(`\n${IMPORT}\n`)) return null;
+  const wrappers: import('typescript').CallExpression[] = [];
+  const visit = (node: import('typescript').Node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(tree) === 'protectFetch') wrappers.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  if (wrappers.length !== 1 || wrappers[0]!.arguments.length !== 1) return null;
+  const wrapper = wrappers[0]!;
+  const plain = (source.slice(0, wrapper.getStart(tree)) + wrapper.arguments[0]!.getText(tree) + source.slice(wrapper.end)).replace(`\n${IMPORT}\n`, '');
+  if (composeTanstackEntry(ts, plain) !== source) return null;
+  return { source: plain, created: plain === DEFAULT };
+}
+
 /** Whether the entry builds its own Patchstack protection rather than importing the managed guard. */
 function ownProtection(source: string): boolean {
   return /['"]@patchstack\/connect(?:\/protect)?['"]/.test(source);

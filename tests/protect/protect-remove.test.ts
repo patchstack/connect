@@ -218,6 +218,52 @@ describe('protect --remove', () => {
     expect(restored).not.toContain('patchstack');
   });
 
+  it('gives a React Router app back as it was: the root import and the middleware flag in its config', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', dependencies: { 'react-router': '^7.18.0', '@react-router/node': '^7.18.0' }, devDependencies: { '@react-router/dev': '^7.18.0' } }, null, 2)}\n`,
+      'react-router.config.ts': 'import type { Config } from "@react-router/dev/config";\n\nexport default {\n  ssr: true,\n} satisfies Config;\n',
+      'app/root.tsx': 'import { Outlet } from "react-router";\n\nexport default function Root() {\n  return <Outlet />;\n}\n',
+    }, { typescript: true });
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'react-router.config.ts'), 'utf8')).toContain('v8_middleware: true');
+    expect(readFileSync(join(dir, 'app/root.tsx'), 'utf8')).toContain('patchstackRootMiddleware');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('gives a TanStack Start app back as it was: the server entry protect created goes', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' } }, null, 2)}\n`,
+      'node_modules/@tanstack/react-start/package.json': JSON.stringify({ name: '@tanstack/react-start', exports: { './package.json': './package.json', './server-entry': { import: './server.js' } } }),
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false }).status).toBe('wired');
+    expect(existsSync(join(dir, 'src/server.ts'))).toBe(true);
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('unwraps a TanStack Start server entry the app had', () => {
+    quiet();
+    const entry = "import handler, { createServerEntry } from '@tanstack/react-start/server-entry';\nimport { withErrors } from './errors';\n\nexport default createServerEntry({ fetch: withErrors(handler.fetch.bind(handler)) });\n";
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' } }, null, 2)}\n`,
+      'node_modules/@tanstack/react-start/package.json': JSON.stringify({ name: '@tanstack/react-start', exports: { './package.json': './package.json', './server-entry': { import: './server.js' } } }),
+      'src/server.ts': entry,
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false }).status).toBe('wired');
+    expect(readFileSync(join(dir, 'src/server.ts'), 'utf8')).toContain('protectFetch(withErrors(');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
   it('gives a Hono TypeScript app back as it was: tsconfig, the guard, and its compiled copy in dist', () => {
     quiet();
     const tsconfig = '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "NodeNext",\n    "strict": true,\n    "outDir": "dist",\n    "rootDir": "src"\n  }\n}\n';

@@ -17,6 +17,7 @@ import { EDITS_FILE, readEdits, readRulesRecord, RULES_RECORD, rulesDigest, upda
 import { stripComments } from './source-scope.js';
 import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from '../../own-scripts.js';
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
+import { unwireTanstackEntry } from './adapters/tanstack.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
 import { nextRouteFiles } from './adapters/next.js';
@@ -30,7 +31,7 @@ export interface RemovalResult {
   manual: string[];
 }
 
-/** The text `protect` inserted into tsconfig.json, or null where the edit was not a single insertion. */
+/** The one stretch of text `after` adds to `before`, and where, or null where the change is not one insertion. */
 function insertion(before: string, after: string): { inserted: string; at: number } | null {
   let at = 0;
   while (at < before.length && before[at] === after[at]) at++;
@@ -48,6 +49,24 @@ export function recordTsconfigEdit(cwd: string, guardDir: string, before: string
 export function recordTsImportsEdit(cwd: string, guardDir: string, before: string, after: string, option: string): void {
   const edit = insertion(before, after);
   if (edit) updateEdits(cwd, join(cwd, guardDir), (edits) => ({ ...edits, tsconfigTsImports: { ...edit, option } }));
+}
+
+/** Record the text `protect` inserted into the config file `file`, beside the guard. */
+export function recordConfigEdit(cwd: string, guardDir: string, file: string, before: string, after: string): void {
+  const edit = insertion(before, after);
+  if (edit) updateEdits(cwd, join(cwd, guardDir), (edits) => ({ ...edits, config: { file, ...edit } }));
+}
+
+/** Take back an insertion recorded in `file`, where it is still there once; false where it is not. */
+function takeBack(cwd: string, file: string, edit: { inserted: string; at: number }, result: RemovalResult): boolean {
+  const full = join(cwd, file);
+  if (!existsSync(full)) return false;
+  const text = read(full);
+  const at = text.slice(edit.at, edit.at + edit.inserted.length) === edit.inserted ? edit.at : text.indexOf(edit.inserted);
+  if (at === -1 || text.indexOf(edit.inserted, at + 1) !== -1) return false;
+  writeProjectFileSync(cwd, full, text.slice(0, at) + text.slice(at + edit.inserted.length), { encoding: 'utf8' });
+  result.changed.push(file);
+  return true;
 }
 
 const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.svelte-kit', '.vercel', '.netlify', '.turbo', '.cache', 'coverage', 'dist', 'build', 'out']);
@@ -127,6 +146,8 @@ function unwireRegions(source: string, isGuard: (specifier: string) => boolean):
     if (out.includes(request) && !/\bgetRequest\b/.test(out.replace(request, ''))) out = out.replace(request, '');
   }
   out = out.replace(`\n${CLIENT_TUNNEL}`, '');
+  // React Router's root module: the export protect appends after the import it adds, which then goes too.
+  out = out.replace(/\n\nexport const middleware = \[patchstackRootMiddleware\];\n$/, '');
   const lines = out.split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
     const match = IMPORT_LINE.exec(lines[i]!);
@@ -136,10 +157,7 @@ function unwireRegions(source: string, isGuard: (specifier: string) => boolean):
     if (names.some((name) => new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`).test(rest))) continue;
     lines.splice(i, 1);
   }
-  out = lines.join('\n');
-  // React Router's root module: the export protect appends after the import it adds.
-  out = out.replace(/\n\nexport const middleware = \[patchstackRootMiddleware\];\n$/, '');
-  return out;
+  return lines.join('\n');
 }
 
 /** Output directories a build of this project writes, where a compiled copy of the guard can be left behind. */
@@ -303,6 +321,16 @@ export function removeProtection(cwd: string): RemovalResult {
       }
       next = unwired;
     }
+    // TanStack Start's server entry: deleted where protect created it, else unwrapped.
+    if (ts && file === 'src/server.ts' && source.includes('protectFetch')) {
+      const entry = unwireTanstackEntry(ts, next);
+      if (entry?.created) {
+        rmSync(full);
+        result.removed.push(file);
+        continue;
+      }
+      if (entry) next = entry.source;
+    }
     const seam = SEAMS.find((s) => s.files.includes(file) && source.includes(s.marker));
     if (seam) {
       if (unchangedTemplate(cwd, file, [seam.template])) {
@@ -405,6 +433,9 @@ export function removeProtection(cwd: string): RemovalResult {
           result.manual.push(`tsconfig.json: protect turned on "resolveJsonModule", which ${json.join(', ')} now ${json.length === 1 ? 'uses' : 'use'} to import JSON, so it was left on; take it out if nothing needs it`);
         } else if (edit) {
           takeOut(edit, 'resolveJsonModule', 'imports JSON');
+        }
+        if (edits.config && !takeBack(cwd, edits.config.file, edits.config, result)) {
+          result.manual.push(`${edits.config.file}: protect added \`${edits.config.inserted.trim()}\`; take it out if nothing else needs it`);
         }
       } catch {
         result.manual.push(`${dir}/${EDITS_FILE} could not be read; check tsconfig.json for the options protect turned on ("resolveJsonModule", and "allowImportingTsExtensions" or "rewriteRelativeImportExtensions")`);

@@ -16,6 +16,8 @@ export interface Edits {
   tsconfig?: { inserted: string; at: number };
   /** The option protect turned on for an entry that imports the guard as guard.ts, by name. */
   tsconfigTsImports?: { inserted: string; at: number; option: string };
+  /** The text `protect` inserted into another config file (React Router's middleware flag), and where. */
+  config?: { file: string; inserted: string; at: number };
 }
 
 export function readEdits(file: string): Edits {
