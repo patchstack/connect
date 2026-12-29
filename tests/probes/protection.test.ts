@@ -213,8 +213,10 @@ describe('probe rules delivered with the rule bundle', () => {
     await protection.stop();
   });
 
-  // A stand-in (unenv's) tells no callback apart from another: where an uncaught error ends the process,
-  // a block in a promise continuation it cannot place reports only, and the request is answered.
+  // A stand-in (unenv's) tells no callback apart from another: where an uncaught error ends the process
+  // and the process has error listeners of its own (the test runner's, here), a block in a promise
+  // continuation it cannot place reports only, and the request is answered. Without such listeners the
+  // wrapper's open request takes the throw (request-safety.test.ts).
   it('report rather than throw in a fetch handler where async_hooks is a stand-in that makes a new resource per call', async () => {
     const real = process.getBuiltinModule;
     process.getBuiltinModule = ((id: string) =>

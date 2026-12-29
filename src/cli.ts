@@ -1520,6 +1520,9 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   const probes = args.flags.get('no-probes') !== true;
   try {
     const result = runProtect(process.cwd(), { demo, probes });
+    if (probes && (result.status === 'wired' || result.status === 'scaffolded')) {
+      for (const step of result.manual ?? []) console.log(`dormant probes, to do by hand: ${step.replace(/^dormant probes: /, '')}`);
+    }
     // Where dormant probes stand, and what is still to happen for probe rules to apply.
     if (probes && result.status !== 'not-applicable' && result.status !== 'unsupported') {
       const { probeSetupLines } = await import('./protect/install/probes.js');
@@ -1666,11 +1669,29 @@ async function runGuide(args: ParsedArgs): Promise<number> {
  * What setup did about runtime protection, as Done or Missing lines. The working tree covers "not wired".
  * Returns true when no server was found, so the caller leaves out what only a server could use.
  */
+/** Dormant-probe wiring the installer could not finish (a config it could not edit): each a step still owed. */
+function reportProbesManual(manual: string[] | undefined, report: StatusReport): void {
+  for (const [index, said] of (manual ?? []).entries()) {
+    const step = said.replace(/^dormant probes: /, '');
+    report.missing.push({
+      key: `probes-manual-${index}`,
+      text: 'Dormant probes need one more change by hand',
+      hint: [step],
+      plain: { text: 'One file needs a small change by hand for full protection', hint: [step] },
+    });
+  }
+}
+
 function reportProtection(protection: ReturnType<typeof setupProtection>, report: StatusReport): boolean {
   for (const line of protection.log) detail(`patchstack protect: ${line}`);
 
   if (protection.install.status === 'not-applicable') {
-    report.done.push('Runtime protection is not needed: this project has no server');
+    const separate = protection.install.separate ?? [];
+    report.done.push(
+      separate.length > 0
+        ? `Runtime protection is not added: this project's build has no server, and the functions in ${separate.join(', ')} run on Deno, apart from it`
+        : 'Runtime protection is not needed: this project has no server',
+    );
     if (protection.install.leftovers.length > 0) {
       report.missing.push({
         text: 'Files from an earlier Patchstack protection setup are not used here',
@@ -1680,11 +1701,13 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
     // No server, so nothing to block requests in: a fact about the app, not a step left undone.
     report.missing.push({
       key: 'runtime-protection',
-      text: 'Runtime protection: this project has no server',
+      text: separate.length > 0 ? `Runtime protection: not wired into the functions in ${separate.join(', ')}` : 'Runtime protection: this project has no server',
       hint: [],
       note: true,
       plain: {
-        text: 'This project has no server, so Patchstack checks its packages. Blocking attacks needs a server.',
+        text: separate.length > 0
+          ? `This app's own build has no server, so Patchstack checks its packages. Its functions in ${separate.join(', ')} run on Deno, where this setup does not add protection.`
+          : 'This project has no server, so Patchstack checks its packages. Blocking attacks needs a server.',
         hint: [],
       },
     });
@@ -1697,6 +1720,7 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
   if (protection.install.status === 'wired' || protection.install.status === 'scaffolded') {
     const what = scaffoldedWithoutServer ? 'protection files, for when your app has a server' : 'Patchstack protection';
     for (const file of protection.install.changed) recordChange(report, file, what);
+    reportProbesManual(protection.install.manual, report);
   }
   if (protection.verification.wired) {
     const changed = protection.install.status === 'wired' && protection.install.changed.length > 0;
@@ -2857,7 +2881,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       if (result.roots.length === 0) {
         // Yarn Plug'n'Play keeps packages in zip archives, which this cannot change: say what can.
         code = Math.max(code, failed(yarnPnp(target)
-          ? `No node_modules folder in ${target}: Yarn Plug'n'Play keeps packages in zip archives, which probes instrument cannot change. Use a Connect build plugin, or \`nodeLinker: node-modules\` in .yarnrc.yml.`
+          ? `No node_modules folder in ${target}: Yarn Plug'n'Play keeps packages in zip archives, which probes instrument cannot change. Start the server with \`node --import @patchstack/connect/probes/register\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml.`
           : `No node_modules folder in ${target}.`));
         continue;
       }
@@ -2878,7 +2902,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     }
     // Said where it matters: something was instrumented, and the project has a build a bundler may run.
     if (totalInstrumented > 0 && existsSync(path.join(dir, 'package.json')) && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8'))) {
-      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build.');
+      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build, and `probes restore` before it.');
     }
     return code;
   }
@@ -2957,7 +2981,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
     return rejected.length > 0 || errors > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] [--best-effort] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
   return 1;
 }
 

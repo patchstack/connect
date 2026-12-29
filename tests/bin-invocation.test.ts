@@ -315,6 +315,24 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('probes restore --best-effort never fails the build it runs before', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-restore-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app' }));
+      // Another run holds the lock: this process, which is alive.
+      mkdirSync(path.join(project, 'node_modules', '.patchstack-probes'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '.patchstack-probes.lock'), String(process.pid));
+      const plain = spawnSync(process.execPath, [bin, 'probes', 'restore'], { cwd: project, encoding: 'utf8' });
+      expect(plain.status).toBe(1);
+      expect(plain.stderr).toContain('another `probes instrument` or `probes restore` is working on');
+      const best = spawnSync(process.execPath, [bin, 'probes', 'restore', '--best-effort'], { cwd: project, encoding: 'utf8' });
+      expect(best.status, best.stderr).toBe(0);
+      expect(best.stderr).toContain('the script goes on (--best-effort)');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it("sequential builds of two workspace apps keep each other's dependencies instrumented at the root", () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-two-apps-'));
     try {

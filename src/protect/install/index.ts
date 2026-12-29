@@ -6,7 +6,7 @@
 // app is a gap in auto-wiring coverage to be closed by a new adapter or an agent-assisted install,
 // not a reason to leave the app unprotected quietly.
 
-import { relative } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { classifyArchitecture } from '../../architecture.js';
 import { findSiteUuidUp, log, unbakedGuards } from './util.js';
 import { workspacePackageDirs } from './workspaces.js';
@@ -22,8 +22,8 @@ import { fastifyAdapter } from './adapters/fastify.js';
 import { expressAdapter } from './adapters/express.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
 import { bundledRulesReader, reportingChecks } from './reporting.js';
-import { wireProbes } from './probes.js';
-import { hasResolvableCredential } from './util.js';
+import { browserOnlyWorkspaceMember, enclosingWorkspaceRoot, hasInstrumentStep, removeInstrumentStep, wireBrowserMember, wireProbes } from './probes.js';
+import { hasResolvableCredential, read } from './util.js';
 import { inHostedBuilder } from '../../go-live.js';
 import type { Adapter, VerifyCheck, WireOptions, ProtectResult, VerifyReport } from './types.js';
 
@@ -58,8 +58,8 @@ function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
     const result = candidate.wire(cwd, opts);
     const verification = candidate.verify(cwd);
     if (result.ok && verification.wired) {
-      const probes = opts.probes ? wireProbes(cwd, candidate.name).changed : [];
-      return { status: 'wired', adapter: candidate.name, changed: [...result.changed, ...probes] };
+      const probes = opts.probes ? wireProbes(cwd, candidate.name) : null;
+      return withManual({ status: 'wired', adapter: candidate.name, changed: [...result.changed, ...(probes?.changed ?? [])] }, probes?.manual);
     }
     const plan = verification.checks.filter(check => !check.ok && !check.optional).map(check => check.hint ?? check.label).join('\n');
     first ??= { status: 'scaffolded', adapter: candidate.name, changed: result.changed, plan };
@@ -69,9 +69,39 @@ function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
   // A guard left for the plan to finish still gets its probes: the dependencies are the app's either way,
   // and the plan's last step is only where the guard is loaded.
   if (first !== null && first.status === 'scaffolded' && opts.probes) {
-    first = { ...first, changed: [...first.changed, ...wireProbes(cwd, first.adapter).changed] };
+    const probes = wireProbes(cwd, first.adapter);
+    first = withManual({ ...first, changed: [...first.changed, ...probes.changed] }, probes.manual);
   }
   return first;
+}
+
+/**
+ * The workspace `cwd` is the root of, or failing that a member of, with its packages (absolute paths);
+ * null where it is in none. The folders above are walked only where `cwd` declares no workspace itself.
+ */
+function workspaceOf(cwd: string): { root: string; dirs: string[] } | null {
+  const own = workspacePackageDirs(cwd);
+  if (own.length > 0) return { root: resolve(cwd), dirs: own.map((dir) => resolve(dir)) };
+  const root = enclosingWorkspaceRoot(cwd);
+  return root === null ? null : { root, dirs: workspacePackageDirs(root).map((dir) => resolve(dir)) };
+}
+
+/**
+ * A result at a workspace root or in one of its packages (a server package, say), with the workspace's
+ * browser-only packages wired beside the packages with a server. Changed paths are relative to `cwd`.
+ */
+function withBrowserMembers(cwd: string, result: ProtectResult | null, opts: WireOptions): ProtectResult | null {
+  if (result === null || !opts.probes || (result.status !== 'wired' && result.status !== 'scaffolded')) return result;
+  const workspace = workspaceOf(cwd);
+  if (workspace === null) return result;
+  const members = wireBrowserMembers(workspace.root, workspace.dirs, resolve(cwd));
+  if (members.changed.length === 0 && members.manual.length === 0) return result;
+  return withManual({ ...result, changed: [...new Set([...result.changed, ...members.changed])] }, members.manual);
+}
+
+/** The result with the probe wiring left to the hand, where there is any. */
+function withManual<T extends ProtectResult>(result: T, manual: string[] | undefined): T {
+  return manual && manual.length > 0 ? { ...result, manual: [...('manual' in result && result.manual ? result.manual : []), ...manual] } : result;
 }
 
 /**
@@ -92,16 +122,58 @@ function wireWorkspaces(cwd: string, opts: WireOptions): ProtectResult | null {
   if (wired.length === 0) return null;
 
   const changed = wired.flatMap(({ rel, result }) =>
-    ('changed' in result ? result.changed : []).map((file) => `${rel}/${file}`));
+    ('changed' in result ? result.changed ?? [] : []).map((file) => `${rel}/${file}`));
   const adapter = wired.map(({ rel, result }) => `${'adapter' in result ? result.adapter : 'generic'} (${rel})`).join(', ');
+  const manual = wired.flatMap(({ rel, result }) => ('manual' in result && result.manual ? result.manual.map((step) => `${rel}: ${step}`) : []));
 
   if (wired.every(({ result }) => result.status === 'wired')) {
     log(`wired the guard in the workspace app${wired.length > 1 ? 's' : ''}: ${wired.map((w) => w.rel).join(', ')}`);
-    return { status: 'wired', adapter, changed };
+    return withManual({ status: 'wired', adapter, changed }, manual);
   }
   const plan = wired.map(({ result }) => (result.status === 'scaffolded' ? result.plan : '')).filter(Boolean).join('\n');
 
-  return { status: 'scaffolded', adapter, changed, plan };
+  return withManual({ status: 'scaffolded', adapter, changed, plan }, manual);
+}
+
+/**
+ * Whether a package of the workspace at `root`, or the root itself, other than `browser` has a server: one
+ * an adapter recognises, or one whose scripts already run \`probes instrument\`.
+ */
+function serverBeside(root: string, dirs: string[], browser: string[]): boolean {
+  return [resolve(root), ...dirs].some(
+    (dir) => !browser.includes(dir) && (ADAPTERS.some((a) => a.detect(dir)) || hasInstrumentStep(dir)),
+  );
+}
+
+/**
+ * The browser-only packages of the workspace at `root`, beside a package with a server: each build reads
+ * the originals (another package's \`probes instrument\` may have changed the node_modules they share). No adapter recognises such a package,
+ * and its own classification is a static site, so nothing else reaches it. `dirs` are the workspace's
+ * packages; changed paths are relative to `from`.
+ */
+function wireBrowserMembers(root: string, dirs: string[], from: string): { changed: string[]; manual: string[] } {
+  const browser = dirs.filter((dir) => !ADAPTERS.some((a) => a.detect(dir)) && browserOnlyWorkspaceMember(dir, root));
+  if (browser.length === 0 || !serverBeside(root, dirs, browser)) return { changed: [], manual: [] };
+  const changed: string[] = [];
+  const manual: string[] = [];
+  for (const dir of browser) {
+    const rel = relative(from, dir).replace(/\\/g, '/');
+    const wired = wireBrowserMember(dir);
+    changed.push(...wired.changed.map((file) => `${rel}/${file}`));
+    manual.push(...(wired.manual ?? []).map((step) => `${rel}: ${step}`));
+  }
+  return { changed, manual };
+}
+
+/**
+ * The package at `cwd`, a static site by its own classification, where it is a browser-only member of a
+ * workspace with a server beside it: its build is wired to read the originals. Null where it is not one.
+ */
+function wireAsBrowserMember(cwd: string): { changed: string[]; manual?: string[] } | null {
+  const root = enclosingWorkspaceRoot(cwd);
+  if (root === null || !browserOnlyWorkspaceMember(cwd, root)) return null;
+  if (!serverBeside(root, workspacePackageDirs(root).map((dir) => resolve(dir)), [resolve(cwd)])) return null;
+  return wireBrowserMember(cwd);
 }
 
 /** Scaffold + wire the runtime guard into the app at `cwd`. Best-effort — never throws. */
@@ -112,23 +184,31 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
     // static build only ever runs at prerender time — a guard on nothing. A `none` verdict is decisive;
     // the adapters only get to wire an app that could receive a request.
     const architecture = classifyArchitecture(cwd);
-    if (architecture.requestPath === 'none') {
+    if (architecture.requestPath === 'none' || architecture.requestPath === 'elsewhere') {
       log(architecture.note);
+      // A browser-only workspace package beside a server: its build reads the originals the server's step
+      // changed. Anywhere else, a `probes instrument` step an earlier run added after the build has nothing
+      // to reach here, and the next build would bundle the files it changed into the browser bundle.
+      const member = opts.probes ? wireAsBrowserMember(cwd) : null;
+      if (member === null) removeInstrumentStep(cwd);
       return {
         status: 'not-applicable',
         reason: architecture.note,
         evidence: architecture.evidence,
         leftovers: genericScaffoldFiles(cwd),
+        ...(architecture.separate ? { separate: architecture.separate } : {}),
+        ...(member !== null && member.changed.length > 0 ? { changed: member.changed } : {}),
+        ...(member?.manual && member.manual.length > 0 ? { manual: member.manual } : {}),
       };
     }
 
-    const atCwd = tryAdapters(cwd, opts);
+    const atCwd = withBrowserMembers(cwd, tryAdapters(cwd, opts), opts);
     if (atCwd?.status === 'wired') return atCwd;
 
     // No adapter recognised an app at the root the command ran in. Before scaffolding a generic guard
     // there — which the app would never load in a monorepo — look for the app in a workspace package.
     if (atCwd === null) {
-      const workspace = wireWorkspaces(cwd, opts);
+      const workspace = withBrowserMembers(cwd, wireWorkspaces(cwd, opts), opts);
       if (workspace !== null) return workspace;
     }
 
@@ -146,8 +226,9 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
     const { changed, dir } = scaffoldGeneric(cwd, opts);
     const plan = wiringPlan(cwd, dir);
     log(plan);
-    const probes = opts.probes ? wireProbes(cwd, 'generic').changed.filter((file) => !changed.includes(file)) : [];
-    return { status: 'scaffolded', adapter: 'generic', changed: [...changed, ...probes], plan };
+    const probes = opts.probes ? wireProbes(cwd, 'generic') : null;
+    const scaffolded = withManual({ status: 'scaffolded' as const, adapter: 'generic', changed: [...changed, ...(probes?.changed ?? []).filter((file) => !changed.includes(file))], plan }, probes?.manual);
+    return withBrowserMembers(cwd, scaffolded, opts) ?? scaffolded;
   } catch (err) {
     log(`could not scaffold the guard (${(err as Error)?.message ?? err})`);
     return { status: 'scaffolded', adapter: 'generic', changed: [], plan: '' };
@@ -270,7 +351,7 @@ export function runVerify(cwd: string): VerifyReport {
     // Same order as `runProtect`: the static verdict is decisive, and reporting is still checked — a
     // static site posts manifests like any other.
     const architecture = classifyArchitecture(cwd);
-    if (architecture.requestPath === 'none') {
+    if (architecture.requestPath === 'none' || architecture.requestPath === 'elsewhere') {
       return {
         stack: 'static build',
         applicable: false,
