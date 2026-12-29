@@ -86,7 +86,7 @@ function instructions(lines: string[]): Instruction[] {
 export interface FinalStage {
   /** The last physical line of the stage's last install or node_modules copy (0-based). */
   after: number;
-  /** That instruction. */
+  /** The instruction the instrument line goes after: that install or copy, or a later COPY of package.json. */
   installs: string;
   /** Whether a RUN after it instruments the dependencies. */
   instrumented: boolean;
@@ -112,14 +112,25 @@ export function finalStage(text: string): FinalStage | null {
   if (anchor < 0) return null;
   const installs = stage[anchor]!;
   const bun = installs.keyword === 'RUN' && /\bbun\s+(?:install|i)\b/.test(installs.text);
+  // The step records the app's direct dependencies from its package.json: where the stage copies that in
+  // only after node_modules, the line goes after that copy.
+  const manifest = stage.slice(0, anchor).some(bringsManifest) ? undefined : stage.slice(anchor + 1).find(bringsManifest);
+  const place = manifest ?? installs;
   return {
-    after: installs.last,
-    installs: installs.text,
+    after: place.last,
+    installs: place.text,
     instrumented: stage.slice(anchor + 1).some((ins) => ins.keyword === 'RUN' && INSTRUMENTS.test(ins.text)),
     noShell: bun || NO_SHELL.test(all[from]?.text ?? ''),
     runsScripts: installs.keyword === 'RUN' && !bun && !IGNORE_SCRIPTS.test(installs.text)
       && !stage.slice(0, anchor).some((ins) => ins.keyword === 'ENV' && IGNORE_SCRIPTS.test(ins.text)),
   };
+}
+
+/** A COPY or ADD that brings the app's package.json: `COPY . .`, `COPY package*.json ./`, `COPY package.json ./`. */
+function bringsManifest(ins: Instruction): boolean {
+  if (ins.keyword !== 'COPY' && ins.keyword !== 'ADD') return false;
+  const sources = ins.text.split(/\s+/).filter((word) => word !== '' && !word.startsWith('--')).slice(0, -1);
+  return sources.some((source) => /^(?:\.\/?|package(?:\*|-lock)?\.json|package\.json\*?)$/.test(source.replace(/^\.\//, '')) || source === './');
 }
 
 /** Whether the app's package.json runs `probes instrument` from an install script. */

@@ -19,7 +19,18 @@ export interface DeployPath {
   command: string;
   /** Null where it runs the step; otherwise what to change. */
   problem: string | null;
+  /** The server bundle itself misses the probes: load-time hooks cannot add them to it. */
+  bundled?: true;
 }
+
+/**
+ * A step that bundles a server for Node with its dependencies in it: esbuild with --bundle and
+ * --platform=node (unless it leaves packages external), or ncc. Its output carries the files as they are
+ * when it runs.
+ */
+export const NODE_BUNDLE = (step: string): boolean =>
+  (/(?:^|[\s;&|(/])esbuild(?=\s)/.test(step) && /\s--bundle\b/.test(step) && /\s--platform[= ]node\b/.test(step) && !/\s--packages[= ]external\b/.test(step))
+  || /(?:^|[\s;&|(/])ncc\s+build\b/.test(step);
 
 const INSTALL_STEPS = new Set(['postinstall', 'install', 'prepare']);
 const BUILD_STEPS = new Set(['build', 'prebuild', 'postbuild']);
@@ -32,15 +43,45 @@ const DIRECT_BUILD = /(?:^|[\s;&|(])(?:(?:npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn)\
 const INSTALL = /(?:^|[\s;&|(])(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|bun\s+(?:install|i)|yarn(?:\s+install)?(?=\s*(?:$|[;&|)"']|--)))(?=\s|$|["';&|)])/;
 const IGNORE_SCRIPTS = /--ignore-scripts\b|\bNPM_CONFIG_IGNORE_SCRIPTS\s*=\s*["']?(?:true|1)\b|\bignore-scripts\s*=\s*true\b/i;
 
-/** What a command does to a step that runs from `stepIn`: null where it runs it. */
-function judge(command: string, stepIn: string, kind: 'build' | 'install' | 'both'): string | null {
+/** `npm run <name>` and the like (`npm run-script`, `pnpm <name>`, `yarn <name>`, `bun run`). */
+const RUNS_SCRIPT = /(^|[\s;&|(])(?:(?:npm|bun)\s+run(?:-script)?|pnpm(?:\s+run)?|yarn(?:\s+run)?)\s+([\w:.@/-]+)/g;
+
+/**
+ * `command` with each package script it runs (by name, in `scripts`) written out, with the pre and post
+ * scripts npm runs around it, a few levels deep.
+ */
+export function expandScripts(command: string, scripts: Record<string, unknown>, depth = 0): string {
+  if (depth > 4) return command;
+  return command.replace(RUNS_SCRIPT, (whole, lead: string, name: string) => {
+    if (typeof scripts[name] !== 'string') return whole;
+    const parts = [scripts[`pre${name}`], scripts[name], scripts[`post${name}`]].filter((part): part is string => typeof part === 'string');
+    return `${lead}(${parts.map((part) => expandScripts(part, scripts, depth + 1)).join(' && ')})`;
+  });
+}
+
+function scriptsIn(dir: string): Record<string, unknown> {
+  const pkg = existsSync(join(dir, 'package.json')) ? json(join(dir, 'package.json')) : null;
+  const scripts = pkg?.scripts;
+  return scripts !== null && typeof scripts === 'object' ? (scripts as Record<string, unknown>) : {};
+}
+
+/** What a command does to a step that runs from `stepIn`: null where it runs it. `scripts` are the package's. */
+function judge(raw: string, stepIn: string, kind: 'build' | 'install' | 'both', scripts: Record<string, unknown> = {}): string | null {
   // A command that instruments itself (the step `protect` puts in wrangler's build command) needs no script.
-  if (/probes\s+instrument\b/.test(command)) return null;
+  if (/probes\s+instrument\b/.test(raw)) return null;
+  const command = expandScripts(raw, scripts);
   if (INSTALL_STEPS.has(stepIn) && kind !== 'build' && INSTALL.test(command) && IGNORE_SCRIPTS.test(command)) {
     return `the install runs with --ignore-scripts, so \`${stepIn}\` (which runs \`probes instrument\`) never runs: drop --ignore-scripts, or run \`npx @patchstack/connect probes instrument\` after the install`;
   }
-  if (BUILD_STEPS.has(stepIn) && kind !== 'install' && !RUNS_BUILD_SCRIPT.test(command) && DIRECT_BUILD.test(command)) {
+  // A command that reaches the step through the package scripts it runs needs nothing more.
+  if (/probes\s+instrument\b/.test(command)) return null;
+  if (BUILD_STEPS.has(stepIn) && kind !== 'install' && !RUNS_BUILD_SCRIPT.test(raw) && DIRECT_BUILD.test(raw)) {
     return `the build command runs the build tool directly, so the \`${stepIn}\` script (which runs \`probes instrument\`) never runs: use the package's build script (\`npm run build\`) instead`;
+  }
+  // A package script that never reaches the step (`npm run build:prod`, where that is `vite build`).
+  // Not where it hands the build to other packages (a workspace runner, another folder): their scripts are not these.
+  if (BUILD_STEPS.has(stepIn) && kind !== 'install' && command !== raw && !/\b(?:turbo|nx|lerna)\b|--workspaces?\b|--filter\b|--prefix\b|\s-[wr]\b|--recursive\b|(?:^|[\s;&|(])cd\s/.test(command)) {
+    return `\`${raw}\` runs \`${command.replace(/\s+/g, ' ')}\`, which never runs the \`${stepIn}\` script (which runs \`probes instrument\`): run the package's build script (\`npm run build\`), or add \`npx @patchstack/connect probes instrument\` to that script after its build`;
   }
   return null;
 }
@@ -174,13 +215,24 @@ export function deployPaths(cwd: string, stepIn: string, root: string | null = n
       }
     }
   }
+  // The build script bundles the server for Node before it instruments: the bundle has no probes.
+  const build = scriptsIn(cwd).build;
+  if (stepIn === 'build' && typeof build === 'string') {
+    const parts = build.split(' && ');
+    const bundle = parts.findIndex(NODE_BUNDLE);
+    const step = parts.findIndex((part) => /probes\s+instrument\b/.test(part));
+    if (bundle >= 0 && step > bundle) {
+      out.push({ file: 'package.json', command: parts[bundle]!.trim(), bundled: true, problem: 'the build script bundles the server before `probes instrument` runs, so the bundle carries no probes: run `npx @patchstack/connect protect` again, which puts the step before the bundle, or move it there' });
+    }
+  }
   for (const dir of dirs) {
+    const scripts = scriptsIn(dir);
     for (const config of configsIn(dir)) {
-      const problem = judge(config.command, stepIn, config.kind);
+      const problem = judge(config.command, stepIn, config.kind, scripts);
       // Only configs that say something about this step: a build command says nothing about an install step
       // unless it installs.
       const relevant = problem !== null
-        || (BUILD_STEPS.has(stepIn) && config.kind !== 'install' && RUNS_BUILD_SCRIPT.test(config.command))
+        || (BUILD_STEPS.has(stepIn) && config.kind !== 'install' && (RUNS_BUILD_SCRIPT.test(config.command) || /probes\s+instrument\b/.test(expandScripts(config.command, scripts))))
         || (INSTALL_STEPS.has(stepIn) && config.kind !== 'build' && INSTALL.test(config.command));
       if (relevant) out.push({ file: rel(cwd, config.file), command: config.command, problem });
     }

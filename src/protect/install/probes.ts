@@ -38,7 +38,7 @@ import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { probeSettings } from '../../probes/settings.js';
-import { deployPaths } from './deploy-paths.js';
+import { deployPaths, NODE_BUNDLE } from './deploy-paths.js';
 import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
@@ -852,13 +852,23 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // A step this or an earlier version wrote before the build, where no build plugin now gives a browser
     // bundle the originals, moves after it.
-    if (options.beforeBuild !== true && existingName === 'build' && at === 0 && parts.length > 1 && WRITTEN_STEP.test(parts[0]!.trim())) {
+    if (options.beforeBuild !== true && existingName === 'build' && at === 0 && parts.length > 1 && WRITTEN_STEP.test(parts[0]!.trim()) && !parts.some(NODE_BUNDLE)) {
       parts.shift();
       const moved = stepAfter(parts.join(' && '), command, base);
       if (moved === null) return folderLost(parts.join(' && '), command);
       parts.push(moved);
       edited = true;
       log('moved the `probes instrument` step after the build in package.json build script, so the build reads the original files');
+    }
+    // A step this or an earlier version wrote after a step that bundles the server moves before it: the
+    // bundle carries the files as they are when it runs.
+    const bundleAt = parts.findIndex(NODE_BUNDLE);
+    const stepAt = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
+    if (existingName === 'build' && bundleAt >= 0 && stepAt > bundleAt && WRITTEN_STEP.test(parts[stepAt]!.trim())) {
+      const [written] = parts.splice(stepAt, 1);
+      parts.splice(bundleAt, 0, written!);
+      edited = true;
+      log('moved the `probes instrument` step before the server bundle in package.json build script, so the bundle carries probes');
     }
     const after = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     // A step after the build, however it was written, gets the originals put back before the build.
@@ -881,10 +891,17 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     // the app is built with the same node_modules, and whether or not PATCHSTACK_PROBES is on.
     if (options.beforeBuild === true) scripts.build = `${command} && ${build}`;
     else {
+      // A step that bundles the server for Node takes the files as they are: the step goes before it, and
+      // node_modules stays instrumented after the build, as it does where the step comes last.
+      const parts = build.split(' && ');
+      const bundle = parts.findIndex(NODE_BUNDLE);
       // After a build that changes folder (`cd web && vite build`), the step names the package's.
-      const after = stepAfter(build, command, base);
-      if (after === null) return folderLost(build, command);
-      scripts.build = `${RESTORE} && ${build} && ${after}`;
+      const before = bundle >= 0 ? parts.slice(0, bundle).join(' && ') : build;
+      const after = before === '' ? command : stepAfter(before, command, base);
+      if (after === null) return folderLost(before, command);
+      scripts.build = bundle >= 0
+        ? [RESTORE, ...parts.slice(0, bundle), after, ...parts.slice(bundle)].join(' && ')
+        : `${RESTORE} && ${build} && ${after}`;
     }
   } else if (build === undefined) {
     if (postinstall !== undefined && (typeof postinstall !== 'string' || postinstall.trim() === '')) return manual('the postinstall script is not a command this can extend');
@@ -1253,10 +1270,13 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     // Each hosting config that runs a build or install: whether it runs the step above where the app is deployed.
     ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
       ? deployPaths(cwd, stepIn, enclosingWorkspaceRoot(cwd)).map((found): ProbeCheck => {
-        const label = `the deploy runs the \`${stepIn}\` step (${found.file}: \`${found.command}\`)`;
+        const label = found.bundled
+          ? `the server bundle is built after \`probes instrument\` (${found.file}: \`${found.command}\`)`
+          : `the deploy runs the \`${stepIn}\` step (${found.file}: \`${found.command}\`)`;
         if (found.problem === null) return { group: 'probes', label, ok: true };
         // A Connect build plugin or the load-time hooks (the start script's, or the guard's) add the probes without the script: skipping it is a note.
-        if (plugin || hooks || guardCovers) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` };
+        // Not for a server bundle: what it bundled no load-time hook reaches.
+        if ((plugin || hooks || guardCovers) && !found.bundled) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` };
         return { group: 'probes', label, ok: false, deploy: true, hint: found.problem, said: `${found.file} skips them on deploy: ${found.problem}.` };
       })
       : []),

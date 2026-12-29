@@ -1,0 +1,88 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { probeChecks, wireProbes } from '../../src/protect/install/probes.js';
+
+// A build script that bundles the server for Node (esbuild --bundle --platform=node) puts the dependency
+// files into the bundle as they are when it runs: `probes instrument` goes before it, and `protect
+// --check` fails a build script that bundles first.
+
+const root = resolve(__dirname, '../..');
+const cli = join(root, 'dist', 'cli.js');
+const esbuild = join(root, 'node_modules', '.bin', 'esbuild');
+const BUNDLE = 'esbuild server.js --bundle --platform=node --external:@patchstack/connect --outfile=dist/server.cjs';
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function app(build: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-server-bundle-'));
+  dirs.push(dir);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { express: '5', 'lib-a': '1.0.0' }, scripts: { build, start: 'node dist/server.cjs' } }, null, 2));
+  writeFileSync(join(dir, 'server.js'), "const express = require('express');\nconst { parse } = require('lib-a');\nconst app = express();\napp.get('/', (req, res) => res.json(parse(req.query.q)));\napp.listen(3000);\n");
+  for (const [name, source] of [['express', 'module.exports = () => ({ get() {}, listen() {} });\n'], ['lib-a', 'exports.parse = function parse(input) { return String(input).split("&"); };\n']]) {
+    mkdirSync(join(dir, 'node_modules', name!), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', name!, 'package.json'), JSON.stringify({ name, version: name === 'express' ? '5.0.0' : '1.0.0', main: 'index.js' }));
+    writeFileSync(join(dir, 'node_modules', name!, 'index.js'), source!);
+  }
+  return dir;
+}
+
+const buildScript = (dir: string) => (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { scripts: { build: string } }).scripts.build;
+
+describe('a build script that bundles the server for Node', () => {
+  it('gets probes instrument before the bundle, and keeps it there on a second run', () => {
+    const dir = app(`tsc --noEmit && ${BUNDLE}`);
+    wireProbes(dir, 'express');
+    const parts = buildScript(dir).split(' && ');
+    expect(parts[0]).toBe('patchstack-connect probes restore --best-effort');
+    expect(parts[1]).toBe('tsc --noEmit');
+    expect(parts[2]).toMatch(/^patchstack-connect probes instrument /);
+    expect(parts[3]).toBe(BUNDLE);
+    expect(parts).toHaveLength(4);
+    const wired = buildScript(dir);
+    wireProbes(dir, 'express');
+    expect(buildScript(dir)).toBe(wired);
+  });
+
+  it('moves a step written after the bundle to before it', () => {
+    const dir = app(`patchstack-connect probes restore --best-effort && ${BUNDLE} && patchstack-connect probes instrument --include "*,profile:advisories,profile:express" --best-effort`);
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ ok: false, deploy: true, label: `the server bundle is built after \`probes instrument\` (package.json: \`${BUNDLE}\`)` }));
+    expect(wireProbes(dir, 'express').changed).toContain('package.json');
+    expect(buildScript(dir)).toBe(`patchstack-connect probes restore --best-effort && patchstack-connect probes instrument --include "*,profile:advisories,profile:express" --best-effort && ${BUNDLE}`);
+    expect(probeChecks(dir, false).some((c) => c.label.startsWith('the server bundle is built after'))).toBe(false);
+  });
+
+  it.skipIf(!existsSync(cli) || !existsSync(esbuild))('fails protect --check --strict where the bundle comes first, even with the guard\'s load-time hooks', () => {
+    const dir = app(BUNDLE);
+    const env = { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' };
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], { cwd: dir, encoding: 'utf8', env });
+    expect(run().status).toBe(0);
+    expect(run('--check', '--strict').stdout).not.toContain('the server bundle is built after');
+    const scripts = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    scripts.scripts.build = `patchstack-connect probes restore --best-effort && ${BUNDLE} && patchstack-connect probes instrument --best-effort`;
+    writeFileSync(join(dir, 'package.json'), JSON.stringify(scripts, null, 2));
+    const strict = run('--check', '--strict');
+    expect(strict.stdout).toContain('✗ the server bundle is built after `probes instrument`');
+    expect(strict.status).toBe(1);
+  }, 60_000);
+
+  it.skipIf(!existsSync(cli) || !existsSync(esbuild))('bundles the instrumented files when the wired build script runs', () => {
+    const dir = app(BUNDLE);
+    wireProbes(dir, 'express');
+    const bin = join(dir, '.bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'patchstack-connect'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(cli)} "$@"\n`, { mode: 0o755 });
+    symlinkSync(esbuild, join(bin, 'esbuild'));
+    const result = spawnSync('sh', ['-c', buildScript(dir)], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: { PATH: `${bin}:${process.env.PATH}`, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+    });
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
+    expect(readFileSync(join(dir, 'dist', 'server.cjs'), 'utf8')).toContain('__patchstack_probes');
+  }, 60_000);
+});

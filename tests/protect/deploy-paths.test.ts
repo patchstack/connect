@@ -67,6 +67,20 @@ describe('deploy paths', () => {
     expect(deployPaths(app({}), 'build')).toEqual([]);
   });
 
+  it('follows the package scripts a build command runs to the step, or names where it stops', () => {
+    const wired = 'patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument --best-effort';
+    const prod = app({ 'netlify.toml': '[build]\ncommand = "npm run build:prod"\n' }, { build: wired, 'build:prod': 'vite build --mode production' });
+    expect(deployPaths(prod, 'build')).toEqual([{ file: 'netlify.toml', command: 'npm run build:prod', problem: expect.stringContaining('`npm run build:prod` runs `(vite build --mode production)`, which never runs the `build` script') }]);
+    // A script that runs the build script, which holds the step, two hops away.
+    const reaches = app({ 'netlify.toml': '[build]\ncommand = "pnpm build:prod"\n', 'vercel.json': '{"buildCommand":"yarn run release"}' }, { build: wired, 'build:prod': 'npm run build', release: 'npm run-script build:prod' });
+    expect(deployPaths(reaches, 'build')).toEqual([
+      { file: 'vercel.json', command: 'yarn run release', problem: null },
+      { file: 'netlify.toml', command: 'pnpm build:prod', problem: null },
+    ]);
+    // A workspace runner hands the build to other packages: not judged by these scripts.
+    expect(deployPaths(app({ 'netlify.toml': '[build]\ncommand = "npm run build:all"\n' }, { build: wired, 'build:all': 'turbo run build' }), 'build')).toEqual([]);
+  });
+
   it('reads the workspace root above the app too', () => {
     const root = app({ 'vercel.json': '{"buildCommand":"turbo run build"}', 'Dockerfile': 'FROM node:22\nRUN pnpm install\nRUN pnpm exec vite build\n' });
     const member = join(root, 'apps', 'web');

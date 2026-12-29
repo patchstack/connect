@@ -106,7 +106,20 @@ describe('a Docker final stage', () => {
     expect(changed).toContain('deploy/Dockerfile');
     // A final stage that serves static files has no node_modules to instrument.
     expect(changed).not.toContain('Dockerfile.web');
-    expect(lineAfter(readFileSync(join(dir, 'deploy/Dockerfile'), 'utf8'), 'COPY --from=deps /app/node_modules ./node_modules')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+    // After the `COPY . .` that brings package.json, which comes after node_modules here.
+    expect(lineAfter(readFileSync(join(dir, 'deploy/Dockerfile'), 'utf8'), 'COPY . .')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+  });
+
+  it('gets the line after the COPY that brings package.json, where node_modules comes in before it', () => {
+    const text = 'FROM node:22 AS deps\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --ignore-scripts\n\nFROM node:22-slim\nWORKDIR /app\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY . .\nCMD ["node", "server.js"]\n';
+    const dir = app({ Dockerfile: text });
+    wireProbes(dir, 'express');
+    expect(lineAfter(readFileSync(join(dir, 'Dockerfile'), 'utf8'), 'COPY . .')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+    // Where package.json is in the stage before node_modules, the line stays after node_modules.
+    const first = 'FROM node:22-slim\nWORKDIR /app\nCOPY package.json ./\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY src ./src\nCMD ["node", "src/server.js"]\n';
+    const other = app({ Dockerfile: first });
+    wireProbes(other, 'express');
+    expect(lineAfter(readFileSync(join(other, 'Dockerfile'), 'utf8'), 'COPY --from=deps /app/node_modules ./node_modules')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
   });
 
   it('without the line is a ✗ that names the file and the fix, marked as a deploy gap', () => {
