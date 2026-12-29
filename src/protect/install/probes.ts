@@ -20,7 +20,7 @@
 // its syntax tree; the rest of the file is kept byte for byte. What is already there is left alone, so
 // running it again changes nothing, and `protect --remove-probes` takes out what this added. Anything
 // else gets the line to add by hand.
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
@@ -1354,6 +1354,13 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       const label = `the start script's entry ${bundle.file} carries probes for what it bundles`;
       if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
       const fix = `it bundles ${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
+      // A bundle from before the wiring: the build script now instruments before it bundles, or the
+      // bundle is older than package.json. The next build answers it.
+      const parts = typeof scripts.build === 'string' ? scripts.build.split(' && ') : [];
+      const stepAt = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
+      const bundleAt = parts.findIndex(NODE_BUNDLE);
+      const stale = (stepAt >= 0 && bundleAt > stepAt) || mtimeMs(join(cwd, bundle.file)) < mtimeMs(join(cwd, 'package.json'));
+      if (stale) return [{ group: 'probes', label, ok: false, optional: true, hint: `${bundle.file} was built before the probe step was wired: rebuild to confirm` }];
       return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${bundle.file} ${fix.slice(3)}.` }];
     })(),
     // Worded for the state it reports, so a `!` line says what is missing rather than what is there.
@@ -1409,6 +1416,14 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     { group: 'probes', label: 'a TypeScript compiler the probe transform can use', ok: compiler() !== null, hint: NO_COMPILER,
       said: NO_COMPILER.replace(/^dormant probes are off: /, 'off: ') },
   ];
+}
+
+function mtimeMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
 }
 
 /** Where a generated Node guard is kept: one that calls `startGuardProbeRules` installs the load-time hooks as it loads. */

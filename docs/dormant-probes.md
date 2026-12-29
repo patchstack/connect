@@ -437,7 +437,10 @@ itself (`node --import @patchstack/connect/probes/register`, as under Yarn Plug'
 load-time hooks, and `--runtime` starts `node -r ./.pnp.cjs …` and `yarn node …` with Yarn's runtime,
 and keeps it in an inherited `NODE_OPTIONS`. `protect --check` shows the start script's bundled entry
 too, once built (an Astro server build's `dist/server/entry.mjs`), as a deploy line that `--strict`
-fails where it bundles dependencies without probes.
+fails where it bundles dependencies without probes; a bundle built before the wiring (the build script
+now instruments before it bundles, or the bundle is older than package.json) gets a `!` line to rebuild
+instead. A generated guard counts as imported where a Dockerfile, a Procfile or an `.env` file loads it
+(`--require`, `--import`), and is not reported where the walk stopped at its file limit.
 
 A passing `probes verify` shows that the probes are in the files it read. Verify the folder you deploy,
 after its final install; to confirm one rule, send a request to a route that uses its package.

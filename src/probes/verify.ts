@@ -265,7 +265,8 @@ function includedDependencies(dir: string): string[] {
   return includedPackageNames(entries).filter((name) => Object.hasOwn(deps, name));
 }
 
-export function verifyProbes(dir: string): ProbeVerifyReport {
+/** `maxFiles`: where the walk stops (`truncated`). */
+export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyReport {
   const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
   let canaryInstrumented = false;
   let canarySeen = false;
@@ -273,7 +274,19 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
   let hooksShipped = false;
   const guards: string[] = [];
   // A package script that loads the guard (`node -r ./patchstack/guard.cjs …`) imports it too.
-  let guardImported = Object.values(packageScripts(dir)).some((script) => typeof script === 'string' && GUARD_SPECIFIER.test(`"${script.split(/\s+/).join('" "')}"`));
+  // A package script, Dockerfile, Procfile or .env file that loads the guard (`node -r ./patchstack/guard.cjs …`,
+  // `NODE_OPTIONS=--import ./patchstack/guard.mjs`) imports it too.
+  const launchers = [
+    ...Object.values(packageScripts(dir)).filter((script): script is string => typeof script === 'string'),
+    ...(() => {
+      try {
+        return readdirSync(dir).filter((name) => /^(?:Dockerfile|Procfile|\.env)/.test(name) || name.endsWith('.Dockerfile')).map((name) => readText(join(dir, name)) ?? '');
+      } catch {
+        return [];
+      }
+    })(),
+  ];
+  let guardImported = launchers.some((text) => text.split(/[\s"'=,[\]]+/).some((word) => GUARD_SPECIFIER.test(`"${word}"`)));
   let dependencyCode = false;
   const root = resolve(dir);
 
@@ -334,14 +347,14 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
 
   /** A zipped function (Netlify, Lambda): its JavaScript entries, read in memory. */
   const examineZip = (full: string, rel: string): void => {
-    const entries = readZip(full, MAX_FILES - report.files);
+    const entries = readZip(full, maxFiles - report.files);
     if (entries === null) {
       report.zips.push({ file: rel, read: false });
       return;
     }
     report.zips.push({ file: rel, read: true });
     for (const [name, text] of entries) {
-      if (report.files >= MAX_FILES) {
+      if (report.files >= maxFiles) {
         report.truncated = true;
         return;
       }
@@ -360,7 +373,7 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
       return;
     }
     for (const entry of entries) {
-      if (report.files >= MAX_FILES) {
+      if (report.files >= maxFiles) {
         report.truncated = true;
         return;
       }
@@ -396,7 +409,8 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
   report.canary = canaryInstrumented ? 'instrumented' : canarySeen ? 'not_instrumented' : 'absent';
   // Node's module hooks: Bun and Deno run none.
   report.loadTimeHooks = report.runtime === null && ((guardWithHooks && hooksShipped && hooksEnabled(dir)) || startsWithHooks(dir));
-  report.unimportedGuards = guardImported ? [] : guards;
+  // A walk stopped at its limit may not have reached the importing file.
+  report.unimportedGuards = guardImported || report.truncated ? [] : guards;
   // A zip that could not be read may hold some.
   report.dependenciesElsewhere = !dependencyCode && report.packages.size === 0 && report.canary !== 'not_instrumented' && report.zips.every((zip) => zip.read);
   report.includedMissing = includedDependencies(dir).filter((name) => !report.packages.has(name));

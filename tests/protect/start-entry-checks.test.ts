@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { probeChecks } from '../../src/protect/install/probes.js';
@@ -35,6 +35,34 @@ describe('the start script\'s bundled entry in protect --check', () => {
     expect(failing?.hint).toContain('@astrojs/node, astro');
     writeFileSync(join(dir, 'dist', 'server', 'entry.mjs'), `${ENTRY}__patchstack_probes.r("k", 1, "astro@7.0.0:dist/core/routing/match.js:");\n`);
     expect(probeChecks(dir, true).find((c) => c.label.startsWith("the start script's entry"))).toMatchObject({ ok: true });
+  });
+});
+
+describe('a bundled entry built before the probe step was wired', () => {
+  const ESBUILD = 'esbuild server.js --bundle --platform=node --outfile=dist/server.js';
+  const ENTRY_LINE = (dir: string) => probeChecks(dir, true).find((c) => c.label.startsWith("the start script's entry"));
+
+  it('is a note to rebuild where the build script instruments before it bundles', () => {
+    const dir = project({ build: `patchstack-connect probes restore --best-effort && patchstack-connect probes instrument --best-effort && ${ESBUILD}`, start: 'node dist/server.js' });
+    mkdirSync(join(dir, 'dist'), { recursive: true });
+    writeFileSync(join(dir, 'dist', 'server.js'), ENTRY);
+    const line = ENTRY_LINE(dir);
+    expect(line).toMatchObject({ ok: false, optional: true });
+    expect(line?.deploy).toBeUndefined();
+    expect(line?.hint).toContain('rebuild to confirm');
+  });
+
+  it('is a note to rebuild where the bundle is older than package.json', () => {
+    const dir = project({ build: ESBUILD, start: 'node dist/server.js' });
+    mkdirSync(join(dir, 'dist'), { recursive: true });
+    writeFileSync(join(dir, 'dist', 'server.js'), ENTRY);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(join(dir, 'dist', 'server.js'), old, old);
+    expect(ENTRY_LINE(dir)).toMatchObject({ ok: false, optional: true });
+    // Built after it, the bundle is current: a deploy line.
+    const now = new Date(Date.now() + 60_000);
+    utimesSync(join(dir, 'dist', 'server.js'), now, now);
+    expect(ENTRY_LINE(dir)).toMatchObject({ ok: false, deploy: true });
   });
 });
 

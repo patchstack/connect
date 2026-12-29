@@ -460,8 +460,17 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       // Loaded by a package script, it runs.
       withScripts(dir, { postinstall: 'patchstack-connect probes instrument --best-effort', start: 'node --import ./patchstack/guard.mjs app.js' });
       expect(verifyProbes(dir).unimportedGuards).toEqual([]);
-      // Imported by the app, it runs.
+      // Loaded by a Dockerfile, a Procfile or an .env file, it runs.
       withScripts(dir, { postinstall: 'patchstack-connect probes instrument --best-effort' });
+      for (const [file, text] of [['Dockerfile', 'FROM node:22\nCMD ["node", "--import", "./patchstack/guard.mjs", "app.js"]\n'], ['Procfile', 'web: node -r ./patchstack/guard.mjs app.js\n'], ['.env.production', 'NODE_OPTIONS="--import=./patchstack/guard.mjs"\n']]) {
+        writeFileSync(join(dir, file!), text!);
+        expect(verifyProbes(dir).unimportedGuards).toEqual([]);
+        rmSync(join(dir, file!));
+      }
+      // A walk stopped at its limit may not have reached the importing file: not reported.
+      expect(verifyProbes(dir).unimportedGuards).toEqual(['patchstack/guard.mjs']);
+      expect(verifyProbes(dir, 1).unimportedGuards).toEqual([]);
+      // Imported by the app, it runs.
       writeFileSync(join(dir, 'app.js'), "require('./patchstack/guard.mjs');\nmodule.exports = async function (server) {};\n");
       const passed = cli(['probes', 'verify', dir]);
       expect(passed.status).toBe(0);
