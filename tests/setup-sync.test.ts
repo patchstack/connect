@@ -193,6 +193,9 @@ describe('one-command setup synchronization', () => {
   it('reports missing credentials and does not attempt a rules pull', async () => {
     config.pulseAuth = null;
     expect((await syncSetupProtection(cwd, config)).rules.error).toContain('PATCHSTACK_API_KEY');
+    const builder = (await syncSetupProtection(cwd, { ...config, inHostedBuilder: true })).rules.error;
+    expect(builder).toContain('login');
+    expect(builder).not.toContain('PATCHSTACK_API_KEY');
     expect(calls.some(c => c.url.includes('/rules/'))).toBe(false);
   });
 

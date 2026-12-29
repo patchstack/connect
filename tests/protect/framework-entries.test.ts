@@ -394,6 +394,8 @@ export default createServerEntry({ fetch: protectFetch(handler.fetch.bind(handle
   });
 
   it("asks a hosted builder's project for no key, with or without the read-only credential", () => {
+    // A CI runner names itself as a platform outside the builder, so its variables are cleared.
+    for (const name of ['GITHUB_ACTIONS', 'GITLAB_CI']) vi.stubEnv(name, undefined);
     const cwd = worker();
     const pkg = JSON.parse(read(cwd, 'package.json'));
     put(cwd, 'package.json', JSON.stringify({ ...pkg, devDependencies: { ...pkg.devDependencies, '@lovable.dev/vite-tanstack-config': '^2' } }));
@@ -410,5 +412,6 @@ export default createServerEntry({ fetch: protectFetch(handler.fetch.bind(handle
     expect(said()).not.toContain('PATCHSTACK_API_KEY');
     // The guard reports on that credential, so a copy without the key is not one that reports nothing.
     expect(said()).not.toContain('unavailable-no-credential');
+    vi.unstubAllEnvs();
   });
 });

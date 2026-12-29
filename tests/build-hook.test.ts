@@ -157,7 +157,9 @@ describe('undeliveredReportLines', () => {
 
     it("points Replit's workspace and Bolt at login, never at a secret", async () => {
       // Through the resolved config, because Replit and Bolt can leave no dependency that names them.
-      vi.stubEnv('PATCHSTACK_API_KEY', undefined);
+      // A CI runner names itself as a platform outside the builder, so its variables are cleared.
+      const clean = () => { for (const name of ['PATCHSTACK_API_KEY', 'GITHUB_ACTIONS', 'GITLAB_CI']) vi.stubEnv(name, undefined); };
+      clean();
       for (const [marker, env] of [['.replit', { REPL_ID: 'r' }], ['.bolt', {}]] as const) {
         for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
         const dir = project(marker);
@@ -170,7 +172,7 @@ describe('undeliveredReportLines', () => {
         expect(said, marker).toContain('npx @patchstack/connect login');
         expect(said, marker).not.toMatch(/[Ss]et PATCHSTACK_API_KEY/);
         vi.unstubAllEnvs();
-        vi.stubEnv('PATCHSTACK_API_KEY', undefined);
+        clean();
       }
       vi.unstubAllEnvs();
     });
