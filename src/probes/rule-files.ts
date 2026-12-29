@@ -6,7 +6,12 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.svelte-kit', '.vercel', '.netlify', '.turbo', 'coverage']);
+const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.svelte-kit', '.vercel', '.netlify', '.turbo', 'coverage', 'dist', 'build']);
+/** Where `protect` and the guard put rules files, read before the walk so a large tree cannot hide them. */
+const KNOWN = [
+  '.patchstack/patchstack-rules.json', 'patchstack.rules.json', 'src/patchstack.rules.json',
+  'patchstack/rules.json', 'src/patchstack/rules.json', 'server/patchstack/rules.json', 'src/integrations/patchstack/rules.json',
+];
 const MAX_DEPTH = 5;
 const MAX_ENTRIES = 20_000;
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -34,8 +39,16 @@ function packagesIn(value: unknown, out: Set<string>): void {
 }
 
 /** The package names the probe rules under these application folders target, sorted. */
-export function ruleProbePackages(dirs: readonly string[]): string[] {
+export function ruleProbePackages(dirs: readonly string[], maxEntries = MAX_ENTRIES): string[] {
   const out = new Set<string>();
+  const read = (full: string): void => {
+    try {
+      if (statSync(full).size <= MAX_BYTES) packagesIn(JSON.parse(readFileSync(full, 'utf8')) as unknown, out);
+    } catch {
+      // Missing, or not readable as JSON: nothing from it.
+    }
+  };
+  for (const dir of new Set(dirs)) for (const rel of KNOWN) read(join(dir, rel));
   let entries = 0;
   const visit = (dir: string, depth: number): void => {
     let listing;
@@ -45,16 +58,12 @@ export function ruleProbePackages(dirs: readonly string[]): string[] {
       return;
     }
     for (const entry of listing) {
-      if (++entries > MAX_ENTRIES) return;
+      if (++entries > maxEntries) return;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth < MAX_DEPTH && !SKIP.has(entry.name)) visit(full, depth + 1);
       } else if (entry.isFile() && rulesFile(dir, entry.name)) {
-        try {
-          if (statSync(full).size <= MAX_BYTES) packagesIn(JSON.parse(readFileSync(full, 'utf8')) as unknown, out);
-        } catch {
-          // Not readable as JSON: nothing from it.
-        }
+        read(full);
       }
     }
   };

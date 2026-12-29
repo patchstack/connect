@@ -69,4 +69,40 @@ describe('probes instrument and the packages probe rules target', () => {
       remove();
     }
   });
+
+  it('instruments a framework package a rule targets under the default include', () => {
+    const { dir, remove } = app('rule-framework');
+    try {
+      const reactDom = pkg(dir, 'react-dom');
+      const react = pkg(dir, 'react');
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'web', private: true, dependencies: { react: '1', 'react-dom': '1', 'tiny-dep': '1' } }));
+      mkdirSync(join(dir, 'patchstack'), { recursive: true });
+      writeFileSync(join(dir, 'patchstack', 'rules.json'), JSON.stringify({ probes: [{ ...RULE, probe: { package: 'react-dom' } }] }));
+      instrumentOnDisk(dir, {});
+      expect(readFileSync(reactDom, 'utf8')).toContain('__patchstack_probes');
+      // Framework internals no rule names stay as they were.
+      expect(readFileSync(react, 'utf8')).not.toContain('__patchstack_probes');
+    } finally {
+      remove();
+    }
+  });
+
+  it('reads the rules files at the places protect writes them before walking, so a large tree cannot hide them', () => {
+    const { dir, remove } = app('rule-known');
+    try {
+      mkdirSync(join(dir, 'server', 'patchstack'), { recursive: true });
+      writeFileSync(join(dir, 'server', 'patchstack', 'rules.json'), JSON.stringify({ probes: [RULE] }));
+      mkdirSync(join(dir, 'deep', 'patchstack'), { recursive: true });
+      writeFileSync(join(dir, 'deep', 'patchstack', 'rules.json'), JSON.stringify({ probes: [{ ...RULE, probe: { package: 'tiny-dep' } }] }));
+      // A walk that stops at once still has the known places; the walk finds the rest.
+      expect(ruleProbePackages([dir], 0)).toEqual(['escape-html']);
+      expect(ruleProbePackages([dir])).toEqual(['escape-html', 'tiny-dep']);
+      // Build output is not walked: a compiled copy is the same rules, or stale ones.
+      mkdirSync(join(dir, 'dist', 'patchstack'), { recursive: true });
+      writeFileSync(join(dir, 'dist', 'patchstack', 'rules.json'), JSON.stringify({ probes: [{ ...RULE, probe: { package: 'stale-one' } }] }));
+      expect(ruleProbePackages([dir])).toEqual(['escape-html', 'tiny-dep']);
+    } finally {
+      remove();
+    }
+  });
 });

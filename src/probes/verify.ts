@@ -14,7 +14,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
 import { basename, dirname, join, relative } from 'node:path';
 import { isInstrumented } from './transform.js';
-import { includedPackageNames, PROBE_CANARY } from './include.js';
+import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 
@@ -174,7 +174,12 @@ function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
     const rel = relative(dir, entry.file).split('\\').join('/');
     if (rel.startsWith('..') || rel.split('/').includes('node_modules') || statSync(entry.file).size > MAX_BYTES) return null;
     const source = readFileSync(entry.file, 'utf8');
-    const packages = [...new Set([...source.matchAll(BUNDLED_FROM)].map((m) => m[1]!))].filter((name) => name !== PROBE_CANARY.name).sort();
+    // Only packages `probes instrument` would give probes count: never Connect or the compiler, and
+    // framework internals only where the app's include names them.
+    const named = new Set(includedPackageNames(includeEntries(dir)));
+    const packages = [...new Set([...source.matchAll(BUNDLED_FROM)].map((m) => m[1]!))]
+      .filter((name) => !ALWAYS_EXCLUDED.includes(name) && (!FRAMEWORK_PACKAGES.includes(name) || named.has(name)))
+      .sort();
     if (packages.length === 0) return null;
     const registered = [...source.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
     return { file: rel, packages, instrumented: registered };
@@ -184,11 +189,17 @@ function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
 }
 
 /** The package names the app's `probes instrument --include` names, among those it depends on directly. */
-function includedDependencies(dir: string): string[] {
+/** The entries of the app's `probes instrument --include`; none where it has no step or names none. */
+function includeEntries(dir: string): string[] {
   const step = ownInstrumentStep(dir);
   if (step === null) return [];
   const include = /--include[= ]\s*(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(step);
-  const entries = include ? (include[1] ?? include[2] ?? include[3] ?? '').split(',').map((s) => s.trim()).filter(Boolean) : [];
+  return include ? (include[1] ?? include[2] ?? include[3] ?? '').split(',').map((s) => s.trim()).filter(Boolean) : [];
+}
+
+function includedDependencies(dir: string): string[] {
+  if (ownInstrumentStep(dir) === null) return [];
+  const entries = includeEntries(dir);
   let deps: Record<string, unknown> = {};
   try {
     deps = (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown> }).dependencies ?? {};

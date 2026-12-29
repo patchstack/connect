@@ -301,6 +301,22 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     }
   });
 
+  it('does not count framework internals or Connect in a bundled entry as missing probes', () => {
+    const { dir, remove } = scratchDir('verify-entry-frameworks');
+    try {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, scripts: { start: 'node dist/server.cjs' } }));
+      mkdirSync(join(dir, 'dist'), { recursive: true });
+      const parts = ['react/index.js', 'react-dom/server.js', 'scheduler/index.js', '@patchstack/connect/dist/protect.cjs', 'typescript/lib/typescript.js'];
+      writeFileSync(join(dir, 'dist', 'server.cjs'), parts.map((part) => `// node_modules/${part}\nvar x = 1;\n`).join(''));
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
+      // A dependency instrument does give probes to makes it a bundle that needs them.
+      writeFileSync(join(dir, 'dist', 'server.cjs'), [...parts, 'lodash/lodash.js'].map((part) => `// node_modules/${part}\nvar x = 1;\n`).join(''));
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/server.cjs', packages: ['lodash'], instrumented: false });
+    } finally {
+      remove();
+    }
+  });
+
   it('fails at the project root where the start script runs a bundle whose dependencies carry no probes', async () => {
     const { dir, remove } = scratchDir('verify-entry-bundle');
     try {

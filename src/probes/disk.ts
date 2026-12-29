@@ -206,7 +206,10 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
       : options.include;
     const include = Array.isArray(given) && rulePackages.length > 0 ? [...new Set([...given, ...rulePackages])] : given;
     const tiered = [...new Set([...advisories, ...rulePackages])];
-    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*'], tiered);
+    // The rule packages join the default set by name, so a rule on a framework package (next, react-dom)
+    // gets probes there too; the always-excluded and `--exclude` still win.
+    const fallback = [...(production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']), ...rulePackages];
+    const selects = fileFilter(include, options.exclude, fallback, tiered);
     const patches = patchSiteFilter(patchSites, tiered);
     const release = options.dryRun ? () => {} : lock(root);
     try {
