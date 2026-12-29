@@ -81,10 +81,10 @@ describe('a builder platform\'s Deno functions folder', () => {
   it.skipIf(!existsSync(bin))('are named by protect and --check, and no guard files are written for them', () => {
     const dir = project(DENO_FUNCTIONS_CLIENT);
     const protect = cli(dir, ['protect']);
-    expect(protect.stdout).toContain('Functions in base44/functions/* are not covered by dormant probes or the request guard: base44/functions/greet');
+    expect(protect.stdout).toContain('Platform function folders are not covered by dormant probes or the request guard: base44/functions/greet');
     expect(existsSync(join(dir, 'src/patchstack'))).toBe(false);
     const check = cli(dir, ['protect', '--check']);
-    expect(check.stdout).toContain('  ! base44/functions/greet: not covered by dormant probes or the request guard (deployed on Deno)');
+    expect(check.stdout).toContain('  ! base44/functions/greet: not covered by dormant probes or the request guard (platform function folder, deployed on Deno)');
     expect(check.status).toBe(0);
   });
 });

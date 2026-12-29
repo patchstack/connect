@@ -51,7 +51,7 @@ export function supabaseFunctionLines(cwd: string): string[] {
       `to do by hand: ${SUPABASE_FUNCTIONS_STEP}.`,
     ]),
     ...(platform.length === 0 ? [] : [
-      `Functions in ${PLATFORM_FUNCTIONS_DIR}/* are not covered by dormant probes or the request guard: ${platform.join(', ')}`,
+      `Platform function folders are not covered by dormant probes or the request guard: ${platform.join(', ')}`,
       `to do by hand: ${PLATFORM_FUNCTIONS_STEP}.`,
     ]),
   ];
@@ -68,6 +68,6 @@ export function supabaseFunctionChecks(cwd: string): VerifyCheck[] {
   });
   return [
     ...supabaseFunctionDirs(cwd).map(check('Supabase Edge Runtime', SUPABASE_FUNCTIONS_STEP)),
-    ...platformFunctionDirs(cwd).map(check('deployed on Deno', PLATFORM_FUNCTIONS_STEP)),
+    ...platformFunctionDirs(cwd).map(check('platform function folder, deployed on Deno', PLATFORM_FUNCTIONS_STEP)),
   ];
 }
