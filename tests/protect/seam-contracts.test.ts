@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { genericVerify, scaffoldGeneric, wiringPlan } from '../../src/protect/install/generic.js';
@@ -77,11 +77,12 @@ describe('the request a response seam passes on', () => {
     // Asserted per template because each is scaffolded independently: the one an app receives is the one
     // that has to carry it, and fixing three of four leaves a stack silently unscoped.
     const seams: Array<[string, RegExp]> = [
-      ['astro-middleware.ts', /screenResponse\(await next\(\), context\.request\)/],
-      ['sveltekit-hooks.ts', /screenResponse\(await resolve\(event\), event\.request\)/],
-      ['generic-guard.ts', /screenResponse\(await handler\(request, \.\.\.rest\) as Response, request\)/],
-      ['generic-guard.js', /screenResponse\(await handler\(request, \.\.\.rest\), request\)/],
-      ['generic-guard.cjs', /screenResponse\(await handler\(request, \.\.\.rest\), request\)/],
+      ['astro-middleware.ts', /screenResponse\(await protection\.probeRequest\(context\.request, \(\) => next\(\)\), context\.request\)/],
+      ['sveltekit-hooks.ts', /screenResponse\(await protection\.probeRequest\(event\.request, \(\) => resolve\(event\)\), event\.request\)/],
+      ['react-router-guard.server.ts', /screenResponse\(await protection\.probeRequest\(request, next\), request\)/],
+      ['generic-guard.ts', /screenResponse\(await protection\.probeRequest\(request, \(\) => handler\(request, \.\.\.rest\)\) as Response, request\)/],
+      ['generic-guard.js', /screenResponse\(await active\.probeRequest\(request, \(\) => handler\(request, \.\.\.rest\)\), request\)/],
+      ['generic-guard.cjs', /screenResponse\(await active\.probeRequest\(request, \(\) => handler\(request, \.\.\.rest\)\), request\)/],
     ];
 
     for (const [name, pattern] of seams) {
@@ -218,20 +219,66 @@ describe('what counts as the generic guard being wired', () => {
     expect(genericVerify(cwd).wired).toBe(true);
   });
 
-  it('is satisfied by the Node http snippet the wiring plan prints', () => {
+  it('is satisfied by the Node http snippet the wiring plan prints, which leaves the body to the app, and prints the Koa one', () => {
     const cwd = scaffolded({
       'src/server.ts': [
         'import http from "node:http";',
-        'import { patchstackMiddleware } from "./patchstack/guard";',
+        'import { patchstackHeadersMiddleware } from "./patchstack/guard";',
         '',
         'const handler = (req: http.IncomingMessage, res: http.ServerResponse) => res.end("ok");',
-        'http.createServer((req, res) => patchstackMiddleware(req, res, () => handler(req, res))).listen(3000);',
+        'http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res))).listen(3000);',
         '',
       ].join('\n'),
     });
 
-    expect(wiringPlan(cwd, 'src/patchstack')).toContain('http.createServer((req, res) => patchstackMiddleware(');
+    const plan = wiringPlan(cwd, 'src/patchstack');
+    expect(plan).toContain('http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))');
+    expect(plan).toContain('app.use(bodyParser()); app.use(patchstackKoa);');
+    expect(plan).toContain('rules on the request body do not apply there');
     expect(genericVerify(cwd).wired).toBe(true);
+    // Building the policy alone screens nothing.
+    const startupOnly = scaffolded({
+      'src/server.ts': ['import http from "node:http";', 'import { getProtection } from "./patchstack/guard";', 'getProtection();', 'http.createServer((req, res) => res.end("ok")).listen(3000);', ''].join('\n'),
+    });
+    expect(genericVerify(startupOnly).wired).toBe(false);
+  });
+
+  it('gives a Deno project the ES module guard, and is satisfied by the Deno.serve snippet the plan prints', () => {
+    // Deno imports JSON only with an import attribute, which the TypeScript guard's rules import lacks.
+    const cwd = scaffolded(
+      {
+        'main.ts': [
+          'import { protectFetch } from "./patchstack/guard.js";',
+          '',
+          'Deno.serve(protectFetch((req: Request) => new Response("ok")));',
+          '',
+        ].join('\n'),
+      },
+      { 'deno.json': '{ "imports": { "@patchstack/connect": "npm:@patchstack/connect@^0.5.0" } }' },
+    );
+
+    expect(existsSync(join(cwd, 'patchstack', 'guard.js'))).toBe(true);
+    expect(existsSync(join(cwd, 'patchstack', 'guard.ts'))).toBe(false);
+    const plan = wiringPlan(cwd, 'patchstack');
+    expect(plan).toContain('Deno.serve(protectFetch(yourHandler))');
+    expect(plan).toContain('Likely server entry: main.ts');
+    expect(genericVerify(cwd).wired).toBe(true);
+  });
+
+  it('warns where a Worker\'s process.env stays empty, as it does before the 2025-04-01 compatibility date', () => {
+    const plan = (wrangler: string) => wiringPlan(project({ 'wrangler.toml': wrangler, 'src/index.js': '' }), 'src/patchstack');
+    const empty = /process\.env stays empty under wrangler\.toml/;
+    expect(plan('compatibility_date = "2024-11-01"\ncompatibility_flags = ["nodejs_compat"]\n')).toMatch(empty);
+    expect(plan('compatibility_date = "2025-09-01"\n')).toMatch(empty);
+    expect(plan('compatibility_date = "2025-09-01"\ncompatibility_flags = ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"]\n')).toMatch(empty);
+    expect(plan('compatibility_date = "2025-09-01"\ncompatibility_flags = ["nodejs_compat"]\n')).not.toMatch(empty);
+    expect(plan('compatibility_date = "2024-11-01"\ncompatibility_flags = ["nodejs_compat", "nodejs_compat_populate_process_env"]\n')).not.toMatch(empty);
+    expect(wiringPlan(project({ 'wrangler.jsonc': '{ "compatibility_date": "2025-04-01", "compatibility_flags": ["nodejs_compat"] }' }), 'src/patchstack')).not.toMatch(/process\.env/);
+    expect(wiringPlan(project({ 'server.js': '' }), 'src/patchstack')).not.toMatch(/process\.env/);
+    // `protect --check` says it again, without failing the wiring verdict.
+    const envLine = (wrangler: string) => genericVerify(project({ 'wrangler.toml': wrangler, 'src/index.js': '' })).checks.find((check) => /process\.env/.test(check.label));
+    expect(envLine('compatibility_date = "2024-11-01"\ncompatibility_flags = ["nodejs_compat"]\n')).toMatchObject({ ok: false, optional: true, hint: expect.stringMatching(/stays empty under wrangler\.toml/) });
+    expect(envLine('compatibility_date = "2025-09-01"\ncompatibility_flags = ["nodejs_compat"]\n')).toBeUndefined();
   });
 
   it('is satisfied through a require, too', () => {

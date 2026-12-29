@@ -8,6 +8,8 @@
 export interface WireOptions {
   /** Seed the broad demo sample rule set instead of the high-precision starter. */
   demo?: boolean;
+  /** Also add dormant probes to the app's build. The CLI turns this on unless `--no-probes`; off when unset. */
+  probes?: boolean;
 }
 
 export interface WireResult {
@@ -26,7 +28,7 @@ export interface VerifyCheck {
    * whether the platform hears about what it screened — worth knowing, and never a reason to fail the
    * command, since an app deliberately reporting nothing is correctly configured. Absent means wiring.
    */
-  group?: 'wiring' | 'reporting';
+  group?: 'wiring' | 'reporting' | 'probes';
   /** How to fix it, shown when `ok` is false. */
   hint?: string;
   /**
@@ -43,6 +45,11 @@ export interface VerifyCheck {
    * decide `wired`: the guard screens requests without it.
    */
   optional?: boolean;
+  /**
+   * Neither passing nor failing: a note about something the project has not chosen, shown with its hint.
+   * Its `ok` is true, so it never fails the command.
+   */
+  info?: boolean;
 }
 
 export interface VerifyResult {

@@ -2,7 +2,7 @@
 // Register it once (`app.register(patchstackFastify)`); it adds a preHandler hook that runs the
 // request-phase WAF (+ egress SSRF) and filters buffered onSend output. Fastify's request/reply aren't Web-Fetch
 // shaped, so we reconstruct a Request from the parsed fastify request and run the fetch guard.
-import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
+import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./rules.json";
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
@@ -44,7 +44,9 @@ function psScreeningUrl(target: string | undefined) {
   }
 }
 
-async function buildProtection() {
+// The options the protection is built with; the probe rules applied as this file loads are read with
+// them too, so both come from the same rules source.
+function psOptions() {
   const mode = psMode();
   const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
   const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
@@ -52,14 +54,25 @@ async function buildProtection() {
   // The dependency manifest is reported at install and build time; re-posting it from every worker on every
   // rule refresh would repeat the same report, so a refresh fetches rules only.
   const common = { mode, egress: true, refreshMs, reportManifest: false } as const;
-  return createProtection(
+  return (
     siteUuid
       ? { ...common, siteUuid, rules: fallbackRules as never, cacheDir: ".patchstack" }
       : token
         ? { ...common, token, cacheDir: ".patchstack" }
-        : { ...common, rules: fallbackRules as never },
+        : { ...common, rules: fallbackRules as never }
   );
 }
+
+async function buildProtection() {
+  return createProtection(psOptions());
+}
+
+// The configuration and patch probe rules the guard holds apply as this file loads (configuration rules
+// only report), so a setting the app makes, or an object it builds, at startup is seen or patched; the
+// protection built below takes them over. They are read as that protection reads its rules before it
+// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
+// accepted since, else the bundled ones, and the site's hostnames and values with them.
+startGuardProbeRules(psOptions());
 
 // #region patchstack-fastify (managed by patchstack-connect protect — do not edit)
 
@@ -89,7 +102,14 @@ export async function patchstackFastify(fastify: any, options: { protection?: Aw
   // arrives. A failure is swallowed rather than propagated, because registering a plugin must not be
   // able to fail — and the hook asks again, so a build that failed at startup is retried rather than
   // leaving every route unscreened for the life of the process.
-  await activeProtection();
+  let probing: Awaited<ReturnType<typeof activeProtection>> = await activeProtection();
+
+  // The rest of each request — content-type parsing, validation, hooks and the route — runs as a probe
+  // request on the raw response, so a probe rule that blocks anywhere in it answers 403.
+  fastify.addHook("onRequest", (request: any, reply: any, done: (error?: Error) => void) => {
+    if (!probing || typeof probing.probeRequest !== "function") return done();
+    probing.probeRequest(request.raw, () => done(), reply.raw);
+  });
 
   fastify.addHook("preHandler", async (request: any, reply: any) => {
     // `protect --check --runtime` asks whether a request actually reaches this seam. Answered before
@@ -106,6 +126,7 @@ export async function patchstackFastify(fastify: any, options: { protection?: Aw
       return reply;
     }
     const protection = await activeProtection();
+    if (protection) probing = protection;
     if (!protection) return; // the route answers this request, unscreened
     const guard = protection.fetchGuard();
     const method = (request.method ?? "GET").toUpperCase();

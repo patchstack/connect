@@ -80,6 +80,7 @@ export async function patchstackRootMiddleware(
   if (!protection) return next();
   const blocked = await protection.fetchGuard()(request);
   if (blocked) return blocked; // blocked before it reaches your route
-  return protection.screenResponse(await next(), request);
+  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
+  return protection.screenResponse(await protection.probeRequest(request, next), request);
 }
 // #endregion patchstack-react-router

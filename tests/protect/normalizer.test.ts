@@ -62,6 +62,10 @@ describe('Normalizer Module', () => {
     });
 
     describe('htmlEntityDecode', () => {
+        it('returns a value with no & as it is', () => {
+            for (const value of ['plain', "1' OR 1=1", '#x3C;script', 'lt;gt;', '']) assert.strictEqual(htmlEntityDecode(value), value);
+        });
+
 
         it('should decode named HTML entities', () => {
             assert.strictEqual(htmlEntityDecode('&lt;script&gt;'), '<script>');

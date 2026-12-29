@@ -513,4 +513,20 @@ describe('on-disk probes', () => {
       remove();
     }
   });
+
+  it('run from the command line', async () => {
+    const { dir, remove } = scratchDir('disk-cli');
+    try {
+      const { file } = app(dir);
+      const cli = await bundleForNode(join(repoRoot, 'src', 'cli.ts'), 'cli-for-disk-test');
+      const out = runNode([cli, 'probes', 'instrument', dir, '--dry-run'], { cwd: dir });
+      expect(out).toContain('Would instrument 1 files (1 probes)');
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
+      expect(runNode([cli, 'probes', 'instrument', dir], { cwd: dir })).toContain('Instrumented 1 files');
+      expect(runNode([cli, 'probes', 'restore', dir], { cwd: dir })).toContain('Restored 1 files');
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
+    } finally {
+      remove();
+    }
+  }, 60_000);
 });

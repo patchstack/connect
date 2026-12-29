@@ -6,7 +6,8 @@ import { pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import ts from 'typescript';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
-import { composeNextMiddleware, composeNextRoute, nextSourceWired, standardNextRouting } from '../../src/protect/install/adapters/next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting } from '../../src/protect/install/adapters/next-source.js';
+import { transformProbes } from '../../src/probes/transform.js';
 import { extractInputMap } from '../../src/map/extract.js';
 import { createProtection } from '../../src/protect/runtime.js';
 import * as nextSource from '../../src/protect/install/adapters/next-source.js';
@@ -46,6 +47,7 @@ const GUARD_STUB = MARKER_HELPERS + `
 export async function getPatchstackProtection() {
   return {
     fetchGuard: () => async request => request.headers.has('x-test-deny') ? new Response('blocked', { status: 403 }) : null,
+    probeRequest: async (request, fn) => fn(),
     screenResponse: async (response, request) => new Response((await response.text()).replace('private-value', '[redacted]'), { status: response.status, headers: { 'x-screened-route': new URL(request.url).pathname } })
   };
 }
@@ -149,7 +151,8 @@ async function rewrite(request: Request) {
     const composed = composeNextMiddleware(ts, 'middleware.ts', `export function middleware(request: Request) {
   if (request.url.endsWith('/a')) { return new Response('a'); } else { throw new Error('b'); }
 }`, './guard.mjs')!;
-    expect(composed.match(/return /g)).toHaveLength(2); // the guard's block and the app's own
+    // The guard's block, the app's own, and the one that runs the body as a probe request.
+    expect(composed.match(/return /g)).toHaveLength(3);
   });
 
   it('keeps the earlier wiring when a customised helper lacks the marker functions', () => {
@@ -207,7 +210,23 @@ export default config;`)).toBe(true);
       `const config = {}; config.basePath = '/app'; export default config;`,
       `const config = {}; const sideEffect = mutate(config); export default config;`,
       `export default { i18n: { locales: ['en'], defaultLocale: 'en' } };`,
+      `import { withPatchstackProbes } from '@patchstack/connect/probes'; export default withPatchstackProbes({ basePath: '/app' });`,
+      `import { withPatchstackProbes } from './probes'; export default withPatchstackProbes({});`,
+      `import { withPatchstackProbes, other } from '@patchstack/connect/probes'; export default withPatchstackProbes({});`,
+      `import { withPatchstackProbes } from '@patchstack/connect/probes'; export default withPatchstackProbes({}, { include: ['*'] });`,
+      `export default withPatchstackProbes({});`,
     ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(false);
+  });
+
+  it('reads through the dormant-probe wrapper the installer adds, which keeps the routing it is given', () => {
+    for (const source of [
+      `import { withPatchstackProbes } from '@patchstack/connect/probes';
+const config = { reactStrictMode: true };
+export default withPatchstackProbes(config);`,
+      `import type { NextConfig } from 'next';
+import { withPatchstackProbes } from '@patchstack/connect/probes';
+export default withPatchstackProbes({ images: { domains: ['images.example'] } } satisfies NextConfig);`,
+    ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(true);
   });
 
   it('does not overwrite an existing helper or attach middleware to an unrelated file', () => {
@@ -412,6 +431,47 @@ describe('composed routes with the real runtime guard', () => {
     }
     return new Request(request.url, { method: request.method, headers });
   }
+
+  it('runs a wired handler as a probe request, so a probe rule blocks in it after an await', async () => {
+    const lib = transformProbes('exports.parse = function parse(s) { return s; };', {
+      file: '/app/node_modules/nextlib/index.js',
+      package: { name: 'nextlib', version: '1.0.0', dir: '/app/node_modules/nextlib' },
+      prelude: 'inline',
+      trivialFunctions: true,
+    })!.code;
+    const protection = await createProtection({
+      mode: 'block',
+      rules: { firewall: [], whitelists: [], whitelist_keys: {}, probes: [{ id: 'P1', kind: 'probe', probe: { package: 'nextlib', function: 'exports.parse' },
+        check: { on: 'arg:0', type: 'maxLength', value: 5 }, action: 'block', mode: 'block' }] } as never,
+      probes: true,
+    } as never);
+    const handlerSource = 'import lib from "./lib.cjs";\nexport const runtime = "edge";\nexport async function POST(request: Request) { const body = await request.text(); return new Response(lib.parse(body)); }';
+    const composed = composeNextRoute(ts, 'route.ts', handlerSource, './guard.mjs')!;
+    expect(nextProbesScoped(ts, 'route.ts', composed, true)).toBe(true);
+    // As wired before the body ran as a probe request: a match is only reported.
+    const older = composed.replace('  const psHandle = async () => {\n', '').replace(/  \};\n  return psProtection \? psProtection\.probeRequest\(request, psHandle\) : psHandle\(\);\n/, '');
+    expect(nextSourceWired(ts, 'route.ts', older, './guard.mjs', true)).toBe(true);
+    expect(nextProbesScoped(ts, 'route.ts', older, true)).toBe(false);
+    expect(scopeNextProbes(ts, 'route.ts', older, './guard.mjs', true)).toBe(composed);
+    expect(scopeNextProbes(ts, 'route.ts', composed, './guard.mjs', true)).toBeNull();
+    const helpers = `let protection;
+export function setProtection(value) { protection = value; }
+export async function getPatchstackProtection() { return protection; }
+export async function screenPatchstackResponse(response, request, guard) { return guard ? guard.screenResponse(await response, request) : response; }
+` + MARKER_HELPERS;
+    const run = async (source: string) => {
+      const dir = fixture();
+      put(dir, 'lib.cjs', lib);
+      put(dir, 'guard.mjs', helpers);
+      put(dir, 'route.mjs', transformSync(source, { loader: 'ts', format: 'esm' }).code + '\nexport { setProtection } from "./guard.mjs";');
+      const api = await import(pathToFileURL(join(dir, 'route.mjs')).href);
+      api.setProtection(protection);
+      const post = (body: string) => api.POST(new Request('https://app.example/api/parse', { method: 'POST', body }));
+      return { ok: await (await post('fine')).text(), long: (await post('too long')).status };
+    };
+    expect(await run(composed)).toEqual({ ok: 'fine', long: 403 });
+    expect(await run(older)).toEqual({ ok: 'fine', long: 200 });
+  });
 
   it('reports a detect-only match once when middleware and the route handler both run', async () => {
     const detections: unknown[] = [];

@@ -42,7 +42,7 @@ const fetchSeam: Drive = async (api, ranHandler) => {
 };
 
 /** The Node/Express seam: what it answers is written to the response, and `next` is the app's turn. */
-const nodeSeam: Drive = async (api, ranHandler) =>
+const nodeSeamOf = (seam: string): Drive => async (api, ranHandler) =>
   new Promise((resolve) => {
     const chunks: string[] = [];
     const res = {
@@ -53,12 +53,20 @@ const nodeSeam: Drive = async (api, ranHandler) =>
         resolve(chunks.join('').trim() || null);
       },
     };
-    api.patchstackMiddleware({ method: 'GET', url: '/', headers: { [VERIFY_HEADER]: CHALLENGE } }, res, () => {
+    api[seam]({ method: 'GET', url: '/', headers: { [VERIFY_HEADER]: CHALLENGE } }, res, () => {
       ranHandler();
       resolve(null);
     });
     setTimeout(() => resolve(null), 300);
   });
+
+const nodeSeam = nodeSeamOf('patchstackMiddleware');
+const koaSeam: Drive = async (api, ranHandler) => {
+  const ctx: Record<string, unknown> = { method: 'GET', protocol: 'https', host: 'app.example.com', originalUrl: '/', headers: { [VERIFY_HEADER]: CHALLENGE }, request: {}, get: (name: string) => (name === VERIFY_HEADER ? CHALLENGE : '') };
+  await api.patchstackKoa(ctx, async () => ranHandler());
+  return typeof ctx.body === 'string' ? ctx.body.trim() : null;
+};
+const headersSeam = nodeSeamOf('patchstackHeadersMiddleware');
 
 /** The Fastify seam: the hook answers through the reply, and reaching the route is the app's turn. */
 const fastifySeam: Drive = async (api, ranHandler) => {
@@ -66,6 +74,8 @@ const fastifySeam: Drive = async (api, ranHandler) => {
   await api.patchstackFastify({ addHook: (_event: string, hook: never) => hooks.push(hook) });
   let sent: string | null = null;
   for (const hook of hooks) {
+    // The probe-request hook is callback-style and only passes the request on.
+    if (hook.constructor.name !== 'AsyncFunction') continue;
     await hook(
       { method: 'GET', url: '/', headers: { host: 'app.example.com', [VERIFY_HEADER]: CHALLENGE } },
       {
@@ -89,6 +99,12 @@ const SEAMS: Record<string, Drive> = {
   'generic-guard.ts#patchstackMiddleware': nodeSeam,
   'generic-guard.js#patchstackMiddleware': nodeSeam,
   'generic-guard.cjs#patchstackMiddleware': nodeSeam,
+  'generic-guard.ts#patchstackHeadersMiddleware': headersSeam,
+  'generic-guard.js#patchstackHeadersMiddleware': headersSeam,
+  'generic-guard.cjs#patchstackHeadersMiddleware': headersSeam,
+  'generic-guard.ts#patchstackKoa': koaSeam,
+  'generic-guard.js#patchstackKoa': koaSeam,
+  'generic-guard.cjs#patchstackKoa': koaSeam,
   'express-guard.ts#patchstackMiddleware': nodeSeam,
   'express-guard.js#patchstackMiddleware': nodeSeam,
   'express-guard.cjs#patchstackMiddleware': nodeSeam,
@@ -123,7 +139,7 @@ async function seamWith(name: string): Promise<Record<string, any>> {
   // A protection that answers everything, so "the seam answered" cannot be the protection answering.
   const protection =
     '{ express: () => (_req, _res, next) => next(), node: () => (_req, _res, next) => next(),' +
-    ' fetchGuard: () => async () => null, screenResponse: async (response) => response }';
+    ' fetchGuard: () => async () => null, probeRequest: async (request, fn) => fn(), screenResponse: async (response) => response }';
   writeFileSync(
     join(dir, stub),
     commonjs
@@ -134,10 +150,12 @@ async function seamWith(name: string): Promise<Record<string, any>> {
           `module.exports = {\n` +
           `  createProtection: async () => (${protection}),\n` +
           `  VERIFY_HEADER: "x-patchstack-verify",\n` +
+          `  startGuardProbeRules: () => false,\n` +
           `  sentinelAnswer: async (offered) => (await load()).sentinelAnswer(offered),\n` +
           `};\n`
       : `export { sentinelAnswer, VERIFY_HEADER } from ${JSON.stringify(sentinelPath)};\n` +
-          `export const createProtection = async () => (${protection});\n`,
+          `export const createProtection = async () => (${protection});\n` +
+          `export const startGuardProbeRules = () => false;\n`,
   );
   writeFileSync(join(dir, 'rules.json'), RULES);
   writeFileSync(join(dir, 'rules-stub.mjs'), `export default ${RULES};\n`);
@@ -163,13 +181,13 @@ describe('a verification request, at every seam a guard exposes', () => {
       .flatMap((name) => {
         const source = readFileSync(new URL(name, TEMPLATE_DIR), 'utf8');
         // The seams are the exports that answer requests, and the sentinel has to be in each of them.
-        return ['protectFetch', 'patchstackMiddleware', 'patchstackFastify']
+        return ['protectFetch', 'patchstackMiddleware', 'patchstackHeadersMiddleware', 'patchstackKoa', 'patchstackFastify']
           .filter((seam) => new RegExp(`function ${seam}\\b`).test(source))
           .map((seam) => `${name}#${seam}`);
       });
 
     expect(pairs.sort()).toEqual(Object.keys(SEAMS).sort());
-    expect(pairs).toHaveLength(12);
+    expect(pairs).toHaveLength(18);
   });
 
   for (const [pair, drive] of Object.entries(SEAMS)) {

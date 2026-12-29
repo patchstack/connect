@@ -8,7 +8,6 @@ import { read, log } from './util.js';
 import { scaffoldGeneric } from './generic.js';
 import { findAppInstance, importSpecifier } from './find-app.js';
 import {
-  lastTopLevelImportLine,
   isTopLevelLine,
   inSameBlockAfter,
   parses,
@@ -19,8 +18,9 @@ import {
 } from './source-scope.js';
 import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { writeProjectFileSync } from '../../safe-file.js';
-import { parsedSource, sourceCompiler, statementEndLine, statementPosition, type Compiler } from './syntax.js';
+import { parsedSource, sourceCompiler, statementPosition, type Compiler } from './syntax.js';
 import { matchesGuardTemplate } from './template-match.js';
+import { guardInsertLine, hoistGuardBinding } from './guard-first.js';
 
 /**
  * A route or router registration — `app.get(...)`, `app.post(...)`, `app.use('/path', router)`.
@@ -138,11 +138,16 @@ function guardTarget(cwd: string, entryRel: string, spec: RegisterSpec): GuardTa
     };
   }
 
+  // An ES module package resolves an import only with its extension: `.js`, which TypeScript, tsx, ts-node and
+  // Bun map to the `.ts` guard, or `.ts` where the entry's own relative imports name it (Node's own
+  // TypeScript support).
+  const esm = packageType(cwd) === 'module';
+  const tsImports = esm && /\bfrom\s+["']\.{1,2}\/[^"']+\.ts["']/.test(read(join(cwd, entryRel)));
   return {
     template: spec.guardTemplate,
     file: 'guard.ts',
-    importLine: (name, target) => `import { ${name} } from "${target}";`,
-    preserveExtension: false,
+    importLine: (name, target) => `import { ${name} } from "${esm && !tsImports ? target.replace(/\.ts$/, '.js') : target}";`,
+    preserveExtension: esm,
   };
 }
 
@@ -300,7 +305,23 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
     return { ok: false, changed };
   }
   const state = wiringState(s, spec, entry.appVar, entry.relPath, { cwd, guardDir: dir });
+  const isGuard = (specifier: string): boolean => namesGuardModule(specifier, entry.relPath, { cwd, guardDir: dir });
   if (state.importAtTopLevel && state.callInAppScope) {
+    // An entry wired before the guard went first, or by hand, carries its binding below other imports. It
+    // is moved up, alone; the registration and everything else stay where they are.
+    const hoisted = hoistGuardBinding(compiler, entry.relPath, s, isGuard);
+    if (hoisted.kind === 'moved') {
+      writeProjectFileSync(cwd, p, hoisted.source, { encoding: 'utf8' });
+      if (parses(p) === false) {
+        writeProjectFileSync(cwd, p, s, { encoding: 'utf8' });
+        log(`${entry.relPath}: moving the guard's import to the top would not parse — left as it was`);
+      } else {
+        changed.push(entry.relPath);
+        log(`${entry.relPath}: moved the guard's import above the app's other imports`);
+      }
+    } else if (hoisted.kind === 'unmovable') {
+      log(`${entry.relPath}: the guard's import could not be moved safely — move it above the app's other imports by hand`);
+    }
     // Wired, but not necessarily in the right place. The guard reads a parsed body, so a registration above
     // the parser screens an empty one — and there is no safe automatic repair for a line somebody else may
     // have written, so it is named rather than moved, and not called wired.
@@ -346,12 +367,16 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   // The guard binding has to land at MODULE scope. A `require()` inside a helper reads the same as one at
   // the top of the file, and a binding placed after it exists only inside that helper — while the
   // registration statement below stays top level and refers to a name that is not there.
+  //
+  // And it goes FIRST, above the app's other imports: the guard applies its probe rules as it loads, and a
+  // package loaded above it has run its load-time code before they apply (see guard-first.ts).
   if (!state.importAtTopLevel) {
-    const lastImport = lastTopLevelImportLine(source);
-    const importEnd = lastImport === -1 ? -1 : statementEndLine(compiler, entry.relPath, source, lastImport);
-    if (importEnd === null) return { ok: false, changed };
-    const importIdx = lastImport === -1 ? firstStatementLine(lines) : importEnd + 1;
-    lines.splice(importIdx, 0, importLine);
+    const tree = parsedSource(compiler, entry.relPath, source);
+    if (!tree) return { ok: false, changed };
+    lines.splice(guardInsertLine(compiler, tree), 0, importLine);
+  } else {
+    const hoisted = hoistGuardBinding(compiler, entry.relPath, source, isGuard);
+    if (hoisted.kind === 'moved') lines.splice(0, lines.length, ...hoisted.source.split('\n'));
   }
 
   // Recomputed after the insert, because the import line shifted everything below it.
@@ -419,22 +444,6 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   changed.push(entry.relPath);
   log(`patched ${entry.relPath} (${spec.call(entry.appVar).trim()})`);
   return { ok: true, changed: [...new Set(changed)] };
-}
-
-/**
- * Where to put an import in a file that has none: after any leading comment block or shebang, before the
- * first statement. Prepending blindly would land above a `#!` line, which stops being a shebang.
- */
-function firstStatementLine(lines: string[]): number {
-  let i = 0;
-  if ((lines[0] ?? '').startsWith('#!')) i = 1;
-  while (i < lines.length) {
-    const line = (lines[i] ?? '').trim();
-    if (line !== '' && !line.startsWith('//') && !line.startsWith('/*') && !line.startsWith('*')) break;
-    i++;
-  }
-
-  return i;
 }
 
 /**
