@@ -41,6 +41,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { hostname, uptime } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
 import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
@@ -855,7 +856,7 @@ function lock(root: string, waitMs = 0): () => void {
     }
   }
   try {
-    writeFileSync(fd, String(process.pid));
+    writeFileSync(fd, `${process.pid}\n${hostname()}\n${bootedAt()}`);
   } finally {
     closeSync(fd);
   }
@@ -870,16 +871,33 @@ const EMPTY_LOCK_STALE_MS = 5_000;
  */
 const LOCK_STALE_MS = 10 * 60_000;
 
+/** When this machine started, in milliseconds since the epoch: a process id names a process only until a restart. */
+const bootedAt = (): number => Math.round(Date.now() - uptime() * 1000);
+/** How far two readings of the boot time of one machine may differ. */
+const BOOT_DRIFT_MS = 60_000;
+
+/**
+ * Whether the run that wrote the lock may still be working. The lock names its process id, machine and
+ * boot time: an id from another machine (a node_modules from a cache, in a new container) or from before
+ * a restart names no run, whatever process has it now.
+ */
 function holderAlive(path: string): boolean {
   let pid: number;
   let age: number;
+  let host: string | undefined;
+  let boot: number;
   try {
-    pid = Number(readFileSync(path, 'utf8').trim() || NaN);
+    const [id, name, booted] = readFileSync(path, 'utf8').trim().split('\n');
+    pid = Number(id || NaN);
+    host = name;
+    boot = Number(booted);
     age = Date.now() - statSync(path).mtimeMs;
   } catch {
     return true;
   }
   if (age > LOCK_STALE_MS) return false;
+  // Written by this version: another machine's, or this one's before it restarted.
+  if (host !== undefined && (host !== hostname() || !(Math.abs(boot - bootedAt()) <= BOOT_DRIFT_MS))) return false;
   if (!Number.isSafeInteger(pid) || pid <= 0) return age <= EMPTY_LOCK_STALE_MS;
   try {
     process.kill(pid, 0);

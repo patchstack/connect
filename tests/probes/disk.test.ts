@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { hostname, uptime } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
@@ -427,7 +428,7 @@ describe('on-disk probes', () => {
     }
   });
 
-  it('take over at once a lock left empty, or one too old for any run to hold it', () => {
+  it('take over at once a lock left empty, one too old for any run to hold it, or one from another machine or boot', () => {
     const { dir, remove } = scratchDir('disk-stale-lock');
     try {
       const { file } = app(dir);
@@ -445,6 +446,16 @@ describe('on-disk probes', () => {
       age(lockFile, 60 * 60_000);
       expect(instrumentOnDisk(dir, { lockWaitMs: 0 }).instrumented).toBe(1);
       expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      // A live id in a lock just written on another machine, or on this one before it restarted.
+      const booted = Math.round(Date.now() - uptime() * 1000);
+      for (const written of [`${process.pid}\nanother-host\n${booted}`, `${process.pid}\n${hostname()}\n${booted - 3_600_000}`]) {
+        writeFileSync(lockFile, written);
+        expect(instrumentOnDisk(dir, { lockWaitMs: 0 }).instrumented).toBe(1);
+        expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      }
+      // The same, written by a run on this machine since it started: it is waited for.
+      writeFileSync(lockFile, `${process.pid}\n${hostname()}\n${booted}`);
+      expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);
       // An empty lock just created is a run about to write its id: it is waited for.
       writeFileSync(lockFile, '');
       expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);

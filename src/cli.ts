@@ -2946,7 +2946,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     const bestEffort = args.flags.has('best-effort');
     const failed = (message: string) => {
       if (bestEffort) {
-        console.warn(`patchstack probes instrument: ${message}; nothing instrumented, and the script goes on (--best-effort).`);
+        console.warn(`patchstack probes instrument: ${message.replace(/\.$/, '')}. No probes were added here: the app runs without them until a run succeeds. The script goes on (--best-effort).`);
         return 0;
       }
       console.error(message);
