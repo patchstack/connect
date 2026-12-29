@@ -122,6 +122,45 @@ describe('protect --remove', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  const nextApp = (routes: Record<string, string>) => project({
+    'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '16.0.0', react: '19.0.0' } }, null, 2)}\n`,
+    'tsconfig.json': '{\n  "compilerOptions": {\n    "strict": true\n  }\n}\n',
+    'src/app/page.tsx': 'export default function Page() {\n  return <main />;\n}\n',
+    ...routes,
+  }, { typescript: true });
+  const handler = "import { NextResponse } from 'next/server';\n\nexport async function GET() {\n  return NextResponse.json({ ok: true });\n}\n";
+
+  it('takes the wiring out of Next.js routes deep down, and in a folder named build', () => {
+    quiet();
+    const dir = nextApp({ 'src/app/(shop)/api/v1/members/[id]/route.ts': handler, 'src/app/api/build/route.ts': handler });
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    for (const route of ['src/app/(shop)/api/v1/members/[id]/route.ts', 'src/app/api/build/route.ts']) {
+      expect(readFileSync(join(dir, route), 'utf8')).toContain('patchstack.next');
+    }
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('keeps the Next.js helper while a route still imports it', () => {
+    quiet();
+    const dir = nextApp({ 'src/app/api/a/route.ts': handler, 'src/app/api/b/route.ts': handler });
+    runProtect(dir, { probes: false });
+    const route = join(dir, 'src/app/api/a/route.ts');
+    // The app's own code now uses what the wiring passes the handler.
+    writeFileSync(route, readFileSync(route, 'utf8').replace(/(\n\s*)(return [^\n]*NextResponse\.json\(\{ ok: true \}\))/, '$1console.log(psRequest.url);$1$2'));
+    expect(readFileSync(route, 'utf8')).toContain('console.log(psRequest.url);');
+    const removal = removeProtection(dir);
+    const helper = ['src/patchstack.next.ts', 'patchstack.next.ts'].find((file) => existsSync(join(dir, file)));
+    expect(helper).toBeDefined();
+    expect(removal.manual).toEqual([
+      expect.stringContaining('src/app/api/a/route.ts: take out the Patchstack wiring by hand'),
+      expect.stringContaining(`${helper}: left in place while src/app/api/a/route.ts still imports it`),
+    ]);
+    expect(readFileSync(join(dir, 'src/app/api/b/route.ts'), 'utf8')).toBe(handler);
+  });
+
   it('takes the guard out of middleware the app already had, its matcher and its sync handler as they were', () => {
     quiet();
     const middleware = [
@@ -254,6 +293,24 @@ describe('protect --remove', () => {
     expect(scripts).toEqual({ build: 'vite build', prebuild: 'patchstack-connect scan --verbose' });
     // A line to do by hand: `protect --remove` exits 1.
     expect(removal.manual).toEqual(['package.json: the "prebuild" script still runs patchstack-connect, not as setup wrote it: take it out of "patchstack-connect scan --verbose"']);
+  });
+
+  it('leaves resolveJsonModule on once the app imports JSON of its own', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'links', type: 'module', dependencies: { hono: '^4.0.0', '@hono/node-server': '^1.0.0' } }, null, 2)}\n`,
+      'tsconfig.json': '{\n  "compilerOptions": {\n    "module": "NodeNext",\n    "strict": true\n  }\n}\n',
+      'src/index.ts': "import { serve } from '@hono/node-server';\nimport { Hono } from 'hono';\n\nconst app = new Hono();\napp.get('/health', (c) => c.text('ok'));\n\nserve({ fetch: app.fetch, port: 3000 });\n",
+    }, { typescript: true });
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'tsconfig.json'), 'utf8')).toContain('"resolveJsonModule": true');
+    writeFileSync(join(dir, 'src/data.json'), '{ "a": 1 }\n');
+    writeFileSync(join(dir, 'src/data.ts'), "import data from './data.json' with { type: 'json' };\nexport default data;\n");
+    const removal = removeProtection(dir);
+    expect(readFileSync(join(dir, 'tsconfig.json'), 'utf8')).toContain('"resolveJsonModule": true');
+    expect(existsSync(join(dir, 'src/patchstack'))).toBe(false);
+    // A line to do by hand: `protect --remove` exits 1.
+    expect(removal.manual).toEqual([expect.stringContaining('tsconfig.json: protect turned on "resolveJsonModule", which src/data.ts now uses to import JSON')]);
   });
 
   it('leaves a resolveJsonModule the project set itself, and names wiring a person added', () => {

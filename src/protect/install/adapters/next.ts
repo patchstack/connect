@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
@@ -75,6 +75,11 @@ function routes(cwd: string): { files: string[]; incomplete: boolean } {
     try { walk(root); } catch { incomplete = true; }
   }
   return { files: files.sort(), incomplete };
+}
+
+/** The App Router route handlers `protect` wires, wherever they are, with `/` separators. */
+export function nextRouteFiles(cwd: string): string[] {
+  return routes(cwd).files.map((file) => file.split(sep).join('/'));
 }
 
 // URL-normalization overrides and custom routing need framework-specific review before widening.

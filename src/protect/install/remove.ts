@@ -19,6 +19,7 @@ import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SC
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
+import { nextRouteFiles } from './adapters/next.js';
 
 export interface RemovalResult {
   /** Files edited back to what they were. */
@@ -239,7 +240,10 @@ export function removeProtection(cwd: string): RemovalResult {
   const result: RemovalResult = { changed: [], removed: [], manual: [] };
   unwireSetupScripts(cwd, result);
   const ts = sourceCompiler(cwd);
-  const { dirs, files } = walk(cwd);
+  const walked = walk(cwd);
+  const dirs = walked.dirs;
+  // The Next.js route handlers protect wired, found as protect finds them: at any depth, in any folder.
+  const files = [...new Set([...walked.files, ...nextRouteFiles(cwd)])];
   const guardFiles = new Set<string>();
   for (const dir of dirs) for (const name of Object.keys(GUARD_TEMPLATES)) {
     if (existsSync(join(cwd, dir, name))) guardFiles.add(`${dir}/${name}`);
@@ -317,6 +321,26 @@ export function removeProtection(cwd: string): RemovalResult {
     }
   }
 
+  // What the app's own TypeScript files import, comments aside, once the wiring is out.
+  const specifiersOf = (file: string): string[] => {
+    try {
+      return stripComments(read(join(cwd, file))).split('\n').flatMap((line) => [...line.matchAll(SPECIFIER)].map((match) => match[1]!));
+    } catch {
+      return [];
+    }
+  };
+  const ownFiles = (): string[] => files.filter((file) => SOURCE.test(file) && existsSync(join(cwd, file))
+    && !/(^|\/)patchstack(?:\/|\.next\.)/.test(file) && ![...guardFiles].includes(file));
+  // The files that still import the Next.js helper `helper`. One through a path alias is matched by its end.
+  const nextImporters = (helper: string): string[] => ownFiles().filter((file) => specifiersOf(file).some((specifier) => {
+    if (!/(?:^|\/)patchstack\.next(?:\.[cm]?[jt]s)?$/.test(specifier)) return false;
+    if (!specifier.startsWith('.')) return true;
+    return bare(relative(cwd, resolve(cwd, dirname(file), specifier)).split(sep).join('/')) === bare(helper);
+  }));
+  // The app's TypeScript files that import JSON, which needs `resolveJsonModule`.
+  const jsonImporters = (): string[] => ownFiles().filter((file) => /\.[cm]?tsx?$/.test(file)
+    && specifiersOf(file).some((specifier) => /\.json$/.test(specifier)));
+
   // The files protect wrote.
   const keptDirs = new Set<string>();
   const guardDirs = new Set<string>();
@@ -352,7 +376,10 @@ export function removeProtection(cwd: string): RemovalResult {
       try {
         const edits = readEdits(record);
         const edit = edits.tsconfig;
-        if (edit && existsSync(tsconfig)) {
+        const json = edit ? jsonImporters() : [];
+        if (edit && json.length > 0) {
+          result.manual.push(`tsconfig.json: protect turned on "resolveJsonModule", which ${json.join(', ')} now ${json.length === 1 ? 'uses' : 'use'} to import JSON, so it was left on; take it out if nothing needs it`);
+        } else if (edit && existsSync(tsconfig)) {
           const text = read(tsconfig);
           const at = text.slice(edit.at, edit.at + edit.inserted.length) === edit.inserted ? edit.at : text.indexOf(edit.inserted);
           if (at !== -1 && text.indexOf(edit.inserted, at + 1) === -1) {
@@ -376,7 +403,10 @@ export function removeProtection(cwd: string): RemovalResult {
     const full = join(cwd, file);
     if (!existsSync(full)) continue;
     if (/(^|\/)patchstack\.next\.[jt]s$/.test(file)) {
-      if (unchangedNextGuard(cwd, file, ts)) {
+      const importers = nextImporters(file);
+      if (importers.length > 0) {
+        result.manual.push(`${file}: left in place while ${importers.join(', ')} still import${importers.length === 1 ? 's' : ''} it; delete it after them`);
+      } else if (unchangedNextGuard(cwd, file, ts)) {
         rmSync(full);
         result.removed.push(file);
       } else result.manual.push(`${file}: edited since protect wrote it, so it was left in place; delete it once nothing imports it`);
