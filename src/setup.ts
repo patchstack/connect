@@ -131,6 +131,15 @@ function splitAndChain(source: string): string[] {
   return parts;
 }
 
+/** A prebuild without the scan and map steps, which the build runs itself; undefined when nothing else is left. */
+function withoutScanAndMap(prebuild: string | undefined): string | undefined {
+  if (prebuild === undefined) return undefined;
+  const parts = splitAndChain(prebuild);
+  const kept = parts.filter((part) => part !== SCAN_COMMAND && part !== MAP_COMMAND);
+  if (kept.length === parts.length) return prebuild;
+  return kept.length > 0 ? kept.join(' && ') : undefined;
+}
+
 /** Map after source-generating prebuild commands, including when an older map step came first. */
 function finishWithMap(existing: string): string {
   if (/(?:^|&&|;)\s*patchstack-connect map --upload\s*$/.test(existing)) return existing;
@@ -207,7 +216,7 @@ export function wireBuildScripts(
       && splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes (?:instrument|restore)\b/.test(part)).length > 1);
     const chained = inline ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) : null;
     const nextBuild = chained ?? build;
-    const prebuild = chained !== null ? scripts.prebuild : finishWithMap(prependHook(scripts.prebuild, SCAN_COMMAND));
+    const prebuild = chained !== null ? withoutScanAndMap(scripts.prebuild) : finishWithMap(prependHook(scripts.prebuild, SCAN_COMMAND));
     const postbuild = appendHook(scripts.postbuild, MARK_BUILD_COMMAND);
     if (
       prebuild === scripts.prebuild &&
@@ -223,7 +232,8 @@ export function wireBuildScripts(
     }
     Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
-    if (prebuild !== undefined) scripts.prebuild = prebuild;
+    if (prebuild === undefined) delete scripts.prebuild;
+    else scripts.prebuild = prebuild;
     scripts.postbuild = postbuild;
   }
 

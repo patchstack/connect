@@ -113,6 +113,24 @@ describe('wireBuildScripts', () => {
     expect(wireBuildScripts(cwd, 'npm').changed).toBe(false);
   });
 
+  it('takes the scan and map out of prebuild where an earlier setup also put them in the build', () => {
+    writePackage({ scripts: {
+      build: 'patchstack-connect scan && node generate.js && patchstack-connect map --upload && vite build',
+      prebuild: 'patchstack-connect scan && node codegen.js && patchstack-connect map --upload',
+    } });
+    wireBuildScripts(cwd, 'npm');
+    expect(readPackage().scripts.build).toBe('patchstack-connect scan && node generate.js && patchstack-connect map --upload && vite build');
+    expect(readPackage().scripts.prebuild).toBe('node codegen.js');
+    expect(wireBuildScripts(cwd, 'npm').changed).toBe(false);
+
+    writePackage({ scripts: {
+      build: 'patchstack-connect scan && node generate.js && patchstack-connect map --upload && vite build',
+      prebuild: 'patchstack-connect scan && patchstack-connect map --upload',
+    } });
+    wireBuildScripts(cwd, 'npm');
+    expect(readPackage().scripts.prebuild).toBeUndefined();
+  });
+
   it('adds no inline scan where an npm prebuild already runs it', () => {
     writePackage({ scripts: { build: 'node generate.js && vite build', prebuild: 'patchstack-connect scan && patchstack-connect map --upload' } });
     wireBuildScripts(cwd, 'npm');
