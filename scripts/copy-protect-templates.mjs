@@ -28,7 +28,7 @@ console.log('copied listener reporter -> dist/protect/runtime/report-listeners.c
 
 // The probe self-test's canary: a file of its own, which every probe path instruments like a dependency's,
 // imported by the protect runtime as `@patchstack/connect/probe-canary`.
-// It ships as written, so its map is the identity: each line to the same line of the source.
+// It ships as written, so its map is the identity: each line of the file to the same line of itself.
 {
   const source = readFileSync('src/protect/probe-canary.cjs', 'utf8').replace(/\n$/, '');
   const lines = source.split('\n').length;
@@ -36,7 +36,7 @@ console.log('copied listener reporter -> dist/protect/runtime/report-listeners.c
   writeFileSync('dist/probe-canary.cjs.map', JSON.stringify({
     version: 3,
     file: 'probe-canary.cjs',
-    sources: ['../src/protect/probe-canary.cjs'],
+    sources: ['probe-canary.cjs'],
     names: [],
     mappings: ['AAAA', ...Array(lines - 1).fill('AACA')].join(';'),
   }));

@@ -10,13 +10,16 @@ import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER }
 // live rules for a configured site, and the engine's own compiled response/egress policy.
 let fallbackRules;
 try {
-  // A bundler that turns this file into CommonJS (esbuild in a serverless function build) inlines the
-  // file through `require`, and leaves `import.meta.url` empty; unbundled, it is read beside this file.
-  fallbackRules = typeof require === "function"
-    ? require("./rules.json")
-    : JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
+  fallbackRules = JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
 } catch (err) {
-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
+  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
+  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
+  try {
+    if (typeof require !== "function") throw err;
+    fallbackRules = require("./rules.json");
+  } catch {
+    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
+  }
 }
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
 let protection;

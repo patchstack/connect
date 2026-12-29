@@ -56,31 +56,34 @@ index 7f8b7ee..f639adf 100644
 +psStart.unref?.();
 +
 diff --git a/src/protect/templates/express-guard.js b/src/protect/templates/express-guard.js
-index 0493753..a5588c7 100644
+index 0493753..18fcaab 100644
 --- a/src/protect/templates/express-guard.js
 +++ b/src/protect/templates/express-guard.js
 @@ -3 +3 @@ import { readFileSync } from "node:fs";
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -12 +12,5 @@ try {
--  fallbackRules = JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
-+  // A bundler that turns this file into CommonJS (esbuild in a serverless function build) inlines the
-+  // file through `require`, and leaves `import.meta.url` empty; unbundled, it is read beside this file.
-+  fallbackRules = typeof require === "function"
-+    ? require("./rules.json")
-+    : JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
-@@ -33 +37,3 @@ async function getProtection() {
+@@ -14 +14,8 @@ try {
+-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
++  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
++  try {
++    if (typeof require !== "function") throw err;
++    fallbackRules = require("./rules.json");
++  } catch {
++    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  }
+@@ -33 +40,3 @@ async function getProtection() {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
-@@ -41 +47 @@ async function buildProtection() {
+@@ -41 +50 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
-@@ -46 +52 @@ async function buildProtection() {
+@@ -46 +55 @@ async function buildProtection() {
 -        : { ...common, rules: fallbackRules },
 +        : { ...common, rules: fallbackRules }
-@@ -49,0 +56,21 @@ async function buildProtection() {
+@@ -49,0 +59,21 @@ async function buildProtection() {
 +async function buildProtection() {
 +  return createProtection(psOptions());
 +}
@@ -192,31 +195,34 @@ index a003e1b..53f30ad 100644
 @@ -109,0 +129 @@ async function patchstackFastify(fastify, options = {}) {
 +    if (protection) probing = protection;
 diff --git a/src/protect/templates/fastify-plugin.js b/src/protect/templates/fastify-plugin.js
-index 27d542f..a470d87 100644
+index 27d542f..9f217c6 100644
 --- a/src/protect/templates/fastify-plugin.js
 +++ b/src/protect/templates/fastify-plugin.js
 @@ -4 +4 @@ import { readFileSync } from "node:fs";
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -13 +13,5 @@ try {
--  fallbackRules = JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
-+  // A bundler that turns this file into CommonJS (esbuild in a serverless function build) inlines the
-+  // file through `require`, and leaves `import.meta.url` empty; unbundled, it is read beside this file.
-+  fallbackRules = typeof require === "function"
-+    ? require("./rules.json")
-+    : JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
-@@ -50 +54,3 @@ function psScreeningUrl(target) {
+@@ -15 +15,8 @@ try {
+-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
++  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
++  try {
++    if (typeof require !== "function") throw err;
++    fallbackRules = require("./rules.json");
++  } catch {
++    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  }
+@@ -50 +57,3 @@ function psScreeningUrl(target) {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
-@@ -58 +64 @@ async function buildProtection() {
+@@ -58 +67 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
-@@ -63 +69 @@ async function buildProtection() {
+@@ -63 +72 @@ async function buildProtection() {
 -        : { ...common, rules: fallbackRules },
 +        : { ...common, rules: fallbackRules }
-@@ -66,0 +73,10 @@ async function buildProtection() {
+@@ -66,0 +76,10 @@ async function buildProtection() {
 +async function buildProtection() {
 +  return createProtection(psOptions());
 +}
@@ -227,7 +233,7 @@ index 27d542f..a470d87 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
-@@ -94 +110,8 @@ export async function patchstackFastify(fastify, options = {}) {
+@@ -94 +113,8 @@ export async function patchstackFastify(fastify, options = {}) {
 -  await activeProtection();
 +  let probing = await activeProtection();
 +
@@ -237,7 +243,7 @@ index 27d542f..a470d87 100644
 +    if (!probing || typeof probing.probeRequest !== "function") return done();
 +    probing.probeRequest(request.raw, () => done(), reply.raw);
 +  });
-@@ -110,0 +134 @@ export async function patchstackFastify(fastify, options = {}) {
+@@ -110,0 +137 @@ export async function patchstackFastify(fastify, options = {}) {
 +    if (protection) probing = protection;
 diff --git a/src/protect/templates/fastify-plugin.ts b/src/protect/templates/fastify-plugin.ts
 index dca4483..bfcd3fc 100644
@@ -398,31 +404,34 @@ index 07a61a6..6f74457 100644
 -module.exports = { getProtection, protectFetch, patchstackMiddleware };
 +module.exports = { getProtection, protectFetch, patchstackMiddleware, patchstackHeadersMiddleware, patchstackKoa };
 diff --git a/src/protect/templates/generic-guard.js b/src/protect/templates/generic-guard.js
-index 175d516..36cb130 100644
+index 175d516..69c0fa2 100644
 --- a/src/protect/templates/generic-guard.js
 +++ b/src/protect/templates/generic-guard.js
 @@ -4 +4 @@ import { readFileSync } from "node:fs";
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -13 +13,5 @@ try {
--  fallbackRules = JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
-+  // A bundler that turns this file into CommonJS (esbuild in a serverless function build) inlines the
-+  // file through `require`, and leaves `import.meta.url` empty; unbundled, it is read beside this file.
-+  fallbackRules = typeof require === "function"
-+    ? require("./rules.json")
-+    : JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
-@@ -34 +38,3 @@ export async function getProtection() {
+@@ -15 +15,8 @@ try {
+-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
++  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
++  try {
++    if (typeof require !== "function") throw err;
++    fallbackRules = require("./rules.json");
++  } catch {
++    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  }
+@@ -34 +41,3 @@ export async function getProtection() {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
-@@ -42 +48 @@ async function buildProtection() {
+@@ -42 +51 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
-@@ -47 +53 @@ async function buildProtection() {
+@@ -47 +56 @@ async function buildProtection() {
 -        : { ...common, rules: fallbackRules },
 +        : { ...common, rules: fallbackRules }
-@@ -50,0 +57,10 @@ async function buildProtection() {
+@@ -50,0 +60,10 @@ async function buildProtection() {
 +async function buildProtection() {
 +  return createProtection(psOptions());
 +}
@@ -433,12 +442,12 @@ index 175d516..36cb130 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
-@@ -89 +105,3 @@ export function protectFetch(handler) {
+@@ -89 +108,3 @@ export function protectFetch(handler) {
 -    return active.screenResponse(await handler(request, ...rest), request);
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
 +    // answers 403.
 +    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
-@@ -95,0 +114,65 @@ export function patchstackMiddleware(req, res, next) {
+@@ -95,0 +117,65 @@ export function patchstackMiddleware(req, res, next) {
 +  screenNode(req, res, next, { screenResponses: true });
 +}
 +
@@ -504,7 +513,7 @@ index 175d516..36cb130 100644
 +}
 +
 +function screenNode(req, res, next, nodeOptions) {
-@@ -113 +196 @@ export function patchstackMiddleware(req, res, next) {
+@@ -113 +199 @@ export function patchstackMiddleware(req, res, next) {
 -      (active) => active.node({ screenResponses: true })(req, res, carryOn),
 +      (active) => active.node(nodeOptions)(req, res, carryOn),
 diff --git a/src/protect/templates/generic-guard.ts b/src/protect/templates/generic-guard.ts
