@@ -83,6 +83,33 @@ describe('protect --remove', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  it('gives a fastify-cli app (a plugin entry) back as it was', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { fastify: '^5.0.0', 'fastify-cli': '^7.0.0' }, scripts: { start: 'fastify start -l info app.js' } }, null, 2)}\n`,
+      'app.js': [
+        "'use strict'",
+        '',
+        "const path = require('node:path')",
+        '',
+        'module.exports = async function (fastify, opts) {',
+        '  // Place here your custom code!',
+        "  fastify.get('/', async () => ({ root: true }))",
+        '}',
+        '',
+        'module.exports.options = {}',
+        '',
+      ].join('\n'),
+    }, { typescript: true });
+    const before = tree(dir);
+    const result = runProtect(dir, { probes: true });
+    expect(result.status).toBe('wired');
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('  fastify.register(patchstackFastify);');
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
   it('gives a Next.js App Router app back as it was, route handlers and the proxy it added included', () => {
     quiet();
     const route = [

@@ -8,7 +8,7 @@ import { read, log } from './util.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { nodeLoadsRules } from './json-imports.js';
 import { genericDir, scaffoldGeneric } from './generic.js';
-import { findAppInstance, importSpecifier } from './find-app.js';
+import { findAppInstance, importSpecifier, type AppInstance } from './find-app.js';
 import {
   isTopLevelLine,
   inSameBlockAfter,
@@ -117,6 +117,13 @@ export interface RegisterSpec {
   passThrough?: (compiler: Compiler, file: string, source: string) => ReadonlySet<string>;
   label: string; // human label for logs / verify checks, e.g. 'Express app'
   manualHint: string; // guidance when no app-instance site is found
+  /** The entry to wire, where it is not the file `findAppInstance` picks by `appRe`. */
+  find?: (cwd: string) => AppInstance | null;
+  /**
+   * The `appRe` line opens a function whose first parameter is the app (a plugin the framework's own CLI
+   * loads): the registration goes first in that function's body, not after the line.
+   */
+  callInside?: boolean;
 }
 
 const REGION = '// #region patchstack (managed by patchstack-connect protect — do not edit)';
@@ -221,7 +228,9 @@ function wiringState(
 
   return {
     importAtTopLevel: importIndex !== -1 && isTopLevelLine(code, importIndex),
-    callInAppScope: callIndex !== -1 && inSameBlockAfter(code, appIndex, callIndex),
+    callInAppScope: callIndex !== -1 && (spec.callInside
+      ? appIndex !== -1 && (callIndex === appIndex + 1 || inSameBlockAfter(code, appIndex + 1, callIndex))
+      : inSameBlockAfter(code, appIndex, callIndex)),
     ordered: anchor && !(anchorIndex === -1 && spec.withoutAnchor?.(code, guard.cwd)) ? anchorIndex !== -1 && callIndex > anchorIndex : callIndex !== -1,
     callIndex,
     appIndex,
@@ -305,7 +314,7 @@ function nameTsGuard(cwd: string, fileRel: string, source: string, guardDir: str
 }
 
 export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec): WireResult {
-  const entry = findAppInstance(cwd, spec.appRe);
+  const entry = spec.find ? spec.find(cwd) : findAppInstance(cwd, spec.appRe);
   if (!entry) {
     const { changed } = scaffoldGeneric(cwd, opts, spec.guardTemplate);
     log(`${spec.label} not located — scaffolded guard; ${spec.manualHint}`);
@@ -418,7 +427,9 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
 
   // Recomputed after the insert, because the import line shifted everything below it.
   const appIdx = lines.findIndex((l) => spec.appRe.test(l));
-  if (appIdx !== -1 && !state.callInAppScope) {
+  if (appIdx !== -1 && !state.callInAppScope && spec.callInside) {
+    lines.splice(appIdx + 1, 0, `  ${REGION}`, `  ${spec.call(entry.appVar)}`, '  // #endregion patchstack');
+  } else if (appIdx !== -1 && !state.callInAppScope) {
     const preferred = spec.callAfter?.(entry.appVar);
     const preferredIdx = preferred
       ? lines.reduce((last, _line, index) => index > appIdx && anchoredAt(lines, index, preferred)
@@ -510,7 +521,7 @@ function serverIsGuarded(
 
 export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
   const dir = genericDir(cwd);
-  const entry = findAppInstance(cwd, spec.appRe);
+  const entry = spec.find ? spec.find(cwd) : findAppInstance(cwd, spec.appRe);
   const target = entry ? guardTarget(cwd, entry.relPath, spec) : null;
   const scaffolded = target ? existsSync(join(cwd, dir, target.file)) : false;
   const helperVerified = !!target && matchesGuardTemplate(cwd, `${dir}/${target.file}`, target.template);

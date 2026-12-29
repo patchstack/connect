@@ -318,6 +318,24 @@ describe('the scaffolded Fastify plugin', () => {
     await app.close();
   });
 
+  it('screens the routes of an entry plugin fastify-cli registers, with the guard first inside it', async () => {
+    // The create-fastify layout: `fastify start app.js` registers the exported plugin on its own instance,
+    // and the routes are plugins that one registers.
+    const patchstackFastify = await loadPlugin();
+    const app = Fastify();
+    await app.register(async (fastify) => {
+      fastify.register(patchstackFastify as never);
+      fastify.register(async (routes) => {
+        routes.get('/api/cap', async () => 'ok');
+      });
+    });
+
+    expect((await app.inject({ method: 'GET', url: '/api/cap?q=boom' })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'GET', url: '/api/cap?q=tea' })).statusCode).toBe(200);
+
+    await app.close();
+  });
+
   it('screens a route registered before the guard', async () => {
     // Registration order is the app author's, not ours. A guard that only covered what came after it would
     // be a guard whose coverage depended on where the installer happened to insert a line.

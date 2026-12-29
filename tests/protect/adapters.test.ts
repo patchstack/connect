@@ -458,6 +458,51 @@ describe('Fastify adapter', () => {
   });
 });
 
+describe('Fastify adapter, an app fastify-cli starts (the create-fastify layout)', () => {
+  // Its entry creates no fastify() instance: it exports a plugin, which `fastify start` registers.
+  function cliApp(type: 'commonjs' | 'module'): string {
+    const dir = tmp('ps-fastify-cli-');
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', type, scripts: { start: 'fastify start -l info app.js', dev: 'fastify start -w -l info -P app.js' }, dependencies: { fastify: '^5.0.0', 'fastify-cli': '^7.0.0' } }));
+    const head = type === 'module' ? "import path from 'node:path'\n\nexport default async function (fastify, opts) {" : "'use strict'\n\nconst path = require('node:path')\n\nmodule.exports = async function (fastify, opts) {";
+    writeFileSync(path.join(dir, 'app.js'), `${head}\n  // Place here your custom code!\n  fastify.get('/', async () => ({ root: true }))\n}\n`);
+    // A route plugin of the same shape, which the entry loads: never the one wired.
+    mkdirSync(path.join(dir, 'routes'), { recursive: true });
+    writeFileSync(path.join(dir, 'routes/root.js'), `${type === 'module' ? 'export default' : 'module.exports ='} async function (fastify, opts) {\n  fastify.get('/x', async () => 1)\n}\n`);
+    return dir;
+  }
+
+  for (const type of ['commonjs', 'module'] as const) {
+    it(`registers the guard first inside the exported plugin (${type})`, () => {
+      const dir = cliApp(type);
+      try {
+        const res: any = runProtect(dir);
+        expect(res.status).toBe('wired');
+        expect(res.adapter).toBe('fastify');
+        const app = read(dir, 'app.js');
+        expect(app).toContain(type === 'module' ? 'import { patchstackFastify } from "./patchstack/guard.js";' : 'const { patchstackFastify } = require("./patchstack/guard.cjs");');
+        expect(app).toMatch(/async function \(fastify, opts\) \{\n {2}\/\/ #region patchstack [^\n]*\n {2}fastify\.register\(patchstackFastify\);\n {2}\/\/ #endregion patchstack\n/);
+        expect(read(dir, 'routes/root.js')).not.toContain('patchstack');
+        expect(runVerify(dir).wired).toBe(true);
+        runProtect(dir);
+        expect(count(read(dir, 'app.js'), 'fastify.register(patchstackFastify)')).toBe(1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('leaves an app whose scripts start no plugin file to the generic guard', () => {
+    const dir = cliApp('commonjs');
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', scripts: { start: 'node app.js' }, dependencies: { fastify: '^5.0.0' } }));
+      const res: any = runProtect(dir);
+      expect(res.adapter).not.toBe('fastify');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('NestJS adapter', () => {
   function nestApp(): string {
     const dir = tmp('ps-nest-');
