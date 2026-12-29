@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { runProtect } from '../../src/protect/install/index.js';
+import { runProtect, runVerify } from '../../src/protect/install/index.js';
 import { unwireProbes } from '../../src/protect/install/probes.js';
 import { removeProtection } from '../../src/protect/install/remove.js';
 import { writeBundledRules } from '../../src/bundled-rules.js';
@@ -286,6 +286,42 @@ describe('protect --remove', () => {
     const before = tree(dir);
     expect(runProtect(dir, { probes: false }).status).toBe('wired');
     expect(readFileSync(join(dir, 'src/server.ts'), 'utf8')).toContain('protectFetch(withErrors(');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('wires a TanStack Start app whose Worker entry is the platform\'s through src/start.js, and gives it back', () => {
+    quiet();
+    const start = [
+      'import { createStart } from "@tanstack/react-start";',
+      'import { errorCaptureFunctionMiddleware, errorCaptureRequestMiddleware } from "@/lib/error-capture";',
+      'import { appMiddleware } from "@/lib/app";',
+      '',
+      'export const startInstance = createStart(() => ({',
+      '  requestMiddleware: [errorCaptureRequestMiddleware, appMiddleware],',
+      '  functionMiddleware: [errorCaptureFunctionMiddleware],',
+      '}));',
+      '',
+    ].join('\n');
+    const server = 'import { createStartHandler, defaultStreamHandler } from "@tanstack/react-start/server";\nexport default { fetch: createStartHandler(defaultStreamHandler) };\n';
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' }, devDependencies: { '@cloudflare/vite-plugin': '^1', wrangler: '^4' } }, null, 2)}\n`,
+      'wrangler.jsonc': '{ "name": "app", "main": "src/server.js", "compatibility_flags": ["nodejs_compat"] }\n',
+      'src/server.js': server,
+      'src/start.js': start,
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false })).toMatchObject({ status: 'wired', adapter: 'tanstack-start-middleware' });
+    const wired = readFileSync(join(dir, 'src/start.js'), 'utf8');
+    expect(wired).toContain('requestMiddleware: [errorCaptureRequestMiddleware, patchstackGuard, appMiddleware]');
+    expect(wired).toContain('import { protectFetch } from "./patchstack/guard";');
+    // The platform's entry is left as it is.
+    expect(readFileSync(join(dir, 'src/server.js'), 'utf8')).toBe(server);
+    expect(runVerify(dir).wired).toBe(true);
+    // A second run changes nothing.
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'src/start.js'), 'utf8')).toBe(wired);
     const removal = removeProtection(dir);
     expect(removal.manual).toEqual([]);
     expect(tree(dir)).toEqual(before);

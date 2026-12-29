@@ -117,6 +117,7 @@ type Kind = 'vite' | 'next' | 'nuxt' | 'astro';
 
 const STACKS: Record<string, Kind> = {
   'tanstack-start': 'vite',
+  'tanstack-start-middleware': 'vite',
   'tanstack-supabase': 'vite',
   'react-router': 'vite',
   sveltekit: 'vite',
@@ -141,6 +142,7 @@ const STACK_PROFILE: Readonly<Record<string, string | null>> = {
   // TanStack Start's server build leaves its dependencies external (the Vite plugin no longer bundles
   // them by default), so they get their probes where they are installed.
   'tanstack-start': null,
+  'tanstack-start-middleware': null,
   'tanstack-supabase': null,
   'react-router': 'react-router',
   sveltekit: 'sveltekit',
