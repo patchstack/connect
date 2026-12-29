@@ -88,10 +88,11 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
  * What the started app's guard said about its dormant probes, read from its log: the probe self-test's
  * result and how many instrumented packages are stale. Null for either the app did not print.
  */
-export function probeProof(output: string): { selfTest: string | null; stale: number | null } {
+export function probeProof(output: string): { selfTest: string | null; stale: number | null; preloaded: number | null } {
   const selfTest = /\[patchstack\] probe self-test: (working|not_instrumented|hooks_missing)\b/.exec(output)?.[1] ?? null;
   const stale = /\[patchstack\] probes stale: (\d+) package/.exec(output)?.[1];
-  return { selfTest, stale: stale === undefined ? null : Number(stale) };
+  const preloaded = /\[patchstack\] probes: (\d+) packages? loaded before the guard/.exec(output)?.[1];
+  return { selfTest, stale: stale === undefined ? null : Number(stale), preloaded: preloaded === undefined ? null : Number(preloaded) };
 }
 
 export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
@@ -130,6 +131,9 @@ export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
   if (proof.selfTest !== null) {
     const mark = proof.selfTest === 'working' ? '✓' : '✗';
     lines.push(`probe self-test: ${proof.selfTest} ${mark}`);
+  }
+  if (proof.preloaded !== null && proof.preloaded > 0) {
+    lines.push(`probes preloaded: ${proof.preloaded} package${proof.preloaded === 1 ? '' : 's'} loaded before the guard without probes (an ES module entry's static imports); run \`probes instrument\` after install, or start with \`node --import @patchstack/connect/probes/register\` ✗`);
   }
   if (proof.stale !== null && proof.stale > 0) {
     lines.push(`probes stale: ${proof.stale} package${proof.stale === 1 ? '' : 's'} changed or added since \`probes instrument\` ran ✗`);

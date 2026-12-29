@@ -14,7 +14,7 @@ import { packageFileOf } from './build.js';
 import { fileFilter, patchSiteFilter } from './include.js';
 import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
 import { returnProbesFor } from './advisory-packages.js';
-import { NO_COMPILER, registrationFlags, renderPlan } from './transform.js';
+import { NO_COMPILER, isInstrumented, registrationFlags, renderPlan } from './transform.js';
 
 export interface ProbeHookOptions {
   /** Also compile return-value probes in — for every package, or only the listed ones. */
@@ -101,6 +101,8 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null): Transf
   const patches = patchSiteFilter(options.patchSites ?? true);
   let compilerMissing = false;
   return (file, source, name) => {
+    // A file `probes instrument` changed on disk carries its probes already, and is read without the compiler.
+    if (isInstrumented(source)) return null;
     const located = packageFileOf(file);
     const { plan, missing } = cachedPlan(cache, file, source, {
       returnProbes: returnFor(name),
@@ -125,8 +127,16 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null): Transf
   };
 }
 
+/** The dependency files the hooks in this thread were handed, instrumented or not. */
+const seen = new Set<string>();
+
+/** Whether the load-time hooks in this thread were handed `file` (an absolute path) as it loaded. */
+export function seenByProbeHooks(file: string): boolean {
+  return seen.has(file);
+}
+
 /** The dependency a file belongs to, when this run instruments it. */
-function wantedName(file: string, options: ProbeHookOptions): string | null {
+export function wantedName(file: string, options: ProbeHookOptions): string | null {
   const found = packageFileOf(file);
   if (found === null || found.name.startsWith('.')) return null;
   let selects = filters.get(options);
@@ -169,6 +179,7 @@ export function installProbeHooks(options: ProbeHookOptions = {}): ProbeHookResu
         const file = fileURLToPath(url);
         const name = wantedName(file, options);
         if (name === null) return result;
+        seen.add(file);
         let source = result.source;
         if (source == null) source = readFileSync(file, 'utf8');
         const text = typeof source === 'string' ? source : Buffer.from(source as Uint8Array).toString('utf8');
@@ -205,6 +216,7 @@ function installCompilePath(options: ProbeHookOptions, ps: Registry): void {
     try {
       if (typeof content === 'string' && typeof filename === 'string' && /[\\/]node_modules[\\/]/.test(filename) && /\.(c|m)?js$/.test(filename)) {
         const name = wantedName(filename, options);
+        if (name !== null) seen.add(filename);
         const out = name === null ? null : transform(filename, content, name);
         // `require()` of an ES module passes its source here with the format `module` (Node 22.12
         // and later), and Node compiles what it is given as a module. A file with ES module syntax and no

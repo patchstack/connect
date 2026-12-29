@@ -1523,6 +1523,9 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   if (args.flags.get('remove') === true) return removeProtect();
   if (args.flags.get('remove-probes') === true) {
     const probes = await removeProbeWiring('--remove-probes');
+    // The guard's load-time hooks read it, and stay off until a later `protect` adds probes again.
+    const { recordProbesOptOut } = await import('./protect/install/probes.js');
+    recordProbesOptOut(process.cwd(), true);
     if (probes.nothing) console.log('No dormant probe wiring found.');
     return probes.ok ? 0 : 1;
   }
@@ -1532,6 +1535,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   const probes = args.flags.get('no-probes') !== true;
   try {
     const result = runProtect(process.cwd(), { demo, probes });
+    // `--no-probes` keeps the guard's load-time hooks off too; probes on (the default) clears that.
+    if (result.status === 'wired' || result.status === 'scaffolded') {
+      const { recordProbesOptOut } = await import('./protect/install/probes.js');
+      recordProbesOptOut(process.cwd(), !probes);
+    }
     const { supabaseFunctionLines } = await import('./protect/install/supabase.js');
     for (const line of supabaseFunctionLines(process.cwd())) console.log(line);
     if (probes && (result.status === 'wired' || result.status === 'scaffolded')) {
@@ -1826,6 +1834,8 @@ async function removeProtect(): Promise<number> {
   const probes = await removeProbeWiring('--remove');
   const { removeProtection } = await import('./protect/install/remove.js');
   const removal = removeProtection(cwd);
+  const { recordProbesOptOut } = await import('./protect/install/probes.js');
+  if (recordProbesOptOut(cwd, false)) removal.changed.push('.patchstackrc.json');
   for (const file of removal.changed) console.log(`restored ${file}`);
   for (const file of removal.removed) console.log(`removed ${file}`);
   if (probes.nothing && removal.changed.length === 0 && removal.removed.length === 0 && removal.manual.length === 0) {
@@ -1952,6 +1962,10 @@ async function runSetup(args: ParsedArgs): Promise<number> {
 
   const protection = setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true });
   const noServer = reportProtection(protection, report);
+  {
+    const { recordProbesOptOut } = await import('./protect/install/probes.js');
+    recordProbesOptOut(process.cwd(), args.flags.get('no-probes') === true);
+  }
 
   const wired = wireBuildScripts(process.cwd(), before.packageManager);
   report.done.push(buildStepsLine(wired));

@@ -233,14 +233,14 @@ describe('protect --check --runtime', () => {
 
   it('prints the self-test and the stale count the started app logged', () => {
     const output = '[patchstack] probe self-test: working (dormant probes in dependency code can fire)\n[patchstack] probes stale: 3 packages changed or added since `probes instrument` ran (a@2.0.0)\n';
-    expect(probeProof(output)).toEqual({ selfTest: 'working', stale: 3 });
+    expect(probeProof(output)).toEqual({ selfTest: 'working', stale: 3, preloaded: null });
     expect(report(output)).toContain('probe self-test: working ✓');
     expect(report(output)).toContain('probes stale: 3 packages changed or added since `probes instrument` ran ✗');
     expect(report('[patchstack] probe self-test: not_instrumented (…)')).toContain('probe self-test: not_instrumented ✗');
   });
 
   it('prints neither where the app said nothing about probes', () => {
-    expect(probeProof('listening on 3000')).toEqual({ selfTest: null, stale: null });
+    expect(probeProof('listening on 3000')).toEqual({ selfTest: null, stale: null, preloaded: null });
     expect(report('listening on 3000')).not.toMatch(/self-test|stale/);
   });
 });

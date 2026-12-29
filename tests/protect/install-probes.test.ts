@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { NO_COMPILER, setCompilerLoader } from '../../src/probes/transform.js';
 import { runProtect } from '../../src/protect/install/index.js';
-import { VITE_CONFIG_FILES, conventionalViteConfigs, instrumentingWorkspaceApps, probeChecks, probeSetupLines, removeInstrumentStep, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
+import { VITE_CONFIG_FILES, conventionalViteConfigs, instrumentingWorkspaceApps, probeChecks, recordProbesOptOut, probeSetupLines, removeInstrumentStep, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { existsSync } from 'node:fs';
 
@@ -448,6 +448,39 @@ describe('protect --probes', () => {
     expect(text(dir, 'next.config.mjs')).toMatch(/^import \{ withPatchstackProbes \} from '@patchstack\/connect\/probes';\n\/\*\* @type \{import\('next'\)\.NextConfig\} \*\/\nconst nextConfig/);
     unwireProbes(dir);
     expect(text(dir, 'next.config.mjs')).toBe(config);
+  });
+
+  it('name in protect --check how the probes get into production, one line per project', () => {
+    const mechanism = (dir: string) => probeChecks(dir, false).filter((c) => c.label.startsWith('probes: ')).map((c) => [c.label, c.ok]);
+    const vitePlugin = "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n";
+    // An Express server whose guard installs the load-time hooks: no script needs to run.
+    const express = app({ 'patchstack/guard.cjs': 'const { startGuardProbeRules } = require("@patchstack/connect/protect");\nstartGuardProbeRules(psOptions());\n' }, { express: '4' }, { start: 'node server.js' });
+    wireProbes(express, 'express');
+    expect(mechanism(express)).toEqual([[expect.stringMatching(/^probes: added at load time by the guard import \(patchstack\/guard\.cjs\) to the dependencies loaded after it, whatever ran at install or build; on disk by the `postinstall` script where it runs$/), true]]);
+    // The guard alone, with no step: set up, and nothing to run.
+    const guardOnly = app({ 'patchstack/guard.cjs': 'startGuardProbeRules(psOptions());\n' }, { express: '4' }, { start: 'node server.js' });
+    expect(mechanism(guardOnly)).toEqual([['probes: added at load time by the guard import (patchstack/guard.cjs) to the dependencies loaded after it, whatever ran at install or build', true]]);
+    expect(probeChecks(guardOnly, false).filter((c) => !c.ok && !c.optional)).toEqual([]);
+    // `--no-probes` or `--remove-probes` recorded the opt-out: the guard's hooks are no mechanism, and other settings stay.
+    writeFileSync(path.join(guardOnly, '.patchstackrc.json'), JSON.stringify({ siteUuid: 'x', probes: { include: ['a'] } }));
+    expect(recordProbesOptOut(guardOnly, true)).toBe(true);
+    expect(recordProbesOptOut(guardOnly, true)).toBe(false);
+    expect(JSON.parse(text(guardOnly, '.patchstackrc.json'))).toEqual({ siteUuid: 'x', probes: { include: ['a'], enabled: false } });
+    expect(mechanism(guardOnly)).toEqual([]);
+    expect(recordProbesOptOut(guardOnly, false)).toBe(true);
+    expect(JSON.parse(text(guardOnly, '.patchstackrc.json'))).toEqual({ siteUuid: 'x', probes: { include: ['a'] } });
+    expect(mechanism(guardOnly)).toHaveLength(1);
+    // A guard written by hand, without the call: the script alone, with what skips it.
+    const older = app({ 'patchstack/guard.cjs': 'require("@patchstack/connect/protect");\n' }, { express: '4' }, { start: 'node server.js' });
+    wireProbes(older, 'express');
+    expect(mechanism(older)[0][0]).toMatch(/^probes: added only by the `postinstall` script \(skipped by `--ignore-scripts`, .*platform install commands of their own\)$/);
+    // A Vite server build: the plugin, and the script for the dependencies it leaves external.
+    const vite = app({ 'vite.config.ts': vitePlugin }, { vite: '6' }, { build: 'patchstack-connect probes instrument --best-effort && vite build' });
+    expect(mechanism(vite)[0][0]).toMatch(/^probes: added by the Vite build plugin in vite\.config\.ts to the server bundle; the dependencies it leaves external by the `build` script \(skipped by platform build commands of their own on Vercel, Netlify, Railway, Render and the like\)$/);
+    const nuxt = app({ 'nuxt.config.ts': "import { patchstackProbesNuxt } from '@patchstack/connect/probes';\nexport default { modules: [patchstackProbesNuxt()] };\n" }, { nuxt: '3' });
+    expect(mechanism(nuxt)[0][0]).toMatch(/^probes: added by the Nuxt module in nuxt\.config/);
+    // Nothing set up: no mechanism line.
+    expect(mechanism(app({}, { express: '4' }, { start: 'node server.js' }))).toEqual([]);
   });
 
   it('say in protect --check whether the build adds probes and whether node_modules carries them', () => {

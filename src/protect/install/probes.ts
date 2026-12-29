@@ -37,6 +37,7 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
+import { probeSettings } from '../../probes/settings.js';
 import { deployPaths } from './deploy-paths.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
@@ -1188,8 +1189,9 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   // hooks in the start script do.
   const pnp = yarnPnp(cwd);
   const hooks = startsWithHooks(scripts);
+  const guardHooks = nodeGuardWithHooks(cwd) !== undefined;
   // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
-  if (!step && !plugin && !hooks && !instrumented) {
+  if (!step && !plugin && !hooks && !guardHooks && !instrumented) {
     return [{ group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true,
       hint: pnp
         ? `to add them under Yarn Plug'n'Play, start the server with \`node ${REGISTER_FLAG}\`, or set \`nodeLinker: node-modules\` in .yarnrc.yml and run \`npx @patchstack/connect protect\` again`
@@ -1218,7 +1220,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       ? { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: hooks,
         hint: `Yarn Plug'n'Play keeps packages in zip archives, which \`probes instrument\` cannot change: start the server with \`node ${REGISTER_FLAG}\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml`,
         said: `not added: Yarn Plug'n'Play keeps packages in zip archives, which \`probes instrument\` cannot change. Start the server with \`node ${REGISTER_FLAG}\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml.` }
-      : { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: step || plugin,
+      : { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: step || plugin || guardHooks,
         hint: 'run `npx @patchstack/connect protect` again, or add `npx @patchstack/connect probes instrument` after install, or after the build with `npx @patchstack/connect probes restore` before it',
         said: `${instrumented ? 'node_modules carries them now, but nothing in the build or install adds them again after the next install' : 'nothing in the build or install adds them'}. Run \`npx @patchstack/connect protect\` again, or add \`npx @patchstack/connect probes instrument\` after install, or after the build with \`npx @patchstack/connect probes restore\` before it.` },
     ...(nextTurbopackWithoutRules(cwd) && step && !instrumentStepAfterBuild(scripts)
@@ -1231,6 +1233,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         hint: 'before Next.js 15, add `experimental: { instrumentationHook: true }` to next.config, or the first request after a start is not checked',
         said: 'before Next.js 15, add `experimental: { instrumentationHook: true }` to next.config, or the first request after a start is not checked.' }]
       : []),
+    ...mechanismCheck(cwd, scripts, stepIn, pnp && hooks),
     { group: 'probes', label: 'node_modules carries probes now', ok: instrumented || (plugin && builtWithProbes(cwd)) || (pnp && hooks), optional: true,
       hint: plugin
         ? 'not yet: the next build adds them (a build with the plugin writes patchstack-probes.json beside its output)'
@@ -1244,8 +1247,8 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       ? deployPaths(cwd, stepIn, enclosingWorkspaceRoot(cwd)).map((found): ProbeCheck => {
         const label = `the deploy runs the \`${stepIn}\` step (${found.file}: \`${found.command}\`)`;
         if (found.problem === null) return { group: 'probes', label, ok: true };
-        // A Connect build plugin or the load-time hooks add the probes without the script: skipping it is a note.
-        if (plugin || hooks) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : 'load-time hooks in the start script'} still add${plugin ? 's' : ''} the probes` };
+        // A Connect build plugin or the load-time hooks (the start script's, or the guard's) add the probes without the script: skipping it is a note.
+        if (plugin || hooks || guardHooks) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` };
         return { group: 'probes', label, ok: false, deploy: true, hint: found.problem, said: `${found.file} skips them on deploy: ${found.problem}.` };
       })
       : []),
@@ -1258,7 +1261,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         if (stage.instrumented) return [{ group: 'probes', label, ok: true }];
         const include = /--include\s+["']?([^"'\s]+)/.exec(String(scripts[stepIn] ?? ''))?.[1] ?? '*,profile:advisories';
         const fix = `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`;
-        if (plugin || hooks) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : 'load-time hooks in the start script'} still add${plugin ? 's' : ''} the probes` }];
+        if (plugin || hooks || guardHooks) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` }];
         return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${file} starts the app with dependencies nothing instrumented: ${fix}.` }];
       })
       : []),
@@ -1271,6 +1274,45 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     { group: 'probes', label: 'a TypeScript compiler the probe transform can use', ok: compiler() !== null, hint: NO_COMPILER,
       said: NO_COMPILER.replace(/^dormant probes are off: /, 'off: ') },
   ];
+}
+
+/** Where a generated Node guard is kept: one that calls `startGuardProbeRules` installs the load-time hooks as it loads. */
+const NODE_GUARDS = ['src/patchstack', 'server/patchstack', 'patchstack'].flatMap((dir) => ['guard.ts', 'guard.js', 'guard.mjs', 'guard.cjs'].map((file) => `${dir}/${file}`));
+const GUARD_HOOKS = 'startGuardProbeRules(';
+/** The generated Node guard that installs the load-time hooks, where the app has not opted out of probes. */
+const nodeGuardWithHooks = (cwd: string) => (probeSettings({}, cwd).enabled
+  ? NODE_GUARDS.find((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(GUARD_HOOKS))
+  : undefined);
+
+/** What skips a step in each script, for the line that names it. */
+const INSTALL_SKIPS = '`--ignore-scripts`, Yarn 1 installs that change nothing, Docker stages that copy node_modules, and platform install commands of their own';
+const BUILD_SKIPS = 'platform build commands of their own on Vercel, Netlify, Railway, Render and the like';
+const SKIPPED_BY: Readonly<Record<string, string>> = {
+  postinstall: INSTALL_SKIPS, install: INSTALL_SKIPS, prepare: INSTALL_SKIPS,
+  build: BUILD_SKIPS, prebuild: `\`--ignore-scripts\` and ${BUILD_SKIPS}`, postbuild: `\`--ignore-scripts\` and ${BUILD_SKIPS}`,
+};
+
+/**
+ * Which mechanism gets the probes into what runs in production, as one `--check` line, for each
+ * project with probes set up: a build plugin in the build config, the load-time hooks of the guard or of
+ * the start script, or a script alone, named with what skips it.
+ */
+function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: string | undefined, pnpHooks: boolean): ProbeCheck[] {
+  const config = (base: string) => EXTENSIONS.map((ext) => `${base}.${ext}`).find((file) => existsSync(join(cwd, file)) && /\b(?:patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(read(join(cwd, file))));
+  const script = stepIn !== undefined && stepIn !== 'deno.json start' ? stepIn : undefined;
+  const skipped = (name: string) => `the \`${name}\` script (skipped by ${SKIPPED_BY[name] ?? BUILD_SKIPS})`;
+  const vite = config('vite.config');
+  const next = config('next.config');
+  const guard = nodeGuardWithHooks(cwd);
+  let how: string | null = null;
+  if (config('nuxt.config')) how = 'added by the Nuxt module in nuxt.config, to the server output and the dependencies it copies';
+  else if (next) how = `added by the Next.js config wrapper in ${next} to the server bundle${script ? `; Next.js's own server and its external packages by ${skipped(script)}` : ''}`;
+  else if (vite) how = `added by the Vite build plugin in ${vite} to the server bundle${script ? `; the dependencies it leaves external by ${skipped(script)}` : ''}`;
+  else if (guard) how = `added at load time by the guard import (${guard}) to the dependencies loaded after it, whatever ran at install or build${script ? `; on disk by the \`${script}\` script where it runs` : ''}`;
+  else if (pnpHooks) how = 'added at load time by `node --import @patchstack/connect/probes/register` in the start script (a platform start command of its own skips it)';
+  else if (stepIn === 'deno.json start') how = 'added by the deno.json start task (a start command of its own skips it)';
+  else if (script) how = `added only by ${skipped(script)}`;
+  return how === null ? [] : [{ group: 'probes', label: `probes: ${how}`, ok: true, optional: true }];
 }
 
 /**
@@ -1692,4 +1734,36 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     changed.push(file);
   }
   return changed;
+}
+
+/**
+ * Record in `.patchstackrc.json` in `dir` that the app opted out of dormant probes (`protect --no-probes`,
+ * `--remove-probes`): `"probes": { "enabled": false }`, which the guard's load-time hooks honour as they
+ * honour `PATCHSTACK_PROBES=0`. With `out` false, a record already there is taken out (a later `protect`
+ * with probes, or `protect --remove`). Other settings in the file are kept; true where it changed.
+ */
+export function recordProbesOptOut(dir: string, out: boolean): boolean {
+  const file = join(dir, '.patchstackrc.json');
+  let data: Record<string, unknown> = {};
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(read(file)) as unknown;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      data = parsed as Record<string, unknown>;
+    } catch {
+      return false; // A file this cannot read is left alone.
+    }
+  } else if (!out) {
+    return false;
+  }
+  const probes = data.probes !== null && typeof data.probes === 'object' && !Array.isArray(data.probes) ? { ...(data.probes as Record<string, unknown>) } : {};
+  if (out ? probes.enabled === false : !('enabled' in probes)) return false;
+  if (out) probes.enabled = false;
+  else delete probes.enabled;
+  const next: Record<string, unknown> = { ...data };
+  if (Object.keys(probes).length > 0) next.probes = probes;
+  else delete next.probes;
+  if (Object.keys(next).length === 0 && !out) rmSync(file);
+  else writeProjectFileSync(dir, file, JSON.stringify(next, null, 2) + '\n');
+  return true;
 }

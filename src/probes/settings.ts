@@ -23,11 +23,13 @@ export interface ProbeSettings {
   returnProbes: boolean;
   /** Which instrumented files get patch sites (see `patchSiteFilter`); unset for the default set. */
   patchSites?: boolean | string[];
+  /** False where `protect --no-probes` or `--remove-probes` recorded the opt-out (`"probes": { "enabled": false }`). */
+  enabled: boolean;
   /** Entries that were left out, and why. */
   problems: string[];
 }
 
-function fromConfigFile(dir: string): { include?: unknown; exclude?: unknown; returnProbes?: unknown; patchSites?: unknown } {
+function fromConfigFile(dir: string): { include?: unknown; exclude?: unknown; returnProbes?: unknown; patchSites?: unknown; enabled?: unknown } {
   try {
     const data = JSON.parse(readFileSync(join(dir, '.patchstackrc.json'), 'utf8')) as { probes?: unknown };
     return data && typeof data.probes === 'object' && data.probes !== null ? (data.probes as Record<string, unknown>) : {};
@@ -84,6 +86,7 @@ export function probeSettings(env: Record<string, string | undefined> = process.
   const exclude = entries(entriesFromEnvironment(env.PATCHSTACK_PROBES_EXCLUDE) ?? file.exclude, 'exclude', problems);
   const returnProbes = switchSetting('PATCHSTACK_PROBES_RETURN', env.PATCHSTACK_PROBES_RETURN, file.returnProbes === true);
   const patchSites = patchSitesSetting(env.PATCHSTACK_PROBES_PATCH_SITES?.trim() || file.patchSites, problems);
-  return { ...(include ? { include } : {}), ...(exclude ? { exclude } : {}), returnProbes, ...(patchSites !== undefined ? { patchSites } : {}), problems };
+  return { ...(include ? { include } : {}), ...(exclude ? { exclude } : {}), returnProbes, ...(patchSites !== undefined ? { patchSites } : {}), enabled: file.enabled !== false, problems };
 }
+
 

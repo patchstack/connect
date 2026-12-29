@@ -117,6 +117,18 @@ export default defineConfig([
     external: ['typescript'],
   },
   {
+    // `probes-guard.cjs`: the load-time hooks a generated Node guard installs through `startGuardProbeRules`,
+    // which requires this file from beside the protect build (`src/protect/rules/startup.js`).
+    entry: { 'probes-guard': 'src/probes/guard-entry.ts' },
+    format: ['cjs'],
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
     // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
     // the Next.js server's request seam.
     entry: { 'probes-next': 'src/probes/next.ts' },

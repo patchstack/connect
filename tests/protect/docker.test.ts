@@ -93,7 +93,9 @@ describe('a Docker final stage', () => {
     expect(probeChecks(dir, false).find((c) => c.label.startsWith('the final stage of Dockerfile'))).toMatchObject({ ok: false });
   });
 
-  it.skipIf(!existsSync(cli))('fails protect --check only under --strict', () => {
+  // The Express guard protect writes installs the load-time hooks, which add the probes without the
+  // line: a final stage without it is a note (`!`), and --strict passes. Without a guard (above) it fails.
+  it.skipIf(!existsSync(cli))('is a note under protect --check where the guard\'s load-time hooks add the probes', () => {
     const dir = app({ Dockerfile: MULTI_STAGE });
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], {
       cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
@@ -103,10 +105,8 @@ describe('a Docker final stage', () => {
     writeFileSync(join(dir, 'Dockerfile'), MULTI_STAGE);
     const plain = run('--check');
     expect(plain.status, plain.stdout).toBe(0);
-    expect(plain.stdout).toContain('✗ the final stage of Dockerfile instruments the dependencies it installs');
-    const strict = run('--check', '--strict');
-    expect(strict.status).toBe(1);
-    expect(strict.stdout).toContain('a deploy starts the app without dormant probes ✗');
+    expect(plain.stdout).toMatch(/! the final stage of Dockerfile instruments the dependencies it installs — .*; the load-time hooks the guard installs still add the probes/);
+    expect(run('--check', '--strict').status).toBe(0);
   }, 60_000);
 
   it.skipIf(!existsSync(cli))('ends up instrumented when the line runs after an install that ran no scripts', () => {

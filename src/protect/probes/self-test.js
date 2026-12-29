@@ -19,8 +19,13 @@ const TOKEN = 'patchstack-probe-self-test';
 // bundler may space out or a minifier turn round.
 const ENTRY_FLAG = /typeof\s+(\$ps[A-Za-z0-9_$]+)\s*===?\s*["']function["']|["']function["']\s*===?\s*typeof\s+(\$ps[A-Za-z0-9_$]+)/;
 
-/** The canary the self-test calls: the one this copy of Connect loaded. */
+/**
+ * The canary the self-test calls: the one this copy of Connect loaded, or the copy the guard's load-time
+ * hooks loaded again through them where that one carries no probe (`src/probes/guard.ts`).
+ */
 export function canaryFunction() {
+  const hooked = globalThis[Symbol.for('@patchstack/connect.probeCanary')];
+  if (typeof hooked === 'function') return hooked;
   const fn = canaryModule?.patchstackProbeCanary ?? canaryModule?.default?.patchstackProbeCanary;
   return typeof fn === 'function' ? fn : null;
 }

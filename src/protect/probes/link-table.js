@@ -60,7 +60,9 @@ export function probeCoverage({ list: withList = true, site: siteSources = null 
   // many instrumented packages changed or were added on disk since `probes instrument` ran (`stale=N`).
   const selfTest = recordedSelfTest();
   const staleness = recordedStaleness();
-  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}`;
+  // And how many packages loaded before the guard's load-time hooks went in, with no probes (`preloaded=N`).
+  const preloaded = globalThis[Symbol.for('@patchstack/connect.probesPreloaded')];
+  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}${typeof preloaded === 'number' ? `;preloaded=${preloaded}` : ''}`;
   if (!instrumentedCodePresent()) return `modules=0;reason=no-instrumented-code${proof}`;
   let found = null;
   try {

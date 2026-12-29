@@ -125,11 +125,12 @@ describe('preload settings', () => {
     const d = dir();
     try {
       writeFileSync(join(d, '.patchstackrc.json'), JSON.stringify({ probes: { include: ['qs'], exclude: ['ms'], returnProbes: true } }));
-      expect(probeSettings({}, d)).toEqual({ include: ['qs'], exclude: ['ms'], returnProbes: true, problems: [] });
+      expect(probeSettings({}, d)).toEqual({ include: ['qs'], exclude: ['ms'], returnProbes: true, enabled: true, problems: [] });
       expect(probeSettings({ PATCHSTACK_PROBES_INCLUDE: 'profile:nextjs, qs', PATCHSTACK_PROBES_RETURN: '0' }, d)).toEqual({
         include: ['profile:nextjs', 'qs'],
         exclude: ['ms'],
         returnProbes: false,
+        enabled: true,
         problems: [],
       });
     } finally {
