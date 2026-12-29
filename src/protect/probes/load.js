@@ -70,6 +70,32 @@ export function loadProbeRuntime() {
   return loading;
 }
 
+/**
+ * The load-time hooks a generated guard installs for the dependencies the server loads after it
+ * (`probes-guard.cjs` beside this build, `src/probes/guard.ts`), so a server started with plain `node` gets
+ * its dependencies' probes where no install or build script ran. Only from the package's own Node builds:
+ * from the sources, a bundle that moved this file or a failure, the server starts without them.
+ *
+ * Written out in full, so a file tracer (Vercel's and Netlify's nft) ships `probes-guard.cjs` with the
+ * function, and the `typescript` it requires. The CommonJS build requires it; the ES module build loads it
+ * synchronously too, through `createRequire`, and names it in an `import()` that bundlers leave alone and
+ * that runs only where `process.getBuiltinModule` does not exist. The edge build has neither.
+ */
+export function loadGuardHooks() {
+  try {
+    if (typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'require') {
+      // eslint-disable-next-line no-undef
+      require('./probes-guard.cjs');
+    } else if (typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'node') {
+      const module = globalThis.process?.getBuiltinModule?.('node:module');
+      if (module && typeof import.meta.url === 'string') module.createRequire(import.meta.url)('./probes-guard.cjs');
+      else import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ './probes-guard.cjs').catch(() => {});
+    }
+  } catch {
+    // Without them: probes come from the build plugin or `probes instrument`, where those ran.
+  }
+}
+
 /** Load the runtime without waiting, where this build can; null where it cannot. */
 function loadNow() {
   if (full !== null) return full;

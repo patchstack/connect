@@ -4012,6 +4012,7 @@ function announceProbes() {
 
 const SELF_TEST_NOTES = {
   working: 'dormant probes in dependency code can fire',
+  partial: 'dormant probes can fire, but packages loaded before the guard have none (see the `probes:` line); put the guard first in the entry',
   not_instrumented: "no dormant probes in this app's dependency code: run the install or build step `protect` added, or `npx @patchstack/connect probes instrument`",
   hooks_missing: 'dependency code carries probes, but they cannot reach the probe runtime in this process',
 };
@@ -4026,7 +4027,10 @@ function runProbeSelfTest() {
   const proc = globalThis.process;
   if (typeof proc?.versions?.node !== 'string') return;
   if (proc.env?.NEXT_PHASE === 'phase-production-build' || recordedSelfTest() !== null) return;
-  const result = probeSelfTest();
+  let result = probeSelfTest();
+  // The guard's load-time hooks count the packages that loaded before them, with no probes.
+  const countPreloaded = globalThis[Symbol.for('@patchstack/connect.countProbesPreloaded')];
+  if (result === 'working' && typeof countPreloaded === 'function' && countPreloaded() > 0) result = 'partial';
   if (!recordSelfTest(result)) return;
   console.info(`[patchstack] probe self-test: ${result} (${SELF_TEST_NOTES[result]})`);
   // The guard's load-time hooks instrument dependencies as they load: nothing on disk is stale for them.

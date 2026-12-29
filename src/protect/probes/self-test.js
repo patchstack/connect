@@ -3,6 +3,8 @@
 // The canary (`@patchstack/connect/probe-canary`, `src/protect/probe-canary.cjs`) is instrumented wherever dependencies are, and nothing else of
 // Connect is. Called once with a known value while an observer sits on its entry probe, it gives one of:
 //   - `working`: the canary carries a probe and the observer saw the call;
+//   - `partial` (recorded by the guard, never returned here): working, but the guard's load-time hooks
+//     counted packages that loaded before them and carry no probes;
 //   - `not_instrumented`: the canary as loaded carries no probe, so neither, most likely, does the rest of
 //     the app's dependency code on this path (no `probes instrument`, no build plugin, no load-time hooks);
 //   - `hooks_missing`: the canary carries a probe, but its probe global was never defined (the registry

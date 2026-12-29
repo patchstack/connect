@@ -1491,7 +1491,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       console.log(strict ? 'dormant probes (with --strict, a deploy that skips them fails the check):' : 'dormant probes (does not affect the verdict above):');
       for (const c of probes) line(c);
       for (const c of separate) line(c);
-      deployGap = probes.some((c) => c.deploy === true && !c.ok);
+      deployGap = [...probes, ...separate].some((c) => c.deploy === true && !c.ok);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1518,7 +1518,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     const runtimeReport = await runRuntimeCheck(process.cwd());
     for (const line of formatRuntimeCheck(runtimeReport)) console.log(line);
 
-    return runtimeExitCode(runtimeReport);
+    const exit = runtimeExitCode(runtimeReport);
+    // `--strict`: probes that miss the packages loaded before the guard fail too.
+    if (strict && exit === 0 && probeProof(runtimeReport.output).selfTest === 'partial') {
+      console.log('the started app has packages without dormant probes ✗ (see the probe self-test line above)');
+      return 1;
+    }
+    return exit;
   }
   if (args.flags.get('remove') === true) return removeProtect();
   if (args.flags.get('remove-probes') === true) {

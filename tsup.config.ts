@@ -187,7 +187,8 @@ export default defineConfig([
     sourcemap: true,
     splitting: true,
     // The probe self-test's canary stays a file of its own, so it is instrumented like a dependency's.
-    external: [PROBE_CANARY],
+    // The load-time hooks stay a file of their own, required from beside the build (`rules/startup.js`).
+    external: [PROBE_CANARY, './probes-guard.cjs'],
     esbuildOptions: (options: { sourcesContent?: boolean; chunkNames?: string }) => {
       noEmbeddedSources(options);
       options.chunkNames = 'protect-chunk-[hash]';
@@ -202,7 +203,8 @@ export default defineConfig([
     format: ['cjs'],
     clean: false,
     sourcemap: true,
-    external: [PROBE_CANARY],
+    // The load-time hooks stay a file of their own, required from beside the build (`rules/startup.js`).
+    external: [PROBE_CANARY, './probes-guard.cjs'],
     esbuildOptions: noEmbeddedSources,
     define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('require') },
     target: 'node22',

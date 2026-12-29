@@ -8,17 +8,19 @@
 // or `PATCHSTACK_PROBES=1`) and the installed dependencies carry none (the canary `probes instrument`
 // always instruments carries none). Not where the app opted out (`PATCHSTACK_PROBES=0`, or the
 // `"enabled": false` that `protect --no-probes` and `--remove-probes` record), and not where the probe state
-// the guard holds switches probes off. What they instrument is the step's `--include`, else what `protect`
-// writes for a Node server: every production dependency, the packages with advisories and the profiles of
-// the frameworks among the dependencies; `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json`
-// override it. Plans are cached in node_modules/.cache, or in the system's temporary folder where that is
-// read-only, so only the first start plans every file.
+// the guard holds switches probes off. What they instrument is the packages with advisories and the
+// profiles of the frameworks among the dependencies (`hooksInclude`): the step's `--include`, or what
+// `protect` writes for a Node server, without its `*`. Every other dependency would be parsed on every
+// cold start of a read-only deploy, seconds and hundreds of MB for a few dozen dependencies.
+// `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override it, `*` included. Plans are
+// cached in node_modules/.cache, or in the system's temporary folder where that is read-only, so a
+// restart on the same machine plans nothing again.
 //
 // Only what loads after the guard gets probes this way: in a CommonJS entry that is every later `require`;
 // in an ES module entry, the packages its sibling imports load lazily or require from CommonJS (Node links
 // an entry's static imports before the guard runs). Once the entry has run, the packages that loaded
 // before the hooks and carry no probes are counted (`preloaded=N` in the probe coverage) and named in one
-// line of the log. Never throws: a server starts whatever happens here.
+// line of the log, and the probe self-test says `partial`. Never throws: a server starts whatever happens here.
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -32,6 +34,7 @@ import { NAMES_INSTRUMENT, STEP_SCRIPTS } from './workspace.js';
 const CANARY = Symbol.for('@patchstack/connect.probeCanary');
 const PRELOADED = Symbol.for('@patchstack/connect.probesPreloaded');
 const HOOKED = Symbol.for('@patchstack/connect.probeHooksInstalled');
+const COUNT = Symbol.for('@patchstack/connect.countProbesPreloaded');
 
 function readManifest(dir: string): Record<string, unknown> | null {
   try {
@@ -77,6 +80,15 @@ export function defaultInclude(dir: string): string[] {
   return [...new Set(['*', 'profile:advisories', ...profiles, ...(REALTIME.some((name) => deps.has(name)) ? ['profile:realtime'] : [])])];
 }
 
+/**
+ * What the hooks instrument where the app set no include of its own: the step's (or `protect`'s) list with
+ * `*` replaced by the packages with advisories. Planning a file parses it, and `*` would parse every
+ * dependency the server loads.
+ */
+export function hooksInclude(list: string[]): string[] {
+  return list.includes('*') ? [...new Set(list.map((entry) => (entry === '*' ? 'profile:advisories' : entry)))] : list;
+}
+
 /** Install the hooks for the app in `dir`; what happened, or null where they do not apply (Bun, Deno). */
 export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookResult | null {
   // Node's module hooks only: Bun and Deno load modules their own way.
@@ -91,7 +103,7 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
   // And only where the step did not run: dependencies it instrumented on disk carry their probes already.
   if (installedInstrumented()) return null;
   const options: ProbeHookOptions = {
-    include: settings.include ?? step ?? defaultInclude(dir),
+    include: settings.include ?? hooksInclude(step ?? defaultInclude(dir)),
     exclude: settings.exclude,
     returnProbes: settings.returnProbes,
     patchSites: settings.patchSites,
@@ -101,7 +113,12 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
   // Dependencies are instrumented as they load: nothing on disk goes stale for the staleness check.
   Object.defineProperty(globalThis, HOOKED, { value: true, configurable: true });
   freshCanary();
-  const later = setImmediate(() => reportPreloaded(options));
+  // Counted once, by the self-test as the guard builds its protection or here after the entry ran,
+  // whichever comes first: the self-test says `partial` where any package has no probes this way.
+  let preloaded: number | null = null;
+  const count = (): number => (preloaded ??= reportPreloaded(options));
+  Object.defineProperty(globalThis, COUNT, { value: count, configurable: true });
+  const later = setImmediate(count);
   later.unref?.();
   return result;
 }
@@ -168,7 +185,7 @@ function entryImports(): string[] {
  * were never handed, and packages the entry imports statically, less every package with an instrumented
  * module in the registry. Counted for the probe coverage, and named once in the log.
  */
-function reportPreloaded(options: ProbeHookOptions): void {
+function reportPreloaded(options: ProbeHookOptions): number {
   try {
     const registry = (globalThis as { __patchstack_probes?: { m?: unknown[] } }).__patchstack_probes;
     const covered = new Set((registry?.m ?? []).map((entry) => prefixPackage(Array.isArray(entry) ? entry[2] : null)));
@@ -184,13 +201,14 @@ function reportPreloaded(options: ProbeHookOptions): void {
     }
     const missed = [...loaded].filter((name) => !covered.has(name)).sort();
     Object.defineProperty(globalThis, PRELOADED, { value: missed.length, configurable: true });
-    if (missed.length === 0) return;
+    if (missed.length === 0) return 0;
     const shown = missed.slice(0, 8).join(', ') + (missed.length > 8 ? ', …' : '');
     console.warn(
       `[patchstack] probes: ${missed.length} package${missed.length === 1 ? '' : 's'} loaded before the guard (${shown}) ${missed.length === 1 ? 'has' : 'have'} no probes; ` +
-        'run `npx @patchstack/connect probes instrument` after install, or start with `node --import @patchstack/connect/probes/register`',
+        'put the guard first in the entry, run `npx @patchstack/connect probes instrument` after install, or start with `node --import @patchstack/connect/probes/register`',
     );
+    return missed.length;
   } catch {
-    // Nothing counted.
+    return 0; // nothing counted
   }
 }

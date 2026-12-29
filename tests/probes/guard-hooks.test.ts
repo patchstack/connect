@@ -3,7 +3,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, syml
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { repoRoot, scratchDir } from './helpers.js';
-import { defaultInclude, instrumentStepInclude } from '../../src/probes/guard.js';
+import { defaultInclude, hooksInclude, instrumentStepInclude } from '../../src/probes/guard.js';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { loadTimeCacheDir } from '../../src/probes/plan-cache.js';
 
@@ -51,6 +51,12 @@ describe('what the guard\'s hooks instrument', () => {
       remove();
     }
   });
+
+  it('without `*`: the packages with advisories and the framework profiles, so a cold start parses only those', () => {
+    expect(hooksInclude(['*', 'profile:advisories', 'profile:express'])).toEqual(['profile:advisories', 'profile:express']);
+    expect(hooksInclude(['*'])).toEqual(['profile:advisories']);
+    expect(hooksInclude(['express', 'profile:realtime'])).toEqual(['express', 'profile:realtime']);
+  });
 });
 
 /** The registry's packages, the self-test and the preloaded line, as the started server logs them. */
@@ -78,18 +84,24 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     mkdirSync(join(dir, 'node_modules', 'esm-lib'));
     writeFileSync(join(dir, 'node_modules', 'esm-lib', 'package.json'), JSON.stringify({ name: 'esm-lib', version: '1.0.0', type: 'module', exports: './index.js' }));
     writeFileSync(join(dir, 'node_modules', 'esm-lib', 'index.js'), 'export function shout(s) { return String(s).toUpperCase(); }\n');
+    // A CommonJS package with no advisories and no framework profile.
+    mkdirSync(join(dir, 'node_modules', 'plain-lib'));
+    writeFileSync(join(dir, 'node_modules', 'plain-lib', 'package.json'), JSON.stringify({ name: 'plain-lib', version: '1.0.0', main: 'index.js' }));
+    writeFileSync(join(dir, 'node_modules', 'plain-lib', 'index.js'), 'exports.split = function split(s) { return String(s).split(","); };\n');
     // The step `protect` writes, which never ran (`npm ci --ignore-scripts`).
     manifest({ start: 'node server.cjs', postinstall: STEP });
     mkdirSync(join(dir, 'patchstack'));
     copyFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.cjs'), join(dir, 'patchstack', 'guard.cjs'));
     copyFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.js'), join(dir, 'patchstack', 'guard.mjs'));
-    writeFileSync(join(dir, 'server.cjs'), ['require("./patchstack/guard.cjs");', 'const express = require("express");', 'express();', REPORT].join('\n'));
+    writeFileSync(join(dir, 'server.cjs'), ['require("./patchstack/guard.cjs");', 'const express = require("express");', 'require("plain-lib").split("a,b");', 'express();', REPORT].join('\n'));
+    // Express required above the guard.
+    writeFileSync(join(dir, 'late.cjs'), ['const express = require("express");', 'require("./patchstack/guard.cjs");', 'express();', REPORT].join('\n'));
     writeFileSync(join(dir, 'server.mjs'), ['import "./patchstack/guard.mjs";', 'import express from "express";', 'import { shout } from "esm-lib";', 'express(); shout("x");', REPORT].join('\n'));
   });
   afterAll(() => scratch.remove());
 
   function manifest(scripts: Record<string, string>): void {
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: { express: '5', 'esm-lib': '1', '@patchstack/connect': '*' }, scripts }));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: { express: '5', 'esm-lib': '1', 'plain-lib': '1', '@patchstack/connect': '*' }, scripts }));
   }
   const NOTHING = { packages: [], files: 0, preloaded: null };
 
@@ -105,16 +117,34 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     expect(report.files).toBeGreaterThan(5);
     expect(report.preloaded).toBe(0);
     expect(out).toMatch(/\[patchstack\] probe self-test: working/);
+    // The step's `*` is left out: a package with no advisories and no profile is not parsed.
+    expect(report.packages).not.toContain('plain-lib');
     // In memory only: node_modules is as installed.
     expect(readFileSync(join(repoRoot, 'node_modules', 'express', 'lib', 'express.js'), 'utf8')).not.toContain('__patchstack_probes');
   }, 120_000);
 
+  it('every dependency where the app\'s own include has `*`', () => {
+    const { report } = start('server.cjs', { PATCHSTACK_PROBES_INCLUDE: '*' });
+    expect(report.packages).toEqual(expect.arrayContaining(['express', 'plain-lib']));
+  }, 120_000);
+
   it('an ES module entry: what loads after the guard carries probes, and a statically imported ES module package is counted and named', () => {
-    const { out, report } = start('server.mjs');
+    const { out, report } = start('server.mjs', { PATCHSTACK_PROBES_INCLUDE: '*' });
     expect(report.packages).toContain('express');
     expect(report.packages).not.toContain('esm-lib');
     expect(report.preloaded).toBe(1);
-    expect(out).toMatch(/\[patchstack\] probes: 1 package loaded before the guard \(esm-lib\) has no probes; run `npx @patchstack\/connect probes instrument` after install, or start with `node --import @patchstack\/connect\/probes\/register`/);
+    expect(out).toMatch(/\[patchstack\] probes: 1 package loaded before the guard \(esm-lib\) has no probes; put the guard first in the entry, run `npx @patchstack\/connect probes instrument` after install, or start with `node --import @patchstack\/connect\/probes\/register`/);
+    expect(out).toMatch(/\[patchstack\] probe self-test: partial \(/);
+    expect(out).not.toMatch(/probe self-test: working/);
+  }, 120_000);
+
+  it('a CommonJS entry that requires a framework above the guard: the self-test says partial, not working', () => {
+    const { out, report } = start('late.cjs');
+    expect(report.packages).not.toContain('express');
+    // Express and the packages it loads with advisories (body-parser, qs, …).
+    expect(report.preloaded).toBeGreaterThan(1);
+    expect(out).toMatch(/\[patchstack\] probes: \d+ packages loaded before the guard \([^)]*\bexpress\b[^)]*\) have no probes/);
+    expect(out).toMatch(/\[patchstack\] probe self-test: partial \(/);
   }, 120_000);
 
   it('nothing where the app set no probes up (no step, no record), and again with `"enabled": true`', () => {

@@ -29,6 +29,8 @@ export interface VerifyCheck {
    * command, since an app deliberately reporting nothing is correctly configured. Absent means wiring.
    */
   group?: 'wiring' | 'reporting' | 'probes';
+  /** A `probes` line whose failure means a deploy starts the app without dormant probes: `--check --strict` fails on it. */
+  deploy?: true;
   /** How to fix it, shown when `ok` is false. */
   hint?: string;
   /**

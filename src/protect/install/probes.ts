@@ -1306,6 +1306,11 @@ function nodeGuardWithHooks(cwd: string): string | undefined {
   return NODE_GUARDS.find((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(GUARD_HOOKS));
 }
 
+/** Whether the app's generated Node guard installs the load-time hooks (see `nodeGuardWithHooks`). */
+export function guardInstallsHooks(cwd: string): boolean {
+  return nodeGuardWithHooks(cwd) !== undefined;
+}
+
 /**
  * Whether the guard loads as an ES module: the entry's static imports then load before it, and its hooks
  * miss them, so the step is still needed for them.

@@ -1,0 +1,79 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+// The guard's load-time hooks add probes only to what loads after the guard. `protect` puts the guard's
+// require first in the entry; `protect --check` names an entry where something loads above it, and
+// `--check --strict` fails there. `--check --runtime --strict` fails where the started app's self-test
+// says `partial`.
+
+const root = resolve(__dirname, '../..');
+const cli = join(root, 'dist', 'cli.js');
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function app(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-guard-first-'));
+  dirs.push(dir);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', scripts: { start: 'node server.js' }, dependencies: { express: '5' } }, null, 2));
+  writeFileSync(join(dir, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+  return dir;
+}
+
+const run = (dir: string, args: string[], env: Record<string, string> = {}) => spawnSync(process.execPath, [cli, 'protect', ...args], {
+  cwd: dir, encoding: 'utf8', timeout: 60_000,
+  env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off', ...env },
+});
+
+/** The entry with its first line (the guard's require, as `protect` put it) moved below the next one. */
+function guardSecond(dir: string): void {
+  const lines = readFileSync(join(dir, 'server.js'), 'utf8').split('\n');
+  expect(lines[0]).toMatch(/require\(["']\.\/patchstack\/guard/);
+  writeFileSync(join(dir, 'server.js'), [lines[1], lines[0], ...lines.slice(2)].join('\n'));
+}
+
+describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
+  it('protect puts it first; --check names an entry where it is not, and --strict fails there', () => {
+    const dir = app();
+    expect(run(dir, []).status).toBe(0);
+    expect(run(dir, ['--check', '--strict']).status).toBe(0);
+    guardSecond(dir);
+    const plain = run(dir, ['--check']);
+    expect(plain.status, plain.stdout).toBe(0);
+    expect(plain.stdout).toMatch(/✗ the guard is the first import in server\.js — packages server\.js loads above the guard get no probes/);
+    const strict = run(dir, ['--check', '--strict']);
+    expect(strict.status).toBe(1);
+    expect(strict.stdout).toContain('a deploy starts the app without dormant probes ✗');
+    // `protect` moves it back.
+    expect(run(dir, []).status).toBe(0);
+    expect(readFileSync(join(dir, 'server.js'), 'utf8').split('\n')[0]).toMatch(/require\(["']\.\/patchstack\/guard/);
+    expect(run(dir, ['--check', '--strict']).status).toBe(0);
+  }, 120_000);
+
+  it('--check --runtime --strict fails where the started app\'s self-test says partial', () => {
+    const dir = app();
+    // Connect as its package ships (the hooks instrument files under node_modules, the canary among them).
+    const connect = join(dir, 'node_modules', '@patchstack', 'connect');
+    mkdirSync(connect, { recursive: true });
+    cpSync(join(root, 'package.json'), join(connect, 'package.json'));
+    cpSync(join(root, 'dist'), join(connect, 'dist'), { recursive: true, filter: (src) => !src.endsWith('.map') });
+    for (const name of ['express', 'typescript']) symlinkSync(join(root, 'node_modules', name), join(dir, 'node_modules', name), 'dir');
+    expect(run(dir, []).status).toBe(0);
+    // Probes switched on by the environment alone, so the static check has nothing to name.
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { start: 'node server.js' } }, null, 2));
+    guardSecond(dir);
+    const env = { PATCHSTACK_PROBES: '1' };
+    expect(run(dir, ['--check', '--strict'], env).status).toBe(0);
+    const plain = run(dir, ['--check', '--runtime'], env);
+    expect(plain.stdout).toContain('probe self-test: partial ✗');
+    expect(plain.status, plain.stdout).toBe(0);
+    const strict = run(dir, ['--check', '--runtime', '--strict'], env);
+    expect(strict.stdout).toContain('the started app has packages without dormant probes ✗');
+    expect(strict.status).toBe(1);
+  }, 180_000);
+});

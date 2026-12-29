@@ -56,7 +56,7 @@ function digest(text) {
  */
 export function probeCoverage({ list: withList = true, site: siteSources = null } = {}) {
   if (probesSwitchedOff()) return null;
-  // The probe self-test (`selftest=working|not_instrumented|hooks_missing`) once the guard ran it, and how
+  // The probe self-test (`selftest=working|partial|not_instrumented|hooks_missing`) once the guard ran it, and how
   // many instrumented packages changed or were added on disk since `probes instrument` ran (`stale=N`).
   const selfTest = recordedSelfTest();
   const staleness = recordedStaleness();

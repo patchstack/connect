@@ -239,6 +239,12 @@ describe('protect --check --runtime', () => {
     expect(report('[patchstack] probe self-test: not_instrumented (…)')).toContain('probe self-test: not_instrumented ✗');
   });
 
+  it('reads `partial`, where packages loaded before the guard have no probes, as a ✗', () => {
+    const output = '[patchstack] probes: 2 packages loaded before the guard (a, b) have no probes; …\n[patchstack] probe self-test: partial (…)\n';
+    expect(probeProof(output)).toEqual({ selfTest: 'partial', stale: null, preloaded: 2 });
+    expect(report(output)).toContain('probe self-test: partial ✗');
+  });
+
   it('prints neither where the app said nothing about probes', () => {
     expect(probeProof('listening on 3000')).toEqual({ selfTest: null, stale: null, preloaded: null });
     expect(report('listening on 3000')).not.toMatch(/self-test|stale/);

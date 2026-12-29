@@ -13,7 +13,7 @@
 // nothing.
 import { probesSwitchedOff } from '../probes/core.js';
 import { startProbeRules, startProbeRulesAfter } from '../probes/link-startup.js';
-import { loadProbeRuleValidator } from '../probes/load.js';
+import { loadGuardHooks, loadProbeRuleValidator } from '../probes/load.js';
 import { localSite, mergeSite, platformHosts, siteConfigIn } from '../probes/site-merge.js';
 import { heldProbeRules } from './source.js';
 import { nodeBuiltin } from './store.js';
@@ -35,7 +35,7 @@ export function startGuardProbeRules(options = {}) {
     const start = (bundle) => ({ bundles: bundle, options: { mode, site: siteOf(opts, bundle) } });
     const held = heldProbeRules(opts);
     // Not where the probe state held says probes are off: the switch stops the transform too.
-    if (held?.probes_off !== true) installLoadTimeHooks();
+    if (held?.probes_off !== true) loadGuardHooks();
     if (held) {
       const now = start(held);
       return startProbeRules(now.bundles, now.options);
@@ -47,22 +47,6 @@ export function startGuardProbeRules(options = {}) {
     });
   } catch {
     return false;
-  }
-}
-
-/**
- * The load-time hooks for the dependencies the server loads after its guard (`probes-guard.cjs` beside this
- * build, `src/probes/guard.ts`), so a server started with plain `node` gets its dependencies' probes even
- * where no install or build script ran. Only from the package's own Node builds: from the sources, a bundle
- * that moved this file or a failure, the server starts without them.
- */
-function installLoadTimeHooks() {
-  try {
-    const module = nodeBuiltin('node:module');
-    const base = typeof __filename === 'string' ? __filename : import.meta.url;
-    if (module && typeof base === 'string') module.createRequire(base)('./probes-guard.cjs');
-  } catch {
-    // Without them: probes come from the build plugin or `probes instrument`, where those ran.
   }
 }
 

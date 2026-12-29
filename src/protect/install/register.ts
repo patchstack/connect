@@ -23,6 +23,7 @@ import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, statementPosition, type Compiler } from './syntax.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { guardInsertLine, hoistGuardBinding } from './guard-first.js';
+import { guardInstallsHooks } from './probes.js';
 
 /**
  * A route or router registration — `app.get(...)`, `app.post(...)`, `app.use('/path', router)`.
@@ -533,6 +534,12 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     .filter((other) => !serverIsGuarded(cwd, spec, other, dir))
     .map((other) => other.relPath);
 
+  // The guard's load-time hooks add probes only to what loads after them: a package the entry loads above
+  // the guard runs without any where no install or build step added them.
+  const compiler = entry && state.importAtTopLevel && guardInstallsHooks(cwd) ? sourceCompiler(cwd) : null;
+  const notFirst = compiler !== null && entry !== null
+    && hoistGuardBinding(compiler, entry.relPath, entrySource, (specifier) => namesGuardModule(specifier, entry.relPath, { cwd, guardDir: dir })).kind === 'moved';
+
   return {
     wired: scaffolded && helperVerified && wired && noEarlyRoutes && unguarded.length === 0 && rulesLoad?.ok !== false,
     checks: [
@@ -562,6 +569,15 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
                 : earlyRouteAdvice(early, entry ? spec.call(entry.appVar).trim() : ''),
             },
           ]
+        : []),
+      ...(notFirst && entry
+        ? [{
+          group: 'probes' as const,
+          label: `the guard is the first import in ${entry.relPath}`,
+          ok: false,
+          deploy: true as const,
+          hint: `packages ${entry.relPath} loads above the guard get no probes from its load-time hooks; run \`npx @patchstack/connect protect\`, which moves the guard's import first`,
+        }]
         : []),
     ],
   };
