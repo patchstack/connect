@@ -245,7 +245,8 @@ Usage:
   patchstack-connect go-live [--host <name>]         Show how to deploy on the project's host. A
                                                      hosted builder (Lovable, Replit, Bolt) needs no
                                                      key; elsewhere adding the project's API key is
-                                                     an optional first step. The host is found from
+                                                     an optional first step. Says when the host also
+                                                     needs PATCHSTACK_ENVIRONMENT. The host is found from
                                                      project files (vercel.json, netlify.toml,
                                                      fly.toml, ...) or named with --host. Never
                                                      prints the key. Sends nothing. On Vercel it adds
@@ -406,6 +407,11 @@ let verbose = false;
 /** Terminal width for the concise report's box, when stdout is a terminal. */
 function terminalColumns(): number | undefined {
   return process.stdout.isTTY ? process.stdout.columns : undefined;
+}
+
+/** Whether the project has a page or layout the widget could go on; an API on its own has none. */
+function hasPageForWidget(cwd: string, state: GuideState): boolean {
+  return resolveWidgetFileHint(resolveWidgetShellDir(cwd, state.framework), state.framework) !== null || (state.widgetLayoutCandidates ?? []).length > 0;
 }
 
 /** The follow-up commands the concise report ends on: details always, the widget only when it is not there. */
@@ -1771,15 +1777,18 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   // A hosted builder publishes without the key, so its publish cannot upload the map. The workspace has
   // the key: syncing there uploads each map the publish will carry, under the same identity.
   const builder = detectHostedBuilder(process.cwd());
-  if (args.flags.get('dev-sync') === true || builder !== null) {
+  // pnpm runs none of the project's scripts for `pnpm add <package>`, so in a sandbox the wrapper is what
+  // reports an added package. Elsewhere the dev script is the team's to change, so it stays opt-in.
+  const pnpmSandbox = before.packageManager === 'pnpm' && before.environment === 'sandbox';
+  if (args.flags.get('dev-sync') === true || builder !== null || pnpmSandbox) {
     const development = wireDevelopmentScript(process.cwd());
     if (development.wired) {
       report.done.push('Development map synchronization wired (starts with your dev command)');
       if (development.changed) recordChange(report, 'package.json', 'the dev script also keeps Patchstack\'s map of the app up to date');
-    } else if (builder === null) {
+    } else if (args.flags.get('dev-sync') === true && builder === null) {
       report.missing.push({ key: 'development-sync', text: 'Development command needs manual sync integration', hint: ['The existing dev script was preserved. Run: patchstack-connect dev -- <server-command> [arguments]'] });
     } else {
-      detail(`Development map synchronization not wired: the ${builder} dev script was not one setup recognises, so it was left unchanged.`);
+      detail(`Development map synchronization not wired: the ${builder ?? 'pnpm'} dev script was not one setup recognises, so it was left unchanged.`);
     }
   }
 
@@ -1850,6 +1859,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     const link = progress.connected ? (dashboardUrl ?? context.claimUrl) : context.claimUrl;
     const summary = renderSummary({ ...report, missing }, progress, context, {
       widgetOnPage: after.widgetInstalled,
+      // Only while setting up a new project: a later run would repeat the offer to someone who declined it.
+      offerWidget: before.siteUuid === null && after.widgetOptOut && !after.widgetInstalled && hasPageForWidget(cwd, after),
       dashboardUrl: progress.connected ? link : null,
       ...(config.endpoint !== DEFAULT_ENDPOINT ? { endpointHost: new URL(config.endpoint).host } : {}),
     });

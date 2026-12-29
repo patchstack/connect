@@ -18,6 +18,7 @@ import {
   SETUP_NOT_FINISHED,
   SUMMARY_INTRO,
   summaryClosingLine,
+  WIDGET_OFFER,
   type StatusReport,
 } from '../src/report.js';
 import type { NextStepContext, Progress } from '../src/progress.js';
@@ -237,6 +238,13 @@ describe('renderSummary', () => {
       '',
       `_Patchstack is now part of your install and build. Your API key is in \`${SECRET_CONFIG_FILENAME}\`: git ignores it, so never share it._`,
     ]);
+  });
+
+  it('offers the widget in one line only when setup left it out', () => {
+    const offered = renderSummary(report(), notConnected, context, { widgetOnPage: false, offerWidget: true, dashboardUrl: null });
+    expect(offered.filter((line) => line === WIDGET_OFFER)).toHaveLength(1);
+    expect(renderSummary(report(), notConnected, context, { widgetOnPage: false, dashboardUrl: null })).not.toContain(WIDGET_OFFER);
+    expect(renderSummary(report(), notConnected, context, { widgetOnPage: true, offerWidget: true, dashboardUrl: null })).not.toContain(WIDGET_OFFER);
   });
 
   it('says a package is vulnerable when no vulnerability counts came with it', () => {
