@@ -474,6 +474,34 @@ describe('probe runtime', () => {
     expect(probeStatus()!.stats.notBlockedOutsideRequest).toBe(1);
   });
 
+  it('blocks in a scope a router entered with runInAsyncScope, as Nest runs a route handler', async () => {
+    configureProbes({ blockOutsideRequests: false });
+    const events: any[] = [];
+    configureProbes({ report: (e) => events.push(e) });
+    const lib = load('exports.parse = function parse(s) { return s; };');
+    activateProbeRules([rule()]);
+    const { AsyncResource } = await import('node:async_hooks');
+    const request = { method: 'GET', path: '/cap' };
+    const run = () => runInProbeRequest(request, async () => {
+      await Promise.resolve();
+      return new AsyncResource('nest-route').runInAsyncScope(() => lib.parse('too long'));
+    });
+    // The test runner's own uncaughtException listener stands in for an application's: a throw that
+    // escaped could end the process there, so it reports.
+    await expect(run()).resolves.toBe('too long');
+    expect(events.at(-1)).toMatchObject({ blocked: false, outsideRequest: true });
+    // Where only the runtime's listeners would hear it, the block stands.
+    const listeners = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    try {
+      // Nest's router: `new AsyncResource('nest-route').runInAsyncScope(handler, …)`, after the awaits of its guards and pipes.
+      await expect(run()).rejects.toBeInstanceOf(ProbeBlockedError);
+    } finally {
+      for (const listener of listeners) process.on('uncaughtException', listener);
+    }
+    expect(events.at(-1)).toMatchObject({ blocked: true, request });
+  });
+
   it('blocks in a continuation that resumes while a batch of timers or immediates runs', async () => {
     configureProbes({ blockOutsideRequests: false });
     const events: any[] = [];

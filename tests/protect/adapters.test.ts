@@ -569,6 +569,28 @@ describe('NestJS adapter', () => {
     }
   });
 
+  it('registers the Fastify guard plugin on the Fastify platform, not middleware that reads the body stream', () => {
+    const dir = nestApp();
+    try {
+      writeFileSync(
+        path.join(dir, 'src/main.ts'),
+        "import { NestFactory } from '@nestjs/core';\nimport { FastifyAdapter } from '@nestjs/platform-fastify';\nimport type { NestFastifyApplication } from '@nestjs/platform-fastify';\nimport { AppModule } from './app.module';\nasync function bootstrap() {\n  const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter());\n  await app.listen(3000);\n}\nbootstrap();\n",
+      );
+      const res: any = runProtect(dir);
+      expect(res.status).toBe('wired');
+      const main = read(dir, 'src/main.ts');
+      expect(main).toContain('import { patchstackFastify } from "./patchstack/guard";');
+      expect(main).toContain('await app.register(patchstackFastify);');
+      expect(main).not.toContain('patchstackMiddleware');
+      expect(read(dir, 'src/patchstack/guard.ts')).toContain('export async function patchstackFastify');
+      expect(runVerify(dir).wired).toBe(true);
+      runProtect(dir);
+      expect(count(read(dir, 'src/main.ts'), 'app.register(patchstackFastify)')).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent (re-run does not duplicate the middleware)', () => {
     const dir = nestApp();
     try {
