@@ -13,6 +13,7 @@ import { findSiteUuidUp, log, unbakedGuards } from './util.js';
 import { workspacePackageDirs } from './workspaces.js';
 import { tanstackSupabaseAdapter } from './adapters/tanstack-supabase.js';
 import { tanstackStartMiddlewareAdapter } from './adapters/tanstack-start-middleware.js';
+import { vinextAdapter } from './adapters/vinext.js';
 import { tanstackAdapter } from './adapters/tanstack.js';
 import { nextAdapter } from './adapters/next.js';
 import { sveltekitAdapter } from './adapters/sveltekit.js';
@@ -35,6 +36,8 @@ const ADAPTERS: Adapter[] = [
   tanstackSupabaseAdapter,
   tanstackStartMiddlewareAdapter,
   tanstackAdapter,
+  // Before Next.js: a vinext app may list `next`, which neither builds nor serves it.
+  vinextAdapter,
   nextAdapter,
   sveltekitAdapter,
   astroAdapter,
@@ -246,7 +249,7 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
  * an environment variable in the deployment. Without it the guard runs on the rules it shipped with: it
  * screens every request, reports healthy, and never receives another rule.
  */
-const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'tanstack-start-middleware', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'generic']);
+const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'tanstack-start-middleware', 'vinext', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'generic']);
 
 /**
  * A note about the deployment credential, when the stack needs one and this machine cannot confirm it.

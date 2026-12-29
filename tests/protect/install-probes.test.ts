@@ -44,9 +44,13 @@ describe('protect --probes', () => {
     expect(wireProbes(dir, 'tanstack-start').changed).toEqual([]);
     unwireProbes(dir);
     expect(text(dir, 'vite.config.ts')).toBe(source);
-    // An arrow with a body of statements stays a step to do by hand.
-    const block = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\nexport default defineConfig(() => {\n  return { plugins: [] };\n});\n" });
-    expect(wireProbes(block, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
+    // A function body that ends in its one `return {...}` is edited too; one that returns more than once stays
+    // a step to do by hand.
+    const block = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\nexport default defineConfig(async () => {\n  const port = 8080;\n  return { server: { port }, plugins: [] };\n});\n" });
+    expect(wireProbes(block, 'tanstack-start').changed).toContain('vite.config.ts');
+    expect(text(block, 'vite.config.ts')).toContain('plugins: [patchstackProbes()]');
+    const branches = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\nexport default defineConfig(({ mode }) => {\n  if (mode === 'test') return { plugins: [] };\n  return { plugins: [] };\n});\n" });
+    expect(wireProbes(branches, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
   });
 
   it('add the Vite plugin to an Astro config\'s vite key, which runs its server bundle through Vite, and take it out again', () => {

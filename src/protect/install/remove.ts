@@ -18,6 +18,7 @@ import { stripComments } from './source-scope.js';
 import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from '../../own-scripts.js';
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
 import { unwireTanstackEntry, unwireWorkerMain } from './adapters/tanstack.js';
+import { unwireVinext } from './adapters/vinext.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
 import { nextRouteFiles } from './adapters/next.js';
@@ -268,6 +269,12 @@ function unwireSetupScripts(cwd: string, result: RemovalResult): void {
 export function removeProtection(cwd: string): RemovalResult {
   const result: RemovalResult = { changed: [], removed: [], manual: [] };
   unwireSetupScripts(cwd, result);
+  // A vinext Worker entry: the one protect wrote goes, with `main` set back; the app's own is unwrapped.
+  const vinext = unwireVinext(cwd);
+  result.changed.push(...vinext.changed);
+  result.removed.push(...vinext.removed);
+  result.manual.push(...vinext.manual);
+  if (vinext.removed.length > 0) removeEmptyDir(join(cwd, 'worker'));
   const ts = sourceCompiler(cwd);
   const walked = walk(cwd);
   const dirs = walked.dirs;

@@ -273,5 +273,5 @@ function verify(cwd: string): VerifyResult {
 }
 
 export const nextAdapter: Adapter = {
-  name: 'nextjs', label: 'Next.js', detect: cwd => hasDependency(cwd, 'next'), wire, verify,
+  name: 'nextjs', label: 'Next.js', detect: cwd => hasDependency(cwd, 'next') && !hasDependency(cwd, 'vinext'), wire, verify,
 };

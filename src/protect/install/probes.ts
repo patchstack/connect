@@ -118,6 +118,7 @@ type Kind = 'vite' | 'next' | 'nuxt' | 'astro';
 const STACKS: Record<string, Kind> = {
   'tanstack-start': 'vite',
   'tanstack-start-middleware': 'vite',
+  vinext: 'vite',
   'tanstack-supabase': 'vite',
   'react-router': 'vite',
   sveltekit: 'vite',
@@ -143,6 +144,7 @@ const STACK_PROFILE: Readonly<Record<string, string | null>> = {
   // them by default), so they get their probes where they are installed.
   'tanstack-start': null,
   'tanstack-start-middleware': null,
+  vinext: null,
   'tanstack-supabase': null,
   'react-router': 'react-router',
   sveltekit: 'sveltekit',
@@ -625,6 +627,19 @@ function configObject(ts: Compiler, tree: tsType.SourceFile, exported: tsType.Ex
   let node = unwrap(ts, value);
   if (ts.isCallExpression(node) && node.arguments.length === 1) node = unwrap(ts, node.arguments[0]!);
   if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) node = unwrap(ts, node.body);
+  // A function whose body ends in the one `return {...}` it has.
+  else if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body && ts.isBlock(node.body)) {
+    let returns = 0;
+    const count = (child: tsType.Node): void => {
+      if (ts.isFunctionLike(child)) return;
+      if (ts.isReturnStatement(child)) returns++;
+      ts.forEachChild(child, count);
+    };
+    ts.forEachChild(node.body, count);
+    const last = node.body.statements.at(-1);
+    if (returns !== 1 || !last || !ts.isReturnStatement(last) || !last.expression) return null;
+    node = unwrap(ts, last.expression);
+  }
   return ts.isObjectLiteralExpression(node) ? node : null;
 }
 

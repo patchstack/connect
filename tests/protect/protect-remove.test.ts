@@ -291,6 +291,80 @@ describe('protect --remove', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  describe('vinext on a Cloudflare Worker', () => {
+    const manifest = (deps: Record<string, string>) => `${JSON.stringify({ name: 'site', type: 'module', scripts: { dev: 'vinext dev', build: 'vinext build' }, dependencies: deps, devDependencies: { vinext: '1.1.0', vite: '^8.0.0', '@cloudflare/vite-plugin': '^1.0.0', wrangler: '^4.0.0' } }, null, 2)}\n`;
+
+    it('wraps the Worker entry the config names, not as Next.js, and gives it back', () => {
+      quiet();
+      const worker = [
+        'import handler from "vinext/server/app-router-entry";',
+        '',
+        'const worker = {',
+        '  async fetch(request: Request, env: unknown, ctx: unknown): Promise<Response> {',
+        '    return handler.fetch(request, env, ctx);',
+        '  },',
+        '};',
+        '',
+        'export default worker;',
+        '',
+      ].join('\n');
+      const dir = project({
+        'package.json': manifest({ next: '16.2.6', react: '^19.0.0' }),
+        'next.config.ts': 'export default {};\n',
+        'vite.config.ts': 'import vinext from "vinext";\nimport { cloudflare } from "@cloudflare/vite-plugin";\nimport { defineConfig } from "vite";\nexport default defineConfig({ plugins: [vinext(), cloudflare({ config: { main: "./worker/index.ts" } })] });\n',
+        'worker/index.ts': worker,
+        'app/page.tsx': 'export default function Page() { return null; }\n',
+      }, { typescript: true });
+      const before = tree(dir);
+      expect(runProtect(dir, { probes: false })).toMatchObject({ status: 'wired', adapter: 'vinext' });
+      const wired = readFileSync(join(dir, 'worker/index.ts'), 'utf8');
+      expect(wired).toContain('export default patchstackWorker(worker);');
+      expect(wired).toContain('import { protectFetch } from "../patchstack/guard";');
+      expect(existsSync(join(dir, 'patchstack/guard.ts'))).toBe(true);
+      // Next.js builds nothing here: its config and proxy are left alone.
+      expect(readFileSync(join(dir, 'next.config.ts'), 'utf8')).toBe('export default {};\n');
+      expect(existsSync(join(dir, 'proxy.ts'))).toBe(false);
+      expect(runVerify(dir).wired).toBe(true);
+      runProtect(dir, { probes: false });
+      expect(readFileSync(join(dir, 'worker/index.ts'), 'utf8')).toBe(wired);
+      expect(removeProtection(dir).manual).toEqual([]);
+      expect(tree(dir)).toEqual(before);
+    });
+
+    it('puts an entry in front of vinext\'s own handler, adds the build plugin to a config function, and gives both back', () => {
+      quiet();
+      const config = [
+        "import vinext from 'vinext';",
+        "import { defineConfig } from 'vite';",
+        '',
+        'export default defineConfig(async () => {',
+        "  const { cloudflare } = await import('@cloudflare/vite-plugin');",
+        '  return {',
+        "    plugins: [vinext(), cloudflare({ config: { main: 'vinext/server/fetch-handler' } })],",
+        '  };',
+        '});',
+        '',
+      ].join('\n');
+      const dir = project({
+        'package.json': manifest({ react: '^19.0.0' }),
+        'vite.config.ts': config,
+        'app/page.tsx': 'export default function Page() { return null; }\n',
+      }, { typescript: true });
+      const before = tree(dir);
+      expect(runProtect(dir, { probes: true })).toMatchObject({ status: 'wired', adapter: 'vinext' });
+      const entry = readFileSync(join(dir, 'worker/index.ts'), 'utf8');
+      expect(entry).toContain('import handler from "vinext/server/fetch-handler";');
+      expect(entry).toContain('export * from "vinext/server/fetch-handler";');
+      expect(entry).toContain('fetch: protectFetch(handler.fetch.bind(handler))');
+      const wiredConfig = readFileSync(join(dir, 'vite.config.ts'), 'utf8');
+      expect(wiredConfig).toContain("main: './worker/index.ts'");
+      expect(wiredConfig).toContain('patchstackProbes()');
+      expect(runVerify(dir).wired).toBe(true);
+      expect(remove(dir).manual).toEqual([]);
+      expect(tree(dir)).toEqual(before);
+    });
+  });
+
   it('wires a TanStack Start app whose Worker entry is the platform\'s through src/start.js, and gives it back', () => {
     quiet();
     const start = [

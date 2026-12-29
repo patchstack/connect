@@ -22,7 +22,7 @@ const WRANGLER_CONFIGS = ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
 
 type WorkerMain = { value: string; start: number; end: number };
 
-function readWorkerMain(cwd: string, file: string, source: string): WorkerMain | null {
+export function readWorkerMain(cwd: string, file: string, source: string): WorkerMain | null {
   if (file.endsWith('.toml')) {
     const [root] = source.split(/^\s*\[/m, 1);
     const matches = [...(root ?? '').matchAll(/^[ \t]*main[ \t]*=[ \t]*("[^"\r\n]*")[ \t]*(?:#.*)?$/gm)];

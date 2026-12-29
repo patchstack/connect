@@ -299,9 +299,9 @@ describe('browser-only workspace packages', () => {
     }
   });
 
-  it('name a sibling config removal cannot edit, a defineConfig callback with a body', () => {
+  it('name a sibling config removal cannot edit, a defineConfig callback that returns in more than one place', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const callback = "import { defineConfig } from 'vite';\nimport { patchstackProbeOriginals } from '@patchstack/connect/probes';\n\nexport default defineConfig((env) => {\n  return { plugins: [patchstackProbeOriginals()] };\n});\n";
+    const callback = "import { defineConfig } from 'vite';\nimport { patchstackProbeOriginals } from '@patchstack/connect/probes';\n\nexport default defineConfig((env) => {\n  if (env.mode === 'test') return { plugins: [] };\n  return { plugins: [patchstackProbeOriginals()] };\n});\n";
     const { root, api, site } = workspace({ build: 'vite build' }, { 'vite.config.ts': callback });
     try {
       writeFileSync(path.join(api, 'package.json'), JSON.stringify({ name: 'api', dependencies: { express: '5' }, scripts: { build: 'tsc && patchstack-connect probes instrument --best-effort' } }, null, 2) + '\n');
