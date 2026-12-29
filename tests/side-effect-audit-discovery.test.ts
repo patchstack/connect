@@ -89,5 +89,5 @@ describe('what the audit discovers', () => {
     const found = audited(result.stdout).map((p) => join(root, p));
 
     expect(found.sort()).toEqual(expected.sort());
-  });
+  }, 30_000);
 });

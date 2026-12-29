@@ -533,7 +533,7 @@ export function routeOf(path) {
  * }} opts
  */
 export function createDetectionReporter(opts) {
-  const siteUuid = opts.siteUuid ?? process.env?.PATCHSTACK_SITE_UUID;
+  const siteUuid = opts.siteUuid ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_SITE_UUID : undefined);
   if (!siteUuid) {
     // Nothing to report against. A no-op rather than a throw: reporting is never worth failing a boot.
     // It answers the whole interface, so a caller never has to know which kind it holds.
@@ -546,7 +546,7 @@ export function createDetectionReporter(opts) {
     };
   }
 
-  const configured = opts.baseUrl ?? process.env?.PATCHSTACK_PULSE_RULES_URL;
+  const configured = opts.baseUrl ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_PULSE_RULES_URL : undefined);
   const baseUrl = typeof configured === 'string' && isSafeOrigin(configured)
     ? configured.replace(/\/$/, '')
     : DEFAULT_BASE_URL;

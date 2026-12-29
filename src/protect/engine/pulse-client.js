@@ -5,6 +5,8 @@ import { readBoundedJson } from './response-json.js';
 import { ruleRequestHeaders, ruleVariant, monotonicNow } from './rule-request.js';
 
 const DEFAULT_BASE_URL = 'https://api.patchstack.com/monitor/pulse';
+// Said once per process: where there is no `process`, the rule endpoint cannot come from the environment.
+let warnedNoEnv = false;
 const DEFAULT_CACHE_TTL = 300_000;
 const BUILD_VERDICT_HEADER = 'X-Patchstack-Build-Match';
 const BUILD_IDENTITY_HEADER = 'X-Patchstack-Build-ID';
@@ -13,6 +15,8 @@ const REQUEST_PATH_HEADER = 'X-Patchstack-Request-Path';
 const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 const DEEP_KEY_HEADER = 'X-Patchstack-Deep-Key';
 const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
+// This guard runs the egress rules the service delivers with its `egress_enabled` opt-in.
+const EGRESS_HEADER = 'X-Patchstack-Egress';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
@@ -45,14 +49,19 @@ export class PulseRuleClient {
   #detectionState;
   #buildId;
   #etagVariant;
+  #egress;
 
-  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl } = {}) {
+  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl, egress } = {}) {
     // Bounded so app STARTUP can't hang on a slow API: hosted platforms fail a deploy whose health
     // check is slow, and we always have a cache/bundled fallback to boot from.
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
-    this.#siteUuid = siteUuid ?? process.env.PATCHSTACK_SITE_UUID;
+    this.#siteUuid = siteUuid ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_SITE_UUID : undefined);
     // Rules are executed policy — refuse a plaintext remote override (see safe-origin.js).
-    this.#baseUrl = safeBaseUrl(baseUrl ?? process.env.PATCHSTACK_PULSE_RULES_URL, DEFAULT_BASE_URL, 'rule endpoint');
+    this.#baseUrl = safeBaseUrl(baseUrl ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_PULSE_RULES_URL : undefined), DEFAULT_BASE_URL, 'rule endpoint');
+    if (baseUrl == null && typeof process === 'undefined' && !warnedNoEnv) {
+      warnedNoEnv = true;
+      console.warn(`[patchstack] no process.env here (a Worker without nodejs_compat?): PATCHSTACK_PULSE_RULES_URL is not read, and rules come from ${DEFAULT_BASE_URL}; pass pulseRulesUrl to use another endpoint`);
+    }
     this.#cacheTtl = Number.isFinite(cacheTtl) && cacheTtl > 0 ? cacheTtl : DEFAULT_CACHE_TTL;
     this.#etag = etag ?? null;
     // The rule variant `etag` was served for (see `ruleVariant`). Left undefined, the etag is sent as given;
@@ -78,6 +87,8 @@ export class PulseRuleClient {
     // `buildVerdictOf`), and only an explicit confirmation lets a build-scoped rule enforce. A guard
     // that read its own claim as an answer would enforce a coordinate from a build it is not.
     this.#buildId = canonicalBuildId(buildId);
+    // Whether this guard reads the service's egress opt-in: not where egress is switched off.
+    this.#egress = egress === true;
     if (!this.#siteUuid) {
       throw new Error('Patchstack site UUID is required. Pass { siteUuid } or set PATCHSTACK_SITE_UUID.');
     }
@@ -167,6 +178,7 @@ export class PulseRuleClient {
       headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
       headers[DEEP_KEY_HEADER] = '1';
       headers[RAW_REQUEST_HEADER] = '1';
+      if (this.#egress) headers[EGRESS_HEADER] = '1';
     }
     // Which rules this request asks for. A bundle is only revalidated against the same variant: a 304
     // answers "unchanged since the bundle you hold", and a bundle served for other capabilities or another
@@ -223,6 +235,8 @@ export class PulseRuleClient {
       whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
       whitelist_keys: data.whitelist_keys ?? {},
       ...enforcementField(data),
+      // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
+      ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
       // rather than bundle content, because it varies with the build asking and is also present on 304.
       build: buildVerdictOf(response.headers),

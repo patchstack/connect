@@ -41,6 +41,19 @@ describe('PulseRuleClient', () => {
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Response-Body-Framing']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Deep-Key']).toBe('1');
     expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Raw-Request']).toBe('1');
+    // Said only by a guard that reads the egress opt-in.
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Egress']).toBeUndefined();
+  });
+
+  it('says it reads the egress opt-in on an authenticated request, when told to', async () => {
+    clearPulseToken();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(RULES), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await new PulseRuleClient({ siteUuid: 'abc-123', baseUrl: 'https://x.test/monitor/pulse', pulseAuth: 'the-secret-987', egress: true }).getRules();
+    expect(fetchMock.mock.calls[1][1].headers['X-Patchstack-Egress']).toBe('1');
   });
 
   it('fetches unauthenticated when no credential is configured', async () => {
@@ -196,5 +209,26 @@ describe('PulseRuleClient', () => {
     );
     const res = await new PulseRuleClient({ siteUuid: 'x' }).getRules();
     expect(res.enforcement).toBeUndefined();
+  });
+});
+
+describe('PulseRuleClient without a process global', () => {
+  it('says once that the rule endpoint is the default one, unless one is passed', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const real = globalThis.process;
+    try {
+      // A Worker without nodejs_compat has no `process`.
+      vi.stubGlobal('process', undefined);
+      new PulseRuleClient({ siteUuid: 's', baseUrl: 'https://rules.example/pulse' });
+      expect(warn).not.toHaveBeenCalled();
+      new PulseRuleClient({ siteUuid: 's' });
+      new PulseRuleClient({ siteUuid: 's' });
+    } finally {
+      vi.stubGlobal('process', real);
+      vi.unstubAllGlobals();
+    }
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]![0])).toMatch(/rules come from https:\/\/api\.patchstack\.com\/monitor\/pulse; pass pulseRulesUrl/);
+    warn.mockRestore();
   });
 });
