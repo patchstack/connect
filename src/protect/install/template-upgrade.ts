@@ -17,6 +17,7 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
     '42357bcf0cb0541e584821d03e06ced28f98d4ef91a76a50e39008ef18c63709',
     'a644635902ee7075a0d0bd572c029d053e0256922d9cb1d8b937949f16dce19f',
     '2d20a2bf820a99a88c88ee791547811d9ce8d93f1ba2e023f31c002acd315920',
+    'cd4103ed2b4cf27206d2ed32488fe067348ee5cdcf1dea0f23c539a09ca0ff90',
   ],
   'generic-guard.cjs': [
     '8de21893474a3139eff9e8fc48a0c13e976e64421281db9e8e93b0c0549361b8',
@@ -35,6 +36,7 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
     'b041024b4f3922060429e9dbb943fc4d93f55df8248392480941587cca8ac172',
     '3e93a8e12a2502ae13b0d4eea58606efca9e73b96f9094fe1bf812867a632202',
     'eb5ccb310f6fef7dcca5df7142cbbf5afd1f0d3a39bc2c778de50a9268d540b8',
+    'afea90a4fbacbe420ba65e9c7f7bb572c3b277e2ea8e885b4dd8d67b5d1e664f',
   ],
   'express-guard.cjs': [
     '3a6430f00fc159c28a897e700cc492c306f39b556f0f4cb4b1e718993b6c40b4',
@@ -58,6 +60,7 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
     '3ccbec4024d6f2b2549d14076f1156eb6f76461e3fc5a29c3d698aad8d7852d1',
     '4bd868b8a070f1ebb696f4ffc5ab8cd90b15338ddfdbc26c00b0d434b7ba6da9',
     '0544281e0375c8f1d298bb1551084c58798863f1ac616d824d8853909036985c',
+    '4f2f137775b4bffe5ecccb923432d5147d65219fd522fdc0fca9b9b4d572f334',
   ],
   'fastify-plugin.cjs': [
     'b3754bf023ebb5f2a22e0a95cfe74bb783034ec3db9ce61a3e7202237e09e1dd',
