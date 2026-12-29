@@ -7,7 +7,7 @@ import { instrumentOnDisk, readInventory, DISK_JOURNAL_DIR } from '../../src/pro
 import { canaryFunction, probeSelfTest, recordSelfTest, recordedSelfTest } from '../../src/protect/probes/self-test.js';
 import { checkStaleness, startStalenessCheck } from '../../src/protect/probes/staleness.js';
 import { probeCoverage } from '../../src/protect/probes/link-table.js';
-import { formatRuntimeCheck, probeProof } from '../../src/protect/install/runtime/check.js';
+import { formatRuntimeCheck, probeProof, selfTestFailsStrict } from '../../src/protect/install/runtime/check.js';
 import { repoRoot, resetProbeGlobals, scratchDir } from './helpers.js';
 import '../../src/protect/probes/runtime.js';
 
@@ -248,5 +248,12 @@ describe('protect --check --runtime', () => {
   it('prints neither where the app said nothing about probes', () => {
     expect(probeProof('listening on 3000')).toEqual({ selfTest: null, stale: null, preloaded: null });
     expect(report('listening on 3000')).not.toMatch(/self-test|stale/);
+  });
+
+  it('fails --strict on any self-test seen that is not working, and on none where none was seen', () => {
+    const line = (result: string) => `listening\n[patchstack] probe self-test: ${result} (note)\n`;
+    for (const result of ['partial', 'not_instrumented', 'hooks_missing']) expect(selfTestFailsStrict(line(result))).toBe(true);
+    expect(selfTestFailsStrict(line('working'))).toBe(false);
+    expect(selfTestFailsStrict('listening on 3000')).toBe(false);
   });
 });

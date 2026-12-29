@@ -90,6 +90,12 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
 }
 
 /** The lines the CLI prints. Kept here so what the command says is covered by tests. */
+/** Under `--strict`: a probe self-test the started app logged that is not `working` fails the check. */
+export function selfTestFailsStrict(output: string): boolean {
+  const { selfTest } = probeProof(output);
+  return selfTest !== null && selfTest !== 'working';
+}
+
 /**
  * What the started app's guard said about its dormant probes, read from its log: the probe self-test's
  * result and how many instrumented packages are stale. Null for either the app did not print.

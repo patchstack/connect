@@ -123,7 +123,7 @@ import {
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
-import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode, SELF_TEST_LINE } from './protect/install/runtime/check.js';
+import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode, selfTestFailsStrict, SELF_TEST_LINE } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
 import { getStringFlag } from './flags.js';
@@ -1519,8 +1519,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     for (const line of formatRuntimeCheck(runtimeReport)) console.log(line);
 
     const exit = runtimeExitCode(runtimeReport);
-    // `--strict`: probes that miss the packages loaded before the guard fail too.
-    if (strict && exit === 0 && probeProof(runtimeReport.output).selfTest === 'partial') {
+    // `--strict`: a self-test seen and not `working` fails too (partial, not_instrumented, hooks_missing).
+    if (strict && exit === 0 && selfTestFailsStrict(runtimeReport.output)) {
       console.log('the started app has packages without dormant probes ✗ (see the probe self-test line above)');
       return 1;
     }
