@@ -34,7 +34,12 @@ export interface RuntimeCheckOptions {
   timeoutMs?: number;
   settleMs?: number;
   platform?: string;
+  /** A log line to wait for, after one plain request where it has not appeared (see `ProbeOptions`). */
+  awaitOutput?: RegExp;
 }
+
+/** The probe self-test's line in the app's log, which `probeProof` reads. */
+export const SELF_TEST_LINE = /\[patchstack\] probe self-test: [a-z_]+\b/;
 
 /** What `--check --runtime` says in a Next.js app, whose server it cannot start as one process. */
 export const NEXT_RUNTIME_NOTE =
@@ -65,6 +70,7 @@ export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions 
     timeoutMs: options.timeoutMs,
     settleMs: options.settleMs,
     platform: options.platform,
+    awaitOutput: options.awaitOutput,
   });
 
   return { ...result, entry: { file: relative(cwd, entry.file).replace(/\\/g, '/'), from: entry.from } };

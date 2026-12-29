@@ -412,7 +412,12 @@ the builder stage, and passes on a `node_modules` the final stage does not ship.
 `--runtime` also starts the app as `protect --check --runtime` does, and then the self-test line decides
 the probes: it exits 1 unless that says `working` (`partial`, `not_instrumented`, `hooks_missing` or no
 line all fail), and a `working` app whose files carry no probes on disk gets a `!` line, not a failure.
-Rules that cannot load fail either way. Zip archives under `dir` (zipped functions, such as
+Where the line is not in the log once the app answered the check, it sends one plain request (a guard
+built on its first request, such as `protectFetch`, logs it then) and waits a few seconds for it. Where it
+cannot start the app at all, the result rests on the files and the exit code is the one
+`protect --check --runtime` gives: `2` (could not be established) for a start script that is not
+`node <file>`, `0` with a note for Next.js, whose server it never starts; start the app yourself and look
+for `[patchstack] probe self-test: working` in its log. Rules that cannot load fail either way. Zip archives under `dir` (zipped functions, such as
 `.netlify/functions/*.zip`) are read in memory, their JavaScript checked like files, and a rules file
 zipped beside a guard counts as beside it.
 

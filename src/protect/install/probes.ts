@@ -1216,6 +1216,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         : stepIn === 'deno.json start'
           ? `set up. They are added to your dependencies each time the server starts (the deno.json start task runs \`probes instrument\`). ${now}`
           : `set up. They are added to your dependencies when the \`${stepIn}\` script runs. ${now}`;
+  const carriesNow = instrumented || (plugin && builtWithProbes(cwd)) || (pnp && hooks);
   return [
     ...(openNextCloudflare(cwd) && hasDependency(cwd, 'next')
       ? [step && typeof scripts[stepIn!] === 'string' && !/ --exclude next\b/.test(scripts[stepIn!] as string)
@@ -1240,9 +1241,10 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         said: 'before Next.js 15, add `experimental: { instrumentationHook: true }` to next.config, or the first request after a start is not checked.' }]
       : []),
     ...mechanismCheck(cwd, scripts, stepIn, pnp && hooks),
-    { group: 'probes', label: 'node_modules carries probes now', ok: instrumented || (plugin && builtWithProbes(cwd)) || (pnp && hooks), optional: true,
+    // Worded for the state it reports, so a `!` line says what is missing rather than what is there.
+    { group: 'probes', label: carriesNow ? 'node_modules carries probes now' : 'node_modules carries no probes yet', ok: carriesNow, optional: true,
       hint: plugin
-        ? 'not yet: the next build adds them (a build with the plugin writes patchstack-probes.json beside its output)'
+        ? 'the next build adds them (a build with the plugin writes patchstack-probes.json beside its output)'
         : stepIn === 'postinstall' && yarnClassic(cwd)
           ? 'Yarn 1 runs postinstall only on an install that changes something: run `npx @patchstack/connect probes instrument` now'
           : 'they are added by the next install or build; run `npx @patchstack/connect probes instrument` to add them now',

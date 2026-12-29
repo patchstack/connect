@@ -123,7 +123,7 @@ import {
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
-import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
+import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode, SELF_TEST_LINE } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
 import { getStringFlag } from './flags.js';
@@ -3097,16 +3097,27 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     const report = verifyProbes(dir);
     // With --runtime the started app's self-test decides the probes: only `working` passes. The static
     // lines are read in its light, since probes the guard adds as the app loads are on no file.
+    // Where this cannot start the app (Next.js, a start script that is not `node <file>`), the started app
+    // has nothing to say: the result rests on the files, and, as for `protect --check --runtime`, an app
+    // this could not start is `2` (could not be established), and one it never starts (Next.js) is `0`.
     let selfTest: string | null | undefined;
     let runtimeLines: string[] = [];
+    let unestablished: 0 | 2 | null = null;
     if (args.flags.get('runtime') === true) {
-      const runtimeReport = await runRuntimeCheck(dir);
+      const runtimeReport = await runRuntimeCheck(dir, { awaitOutput: SELF_TEST_LINE });
       runtimeLines = ['', ...formatRuntimeCheck(runtimeReport)];
-      selfTest = probeProof(runtimeReport.output).selfTest;
-      if (selfTest === null) runtimeLines.push('probe self-test: no line in the app\'s output ✗');
+      const found = probeProof(runtimeReport.output).selfTest;
+      if (found === null && runtimeReport.outcome === 'unavailable') {
+        unestablished = runtimeExitCode(runtimeReport) === 0 ? 0 : 2;
+        runtimeLines.push('probe self-test: not read, since the app was not started here; the result below rests on the files. Start the app yourself and look for `[patchstack] probe self-test: working` in its log');
+      } else {
+        selfTest = found;
+        if (selfTest === null) runtimeLines.push('probe self-test: no line in the app\'s output, after a request to it ✗');
+      }
     }
     for (const line of [...formatProbeVerify(report, selfTest), ...runtimeLines, probeVerifyVerdict(report, selfTest)]) console.log(line);
-    return probeVerifyPassed(report, selfTest) ? 0 : 1;
+    if (!probeVerifyPassed(report, selfTest)) return 1;
+    return unestablished ?? 0;
   }
   if (action === 'lint') {
     // A probe rule file: a list of rules, a rule bundle carrying them in `probes`, or one rule.

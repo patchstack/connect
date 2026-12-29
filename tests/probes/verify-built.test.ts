@@ -228,6 +228,58 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     }
   });
 
+  /** An unbundled app whose guard adds the probes at load time (static verify passes), started by `server.js`. */
+  function hooksApp(dir: string, server: string, manifest: Record<string, unknown> = {}): void {
+    app(dir, '');
+    rmSync(join(dir, 'patchstack', 'guard.mjs'));
+    cpSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.cjs'), join(dir, 'patchstack', 'guard.cjs'));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, main: 'server.js', scripts: { start: 'node server.js', postinstall: 'patchstack-connect probes instrument --best-effort' }, dependencies: { '@patchstack/connect': '*', 'tiny-dep': '1.0.0' }, ...manifest }));
+    writeFileSync(join(dir, 'server.js'), server);
+  }
+
+  it('with --runtime, sends a request and reads a self-test line the app logs only then', () => {
+    const { dir, remove } = scratchDir('verify-runtime-lazy');
+    try {
+      // A guard built on its first request (as `protectFetch` is) logs the self-test only once one arrives.
+      hooksApp(dir, [
+        'let seen = 0;',
+        "require('node:http').createServer((req, res) => {",
+        "  if (++seen === 2) console.log('[patchstack] probe self-test: working (canary probe fired)');",
+        "  res.end('ok');",
+        '}).listen(Number(process.env.PORT) || 3000);',
+      ].join('\n'));
+      const run = cli(['probes', 'verify', dir, '--runtime']);
+      expect(run.stdout).toContain('probe self-test: working ✓');
+      expect(run.status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
+  it('with --runtime, rests on the files where it cannot start the app, as protect --check --runtime does', () => {
+    const { dir, remove } = scratchDir('verify-runtime-unstartable');
+    try {
+      const server = "require('node:http').createServer((req, res) => res.end('ok')).listen(Number(process.env.PORT) || 3000);";
+      // A start script that is not `node <file>`: could not be established, exit 2, not a failure.
+      hooksApp(dir, server, { scripts: { start: 'npm run build && node server.js', postinstall: 'patchstack-connect probes instrument --best-effort' } });
+      const chained = cli(['probes', 'verify', dir, '--runtime']);
+      expect(chained.stdout).toContain('probe self-test: not read, since the app was not started here');
+      expect(chained.stdout).toContain('probes verified ✓');
+      expect(chained.status).toBe(2);
+      // Next.js, which this never starts: the note, and exit 0.
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { start: 'next start', postinstall: 'patchstack-connect probes instrument --best-effort' }, dependencies: { '@patchstack/connect': '*', 'tiny-dep': '1.0.0', next: '15.0.0' } }));
+      const next = cli(['probes', 'verify', dir, '--runtime']);
+      expect(next.stdout).toContain('not available for Next.js');
+      expect(next.status).toBe(0);
+      // Files that fail still fail.
+      rmSync(join(dir, 'patchstack', 'rules.json'));
+      expect(cli(['probes', 'verify', dir, '--runtime']).status).toBe(1);
+    } finally {
+      remove();
+    }
+  });
+
   it('reads the JavaScript inside zipped functions, and the rules file zipped beside a guard', async () => {
     const out = await bundle('build-zip-source', [patchstackProbesEsbuild({ include: ['*'] })]);
     const functions = join(scratch.dir, '.netlify', 'functions');

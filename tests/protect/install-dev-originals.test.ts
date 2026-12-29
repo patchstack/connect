@@ -33,7 +33,7 @@ describe('a Vite dev server beside a server in one package', () => {
       expect(text(dir, 'vite.config.mjs')).toContain('plugins: [react(), patchstackProbeOriginals()]');
       expect(JSON.parse(text(dir, 'package.json')).scripts.build).toMatch(/vite build && patchstack-connect probes instrument/);
       // The build script adds the probes, not the plugin, which only reads the originals.
-      const carries = probeChecks(dir, false).find((check) => check.label === 'node_modules carries probes now');
+      const carries = probeChecks(dir, false).find((check) => check.label.startsWith('node_modules carries'));
       expect(carries?.said).toMatch(/the build script runs `probes instrument`/);
       expect(carries?.hint).not.toMatch(/plugin/);
       // Again: nothing changes.
