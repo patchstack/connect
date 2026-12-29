@@ -16,9 +16,15 @@ import { basename, dirname, join, relative } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
+import { resolveEntry } from '../protect/install/runtime/entry.js';
 
 export interface ProbeVerifyReport {
   dir: string;
+  /**
+   * The file the start script runs (`node <file>`), where it is a bundle of dependencies outside
+   * node_modules: the server runs that, so probes in node_modules do not reach the packages inside it.
+   */
+  entryBundle?: { file: string; packages: string[]; instrumented: boolean };
   /** Files read (JavaScript only). */
   files: number;
   /** Instrumented packages, Connect's canary left out, with the number of instrumented files of each. */
@@ -152,6 +158,29 @@ export function readZip(path: string, maxScripts = Infinity): Map<string, string
     return null;
   }
   return out;
+}
+
+/** A bundler's note of the dependency each part of a bundle came from (esbuild's comments, webpack's module ids). */
+const BUNDLED_FROM = /(?:^\s*\/\/ |["'`]\.\/)node_modules\/((?:@[^/\s"'`]+\/)?[^/\s"'`]+)\//gm;
+
+/**
+ * The start script's entry, where it is a bundle that carries dependencies (named by the bundler's notes)
+ * outside node_modules; null for any other entry, or where the bundler left no notes (minified output).
+ */
+function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
+  try {
+    const entry = resolveEntry(dir);
+    if (entry.kind !== 'entry') return null;
+    const rel = relative(dir, entry.file).split('\\').join('/');
+    if (rel.startsWith('..') || rel.split('/').includes('node_modules') || statSync(entry.file).size > MAX_BYTES) return null;
+    const source = readFileSync(entry.file, 'utf8');
+    const packages = [...new Set([...source.matchAll(BUNDLED_FROM)].map((m) => m[1]!))].filter((name) => name !== PROBE_CANARY.name).sort();
+    if (packages.length === 0) return null;
+    const registered = [...source.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
+    return { file: rel, packages, instrumented: registered };
+  } catch {
+    return null;
+  }
 }
 
 /** The package names the app's `probes instrument --include` names, among those it depends on directly. */
@@ -289,6 +318,8 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
   report.canary = canaryInstrumented ? 'instrumented' : canarySeen ? 'not_instrumented' : 'absent';
   report.loadTimeHooks = guardWithHooks && hooksShipped && hooksEnabled(dir);
   report.includedMissing = includedDependencies(dir).filter((name) => !report.packages.has(name));
+  const bundle = entryBundle(dir);
+  if (bundle !== null) report.entryBundle = bundle;
   return report;
 }
 
@@ -297,7 +328,9 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
  * app logged, `--runtime`), that decides the probes: only `working` passes, whatever is on disk.
  */
 export function probeVerifyPassed(report: ProbeVerifyReport, selfTest?: string | null): boolean {
-  const rules = report.rules.every((r) => r.ok);
+  // A bundled entry without probes fails whatever else passes: the canary the self-test calls can come
+  // from node_modules while the server runs the bundle.
+  const rules = report.rules.every((r) => r.ok) && report.entryBundle?.instrumented !== false;
   if (selfTest !== undefined) return rules && selfTest === 'working';
   const onDisk = report.packages.size > 0 && report.canary !== 'not_instrumented';
   return (onDisk || report.loadTimeHooks) && rules;
@@ -340,6 +373,13 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
     lines.push('  ? no Patchstack guard found here: the fallback rules were not checked');
   } else {
     for (const rules of report.rules) lines.push(`  ${rules.ok ? '✓' : '✗'} fallback rules for ${rules.file}: ${rules.how}`);
+  }
+  const bundle = report.entryBundle;
+  if (bundle !== undefined) {
+    const shown = `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}`;
+    lines.push(bundle.instrumented
+      ? `  ✓ the start script's entry ${bundle.file} is a bundle, and carries probes (${shown})`
+      : `  ✗ the start script's entry ${bundle.file} bundles ${shown} without probes: the server runs that file, not node_modules — add a Connect build plugin to the bundler config`);
   }
   return lines;
 }

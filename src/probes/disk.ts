@@ -21,6 +21,7 @@
 // originals back for browser builds, from the journal; a file that carries the transform's header and
 // whose original is not there fails the build, with the way to recover (`probes restore`). Other bundlers
 // should run before `probes instrument`.
+import { ruleProbePackages } from './rule-files.js';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   appendFileSync,
@@ -114,6 +115,8 @@ export interface DiskProbeOptions {
    * so a run for one leaves out nothing another needs.
    */
   appDir?: string | readonly string[];
+  /** For tests: the packages the app's probe rules target, instead of reading its rules files. */
+  rulePackages?: readonly string[];
   /** Report what would change without writing anything. */
   dryRun?: boolean;
   /**
@@ -195,11 +198,16 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   for (const root of roots) {
     // The default set: the production dependencies, framework internals left out unless named.
     const production = productionPackages(root, options.appDir);
-    const include = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
+    // The packages the app's probe rules target (bundled beside its guard, or cached from Patchstack) are
+    // instrumented whatever the include says, at the advisory tier: a rule finds probes where it applies.
+    const rulePackages = options.rulePackages ?? ruleProbePackages(typeof options.appDir === 'object' ? options.appDir : [options.appDir ?? dirname(root)]);
+    const given = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
       ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
       : options.include;
-    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*'], advisories);
-    const patches = patchSiteFilter(patchSites, advisories);
+    const include = Array.isArray(given) && rulePackages.length > 0 ? [...new Set([...given, ...rulePackages])] : given;
+    const tiered = [...new Set([...advisories, ...rulePackages])];
+    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*'], tiered);
+    const patches = patchSiteFilter(patchSites, tiered);
     const release = options.dryRun ? () => {} : lock(root);
     try {
       if (!options.dryRun) mkdirSync(join(root, DISK_JOURNAL_DIR), { recursive: true });

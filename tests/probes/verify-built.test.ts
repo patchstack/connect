@@ -301,6 +301,40 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     }
   });
 
+  it('fails at the project root where the start script runs a bundle whose dependencies carry no probes', async () => {
+    const { dir, remove } = scratchDir('verify-entry-bundle');
+    try {
+      app(dir, GUARD_BESIDE);
+      writeFileSync(join(dir, 'entry.mjs'), "import { shout } from 'tiny-dep';\nconsole.log(shout('ok'));\n");
+      const esbuild = await import('esbuild');
+      const build = (outfile: string, plugins: unknown[]) => esbuild.build({
+        entryPoints: [join(dir, 'entry.mjs')], bundle: true, platform: 'node', format: 'cjs', target: 'node22',
+        outfile: join(dir, outfile), absWorkingDir: dir, logLevel: 'silent', external: ['typescript'], plugins: plugins as never[],
+      });
+      // Both built from the original files, before anything is instrumented on disk.
+      await build('dist/server.cjs', []);
+      await build('dist-probes/server.cjs', [patchstackProbesEsbuild({ include: ['*'] })]);
+      instrumentOnDisk(dir, {});
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { start: 'node dist/server.cjs' } }));
+      // node_modules carries probes, and the server runs the bundle, which does not.
+      const report = verifyProbes(dir);
+      expect(report.packages.has('tiny-dep')).toBe(true);
+      expect(report.entryBundle).toEqual({ file: 'dist/server.cjs', packages: ['tiny-dep'], instrumented: false });
+      expect(probeVerifyPassed(report)).toBe(false);
+      expect(probeVerifyPassed(report, 'working')).toBe(false);
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("✗ the start script's entry dist/server.cjs bundles tiny-dep without probes");
+      expect(run.status).toBe(1);
+      // The same bundle built with the plugin passes.
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { start: 'node dist-probes/server.cjs' } }));
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist-probes/server.cjs', packages: ['tiny-dep'], instrumented: true });
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
   it('reads the JavaScript inside zipped functions, and the rules file zipped beside a guard', async () => {
     const out = await bundle('build-zip-source', [patchstackProbesEsbuild({ include: ['*'] })]);
     const functions = join(scratch.dir, '.netlify', 'functions');
