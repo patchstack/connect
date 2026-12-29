@@ -278,8 +278,9 @@ An authenticated rules fetch carries these probe headers unless probes are off (
   reads their source text (listed in the probe map with `reason: "source-read"`). `site=` names the sources that gave the site its hostnames and values (`site=bundle+vercel+local`,
   `values:bundle`, `values:local`), or `site=none`: with none, a check on `$site.hosts` is inconclusive.
   A guard created with `reportDetections: false` sends the counts and the digest without the list.
-  `selftest=working|partial|not_instrumented|hooks_missing`, `stale=N` and `preloaded=N` (packages loaded before
-  the guard's load-time hooks, with no probes) follow the counts (and `reason=`)
+  `selftest=working|partial|not_instrumented|hooks_missing`, `stale=N`, `preloaded=N` (packages loaded before
+  the guard's load-time hooks, with no probes) and `unprobed_rule_pkgs=N` (packages probe rules target that
+  loaded without probes) follow the counts (and `reason=`)
   once the guard has them (see Proof that probes are in place); a reader ignores keys it does not know.
 - An update the guard refuses for its request rules still applies its probe rules (validated one by one),
   its site values and its `probes_off` switch. The guard keeps them in its rule cache beside the request
@@ -370,8 +371,9 @@ canary once with an observer on its probe and logs one line, `[patchstack] probe
   path (no build plugin in the server bundle, no `probes instrument`, no load-time hooks).
 - `hooks_missing`: it carries a probe, but the probe globals were never set up in this process.
 - `partial`: working, but the guard's load-time hooks counted packages that loaded before them and carry
-  no probes (see "How probes get into the production build"): the guard's import is not first in the
-  entry, or an ES module entry imports them statically.
+  no probes, or that probe rules target and loaded without probes (see "How probes get into the
+  production build"): the guard's import is not first in the entry, an ES module entry imports them
+  statically, or a rule arrived after its package loaded.
 
 The canary counts as no instrumented module, takes no probe rule, and is called once per process. It
 is not run during a Next.js build or off Node.
@@ -573,15 +575,21 @@ with `*` replaced by `profile:advisories`: the packages with advisories and the 
 frameworks among the production dependencies. Planning a file parses it, and on a read-only deploy every
 cold start plans again, so `*` would cost seconds and hundreds of MB on an app with a few dozen
 dependencies. `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override it, `*`
-included. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes
+included. They also instrument every package the probe rules the guard holds or fetches target
+(`probe.package`), as it loads from then on, and keep that list beside the plan cache
+(`rule-packages.json`), so the next start instruments those packages from the beginning. A rule whose
+package already loaded without probes is named once in the log (`[patchstack] probes: probe rules target
+N packages loaded without probes (…)`), counted as `unprobed_rule_pkgs=N` in the probe coverage, and
+turns the self-test to `partial`. On Node before 24, ES modules are instrumented off-thread from the
+include alone. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes
 set up, nothing instrumented on disk), `protect --check` names a CommonJS entry that loads a module above
 the guard: a ✗ that `--strict` fails on. Type-only imports, declarations and statements that load nothing
 do not count, nor do the environment loaders that stay above the guard. They cover the dependencies
 loaded after the guard: in a CommonJS entry, every later `require`; in an ES module entry, Node links the
-entry's static imports before the guard runs, so a package's own entry file loaded by a static import is
-missed while the files it loads lazily or with `require` get probes (88 of 89 Express 5 files), and a pure
-ES module package imported statically gets none. Once the entry has run, the guard counts the packages
-that loaded before its hooks and carry no probes: `preloaded=N` in the probe coverage, a line in the log
+entry's static imports before the guard runs, but compiles a CommonJS package it imports after the guard,
+so that package gets probes too, while a pure ES module package imported statically gets none. Once the entry has run, the guard counts the packages
+that loaded before its hooks and carry no probes, by package folder (a nested copy of the same name is
+another package): `preloaded=N` in the probe coverage, a line in the log
 (`[patchstack] probes: N packages loaded before the guard (…) have no probes; …`), and a line in `protect
 --check --runtime`. The self-test calls a canary loaded through the hooks, so it says `working` without
 the step, and `partial` where any package loaded before the hooks with no probes (`protect --check

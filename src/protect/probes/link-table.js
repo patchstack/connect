@@ -62,7 +62,9 @@ export function probeCoverage({ list: withList = true, site: siteSources = null 
   const staleness = recordedStaleness();
   // And how many packages loaded before the guard's load-time hooks went in, with no probes (`preloaded=N`).
   const preloaded = globalThis[Symbol.for('@patchstack/connect.probesPreloaded')];
-  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}${typeof preloaded === 'number' ? `;preloaded=${preloaded}` : ''}`;
+  // And how many packages the probe rules target loaded without probes (`unprobed_rule_pkgs=N`).
+  const unprobed = globalThis[Symbol.for('@patchstack/connect.unprobedRulePackages')];
+  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}${typeof preloaded === 'number' ? `;preloaded=${preloaded}` : ''}${typeof unprobed === 'number' ? `;unprobed_rule_pkgs=${unprobed}` : ''}`;
   if (!instrumentedCodePresent()) return `modules=0;reason=no-instrumented-code${proof}`;
   let found = null;
   try {

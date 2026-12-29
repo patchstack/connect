@@ -12,6 +12,7 @@ import {
   probeCapability,
 } from './link-table.js';
 import { probeRuntime } from './load.js';
+import { noteProbeRulePackages } from './rule-packages.js';
 import { environmentValue, switchSetting } from './switch.js';
 
 /** One detection per rule and probe in this window; later violations in it are counted into the next one. */
@@ -128,6 +129,7 @@ export function linkProbes(config, { onError, record, now = wallClock } = {}) {
       // No probe rules at all (`undefined`) says nothing about them: the ones running stay as they are, and
       // so does what was said about them. Only a list, `[]` too, replaces them.
       if (rules === undefined) return last;
+      noteProbeRulePackages(rules);
       // A guard in dry-run detects and never blocks; that holds for probes too.
       // Without `onProbe` or logging, events only feed the detection report, one per rule and probe a
       // minute: the runtime then skips building the rest.

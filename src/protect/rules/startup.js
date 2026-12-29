@@ -14,6 +14,7 @@
 import { probesSwitchedOff } from '../probes/core.js';
 import { startProbeRules, startProbeRulesAfter } from '../probes/link-startup.js';
 import { loadGuardHooks, loadProbeRuleValidator } from '../probes/load.js';
+import { noteProbeRulePackages } from '../probes/rule-packages.js';
 import { localSite, mergeSite, platformHosts, siteConfigIn } from '../probes/site-merge.js';
 import { heldProbeRules } from './source.js';
 import { nodeBuiltin } from './store.js';
@@ -32,7 +33,11 @@ export function startGuardProbeRules(options = {}) {
     // As the protection decides it (`startProbeRules` reads the environment and the bundle first): a
     // protection given no mode runs in dry-run.
     const mode = opts.mode === 'block' ? 'block' : 'dry-run';
-    const start = (bundle) => ({ bundles: bundle, options: { mode, site: siteOf(opts, bundle) } });
+    const start = (bundle) => {
+      // The packages its probe rules target get probes from the guard's load-time hooks as they load.
+      noteProbeRulePackages(bundle?.probes);
+      return { bundles: bundle, options: { mode, site: siteOf(opts, bundle) } };
+    };
     const held = heldProbeRules(opts);
     // Not where the probe state held says probes are off: the switch stops the transform too.
     if (held?.probes_off !== true) loadGuardHooks();

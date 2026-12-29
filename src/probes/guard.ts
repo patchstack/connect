@@ -21,11 +21,13 @@
 // an entry's static imports before the guard runs). Once the entry has run, the packages that loaded
 // before the hooks and carry no probes are counted (`preloaded=N` in the probe coverage) and named in one
 // line of the log, and the probe self-test says `partial`. Never throws: a server starts whatever happens here.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { installProbeHooks, seenByProbeHooks, wantedName, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
+import { addProbePackages, includedName, installProbeHooks, seenByProbeHooks, seenFiles, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
+import { packageFileOf } from './build.js';
+import { loadTimeCacheDir } from './plan-cache.js';
 import { probeSettings } from './settings.js';
 import { switchSetting } from '../protect/probes/switch.js';
 import { isInstrumented } from './transform.js';
@@ -35,6 +37,8 @@ const CANARY = Symbol.for('@patchstack/connect.probeCanary');
 const PRELOADED = Symbol.for('@patchstack/connect.probesPreloaded');
 const HOOKED = Symbol.for('@patchstack/connect.probeHooksInstalled');
 const COUNT = Symbol.for('@patchstack/connect.countProbesPreloaded');
+const RULE_PACKAGES = Symbol.for('@patchstack/connect.probeRulePackages');
+const UNPROBED = Symbol.for('@patchstack/connect.unprobedRulePackages');
 
 function readManifest(dir: string): Record<string, unknown> | null {
   try {
@@ -108,8 +112,11 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
     returnProbes: settings.returnProbes,
     patchSites: settings.patchSites,
   };
+  // The packages the probe rules of earlier starts targeted, from the start.
+  addProbePackages(readRulePackages(dir));
   const result = installProbeHooks(options);
   if (!result.installed) return result;
+  Object.defineProperty(globalThis, RULE_PACKAGES, { value: (names: unknown) => noteRulePackages(names, dir), configurable: true });
   // Dependencies are instrumented as they load: nothing on disk goes stale for the staleness check.
   Object.defineProperty(globalThis, HOOKED, { value: true, configurable: true });
   freshCanary();
@@ -152,14 +159,6 @@ function freshCanary(): void {
   }
 }
 
-/** The package an instrumented module's probe prefix (`name@version:file:`) names. */
-function prefixPackage(prefix: unknown): string | null {
-  if (typeof prefix !== 'string') return null;
-  const id = prefix.slice(0, prefix.indexOf(':'));
-  const at = id.lastIndexOf('@');
-  return at > 0 ? id.slice(0, at) : null;
-}
-
 /** The packages the entry file (an ES module) imports by a static `import`, type-only imports left out. */
 function entryImports(): string[] {
   const entry = process.argv[1];
@@ -185,26 +184,64 @@ export function importedPackages(source: string): string[] {
   return [...names];
 }
 
+/** The folder of the dependency `file` belongs to, with the package's name. */
+function packageRoot(file: string): { name: string; root: string } | null {
+  const found = packageFileOf(file);
+  if (found === null) return null;
+  const path = file.replace(/\\/g, '/');
+  return { name: found.name, root: path.slice(0, path.length - found.rel.length) };
+}
+
+/** The folder `name` resolves to from `dir`, as Node looks it up, or null. */
+function packageDir(dir: string, name: string): string | null {
+  for (let at = dir; ; at = dirname(at)) {
+    const candidate = join(at, 'node_modules', name);
+    if (existsSync(candidate)) {
+      try {
+        return realpathSync(candidate);
+      } catch {
+        return null;
+      }
+    }
+    if (dirname(at) === at) return null;
+  }
+}
+
 /**
- * The packages loaded before the hooks went in that carry no probes: files in the CommonJS cache the hooks
- * were never handed, and packages the entry imports statically, less every package with an instrumented
- * module in the registry. Counted for the probe coverage, and named once in the log.
+ * The packages `wanted` selects that loaded without probes, by folder (a nested copy of the same name is
+ * another package): files in the CommonJS cache from a folder the hooks were handed no file of, and the
+ * packages the entry imports statically. Their names.
+ */
+function unprobedPackages(wanted: (file: string) => string | null): string[] {
+  const covered = new Set<string>();
+  for (const file of seenFiles()) {
+    const found = packageRoot(file);
+    if (found) covered.add(found.root);
+  }
+  const missed = new Map<string, string>();
+  const cache = createRequire(join(process.cwd(), 'noop.js')).cache;
+  for (const file of Object.keys(cache)) {
+    if (!/[\\/]node_modules[\\/]/.test(file) || !/\.(?:c|m)?js$/.test(file) || seenByProbeHooks(file)) continue;
+    const found = packageRoot(file);
+    if (found && !covered.has(found.root) && wanted(file) !== null) missed.set(found.root, found.name);
+  }
+  const entry = process.argv[1];
+  for (const name of typeof entry === 'string' ? entryImports() : []) {
+    const dir = packageDir(dirname(entry!), name);
+    if (dir === null) continue;
+    const root = `${dir.replace(/\\/g, '/')}/`;
+    if (!covered.has(root) && wanted(join(dir, 'index.js')) !== null) missed.set(root, name);
+  }
+  return [...new Set(missed.values())].sort();
+}
+
+/**
+ * The packages loaded before the hooks went in that carry no probes, less every package folder the hooks
+ * instrumented a file of. Counted for the probe coverage, and named once in the log.
  */
 function reportPreloaded(options: ProbeHookOptions): number {
   try {
-    const registry = (globalThis as { __patchstack_probes?: { m?: unknown[] } }).__patchstack_probes;
-    const covered = new Set((registry?.m ?? []).map((entry) => prefixPackage(Array.isArray(entry) ? entry[2] : null)));
-    const loaded = new Set<string>();
-    const cache = createRequire(join(process.cwd(), 'noop.js')).cache;
-    for (const file of Object.keys(cache)) {
-      if (!/[\\/]node_modules[\\/]/.test(file) || !/\.(?:c|m)?js$/.test(file) || seenByProbeHooks(file)) continue;
-      const name = wantedName(file, options);
-      if (name !== null) loaded.add(name);
-    }
-    for (const name of entryImports()) {
-      if (wantedName(join(dirname(process.argv[1]!), 'node_modules', name, 'index.js'), options) !== null) loaded.add(name);
-    }
-    const missed = [...loaded].filter((name) => !covered.has(name)).sort();
+    const missed = unprobedPackages((file) => includedName(file, options));
     Object.defineProperty(globalThis, PRELOADED, { value: missed.length, configurable: true });
     if (missed.length === 0) return 0;
     const shown = missed.slice(0, 8).join(', ') + (missed.length > 8 ? ', …' : '');
@@ -215,5 +252,60 @@ function reportPreloaded(options: ProbeHookOptions): number {
     return missed.length;
   } catch {
     return 0; // nothing counted
+  }
+}
+
+/** Where the packages the probe rules target are kept between starts, beside the plan cache. */
+const rulePackagesFile = (dir: string) => join(loadTimeCacheDir(dir), 'rule-packages.json');
+
+function readRulePackages(dir: string): string[] {
+  try {
+    const list = JSON.parse(readFileSync(rulePackagesFile(dir), 'utf8')) as unknown;
+    return Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').slice(0, 1000) : [];
+  } catch {
+    return [];
+  }
+}
+
+const rulePackages = new Set<string>();
+const saidUnprobed = new Set<string>();
+
+/**
+ * The packages the probe rules the guard holds or fetched target (`probe.package`): instrumented from now
+ * on, kept for the next start, and those already loaded without probes counted (`unprobed_rule_pkgs=N` in
+ * the probe coverage) and named once in the log. The count; the guard's self-test says `partial` above 0.
+ */
+function noteRulePackages(names: unknown, dir: string): number {
+  try {
+    const list = Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string' && name !== '') : [];
+    const fresh = list.filter((name) => !rulePackages.has(name));
+    if (fresh.length > 0) {
+      for (const name of fresh) rulePackages.add(name);
+      addProbePackages(fresh);
+      const kept = new Set([...readRulePackages(dir), ...fresh]);
+      try {
+        mkdirSync(loadTimeCacheDir(dir), { recursive: true });
+        writeFileSync(rulePackagesFile(dir), JSON.stringify([...kept].sort()));
+      } catch {
+        // Kept for this process only.
+      }
+    }
+    const targeted = new Set(list);
+    const missed = unprobedPackages((file) => {
+      const found = packageFileOf(file);
+      return found !== null && targeted.has(found.name) ? found.name : null;
+    });
+    Object.defineProperty(globalThis, UNPROBED, { value: missed.length, configurable: true });
+    const news = missed.filter((name) => !saidUnprobed.has(name));
+    if (news.length > 0) {
+      for (const name of news) saidUnprobed.add(name);
+      console.warn(
+        `[patchstack] probes: probe rules target ${news.length} package${news.length === 1 ? '' : 's'} loaded without probes (${news.slice(0, 8).join(', ')}${news.length > 8 ? ', …' : ''}); ` +
+          'they get probes from the next start, or now with `npx @patchstack/connect probes instrument` after install',
+      );
+    }
+    return missed.length;
+  } catch {
+    return 0;
   }
 }
