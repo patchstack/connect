@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
-import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { recordRulesFile } from '../rules-record.js';
 
@@ -82,13 +82,33 @@ export function nextRouteFiles(cwd: string): string[] {
   return routes(cwd).files.map((file) => file.split(sep).join('/'));
 }
 
-// URL-normalization overrides and custom routing need framework-specific review before widening.
-function customRouting(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>): boolean {
-  return ['js', 'mjs', 'ts', 'cjs'].some(ext => {
-    const file = join(cwd, `next.config.${ext}`);
-    return existsSync(file) && !standardNextRouting(ts, file, read(file));
-  });
+/**
+ * What the Next.js config says about routing, read without running it. `custom`: it names an option that
+ * changes the paths middleware sees (URL-normalization overrides and custom routing need framework-specific
+ * review before widening). `unreadable`: it names none, but is not a plain literal (a plugin wraps it, or
+ * it takes values from elsewhere), so what it ends up with is not established. Null: a plain config.
+ */
+function nextRouting(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>): { kind: 'custom'; file: string; key: string } | { kind: 'unreadable'; file: string } | null {
+  let unreadable: string | null = null;
+  for (const ext of ['js', 'mjs', 'ts', 'cjs']) {
+    const name = `next.config.${ext}`;
+    const file = join(cwd, name);
+    if (!existsSync(file)) continue;
+    const source = read(file);
+    if (standardNextRouting(ts, file, source)) continue;
+    const key = nextRoutingKey(ts, file, source);
+    if (key !== null) return { kind: 'custom', file: name, key };
+    unreadable ??= name;
+  }
+  return unreadable === null ? null : { kind: 'unreadable', file: unreadable };
 }
+
+function customRouting(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>): boolean {
+  return nextRouting(cwd, ts)?.kind === 'custom';
+}
+
+const routingReview = (file: string) =>
+  `${file} is not a plain object this can read without running it (a plugin wraps it, or it takes values from elsewhere): check by hand that it does not set basePath, i18n, skipMiddlewareUrlNormalize, skipProxyUrlNormalize or pageExtensions, which change the paths the middleware sees`;
 
 function sharedGuardPresent(file: string): boolean {
   if (!existsSync(file)) return false;
@@ -170,6 +190,8 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     }
   }
 
+  const routing = ts ? nextRouting(cwd, ts) : null;
+  if (routing?.kind === 'unreadable') log(`the guard's catch-all matcher assumes standard routing: ${routingReview(routing.file)}`);
   const inventory = routes(cwd);
   for (const file of inventory.files) {
     const source = read(join(cwd, file));
@@ -213,7 +235,8 @@ function verify(cwd: string): VerifyResult {
   const legacy = source.includes('#region patchstack-next (')
     && source.includes('await protection.fetchGuard()(request)') && source.includes('if (blocked) return blocked')
     && source.includes('matcher: "/:path*"');
-  const composed = ts && shared && !customRouting(cwd, ts) && nextSourceWired(ts, mw.relFile, source, importFrom(mw.relFile, mw.guard));
+  const routing = ts ? nextRouting(cwd, ts) : null;
+  const composed = ts && shared && routing?.kind !== 'custom' && nextSourceWired(ts, mw.relFile, source, importFrom(mw.relFile, mw.guard));
   const present = !!(legacy || composed);
   const rulesPresent = existsSync(join(cwd, mw.rules));
   const inventory = routes(cwd);
@@ -229,7 +252,12 @@ function verify(cwd: string): VerifyResult {
     wired: present && rulesPresent,
     checks: [
       { label: 'Next middleware request guard has a catch-all matcher', ok: present,
-        hint: `run \`patchstack-connect protect\`; review any unsupported middleware shape in ${mw.relFile}` },
+        hint: routing?.kind === 'custom'
+          ? `${routing.file} sets ${routing.key}, which changes the paths the middleware sees: wire the guard into ${mw.relFile} by hand for that routing`
+          : `run \`patchstack-connect protect\`; review any unsupported middleware shape in ${mw.relFile}` },
+      ...(routing?.kind === 'unreadable'
+        ? [{ label: 'Next.js config routing options read', ok: false, optional: true, hint: routingReview(routing.file) }]
+        : []),
       { label: 'fallback rules co-located with the guard', ok: rulesPresent, hint: 'run `patchstack-connect protect`' },
       { label: `App Router request/response wiring: ${inventory.files.length - missing.length}/${inventory.files.length} route files`,
         ok: missing.length === 0 && !inventory.incomplete, optional: true,

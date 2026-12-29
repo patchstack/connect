@@ -97,9 +97,34 @@ export function standardNextRouting(ts: Compiler, file: string, source: string):
     return false;
   };
   if (!literal(target) || ![...objects.values()].every(literal)) return false;
-  return target.properties.every(p => p.name && !['basePath', 'i18n', 'skipMiddlewareUrlNormalize', 'skipProxyUrlNormalize', 'pageExtensions', '__proto__'].includes(
+  return target.properties.every(p => p.name && !ROUTING_KEYS.includes(
     ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) ? p.name.text : '',
   ));
+}
+
+/** The config options that change the paths middleware sees, which a guard's catch-all matcher relies on. */
+export const ROUTING_KEYS = ['basePath', 'i18n', 'skipMiddlewareUrlNormalize', 'skipProxyUrlNormalize', 'pageExtensions', '__proto__'];
+
+/**
+ * A routing option the config names anywhere in its own source (a key of any object, or a property it
+ * sets), read without running it; null where it names none or does not parse. What a config takes from
+ * another module or a plugin adds is not seen here.
+ */
+export function nextRoutingKey(ts: Compiler, file: string, source: string): string | null {
+  const sf = parse(ts, file, source);
+  if (!sf) return null;
+  let found: string | null = null;
+  const nameOf = (name: tsType.Node | undefined): string | null =>
+    name && (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) && ROUTING_KEYS.includes(name.text) ? name.text : null;
+  const visit = (node: tsType.Node): void => {
+    if (found) return;
+    if (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node) || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node)) found = nameOf(node.name);
+    else if (ts.isPropertyAccessExpression(node)) found = nameOf(node.name);
+    else if (ts.isElementAccessExpression(node)) found = nameOf(node.argumentExpression);
+    if (!found) ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return found;
 }
 
 const PROBES_WRAPPER = 'withPatchstackProbes';

@@ -199,6 +199,40 @@ async function rewrite(request: Request) {
     expect(runVerify(dir).wired).toBe(false);
   });
 
+  it('wires behind a config a plugin wraps, and asks for its routing options to be checked by hand', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const dir = fixture();
+    put(dir, 'middleware.ts', source);
+    put(dir, 'next.config.ts', `import { withPlugin } from 'some-next-plugin';
+import path from 'path';
+const nextConfig = { webpack: (config) => config, turbopack: { root: path.resolve('.') } };
+export default withPlugin(nextConfig, { devBundleServerPackages: false });`);
+    runProtect(dir);
+    expect(read(dir, 'middleware.ts')).not.toBe(source);
+    const report = runVerify(dir);
+    expect(report.wired).toBe(true);
+    expect(report.checks.find(c => c.label.includes('catch-all matcher'))).toMatchObject({ ok: true });
+    expect(report.checks.find(c => c.label === 'Next.js config routing options read')).toMatchObject({ ok: false, optional: true });
+    expect(report.checks.find(c => c.label === 'Next.js config routing options read')!.hint).toMatch(/next\.config\.ts is not a plain object.*basePath/);
+  });
+
+  it('names a routing option inside a wrapped or changed config as the reason it is not wired', () => {
+    for (const config of [
+      `export default withPlugin({ webpack: (c) => c, basePath: '/app' });`,
+      `const config = { webpack: (c) => c }; config.i18n = { locales: ['en'], defaultLocale: 'en' }; export default config;`,
+    ]) {
+      const dir = fixture();
+      put(dir, 'middleware.ts', source);
+      put(dir, 'next.config.mjs', config);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      runProtect(dir);
+      expect(read(dir, 'middleware.ts')).toBe(source);
+      const report = runVerify(dir);
+      expect(report.wired).toBe(false);
+      expect(report.checks.find(c => c.label.includes('catch-all matcher'))!.hint).toMatch(/next\.config\.mjs sets (?:basePath|i18n), which changes the paths/);
+    }
+  });
+
   it('only widens statically understood framework configuration', () => {
     expect(standardNextRouting(ts, 'next.config.ts', `import type { NextConfig } from 'next';
 const config = { reactStrictMode: true, images: { domains: ['images.example'] } } satisfies NextConfig;
