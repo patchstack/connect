@@ -2,7 +2,7 @@
 // Runs the request-phase WAF (+ egress SSRF) and screens the response body/headers for every request.
 // If you already have middleware, compose them with `sequence()` from "astro:middleware".
 import type { MiddlewareHandler } from "astro";
-import { createProtection } from "@patchstack/connect/protect";
+import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./patchstack.rules.json";
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
@@ -67,6 +67,9 @@ function psStepAside(err: unknown) {
 }
 // #region patchstack-astro (managed by patchstack-connect protect — do not edit)
 export const onRequest: MiddlewareHandler = async (context, next) => {
+  // The answer to `protect --check --runtime`, which proves a request reaches this middleware.
+  const answered = await sentinelAnswer(context.request.headers.get(VERIFY_HEADER));
+  if (answered) return new Response(answered, { headers: { "content-type": "text/plain" } });
   const protection = await getProtection().catch(psStepAside);
   if (!protection) return next();
   const blocked = await protection.fetchGuard()(context.request);

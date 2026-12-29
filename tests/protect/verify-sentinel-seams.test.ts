@@ -113,6 +113,27 @@ const SEAMS: Record<string, Drive> = {
   'fastify-plugin.cjs#patchstackFastify': fastifySeam,
 };
 
+/** A request a framework hands its middleware, with the challenge on it. */
+const challenged = () => new Request('https://app.example.com/', { headers: { [VERIFY_HEADER]: CHALLENGE } });
+const appResponse = (ranHandler: () => void) => async () => {
+  ranHandler();
+  return new Response('the app answered', { status: 200 });
+};
+const bodyOf = async (answer: unknown) => (answer instanceof Response ? (await answer.text()).trim() : typeof answer === 'string' ? answer.trim() : null);
+
+/** The framework seams: SvelteKit's `handle`, Astro's `onRequest`, React Router's root middleware, Nuxt's event handler. */
+const FRAMEWORK_SEAMS: Record<string, Drive> = {
+  'sveltekit-hooks.ts#handle': async (api, ran) => bodyOf(await api.handle({ event: { request: challenged() }, resolve: appResponse(ran) })),
+  'astro-middleware.ts#onRequest': async (api, ran) => bodyOf(await api.onRequest({ request: challenged() }, appResponse(ran))),
+  'react-router-guard.server.ts#patchstackRootMiddleware': async (api, ran) => bodyOf(await api.patchstackRootMiddleware({ request: challenged() }, appResponse(ran))),
+  // Nitro goes on to the route where the middleware returns nothing.
+  'nuxt-middleware.ts#default': async (api, ran) => {
+    const answer = await api.default({ method: 'GET', headers: challenged().headers, node: {} });
+    if (answer === undefined) ran();
+    return bodyOf(answer);
+  },
+};
+
 const dirs: string[] = [];
 
 afterEach(() => {
@@ -139,7 +160,7 @@ async function seamWith(name: string): Promise<Record<string, any>> {
   // A protection that answers everything, so "the seam answered" cannot be the protection answering.
   const protection =
     '{ express: () => (_req, _res, next) => next(), node: () => (_req, _res, next) => next(),' +
-    ' fetchGuard: () => async () => null, probeRequest: async (request, fn) => fn(), screenResponse: async (response) => response }';
+    ' fetchGuard: () => async () => null, probeRequest: async (request, fn) => fn(), screenResponse: async (response) => response, screenNodeResponse: () => {} }';
   writeFileSync(
     join(dir, stub),
     commonjs
@@ -158,11 +179,17 @@ async function seamWith(name: string): Promise<Record<string, any>> {
           `export const startGuardProbeRules = () => false;\n`,
   );
   writeFileSync(join(dir, 'rules.json'), RULES);
+  // Nitro's h3, as far as the Nuxt middleware uses it.
+  writeFileSync(join(dir, 'h3-stub.mjs'), 'export const defineEventHandler = (handler) => handler;\n'
+    + 'export const getRequestHeader = (event, name) => event.headers.get(name) ?? undefined;\n'
+    + 'export const getRequestURL = () => new URL("https://app.example.com/");\n'
+    + 'export const readRawBody = async () => undefined;\nexport const setResponseStatus = () => {};\nexport const setResponseHeader = () => {};\n');
   writeFileSync(join(dir, 'rules-stub.mjs'), `export default ${RULES};\n`);
 
   let source = readFileSync(new URL(name, TEMPLATE_DIR), 'utf8')
     .replace('"@patchstack/connect/protect"', JSON.stringify(`./${stub}`))
-    .replace(/from "\.\/(?:patchstack\.)?rules\.json"/, 'from "./rules-stub.mjs"');
+    .replace(/from "\.\/(?:patchstack\.)?rules\.json"/, 'from "./rules-stub.mjs"')
+    .replace('from "h3"', 'from "./h3-stub.mjs"');
   let file = join(dir, name);
   if (name.endsWith('.ts')) {
     source = transformSync(source, { loader: 'ts', format: 'esm' }).code;
@@ -190,7 +217,7 @@ describe('a verification request, at every seam a guard exposes', () => {
     expect(pairs).toHaveLength(18);
   });
 
-  for (const [pair, drive] of Object.entries(SEAMS)) {
+  for (const [pair, drive] of Object.entries({ ...SEAMS, ...FRAMEWORK_SEAMS })) {
     it(`${pair}: answers it, and the app never sees it`, async () => {
       vi.stubEnv('PATCHSTACK_VERIFY_CHALLENGE', CHALLENGE);
       let ranHandler = 0;

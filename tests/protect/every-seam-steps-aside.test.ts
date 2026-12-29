@@ -179,6 +179,7 @@ async function seamWith(name: string, factory = REJECTS): Promise<Record<string,
   writeFileSync(
     join(dir, 'h3-stub.mjs'),
     'export const defineEventHandler = (fn) => fn;\n' +
+      'export const getRequestHeader = (event, name) => event.headers?.[name];\n' +
       'export const getRequestURL = () => new URL("https://app.example.com/x");\n' +
       'export const readRawBody = async () => undefined;\n' +
       'export const setResponseStatus = () => {};\n' +

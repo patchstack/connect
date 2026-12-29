@@ -1,8 +1,8 @@
 // Patchstack runtime guard for Nuxt / Nitro — server middleware. Managed by `patchstack-connect protect`.
 // Screens requests and native Node responses (+ egress SSRF). Nuxt runs each file in
 // `server/middleware/` as independent middleware, so this file coexists with your own.
-import { defineEventHandler, getRequestURL, readRawBody, setResponseStatus, setResponseHeader } from "h3";
-import { createProtection } from "@patchstack/connect/protect";
+import { defineEventHandler, getRequestHeader, getRequestURL, readRawBody, setResponseStatus, setResponseHeader } from "h3";
+import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./patchstack.rules.json";
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
@@ -67,6 +67,12 @@ function psStepAside(err: unknown) {
 }
 // #region patchstack-nuxt (managed by patchstack-connect protect — do not edit)
 export default defineEventHandler(async (event) => {
+  // The answer to `protect --check --runtime`, which proves a request reaches this middleware.
+  const answered = await sentinelAnswer(getRequestHeader(event, VERIFY_HEADER) ?? null);
+  if (answered) {
+    setResponseHeader(event, "content-type", "text/plain");
+    return answered;
+  }
   const protection = await getProtection().catch(psStepAside);
   if (!protection) return; // Nitro continues to the route
   const method = event.method ?? "GET";
