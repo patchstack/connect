@@ -45,14 +45,20 @@ export const SELF_TEST_LINE = /\[patchstack\] probe self-test: [a-z_]+\b/;
 export const NEXT_RUNTIME_NOTE =
   'not available for Next.js, whose server this cannot start as one process. Check the running app instead: build and start it (for example `npm run build && npm start`), then run `npx @patchstack/connect protect --check --runtime-url http://localhost:3000`.';
 
-function nextApp(cwd: string): boolean {
+function dependsOn(cwd: string, name: string): boolean {
   try {
     const manifest = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
-    return manifest.dependencies?.next !== undefined || manifest.devDependencies?.next !== undefined;
+    return manifest.dependencies?.[name] !== undefined || manifest.devDependencies?.[name] !== undefined;
   } catch {
     return false;
   }
 }
+
+const nextApp = (cwd: string): boolean => dependsOn(cwd, 'next');
+
+/** Why an Astro app's answer without the sentinel is not a failure. */
+export const ASTRO_PRERENDERED_NOTE =
+  'an Astro app serves a prerendered page as a static file, which never reaches the middleware, and the guard logged nothing: check a route rendered on demand on the running app (`npx @patchstack/connect protect --check --runtime-url http://localhost:4321/<route>`)';
 
 export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions = {}): Promise<RuntimeCheckReport> {
   const entry = resolveEntry(cwd);
@@ -73,7 +79,16 @@ export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions 
     awaitOutput: options.awaitOutput,
   });
 
-  return { ...result, entry: { file: relative(cwd, entry.file).replace(/\\/g, '/'), from: entry.from } };
+  const launched = { file: relative(cwd, entry.file).replace(/\\/g, '/'), from: entry.from };
+  // Astro serves a prerendered `/` before its middleware runs. Where the guard logged nothing, the request
+  // did not reach it: that answers nothing about the routes rendered on demand.
+  if (result.outcome === 'not-traversed' && !SELF_TEST_LINE.test(result.output) && dependsOn(cwd, 'astro')) {
+    const listeners = result.listeners.map((listener): ListenerResult => listener.outcome === 'answered-without-sentinel'
+      ? { ...listener, outcome: 'unreachable', detail: 'answered from a prerendered page, before the middleware' }
+      : listener);
+    return { ...result, outcome: 'unavailable', reason: ASTRO_PRERENDERED_NOTE, listeners, entry: launched };
+  }
+  return { ...result, entry: launched };
 }
 
 /**

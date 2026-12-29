@@ -167,3 +167,23 @@ describe('a Next.js app', () => {
     expect(runtimeExitCode(report)).not.toBe(0);
   });
 });
+
+describe('an Astro app whose page answered before the middleware', SLOW, () => {
+  const SERVER = "require('node:http').createServer((req, res) => res.end('<html>static</html>')).listen(Number(process.env.PORT) || 3000);\n";
+
+  it('is not established, with the reason, where the guard logged nothing', async () => {
+    const dir = project({ 'package.json': JSON.stringify({ name: 'app', dependencies: { astro: '7.0.0' }, scripts: { start: 'node entry.cjs' } }), 'entry.cjs': SERVER });
+    const result = await runRuntimeCheck(dir);
+    expect(result.outcome).toBe('unavailable');
+    expect(result.reason).toContain('prerendered page');
+    expect(runtimeExitCode(result)).toBe(2);
+    expect(formatRuntimeCheck(result).join('\n')).toContain('— answered from a prerendered page, before the middleware');
+  });
+
+  it('still fails where the guard logged its self-test, and outside Astro', async () => {
+    const logged = project({ 'package.json': JSON.stringify({ name: 'app', dependencies: { astro: '7.0.0' }, scripts: { start: 'node entry.cjs' } }), 'entry.cjs': `console.log('[patchstack] probe self-test: working');\n${SERVER}` });
+    expect((await runRuntimeCheck(logged)).outcome).toBe('not-traversed');
+    const plain = project({ 'package.json': JSON.stringify({ name: 'app', scripts: { start: 'node entry.cjs' } }), 'entry.cjs': SERVER });
+    expect((await runRuntimeCheck(plain)).outcome).toBe('not-traversed');
+  });
+});
