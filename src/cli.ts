@@ -2717,9 +2717,10 @@ const SITE_NOT_CREATED: ReadonlySet<string> = new Set(['NETWORK_ERROR', 'NETWORK
 function wiringSteps(protection: ReturnType<typeof setupProtection>): string[] | null {
   if (protection.install.status === 'not-applicable' || protection.verification.wired) return null;
   if (protection.install.status === 'scaffolded') return protection.install.plan.split('\n');
-  return protection.verification.checks
+  const failed = protection.verification.checks
     .filter((check) => !check.ok && !check.optional && !check.unverifiable && (check.group ?? 'wiring') === 'wiring')
     .map((check) => `  ${check.label}${check.hint ? ` — ${check.hint}` : ''}`);
+  return failed.length > 0 ? failed : ['  Run `npx @patchstack/connect protect` for the steps to wire the guard in by hand.'];
 }
 
 /** What setup says when it installed protection but could not create the site. */

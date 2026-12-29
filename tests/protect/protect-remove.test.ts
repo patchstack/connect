@@ -339,16 +339,82 @@ describe('protect --remove', () => {
     expect(existsSync(join(dir, 'patchstack'))).toBe(false);
   });
 
-  it('keeps a rules file an earlier release wrote, which has no record to check it against', () => {
+  it('removes a rules file an earlier release wrote as protect ships it, which has no record', () => {
+    quiet();
+    const dir = express();
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    rmSync(join(dir, '.patchstack-rules.json'));
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('keeps a rules file with no record that is not as protect ships it', () => {
     quiet();
     const dir = express();
     runProtect(dir, { probes: false });
-    // As 0.6.1 left it: its comment, rules of its own, and no record of them.
-    rmSync(join(dir, 'patchstack/protect-edits.json'));
+    rmSync(join(dir, '.patchstack-rules.json'));
+    // As a release that kept no record left it after setup put the site's rules in.
     writeFileSync(join(dir, 'patchstack/rules.json'), JSON.stringify({ _comment: 'Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset.', firewall: [] }));
     const removal = removeProtection(dir);
     expect(existsSync(join(dir, 'patchstack/rules.json'))).toBe(true);
-    expect(removal.manual).toEqual([expect.stringContaining('patchstack/rules.json: there is no record of what protect or setup wrote to it')]);
+    expect(removal.manual).toEqual([expect.stringContaining('patchstack/rules.json: not as protect wrote it, and there is no record')]);
+  });
+
+  it('keeps an edited Next.js rules file and removes an untouched one', () => {
+    quiet();
+    const files = {
+      'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '15.3.0', react: '19.0.0' } }, null, 2)}\n`,
+      'src/app/page.tsx': 'export default function Page() {\n  return <main />;\n}\n',
+    };
+    const untouched = project(files, { typescript: true });
+    const before = tree(untouched);
+    runProtect(untouched, { probes: false });
+    expect(existsSync(join(untouched, 'src/patchstack.rules.json'))).toBe(true);
+    expect(removeProtection(untouched).manual).toEqual([]);
+    expect(tree(untouched)).toEqual(before);
+
+    const edited = project(files, { typescript: true });
+    runProtect(edited, { probes: false });
+    const rules = join(edited, 'src/patchstack.rules.json');
+    writeFileSync(rules, readFileSync(rules, 'utf8').replace('"firewall": [', '"firewall": [{ "id": "own-rule" },'));
+    const removal = removeProtection(edited);
+    expect(existsSync(rules)).toBe(true);
+    // A line to do by hand: `protect --remove` exits 1.
+    expect(removal.manual).toEqual([expect.stringContaining('src/patchstack.rules.json: edited since protect or setup wrote it')]);
+  });
+
+  it('gives a TanStack Start app with Supabase back as it was', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', dependencies: { '@tanstack/react-start': '^1' } }, null, 2)}\n`,
+      'src/start.ts': 'import { createStart, createMiddleware } from "@tanstack/react-start";\nexport const startInstance = createStart(() => ({ functionMiddleware: [], requestMiddleware: [] }));\n',
+      'src/integrations/supabase/client.ts': "function createSupabaseFetch(supabaseKey: string) { return (input: RequestInfo, init?: RequestInit) => {\nconst headers = new Headers();\nheaders.set('apikey', supabaseKey);\nreturn fetch(input, { ...init, headers });\n}; }\n",
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false }).status).toBe('wired');
+    expect(readFileSync(join(dir, 'src/start.ts'), 'utf8')).toContain('@/integrations/patchstack/guard');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('removes a guard a comment names, and keeps only the guard a file imports', () => {
+    quiet();
+    const dir = express();
+    runProtect(dir, { probes: false });
+    mkdirSync(join(dir, 'tools/patchstack'), { recursive: true });
+    writeFileSync(join(dir, 'tools/patchstack/guard.cjs'), readFileSync(join(dir, 'patchstack/guard.cjs'), 'utf8'));
+    writeFileSync(join(dir, 'notes.js'), "// The guard was require('./patchstack/guard.cjs') before.\nmodule.exports = {};\n");
+    writeFileSync(join(dir, 'worker.js'), "const guard = require('./tools/patchstack/guard.cjs');\nmodule.exports = guard;\n");
+    const removal = removeProtection(dir);
+    expect(existsSync(join(dir, 'patchstack'))).toBe(false);
+    expect(existsSync(join(dir, 'tools/patchstack/guard.cjs'))).toBe(true);
+    expect(removal.manual).toEqual([
+      expect.stringContaining('worker.js: still uses the guard'),
+      expect.stringContaining('tools/patchstack/guard.cjs: left in place while worker.js still imports it'),
+    ]);
   });
 
   it.each([
@@ -382,7 +448,7 @@ describe('protect --remove', () => {
     // Lines to do by hand: `protect --remove` exits 1.
     expect(removal.manual).toEqual([
       expect.stringContaining("worker.js: still uses the guard; remove these lines and the calls they import: const guard = require('./patchstack/guard.cjs');"),
-      expect.stringContaining('patchstack/guard.cjs: left in place while the files above still import it'),
+      expect.stringContaining('patchstack/guard.cjs: left in place while worker.js still imports it'),
     ]);
   });
 

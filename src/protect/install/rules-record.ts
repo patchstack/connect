@@ -1,19 +1,18 @@
 // What `protect` and `setup` record about the files they change, so `protect --remove` takes back only that.
 //
-// The record is `protect-edits.json` in the guard's `patchstack` directory. It holds the text `protect`
-// inserted into tsconfig.json and a digest of each rules file there as `protect` or `setup` last wrote it.
+// `protect-edits.json`, in the guard's `patchstack` directory, holds the text `protect` inserted into
+// tsconfig.json. `.patchstack-rules.json`, at the project's root, holds a digest of each rules file as
+// `protect` or `setup` last wrote it.
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import { writeProjectFileSync } from '../../safe-file.js';
 
 export const EDITS_FILE = 'protect-edits.json';
 
 export interface Edits {
   tsconfig?: { inserted: string; at: number };
-  /** sha256 of each rules file in the directory, by file name, without the `_patchstack` stamps. */
-  rules?: Record<string, string>;
 }
 
 export function readEdits(file: string): Edits {
@@ -49,10 +48,28 @@ export function rulesDigest(text: string): string | null {
   return createHash('sha256').update(JSON.stringify(rules)).digest('hex');
 }
 
-/** Record the rules file at `path` (absolute) as just written, where it sits in a `patchstack` directory. */
+/** Where `protect` and `setup` record the rules files they write, at the project's root. */
+export const RULES_RECORD = '.patchstack-rules.json';
+
+/** The digest of each rules file as `protect` or `setup` last wrote it, by its path from the project root. */
+export function readRulesRecord(cwd: string): Record<string, string> {
+  const rules = (JSON.parse(readFileSync(join(cwd, RULES_RECORD), 'utf8')) as { rules?: unknown }).rules;
+  return rules !== null && typeof rules === 'object' ? (rules as Record<string, string>) : {};
+}
+
+export function writeRulesRecord(cwd: string, rules: Record<string, string>): void {
+  writeProjectFileSync(cwd, join(cwd, RULES_RECORD), `${JSON.stringify({ rules }, null, 2)}\n`, { encoding: 'utf8' });
+}
+
+/** Record the rules file at `path` (absolute) as just written. */
 export function recordRulesFile(cwd: string, path: string): void {
-  if (basename(dirname(path)) !== 'patchstack') return;
   const digest = rulesDigest(readFileSync(path, 'utf8'));
   if (digest === null) return;
-  updateEdits(cwd, dirname(path), (edits) => ({ ...edits, rules: { ...edits.rules, [basename(path)]: digest } }));
+  let rules: Record<string, string> = {};
+  try {
+    if (existsSync(join(cwd, RULES_RECORD))) rules = readRulesRecord(cwd);
+  } catch {
+    // An unreadable record is written again with this file in it.
+  }
+  writeRulesRecord(cwd, { ...rules, [relative(cwd, path).split(sep).join('/')]: digest });
 }

@@ -15,7 +15,8 @@ import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
 import { matchesGuardTemplate } from '../template-match.js';
 import { installTemplate } from '../template-upgrade.js';
 
-const CLIENT_TUNNEL = [
+/** What `protect` adds to the Supabase client, after its `apikey` header. */
+export const CLIENT_TUNNEL = [
   '',
   "    // PATCHSTACK: in the browser, tunnel Supabase traffic through the app's own server guard",
   '    // (same-origin) so payloads are inspected before they reach Supabase.',

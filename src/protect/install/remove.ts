@@ -12,7 +12,9 @@ import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { read, templatesDir } from './util.js';
 import { sourceCompiler } from './syntax.js';
-import { EDITS_FILE, readEdits, rulesDigest, updateEdits } from './rules-record.js';
+import { EDITS_FILE, readEdits, readRulesRecord, RULES_RECORD, rulesDigest, updateEdits, writeRulesRecord } from './rules-record.js';
+import { stripComments } from './source-scope.js';
+import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
 
@@ -100,7 +102,17 @@ const SPECIFIER = /(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*|^\s*import\s*
 
 /** The source without the managed blocks and the guard imports nothing else in it uses any more. */
 function unwireRegions(source: string, isGuard: (specifier: string) => boolean): string {
-  let out = source.replace(REGISTRATION, '').replace(REGION, '');
+  // TanStack Start's middleware blocks, each with the blank line `protect` put after it.
+  let out = source.replace(/^\/\/ #region (patchstack-(?:function-)?guard) \(managed by patchstack-connect protect[^\n]*\n[\s\S]*?\n\/\/ #endregion \1\n\n/gm, '');
+  out = out.replace(REGISTRATION, '').replace(REGION, '');
+  // TanStack Start with Supabase: the middleware registered in src/start.ts, and the getRequest import
+  // `protect` added for it, and the browser tunnel in the Supabase client.
+  if (source.includes('#region patchstack-guard') || source.includes('#region patchstack-function-guard')) {
+    out = out.replace('functionMiddleware: [patchstackFunctionGuard],\n    ', '').replace(/\bpatchstackGuard, |\bpatchstackFunctionGuard, /g, '');
+    const request = 'import { getRequest } from "@tanstack/react-start/server";\n';
+    if (out.includes(request) && !/\bgetRequest\b/.test(out.replace(request, ''))) out = out.replace(request, '');
+  }
+  out = out.replace(`\n${CLIENT_TUNNEL}`, '');
   const lines = out.split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
     const match = IMPORT_LINE.exec(lines[i]!);
@@ -141,42 +153,27 @@ function compiledGuardOnly(dir: string): boolean {
   }
 }
 
-// How the comment of a rules file `protect` wrote or `setup` refreshed has begun, in this release and earlier ones.
-const WRITTEN_RULES = /^(?:Bundled fallback rules\.|Starter fallback rules|Demo fallback rules|DEMO sample rules|DEMO SCAFFOLD|Patchstack rules for this site, refreshed from the project's workspace)/;
-
-/** A rules file as `protect` wrote it or `setup` refreshed it: named by its comment, whatever rules it holds. */
-function writtenRulesFile(path: string): boolean {
-  try {
-    const comment = (JSON.parse(read(path)) as { _comment?: unknown })._comment;
-    return typeof comment === 'string' && WRITTEN_RULES.test(comment);
-  } catch {
-    return false;
-  }
+/** The digests of the rules files `protect` ships, for a file an earlier release wrote without a record. */
+function shippedRulesDigests(): Set<string> {
+  return new Set(['rules.json', 'demo-rules.json'].map((name) => rulesDigest(read(join(templatesDir(), name)))).filter((digest) => digest !== null));
 }
 
 /**
  * Whether the rules file at `rel` can go: deleted only where its digest is the one recorded when `protect`
- * or `setup` last wrote it; otherwise the line to do by hand. A file in a `patchstack` directory without a
- * record (earlier releases kept none) could have been edited since, so it is kept. Elsewhere, where no
- * record is kept, the file's comment names it.
+ * or `setup` last wrote it, or, with no record (earlier releases kept none), the digest of a rules file
+ * `protect` ships. Otherwise the line to do by hand.
  */
-function removeRulesFile(cwd: string, rel: string, recorded: Map<string, string>, result: RemovalResult): void {
+function removeRulesFile(cwd: string, rel: string, recorded: Record<string, string>, result: RemovalResult): void {
   const full = join(cwd, rel);
-  if (basename(dirname(rel)) !== 'patchstack') {
-    if (writtenRulesFile(full)) {
-      rmSync(full);
-      result.removed.push(rel);
-    } else result.manual.push(`${rel}: not as protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
-    return;
-  }
-  const digest = recorded.get(rel);
-  if (digest !== undefined && rulesDigest(read(full)) === digest) {
+  const digest = rulesDigest(read(full));
+  const known = recorded[rel];
+  if (digest !== null && (known !== undefined ? digest === known : shippedRulesDigests().has(digest))) {
     rmSync(full);
     result.removed.push(rel);
-  } else if (digest !== undefined) {
+  } else if (known !== undefined) {
     result.manual.push(`${rel}: edited since protect or setup wrote it, so it was left in place; delete it if nothing uses it`);
   } else {
-    result.manual.push(`${rel}: there is no record of what protect or setup wrote to it (earlier releases kept none), so it was left in place; delete it if you have not edited it and nothing uses it`);
+    result.manual.push(`${rel}: not as protect wrote it, and there is no record of what setup wrote to it, so it was left in place; delete it if nothing uses it`);
   }
 }
 
@@ -199,15 +196,28 @@ export function removeProtection(cwd: string): RemovalResult {
   for (const dir of dirs) for (const name of Object.keys(GUARD_TEMPLATES)) {
     if (existsSync(join(cwd, dir, name))) guardFiles.add(`${dir}/${name}`);
   }
-  const isGuardIn = (file: string) => (specifier: string): boolean => {
-    if (!specifier.startsWith('.')) return false;
-    const target = relative(cwd, resolve(cwd, dirname(file), specifier)).split(sep).join('/');
-    const bare = target.replace(/\.(?:[cm]?[jt]s)$/, '');
-    return [...guardFiles].some((guard) => guard.replace(/\.(?:[cm]?[jt]s)$/, '') === bare) || /(^|\/)patchstack\/guard(?:\.server)?$/.test(bare);
+  const bare = (path: string): string => path.replace(/\.(?:[cm]?[jt]s)$/, '');
+  // The guards a specifier in `file` names. One through a path alias (`@/integrations/patchstack/guard`)
+  // is matched by its end, as no alias is resolved here.
+  const guardsIn = (file: string, specifier: string): string[] => {
+    if (specifier.startsWith('.')) {
+      const target = bare(relative(cwd, resolve(cwd, dirname(file), specifier)).split(sep).join('/'));
+      const named = [...guardFiles].filter((guard) => bare(guard) === target);
+      return named.length > 0 || !/(^|\/)patchstack\/guard(?:\.server)?$/.test(target) ? named : [target];
+    }
+    const tail = /(?:^|\/)(patchstack\/guard(?:\.server)?)(?:\.[cm]?[jt]s)?$/.exec(specifier);
+    if (!tail) return [];
+    const rest = bare(specifier).split('/').slice(1).join('/');
+    const named = [...guardFiles].filter((guard) => `/${bare(guard)}`.endsWith(`/${rest}`));
+    if (named.length > 0) return named;
+    const any = [...guardFiles].filter((guard) => bare(guard).endsWith(tail[1]!));
+    return any.length > 0 ? any : [tail[1]!];
   };
+  const isGuardIn = (file: string) => (specifier: string): boolean => guardsIn(file, specifier).length > 0;
 
   // The app's own files: the wiring comes out first, so the files it pointed at can go after.
-  let referenced = false;
+  // The guards a file still imports after its wiring came out, and the files that do.
+  const referenced = new Map<string, string[]>();
   for (const file of files) {
     if (!SOURCE.test(file) || [...guardFiles].includes(file) || /(^|\/)patchstack\.next\.[jt]s$/.test(file)) continue;
     const full = join(cwd, file);
@@ -243,10 +253,13 @@ export function removeProtection(cwd: string): RemovalResult {
       writeProjectFileSync(cwd, full, next, { encoding: 'utf8' });
       result.changed.push(file);
     }
-    const left = next.split('\n').filter((line) => {
-      const guard = [...line.matchAll(SPECIFIER)].some((match) => isGuardIn(file)(match[1]!));
-      if (guard) referenced = true;
-      return guard || /#region patchstack|from ["'][^"']*patchstack\.next["']/.test(line);
+    // A path in a comment imports nothing.
+    const code = stripComments(next).split('\n');
+    const left = next.split('\n').filter((_line, index) => {
+      const line = code[index] ?? '';
+      const guards = [...line.matchAll(SPECIFIER)].flatMap((match) => guardsIn(file, match[1]!));
+      for (const guard of guards) referenced.set(guard, [...(referenced.get(guard) ?? []), file]);
+      return guards.length > 0 || /#region patchstack|from ["'][^"']*patchstack\.next["']/.test(line);
     });
     if (left.length > 0) result.manual.push(`${file}: still uses the guard; remove these lines and the calls they import: ${left.map((line) => line.trim()).join(' | ')}`);
   }
@@ -257,9 +270,10 @@ export function removeProtection(cwd: string): RemovalResult {
   for (const guard of guardFiles) {
     const templates = GUARD_TEMPLATES[basename(guard)]!;
     // A file the wiring did not come out of still imports the guard: it stays until that line goes.
-    if (referenced) {
+    const importers = referenced.get(guard);
+    if (importers) {
       keptDirs.add(dirname(guard));
-      result.manual.push(`${guard}: left in place while the files above still import it; delete it after them`);
+      result.manual.push(`${guard}: left in place while ${[...new Set(importers)].join(', ')} still import${importers.length === 1 ? 's' : ''} it; delete it after them`);
     } else if (unchangedTemplate(cwd, guard, templates)) {
       rmSync(join(cwd, guard));
       result.removed.push(guard);
@@ -270,14 +284,13 @@ export function removeProtection(cwd: string): RemovalResult {
     }
   }
   const tsconfig = join(cwd, 'tsconfig.json');
-  // The rules files' digests, by path, read before their records go.
-  const recorded = new Map<string, string>();
-  for (const dir of dirs) {
-    try {
-      for (const [name, digest] of Object.entries(readEdits(join(cwd, dir, EDITS_FILE)).rules ?? {})) recorded.set(`${dir}/${name}`, digest);
-    } catch {
-      // An unreadable record names no file: the rules files there are kept.
-    }
+  // The rules files' digests as `protect` and `setup` last wrote them.
+  let recorded: Record<string, string> = {};
+  const rulesRecord = existsSync(join(cwd, RULES_RECORD));
+  try {
+    if (rulesRecord) recorded = readRulesRecord(cwd);
+  } catch {
+    result.manual.push(`${RULES_RECORD} could not be read, so the rules files it names were checked against the ones protect ships`);
   }
   for (const dir of dirs) {
     const record = join(cwd, dir, EDITS_FILE);
@@ -322,6 +335,14 @@ export function removeProtection(cwd: string): RemovalResult {
     if (files.some((other) => SOURCE.test(other) && existsSync(join(cwd, other)) && read(join(cwd, other)).includes('patchstack.rules.json'))) continue;
     removeRulesFile(cwd, file, recorded, result);
     if (basename(dirname(file)) === 'patchstack') removeEmptyDir(join(cwd, dirname(file)));
+  }
+  // The record goes with the last rules file it names; the entries of the files kept stay.
+  if (rulesRecord) {
+    const kept = Object.fromEntries(Object.entries(recorded).filter(([rel]) => existsSync(join(cwd, rel))));
+    if (Object.keys(kept).length === 0) {
+      rmSync(join(cwd, RULES_RECORD), { force: true });
+      result.removed.push(RULES_RECORD);
+    } else writeRulesRecord(cwd, kept);
   }
 
   // A compiled copy of a guard that is gone, left in build output by a build that does not clean it.

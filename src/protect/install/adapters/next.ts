@@ -6,6 +6,7 @@ import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
+import { recordRulesFile } from '../rules-record.js';
 
 function middlewareInfo(cwd: string) {
   const candidates = entryFiles(cwd);
@@ -108,6 +109,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const changed: string[] = [];
   if (opts.demo || !existsSync(join(cwd, mw.rules))) {
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), join(cwd, mw.rules));
+    recordRulesFile(cwd, join(cwd, mw.rules));
     changed.push(mw.rules);
   }
   const ts = nextCompiler(cwd);
