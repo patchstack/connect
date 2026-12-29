@@ -599,7 +599,7 @@ describe('protect --remove', () => {
     const dir = project({
       'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' }, scripts: { start: 'node server.js' } }, null, 2)}\n`,
       'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
-      Dockerfile: 'FROM node:22 AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci\n\nFROM node:22-slim\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --omit=dev\nCOPY --from=build /app/server.js ./\nCMD ["node", "server.js"]\n',
+      Dockerfile: 'FROM node:22 AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci\n\nFROM node:22-slim\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --omit=dev --ignore-scripts\nCOPY --from=build /app/server.js ./\nCMD ["node", "server.js"]\n',
     });
     const before = tree(dir);
     runProtect(dir, { probes: true });

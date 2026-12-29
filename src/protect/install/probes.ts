@@ -39,7 +39,7 @@ import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths } from './deploy-paths.js';
-import { dockerfilesIn, dockerInstrumentLine, finalStage, unwireDockerfiles, wireDockerfiles } from './docker.js';
+import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 const MODULE = '@patchstack/connect/probes';
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs', 'cjs', 'cts'];
@@ -457,7 +457,7 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
     ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
     // A Docker final stage installs (or copies) node_modules where no package.json step runs on them.
-    ...(include !== null && !pnp ? [{ changed: wireDockerfiles(cwd, include), hint: null }] : []),
+    ...(include !== null && !pnp ? [wireDockerfiles(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
     ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
   ];
@@ -1258,8 +1258,10 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         const stage = finalStage(read(join(cwd, file)));
         if (stage === null) return [];
         const label = `the final stage of ${file} instruments the dependencies it installs`;
-        if (stage.instrumented) return [{ group: 'probes', label, ok: true }];
+        const needs = stageNeeds(stage, ['postinstall', 'install', 'prepare'].includes(stepIn));
+        if (needs === 'ok') return [{ group: 'probes', label, ok: true }];
         const include = /--include\s+["']?([^"'\s]+)/.exec(String(scripts[stepIn] ?? ''))?.[1] ?? '*,profile:advisories';
+        if (needs === 'manual') return [{ group: 'probes', label, ok: false, optional: true, hint: manualDockerHint(file, include) }];
         const fix = `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`;
         if (plugin || hooks || guardHooks) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` }];
         return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${file} starts the app with dependencies nothing instrumented: ${fix}.` }];

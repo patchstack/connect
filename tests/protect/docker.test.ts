@@ -45,6 +45,9 @@ COPY --from=build /app/dist ./dist
 CMD ["node", "dist/server.js"]
 `;
 
+// The same with an install that runs no lifecycle scripts, so the app's postinstall never runs there.
+const IGNORING = MULTI_STAGE.replace('npm ci --omit=dev', 'npm ci --omit=dev --ignore-scripts');
+
 const lineAfter = (text: string, before: string) => {
   const lines = text.split('\n');
   return lines.slice(lines.indexOf(before) + 1, lines.indexOf(before) + 3);
@@ -52,7 +55,7 @@ const lineAfter = (text: string, before: string) => {
 
 describe('a Docker final stage', () => {
   it('gets the instrument line after its own install, once, and nothing in the build stage', () => {
-    const dir = app({ Dockerfile: MULTI_STAGE });
+    const dir = app({ Dockerfile: IGNORING });
     expect(wireProbes(dir, 'express').changed).toEqual(expect.arrayContaining(['package.json', 'Dockerfile']));
     const wired = readFileSync(join(dir, 'Dockerfile'), 'utf8');
     expect(lineAfter(wired, '  && npm cache clean --force')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
@@ -66,7 +69,34 @@ describe('a Docker final stage', () => {
 
     // Removal leaves the Dockerfile as it was.
     expect(unwireProbes(dir).changed).toContain('Dockerfile');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(IGNORING);
+  });
+
+  it('gets no line where the final stage\'s install runs the postinstall that instruments', () => {
+    const dir = app({ Dockerfile: MULTI_STAGE });
+    expect(wireProbes(dir, 'express').changed).not.toContain('Dockerfile');
     expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(MULTI_STAGE);
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: 'the final stage of Dockerfile instruments the dependencies it installs', ok: true }));
+  });
+
+  it.each([
+    ['distroless', 'FROM node:22 AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci --ignore-scripts\n\nFROM gcr.io/distroless/nodejs22-debian12\nWORKDIR /app\nCOPY --from=build /app/node_modules ./node_modules\nCOPY --from=build /app/server.js ./\nCMD ["server.js"]\n'],
+    ['Bun', 'FROM oven/bun:1\nWORKDIR /app\nCOPY package.json bun.lock ./\nRUN bun install --production\nCOPY . .\nCMD ["bun", "server.js"]\n'],
+  ])('gets no line in a %s final stage, which has no npx to run it: a hint, and a note under --check', (_name, text) => {
+    const dir = app({ Dockerfile: text });
+    const wired = wireProbes(dir, 'express');
+    expect(wired.changed).not.toContain('Dockerfile');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(text);
+    expect(wired.hint).toContain('Dockerfile: the final stage has no shell or npx');
+    const check = probeChecks(dir, false).find((c) => c.label === 'the final stage of Dockerfile instruments the dependencies it installs');
+    expect(check).toMatchObject({ ok: false, optional: true, hint: expect.stringContaining('in the build stage before node_modules is copied') });
+    expect(check?.deploy).toBeUndefined();
+  });
+
+  it('leaves alone the Dockerfile of another app below the one it wires', () => {
+    const dir = app({ 'apps/web/package.json': '{"name":"web"}', 'apps/web/Dockerfile': IGNORING });
+    expect(wireProbes(dir, 'express').changed).not.toContain('apps/web/Dockerfile');
+    expect(readFileSync(join(dir, 'apps/web/Dockerfile'), 'utf8')).toBe(IGNORING);
   });
 
   it('gets the line after a COPY of node_modules from an earlier stage, in a folder below the app too', () => {
@@ -80,29 +110,29 @@ describe('a Docker final stage', () => {
   });
 
   it('without the line is a ✗ that names the file and the fix, marked as a deploy gap', () => {
-    const dir = app({ Dockerfile: MULTI_STAGE });
+    const dir = app({ Dockerfile: IGNORING });
     wireProbes(dir, 'express');
     expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: 'the final stage of Dockerfile instruments the dependencies it installs', ok: true }));
-    writeFileSync(join(dir, 'Dockerfile'), MULTI_STAGE);
+    writeFileSync(join(dir, 'Dockerfile'), IGNORING);
     const failing = probeChecks(dir, false).find((c) => c.label === 'the final stage of Dockerfile instruments the dependencies it installs');
     expect(failing).toMatchObject({ ok: false, deploy: true });
     expect(failing?.optional).toBeUndefined();
-    expect(failing?.hint).toContain(`add \`${dockerInstrumentLine(INCLUDE)}\` after line 11 (\`npm ci --omit=dev && npm cache clean --force\`)`);
+    expect(failing?.hint).toContain(`add \`${dockerInstrumentLine(INCLUDE)}\` after line 11 (\`npm ci --omit=dev --ignore-scripts && npm cache clean --force\`)`);
     // A later install undoes the line before it.
-    writeFileSync(join(dir, 'Dockerfile'), `${MULTI_STAGE.replace('COPY --from', `${DOCKER_MARK}\n${dockerInstrumentLine(INCLUDE)}\nRUN npm install sharp\nCOPY --from`)}`);
+    writeFileSync(join(dir, 'Dockerfile'), `${IGNORING.replace('COPY --from', `${DOCKER_MARK}\n${dockerInstrumentLine(INCLUDE)}\nRUN npm install --ignore-scripts sharp\nCOPY --from`)}`);
     expect(probeChecks(dir, false).find((c) => c.label.startsWith('the final stage of Dockerfile'))).toMatchObject({ ok: false });
   });
 
   // The Express guard protect writes installs the load-time hooks, which add the probes without the
   // line: a final stage without it is a note (`!`), and --strict passes. Without a guard (above) it fails.
   it.skipIf(!existsSync(cli))('is a note under protect --check where the guard\'s load-time hooks add the probes', () => {
-    const dir = app({ Dockerfile: MULTI_STAGE });
+    const dir = app({ Dockerfile: IGNORING });
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], {
       cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
     });
     expect(run().status).toBe(0);
     expect(run('--check', '--strict').status).toBe(0);
-    writeFileSync(join(dir, 'Dockerfile'), MULTI_STAGE);
+    writeFileSync(join(dir, 'Dockerfile'), IGNORING);
     const plain = run('--check');
     expect(plain.status, plain.stdout).toBe(0);
     expect(plain.stdout).toMatch(/! the final stage of Dockerfile instruments the dependencies it installs — .*; the load-time hooks the guard installs still add the probes/);

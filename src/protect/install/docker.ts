@@ -8,7 +8,7 @@
 
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { read } from './util.js';
+import { log, read } from './util.js';
 
 /** The comment above the RUN line `protect` adds: removal finds the line by it. */
 export const DOCKER_MARK = '# Added by @patchstack/connect: instruments the installed dependencies for dormant probes.';
@@ -22,8 +22,15 @@ const SKIP = new Set(['node_modules', '.git', 'dist', 'build', '.next', '.output
 const IS_DOCKERFILE = /^Dockerfile(?:\..+)?$|\.Dockerfile$/i;
 const INSTALLS = /(?:^|[\s;&|(])(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|bun\s+(?:install|i)|yarn(?:\s+install)?(?=\s*(?:$|[;&|)"']|--)))(?=\s|$|["';&|)])/;
 const INSTRUMENTS = /probes\s+instrument\b/;
+const IGNORE_SCRIPTS = /--ignore-scripts\b|\bNPM_CONFIG_IGNORE_SCRIPTS\s*=\s*["']?(?:true|1)\b|\bignore-scripts\s*=\s*true\b/i;
+// Images with no shell or no npx for a RUN line: distroless, Chainguard's (other than its -dev tags),
+// scratch, and Bun's.
+const NO_SHELL = /^(?:--\S+\s+)*(?:gcr\.io\/distroless\/|scratch(?:\s|$)|oven\/bun\b|cgr\.dev\/chainguard\/(?![^\s]*-dev\b))/i;
 
-/** The Dockerfiles in `cwd` and the folders up to two levels below it, relative to `cwd`. */
+/**
+ * The Dockerfiles in `cwd` and the folders up to two levels below it, relative to `cwd`. A folder with a
+ * package.json of its own is another app's, and is left out.
+ */
 export function dockerfilesIn(cwd: string): string[] {
   const out: string[] = [];
   const walk = (rel: string, depth: number) => {
@@ -36,7 +43,7 @@ export function dockerfilesIn(cwd: string): string[] {
     for (const entry of entries) {
       const path = rel ? `${rel}/${entry.name}` : entry.name;
       if (entry.isFile() && IS_DOCKERFILE.test(entry.name)) out.push(path);
-      else if (entry.isDirectory() && depth < 2 && !SKIP.has(entry.name) && !entry.name.startsWith('.')) walk(path, depth + 1);
+      else if (entry.isDirectory() && depth < 2 && !SKIP.has(entry.name) && !entry.name.startsWith('.') && !existsSync(join(cwd, path, 'package.json'))) walk(path, depth + 1);
     }
   };
   walk('', 0);
@@ -83,6 +90,10 @@ export interface FinalStage {
   installs: string;
   /** Whether a RUN after it instruments the dependencies. */
   instrumented: boolean;
+  /** Whether the stage has no shell or no npx to run the instrument line (distroless, scratch, Bun). */
+  noShell: boolean;
+  /** Whether its node_modules come from an install that runs lifecycle scripts (and so the app's postinstall). */
+  runsScripts: boolean;
 }
 
 /**
@@ -99,29 +110,66 @@ export function finalStage(text: string): FinalStage | null {
     if ((ins.keyword === 'RUN' && INSTALLS.test(ins.text)) || ((ins.keyword === 'COPY' || ins.keyword === 'ADD') && /node_modules/.test(ins.text))) anchor = i;
   });
   if (anchor < 0) return null;
+  const installs = stage[anchor]!;
+  const bun = installs.keyword === 'RUN' && /\bbun\s+(?:install|i)\b/.test(installs.text);
   return {
-    after: stage[anchor]!.last,
-    installs: stage[anchor]!.text,
+    after: installs.last,
+    installs: installs.text,
     instrumented: stage.slice(anchor + 1).some((ins) => ins.keyword === 'RUN' && INSTRUMENTS.test(ins.text)),
+    noShell: bun || NO_SHELL.test(all[from]?.text ?? ''),
+    runsScripts: installs.keyword === 'RUN' && !bun && !IGNORE_SCRIPTS.test(installs.text)
+      && !stage.slice(0, anchor).some((ins) => ins.keyword === 'ENV' && IGNORE_SCRIPTS.test(ins.text)),
   };
+}
+
+/** Whether the app's package.json runs `probes instrument` from an install script. */
+export function instrumentsOnInstall(cwd: string): boolean {
+  try {
+    const scripts = (JSON.parse(read(join(cwd, 'package.json'))) as { scripts?: Record<string, unknown> }).scripts ?? {};
+    return ['postinstall', 'install', 'prepare'].some((name) => INSTRUMENTS.test(String(scripts[name] ?? '')));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What a final stage needs: nothing (`ok`: it instruments after its install, or its install runs the
+ * app's install script that does), the instrument line (`line`), or a change by hand where the stage has
+ * no shell or npx for that line (`manual`).
+ */
+export function stageNeeds(stage: FinalStage, onInstall: boolean): 'ok' | 'line' | 'manual' {
+  if (stage.instrumented || (onInstall && stage.runsScripts)) return 'ok';
+  return stage.noShell ? 'manual' : 'line';
+}
+
+/** The change by hand for a final stage with no shell or npx. */
+export function manualDockerHint(file: string, include: string): string {
+  return `${file}: the final stage has no shell or npx to instrument its dependencies; run \`npx @patchstack/connect probes instrument --include "${include}"\` in the build stage before node_modules is copied, or start the app with the load-time hooks (\`node --import @patchstack/connect/probes/register\`)`;
 }
 
 /**
  * Put the instrument line in the final stage of each Dockerfile under `cwd` that installs or copies
- * node_modules there without one after. Returns the files changed.
+ * node_modules there with nothing that instruments them. A stage with no shell or npx gets a hint instead.
  */
-export function wireDockerfiles(cwd: string, include: string): string[] {
+export function wireDockerfiles(cwd: string, include: string): { changed: string[]; hint: string | null } {
   const changed: string[] = [];
+  const hints: string[] = [];
+  const onInstall = instrumentsOnInstall(cwd);
   for (const file of dockerfilesIn(cwd)) {
     const text = read(join(cwd, file));
     const stage = finalStage(text);
-    if (stage === null || stage.instrumented) continue;
+    const needs = stage === null ? 'ok' : stageNeeds(stage, onInstall);
+    if (needs === 'manual') {
+      hints.push(manualDockerHint(file, include));
+      log(manualDockerHint(file, include));
+    }
+    if (stage === null || needs !== 'line') continue;
     const lines = text.split('\n');
     lines.splice(stage.after + 1, 0, DOCKER_MARK, dockerInstrumentLine(include));
     writeFileSync(join(cwd, file), lines.join('\n'));
     changed.push(file);
   }
-  return changed;
+  return { changed, hint: hints.length > 0 ? hints.join('\n') : null };
 }
 
 /** Take out the lines `wireDockerfiles` added. Returns the files changed. */
