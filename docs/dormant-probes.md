@@ -573,8 +573,10 @@ with `*` replaced by `profile:advisories`: the packages with advisories and the 
 frameworks among the production dependencies. Planning a file parses it, and on a read-only deploy every
 cold start plans again, so `*` would cost seconds and hundreds of MB on an app with a few dozen
 dependencies. `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override it, `*`
-included. The `protect` the guard comes from puts its import or require first in the entry, and `protect
---check` names an entry where it is not (a ✗ that `--strict` fails on). They cover the dependencies
+included. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes
+set up, nothing instrumented on disk), `protect --check` names a CommonJS entry that loads a module above
+the guard: a ✗ that `--strict` fails on. Type-only imports, declarations and statements that load nothing
+do not count, nor do the environment loaders that stay above the guard. They cover the dependencies
 loaded after the guard: in a CommonJS entry, every later `require`; in an ES module entry, Node links the
 entry's static imports before the guard runs, so a package's own entry file loaded by a static import is
 missed while the files it loads lazily or with `require` get probes (88 of 89 Express 5 files), and a pure
@@ -589,8 +591,9 @@ instrumented file: about 0.15 s and 80 MB for Express alone, and about 0.8 s and
 API with 40 common dependencies (mongoose, sequelize, mysql2, nodemailer, zod and others with advisories:
 about 780 files). The plan cache in `node_modules/.cache/patchstack-probes/`, or in the system's temporary
 folder where that cannot be written, brings later starts on the same machine down to about 0.05 s and
-0.2 s. On the hooks, the files of a traced
-function (Vercel, Netlify) include `probes-guard.cjs` and the `typescript` it plans with (about 9 MB).
+0.2 s. A bundle of the guard (esbuild, webpack) carries neither `probes-guard.cjs` nor `typescript`: the
+hooks are a Node server's, read from beside Connect in `node_modules`. A traced function (Vercel, Netlify)
+ships both, with a CommonJS or an ES module guard (about 9.4 MB, 1.8 MB zipped).
 
 ### Instrumentation
 

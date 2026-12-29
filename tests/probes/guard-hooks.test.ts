@@ -3,7 +3,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, syml
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { repoRoot, scratchDir } from './helpers.js';
-import { defaultInclude, hooksInclude, instrumentStepInclude } from '../../src/probes/guard.js';
+import { defaultInclude, hooksInclude, importedPackages, instrumentStepInclude } from '../../src/probes/guard.js';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { loadTimeCacheDir } from '../../src/probes/plan-cache.js';
 
@@ -56,6 +56,11 @@ describe('what the guard\'s hooks instrument', () => {
     expect(hooksInclude(['*', 'profile:advisories', 'profile:express'])).toEqual(['profile:advisories', 'profile:express']);
     expect(hooksInclude(['*'])).toEqual(['profile:advisories']);
     expect(hooksInclude(['express', 'profile:realtime'])).toEqual(['express', 'profile:realtime']);
+  });
+
+  it('counts the packages an ES module entry imports, type-only imports left out', () => {
+    expect(importedPackages('import type { Request } from "express";\nimport type * as T from "zod";\nimport { shout } from "esm-lib";\nimport "@scope/pkg/sub";\nimport fs from "node:fs";\n'))
+      .toEqual(['esm-lib', '@scope/pkg']);
   });
 });
 

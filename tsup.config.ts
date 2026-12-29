@@ -130,6 +130,15 @@ export default defineConfig([
     external: ['typescript'],
   },
   {
+    // `probes-guard-hint.cjs`: what file tracers follow from the ES module protect build to `probes-guard.cjs`.
+    entry: { 'probes-guard-hint': 'src/probes/guard-hint.ts' },
+    format: ['cjs'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+  },
+  {
     // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
     // the Next.js server's request seam.
     entry: { 'probes-next': 'src/probes/next.ts' },
@@ -186,9 +195,9 @@ export default defineConfig([
     clean: false,
     sourcemap: true,
     splitting: true,
-    // The probe self-test's canary stays a file of its own, so it is instrumented like a dependency's.
-    // The load-time hooks stay a file of their own, required from beside the build (`rules/startup.js`).
-    external: [PROBE_CANARY, './probes-guard.cjs'],
+    // The probe self-test's canary stays a file of its own, so it is instrumented like a dependency's; the
+    // hooks' hint is its own file so a bundler of this build stops there.
+    external: [PROBE_CANARY, './probes-guard-hint.cjs'],
     esbuildOptions: (options: { sourcesContent?: boolean; chunkNames?: string }) => {
       noEmbeddedSources(options);
       options.chunkNames = 'protect-chunk-[hash]';
@@ -203,8 +212,7 @@ export default defineConfig([
     format: ['cjs'],
     clean: false,
     sourcemap: true,
-    // The load-time hooks stay a file of their own, required from beside the build (`rules/startup.js`).
-    external: [PROBE_CANARY, './probes-guard.cjs'],
+    external: [PROBE_CANARY, './probes-guard-hint.cjs'],
     esbuildOptions: noEmbeddedSources,
     define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('require') },
     target: 'node22',

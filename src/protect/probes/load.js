@@ -76,21 +76,22 @@ export function loadProbeRuntime() {
  * its dependencies' probes where no install or build script ran. Only from the package's own Node builds:
  * from the sources, a bundle that moved this file or a failure, the server starts without them.
  *
- * Written out in full, so a file tracer (Vercel's and Netlify's nft) ships `probes-guard.cjs` with the
- * function, and the `typescript` it requires. The CommonJS build requires it; the ES module build loads it
- * synchronously too, through `createRequire`, and names it in an `import()` that bundlers leave alone and
- * that runs only where `process.getBuiltinModule` does not exist. The edge build has neither.
+ * Loaded through `createRequire`, which bundlers do not follow: a bundle of the guard carries neither the
+ * hooks nor the `typescript` they plan with. The `import()` of `probes-guard-hint.cjs` runs only on a Node
+ * without `process.getBuiltinModule`; it is there for file tracers (Vercel's and Netlify's nft), which
+ * follow it and the hint's `require.resolve` to the hooks and `typescript`, where a bundler stops at the hint.
  */
 export function loadGuardHooks() {
   try {
-    if (typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'require') {
-      // eslint-disable-next-line no-undef
-      require('./probes-guard.cjs');
-    } else if (typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'node') {
-      const module = globalThis.process?.getBuiltinModule?.('node:module');
-      if (module && typeof import.meta.url === 'string') module.createRequire(import.meta.url)('./probes-guard.cjs');
-      else import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ './probes-guard.cjs').catch(() => {});
+    const cjs = typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'require';
+    const esm = typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'node';
+    if (!cjs && !esm) return;
+    const module = globalThis.process?.getBuiltinModule?.('node:module');
+    if (!module) {
+      import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ './probes-guard-hint.cjs').catch(() => {});
+      return;
     }
+    module.createRequire(cjs ? __filename : import.meta.url)('./probes-guard.cjs');
   } catch {
     // Without them: probes come from the build plugin or `probes instrument`, where those ran.
   }

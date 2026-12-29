@@ -160,7 +160,7 @@ function prefixPackage(prefix: unknown): string | null {
   return at > 0 ? id.slice(0, at) : null;
 }
 
-/** The packages the entry file (an ES module) imports by a static `import`. */
+/** The packages the entry file (an ES module) imports by a static `import`, type-only imports left out. */
 function entryImports(): string[] {
   const entry = process.argv[1];
   if (typeof entry !== 'string' || !/\.(?:m?js|m?ts)$/.test(entry)) return [];
@@ -170,8 +170,13 @@ function entryImports(): string[] {
   } catch {
     return [];
   }
+  return importedPackages(source);
+}
+
+/** The packages `source` imports by a static `import`, type-only imports left out. */
+export function importedPackages(source: string): string[] {
   const names = new Set<string>();
-  for (const found of source.matchAll(/^\s*import\s+(?:[^'";]*?\sfrom\s*)?["']([^"'./][^"']*)["']/gm)) {
+  for (const found of source.matchAll(/^\s*import\s+(?!type[\s{*])(?:[^'";]*?\sfrom\s*)?["']([^"'./][^"']*)["']/gm)) {
     const spec = found[1]!;
     if (spec.startsWith('node:')) continue;
     const parts = spec.split('/');

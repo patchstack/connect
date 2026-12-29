@@ -3,6 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import ts from 'typescript';
+import { loadsBeforeGuard } from '../../src/protect/install/guard-first.js';
 
 // The guard's load-time hooks add probes only to what loads after the guard. `protect` puts the guard's
 // require first in the entry; `protect --check` names an entry where something loads above it, and
@@ -36,6 +38,29 @@ function guardSecond(dir: string): void {
   writeFileSync(join(dir, 'server.js'), [lines[1], lines[0], ...lines.slice(2)].join('\n'));
 }
 
+describe('what loads before the guard', () => {
+  const isGuard = (specifier: string) => specifier.startsWith('./patchstack/guard');
+  const before = (file: string, ...lines: string[]) => loadsBeforeGuard(ts, file, lines.join('\n'), isGuard);
+  const GUARD = 'const { patchstackMiddleware } = require("./patchstack/guard.cjs");';
+
+  it('counts nothing that loads no module', () => {
+    expect(before('server.ts', 'import type { Request } from "express";', GUARD)).toBe(false);
+    expect(before('server.ts', 'import { type Request } from "express";', GUARD)).toBe(true);
+    expect(before('server.ts', 'interface Options { port: number }', 'type Port = number;', GUARD)).toBe(false);
+    expect(before('server.js', 'const PORT = process.env.PORT || 3000;', GUARD)).toBe(false);
+    expect(before('server.js', '"use strict";', GUARD)).toBe(false);
+    expect(before('server.js', '#!/usr/bin/env node', GUARD)).toBe(false);
+    expect(before('server.js', 'require("dotenv").config();', GUARD)).toBe(false);
+    expect(before('server.js', GUARD, 'const express = require("express");')).toBe(false);
+  });
+
+  it('counts a require or an import of a package above it', () => {
+    expect(before('server.js', 'const express = require("express");', GUARD)).toBe(true);
+    expect(before('server.js', 'const PORT = Number(require("./config").port);', GUARD)).toBe(true);
+    expect(before('server.ts', 'import express from "express";', GUARD)).toBe(true);
+  });
+});
+
 describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
   it('protect puts it first; --check names an entry where it is not, and --strict fails there', () => {
     const dir = app();
@@ -52,6 +77,24 @@ describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
     expect(run(dir, []).status).toBe(0);
     expect(readFileSync(join(dir, 'server.js'), 'utf8').split('\n')[0]).toMatch(/require\(["']\.\/patchstack\/guard/);
     expect(run(dir, ['--check', '--strict']).status).toBe(0);
+  }, 120_000);
+
+  it('names nothing where the step already ran on disk, or in an ES module entry', () => {
+    const dir = app();
+    expect(run(dir, []).status).toBe(0);
+    guardSecond(dir);
+    mkdirSync(join(dir, 'node_modules', '.patchstack-probes'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', '.patchstack-probes', 'journal.ndjson'), '');
+    const onDisk = run(dir, ['--check', '--strict']);
+    expect(onDisk.stdout).not.toContain('the guard is the first import');
+    expect(onDisk.status, onDisk.stdout).toBe(0);
+    rmSync(join(dir, 'node_modules'), { recursive: true });
+    expect(run(dir, ['--check', '--strict']).status).toBe(1);
+    // The same entry as an ES module: its static imports load before the guard wherever it is written.
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, type: 'module' }, null, 2));
+    const esm = run(dir, ['--check']);
+    expect(esm.stdout).not.toContain('the guard is the first import');
   }, 120_000);
 
   it('--check --runtime --strict fails where the started app\'s self-test says partial', () => {

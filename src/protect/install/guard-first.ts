@@ -139,6 +139,37 @@ export function guardInsertLine(ts: Compiler, tree: tsType.SourceFile, skip?: ts
   return kept && before < afterKept ? afterKept : before;
 }
 
+/** Whether a statement loads a module: a value import, or a `require(...)` or `import(...)` anywhere in it. */
+function loadsModule(ts: Compiler, statement: tsType.Statement): boolean {
+  if (ts.isImportDeclaration(statement)) return statement.importClause?.isTypeOnly !== true;
+  if (ts.isImportEqualsDeclaration(statement)) return !statement.isTypeOnly && ts.isExternalModuleReference(statement.moduleReference);
+  let found = false;
+  const visit = (node: tsType.Node): void => {
+    if (found) return;
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || requiredModule(ts, node) !== undefined)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(statement);
+  return found;
+}
+
+/**
+ * Whether the file loads a module above its binding of the guard, other than the environment loaders
+ * that stay above it. Type-only imports, declarations and statements that load nothing do not count.
+ * False where the file does not parse or binds no guard.
+ */
+export function loadsBeforeGuard(ts: Compiler, file: string, source: string, isGuard: (specifier: string) => boolean): boolean {
+  const tree = parsedSource(ts, file, source);
+  if (!tree) return false;
+  const index = tree.statements.findIndex((statement) => isGuardBinding(ts, statement, isGuard));
+  if (index === -1) return false;
+  const envNames = new Set<string>();
+  return tree.statements.slice(0, index).some((statement) => !isEnvLoader(ts, statement, envNames) && loadsModule(ts, statement));
+}
+
 /** The first line after a shebang and leading comments, in a file with no statements. */
 function firstCodeLine(source: string): number {
   const lines = source.split('\n');
