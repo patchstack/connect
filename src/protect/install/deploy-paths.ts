@@ -40,7 +40,7 @@ const RUNS_BUILD_SCRIPT = /(?:^|[\s;&|(])(?:(?:npm|bun)\s+run(?:-script)?|pnpm(?
 /** A command that runs a build tool directly, not through the package's build script. */
 const DIRECT_BUILD = /(?:^|[\s;&|(])(?:(?:npx|bunx|pnpm\s+exec|pnpm\s+dlx|yarn)\s+)?(?:(?:next|vite|nuxt|nuxi|astro|remix|react-router|svelte-kit|vinxi|ng|gatsby|parcel)\s+build|tsup|webpack|rollup|esbuild|tsc)(?=\s|$|["';&|)])/;
 /** An install command, by any package manager. */
-const INSTALL = /(?:^|[\s;&|(])(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|bun\s+(?:install|i)|yarn(?:\s+install)?(?=\s*(?:$|[;&|)"']|--)))(?=\s|$|["';&|)])/;
+export const INSTALL = /(?:^|[\s;&|(])(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|bun\s+(?:install|i)|yarn(?:\s+install)?(?=\s*(?:$|[;&|)"']|--)))(?=\s|$|["';&|)])/;
 const IGNORE_SCRIPTS = /--ignore-scripts\b|\bNPM_CONFIG_IGNORE_SCRIPTS\s*=\s*["']?(?:true|1)\b|\bignore-scripts\s*=\s*true\b/i;
 
 /** `npm run <name>` and the like (`npm run-script`, `pnpm <name>`, `yarn <name>`, `bun run`). */
@@ -65,11 +65,33 @@ function scriptsIn(dir: string): Record<string, unknown> {
   return scripts !== null && typeof scripts === 'object' ? (scripts as Record<string, unknown>) : {};
 }
 
+/**
+ * The install that runs after the last `probes instrument` in `command` and replaces node_modules with
+ * files that carry no probes (`npm ci --omit=dev` after the build), or null. An install that runs lifecycle
+ * scripts where an install-time script instruments puts them back. `npm prune` keeps what it leaves.
+ */
+export function reinstallAfterStep(command: string, scripts: Record<string, unknown>): string | null {
+  const steps = [...command.matchAll(/probes\s+instrument\b/g)];
+  if (steps.length === 0) return null;
+  const tail = command.slice(steps.at(-1)!.index);
+  const install = INSTALL.exec(tail);
+  if (!install) return null;
+  const reruns = !IGNORE_SCRIPTS.test(tail)
+    && [...INSTALL_STEPS].some((name) => typeof scripts[name] === 'string' && /probes\s+instrument\b/.test(scripts[name] as string));
+  return reruns ? null : install[0].replace(/^[\s;&|(]/, '').trim();
+}
+
+const reinstallProblem = (install: string): string =>
+  `\`${install}\` runs after \`probes instrument\` and replaces node_modules with files that carry no probes: add \`&& npx @patchstack/connect probes instrument\` after it`;
+
 /** What a command does to a step that runs from `stepIn`: null where it runs it. `scripts` are the package's. */
 function judge(raw: string, stepIn: string, kind: 'build' | 'install' | 'both', scripts: Record<string, unknown> = {}): string | null {
+  const command = expandScripts(raw, scripts);
+  // An install after the step (a production reinstall at the end of the build) takes the probes back out.
+  const reinstall = kind !== 'install' ? reinstallAfterStep(command, scripts) : null;
+  if (reinstall !== null) return reinstallProblem(reinstall);
   // A command that instruments itself (the step `protect` puts in wrangler's build command) needs no script.
   if (/probes\s+instrument\b/.test(raw)) return null;
-  const command = expandScripts(raw, scripts);
   if (INSTALL_STEPS.has(stepIn) && kind !== 'build' && INSTALL.test(command) && IGNORE_SCRIPTS.test(command)) {
     return `the install runs with --ignore-scripts, so \`${stepIn}\` (which runs \`probes instrument\`) never runs: drop --ignore-scripts, or run \`npx @patchstack/connect probes instrument\` after the install`;
   }
@@ -224,6 +246,8 @@ export function deployPaths(cwd: string, stepIn: string, root: string | null = n
     if (bundle >= 0 && step > bundle) {
       out.push({ file: 'package.json', command: parts[bundle]!.trim(), bundled: true, problem: 'the build script bundles the server before `probes instrument` runs, so the bundle carries no probes: run `npx @patchstack/connect protect` again, which puts the step before the bundle, or move it there' });
     }
+    const reinstall = reinstallAfterStep(expandScripts(build, scriptsIn(cwd)), scriptsIn(cwd));
+    if (reinstall !== null) out.push({ file: 'package.json', command: build, problem: reinstallProblem(reinstall) });
   }
   for (const dir of dirs) {
     const scripts = scriptsIn(dir);

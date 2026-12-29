@@ -38,7 +38,7 @@ import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { probeSettings } from '../../probes/settings.js';
-import { deployPaths, NODE_BUNDLE } from './deploy-paths.js';
+import { deployPaths, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
@@ -894,6 +894,15 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       parts.unshift(RESTORE);
       edited = true;
       log(`added \`${RESTORE}\` before the build in package.json build script, so the build reads the original files`);
+    }
+    // An install after the step (`npm ci --omit=dev` to end the build) replaces the files it instrumented:
+    // the step runs again after it.
+    if (existingName === 'build' && reinstallAfterStep(parts.join(' && '), scripts) !== null) {
+      const again = stepAfter(parts.join(' && '), command, base);
+      if (again === null) return folderLost(parts.join(' && '), command);
+      parts.push(again);
+      edited = true;
+      log('added `probes instrument` after the install that ends package.json build script, which replaces node_modules');
     }
     if (!edited && !moved) return { changed: [], hint: null };
     scripts[existingName] = parts.join(' && ');

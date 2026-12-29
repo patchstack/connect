@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { deployPaths } from '../../src/protect/install/deploy-paths.js';
-import { probeChecks } from '../../src/protect/install/probes.js';
+import { probeChecks, unwireProbes, wireInstrumentScript } from '../../src/protect/install/probes.js';
+import { readFileSync } from 'node:fs';
 
 // `protect --check`: each hosting config in the repository that runs a build or install, and whether it
 // runs the package.json step that adds dormant probes where the app is deployed.
@@ -79,6 +80,34 @@ describe('deploy paths', () => {
     ]);
     // A workspace runner hands the build to other packages: not judged by these scripts.
     expect(deployPaths(app({ 'netlify.toml': '[build]\ncommand = "npm run build:all"\n' }, { build: wired, 'build:all': 'turbo run build' }), 'build')).toEqual([]);
+  });
+
+  it('names an install after the step, which replaces the files it instrumented, and protect runs the step again after it', () => {
+    const wired = 'patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument --best-effort';
+    // A deploy that ends with a production reinstall (`npm ci --omit=dev`), in the hosting config.
+    const replit = app({ '.replit': '[deployment]\nbuild = ["sh", "-c", "npm run build && npm ci --omit=dev"]\n' }, { build: wired });
+    expect(deployPaths(replit, 'build')).toEqual([{ file: '.replit', command: 'sh -c npm run build && npm ci --omit=dev', problem: expect.stringContaining('`npm ci` runs after `probes instrument`') }]);
+    // `npm prune` keeps what it leaves, probes included.
+    expect(deployPaths(app({ '.replit': '[deployment]\nbuild = ["sh", "-c", "npm run build && npm prune --omit=dev"]\n' }, { build: wired }), 'build'))
+      .toEqual([{ file: '.replit', command: 'sh -c npm run build && npm prune --omit=dev', problem: null }]);
+    // An install that runs lifecycle scripts runs an install-time step again; one with --ignore-scripts does not.
+    const scripts = { build: `${wired}`, postinstall: 'patchstack-connect probes instrument --best-effort' };
+    expect(deployPaths(app({ 'netlify.toml': '[build]\ncommand = "npm run build && npm ci --omit=dev"\n' }, scripts), 'build').every((one) => one.problem === null)).toBe(true);
+    expect(deployPaths(app({ 'netlify.toml': '[build]\ncommand = "npm run build && npm ci --omit=dev --ignore-scripts"\n' }, scripts), 'build').some((one) => one.problem?.includes('runs after `probes instrument`'))).toBe(true);
+
+    // In the build script itself: named, then protect adds the step after the install, and nothing is named.
+    const ending = app({}, { build: `${wired} && npm ci --omit=dev` });
+    expect(deployPaths(ending, 'build')).toEqual([{ file: 'package.json', command: `${wired} && npm ci --omit=dev`, problem: expect.stringContaining('`npm ci` runs after') }]);
+    expect(wireInstrumentScript(ending, null).changed).toEqual(['package.json']);
+    const build = (JSON.parse(readFileSync(join(ending, 'package.json'), 'utf8')) as { scripts: { build: string } }).scripts.build;
+    expect(build).toMatch(/^patchstack-connect probes restore --best-effort && vite build && patchstack-connect probes instrument --best-effort && npm ci --omit=dev && \S+ probes instrument/);
+    expect(deployPaths(ending, 'build')).toEqual([]);
+    expect(wireInstrumentScript(ending, null).changed).toEqual([]);
+    unwireProbes(ending);
+    expect((JSON.parse(readFileSync(join(ending, 'package.json'), 'utf8')) as { scripts: { build: string } }).scripts.build).toBe('vite build && npm ci --omit=dev');
+    // The hosting config that ends in the install, with the step written after it, is not named.
+    const appended = app({ '.replit': '[deployment]\nbuild = ["sh", "-c", "npm run build && npm ci --omit=dev && npx @patchstack/connect probes instrument"]\n' }, { build: wired });
+    expect(deployPaths(appended, 'build').every((one) => one.problem === null)).toBe(true);
   });
 
   it('reads the workspace root above the app too', () => {
