@@ -35,7 +35,7 @@ const SERVER_SEAM_EDGE = fileURLToPath(new URL('../src/protect/probes/server-sea
 // `startup.edge.js`, which applies nothing.
 const STARTUP = /^\.\/rules\/startup(\.js)?$/;
 const STARTUP_EDGE = fileURLToPath(new URL('../src/protect/rules/startup.edge.js', import.meta.url));
-const PROBE_CANARY = fileURLToPath(new URL('../src/protect/probe-canary.cjs', import.meta.url));
+const PROBE_CANARY_EDGE = fileURLToPath(new URL('../src/protect/probe-canary.edge.js', import.meta.url));
 // The module every Node-only import resolves to: it has no exports.
 const NODE_ONLY_EDGE = fileURLToPath(new URL('../src/protect/node-only.edge.js', import.meta.url));
 
@@ -49,8 +49,8 @@ const stubNodeOnly = {
     build.onResolve({ filter: NODE_SERVERS }, () => ({ path: NODE_SERVERS_EDGE }));
     build.onResolve({ filter: SERVER_SEAM }, () => ({ path: SERVER_SEAM_EDGE }));
     build.onResolve({ filter: STARTUP }, () => ({ path: STARTUP_EDGE }));
-    // The probe self-test runs on Node only; the edge build carries the canary inline.
-    build.onResolve({ filter: /^@patchstack\/connect\/probe-canary$/ }, () => ({ path: PROBE_CANARY }));
+    // The probe self-test runs on Node only; the edge build carries no canary.
+    build.onResolve({ filter: /^@patchstack\/connect\/probe-canary$/ }, () => ({ path: PROBE_CANARY_EDGE }));
   },
 };
 
