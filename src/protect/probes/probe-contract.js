@@ -230,6 +230,48 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "maxStateKeys": 64,
     "minFromRequestLength": 8
   },
+  "advisory_lookup": {
+    "method": "POST",
+    "path": "/probe-advisories/{site}",
+    "request_fields": [
+      "contract",
+      "packages"
+    ],
+    "package_fields": [
+      "name",
+      "version"
+    ],
+    "response_fields": [
+      "packages",
+      "ttl"
+    ],
+    "response_package_fields": [
+      "name",
+      "version",
+      "tier",
+      "advisories"
+    ],
+    "tiers": [
+      "full",
+      "return"
+    ],
+    "name_pattern": "^(?:@[A-Za-z0-9._~-]+/)?[A-Za-z0-9._~-]+$",
+    "version_pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$",
+    "limits": {
+      "maxPackages": 5000,
+      "maxRequestBytes": 262144,
+      "maxResponseBytes": 262144,
+      "maxNameLength": 214,
+      "maxVersionLength": 64,
+      "maxAdvisoriesPerPackage": 32,
+      "minTtl": 300,
+      "defaultTtl": 86400,
+      "maxTtl": 604800,
+      "defaultTimeoutMs": 3000,
+      "minTimeoutMs": 500,
+      "maxTimeoutMs": 10000
+    }
+  },
   "patch_ops": [
     "delete",
     "set",

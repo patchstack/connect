@@ -6,6 +6,10 @@
 // A module of its own so the guard's other entries (the build-time advisory lookup) share the one map.
 const SHARED = Symbol.for('patchstack.connect.unscreened-fetch');
 const UNSCREENED = sharedMap();
+// The global fetch when this copy loaded, where no guard was over it yet. A guard that keeps its map to
+// itself (one from an earlier release of this package) is in no map this copy can read; this copy's calls
+// then go through the fetch it found at load.
+const AT_LOAD = typeof globalThis.fetch === 'function' && !globalThis.fetch.__patchstackGuarded ? globalThis.fetch : null;
 
 function sharedMap() {
   const existing = globalThis[SHARED];
@@ -62,7 +66,8 @@ async function withoutRedirects(beneath, input, init) {
  */
 export function serviceFetch(input, init) {
   const current = globalThis.fetch;
-  const beneath = unscreenedFetch(current);
+  let beneath = unscreenedFetch(current);
+  if (beneath === current && current?.__patchstackGuarded && AT_LOAD !== null) beneath = AT_LOAD;
   if (beneath === current) return Reflect.apply(current, globalThis, [input, init]);
   return withoutRedirects(beneath, input, init);
 }

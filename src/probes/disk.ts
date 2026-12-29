@@ -46,6 +46,7 @@ import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFi
 import { compiler, planProbes, renderPlan, INSTRUMENTED_HEADER } from './transform.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
+import type { AdvisoryList } from './advisory-list.js';
 
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
@@ -93,6 +94,12 @@ export interface DiskProbeOptions {
   appDir?: string | readonly string[];
   /** Report what would change without writing anything. */
   dryRun?: boolean;
+  /**
+   * The packages the API's advisory lookup added to the bundled advisory list (`resolveAdvisoryList`):
+   * they join `profile:advisories` and the default patch sites, and those of the `return` tier get return
+   * probes. Unset is the bundled list alone.
+   */
+  advisoryList?: AdvisoryList;
 }
 
 export interface DiskProbeResult {
@@ -113,6 +120,11 @@ export interface DiskProbeResult {
    * the probes they had: `probes restore` first, for the new settings to apply to them.
    */
   settingsChanged: boolean;
+  /**
+   * Packages whose files carried probes from an earlier run, re-instrumented from their originals because
+   * they now get a higher tier (patch sites, return probes) than the journal records for them.
+   */
+  raised: string[];
   /** Packages named for patch sites that no `node_modules` here holds. */
   patchSitesMissing: string[];
 }
@@ -125,7 +137,7 @@ export interface DiskProbeResult {
  */
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
-  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, patchSitesMissing: [] };
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [] };
   // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
   // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
   // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
@@ -140,6 +152,9 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     returnProbes: options.returnProbes ?? null,
     trivialFunctions: options.trivialFunctions === true,
   });
+  // The advisory list is not one of the settings: it changes from build to build (the API, the cache, the
+  // bundled list), and a file it gives a higher tier is re-instrumented below instead.
+  const advisories = options.advisoryList?.packages ?? [];
   const named = new Set(Array.isArray(options.patchSites) ? options.patchSites.filter((e) => /^(?:@[^/]+\/)?[^/*:]+$/.test(e)) : []);
   if (roots.length > 0 && !compiler()) throw new Error('the TypeScript compiler could not be loaded; install the `typescript` package');
   for (const root of roots) {
@@ -148,8 +163,8 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     const include = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
       ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
       : options.include;
-    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']);
-    const patches = patchSiteFilter(patchSites);
+    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*'], advisories);
+    const patches = patchSiteFilter(patchSites, advisories);
     const release = options.dryRun ? () => {} : lock(root);
     try {
       if (!options.dryRun) mkdirSync(join(root, DISK_JOURNAL_DIR), { recursive: true });
@@ -164,6 +179,12 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
       // Nothing instrumented here yet, or by a version that kept no settings.
     }
     const alreadyBefore = result.already;
+    // A file instrumented earlier with these settings is planned again from its kept original where it now
+    // gets a higher tier (patch sites, return probes) than its journal line records. A tier only rises: a
+    // package the list drops keeps the probes it has. Where its original cannot be had, the file keeps its
+    // probes and the next run tries again.
+    const sameSettings = earlier === null || earlier === settings;
+    let journal: Map<string, JournalEntry> | null = null;
     try {
       for (const file of scripts(root)) {
         const found = packageFileOf(file);
@@ -176,15 +197,39 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         } catch {
           continue;
         }
+        const returnProbes = returnProbesFor(name, options.returnProbes, options.advisoryList?.returnProbes);
+        const sites = patches(found.name, found.rel);
         if (bytes.includes(MARKER)) {
-          result.already++;
+          const rel = relative(root, file).split(sep).join('/');
+          const had = sameSettings && (sites || returnProbes) ? (journal ??= readJournal(root)).get(rel) : undefined;
+          if (had === undefined || ((!sites || had.patchSites) && (!returnProbes || had.returnProbes))) {
+            result.already++;
+            continue;
+          }
+          const tier = { patchSites: sites || had.patchSites, returnProbes: returnProbes || had.returnProbes };
+          const again = planFromOriginal(root, file, had.hash, { ...tier, trivialFunctions: options.trivialFunctions === true });
+          if (again === null || again.code === bytes.toString('utf8')) {
+            // Not planned (the next run tries again), or planned to what is there: recorded at its tier.
+            if (again !== null && !options.dryRun) journalLine(root, rel, had.hash, tier);
+            result.already++;
+            continue;
+          }
+          result.instrumented++;
+          result.probes += again.probes;
+          if (!result.raised.includes(name)) result.raised.push(name);
+          if (options.dryRun) continue;
+          try {
+            replaceFile(file, again.code);
+            journalLine(root, rel, had.hash, tier);
+          } catch {
+            result.failed.push(file);
+          }
           continue;
         }
         const source = utf8(bytes);
-        const returnProbes = returnProbesFor(name, options.returnProbes);
         let plan;
         try {
-          plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true, patchSites: patches(found.name, found.rel) });
+          plan = source === null ? null : planProbes(source, { file, returnProbes, trivialFunctions: options.trivialFunctions === true, patchSites: sites });
         } catch {
           plan = null;
         }
@@ -200,7 +245,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           // The file carries no probes, so this is its original, even where a reinstall replaced one the
           // journal already kept. It is recorded before the file changes.
           const hash = keepOriginal(root, bytes);
-          appendFileSync(join(root, DISK_JOURNAL_DIR, JOURNAL_FILE), `${JSON.stringify({ file: relative(root, file).split(sep).join('/'), hash })}\n`);
+          journalLine(root, relative(root, file).split(sep).join('/'), hash, { patchSites: plan.patchSites, returnProbes: plan.returnProbes });
           replaceFile(file, code);
         } catch {
           result.failed.push(file);
@@ -238,7 +283,7 @@ export function restoreOnDisk(dir: string): { restored: number; failed: string[]
     try {
       // Another run may have restored this folder while this one waited for nothing: read it again.
       if (!existsSync(join(root, DISK_JOURNAL_DIR))) continue;
-      for (const [rel, hash] of readJournal(root)) {
+      for (const [rel, { hash }] of readJournal(root)) {
         const file = join(root, ...rel.split('/'));
         try {
           // Only a path inside this folder, and only from an original whose content still matches its hash.
@@ -337,7 +382,7 @@ function originalAt(file: string): string | null | undefined {
       const rel = parts.slice(i + 1).join('/');
       // A journal read just before another run appended this file's line can carry the same mtime on a
       // file system that keeps coarse times: read it again before deciding the file has no original.
-      const hash = journalFor(root)?.get(rel) ?? journalFor(root, true)?.get(rel);
+      const hash = journalFor(root)?.get(rel)?.hash ?? journalFor(root, true)?.get(rel)?.hash;
       if (!hash) continue;
       // A reinstall since may have put a new file there, which is what the build should take.
       if (!readFileSync(file).includes(MARKER)) return null;
@@ -463,9 +508,9 @@ export function instrumentedOnDisk(dir: string = process.cwd()): boolean {
   return baseTargets(dir).some(journalled) || linkedLibraries(dir).some(journalled);
 }
 
-const journals = new Map<string, { mtimeMs: number; entries: Map<string, string> } | null>();
+const journals = new Map<string, { mtimeMs: number; entries: Map<string, JournalEntry> } | null>();
 
-function journalFor(root: string, fresh = false): Map<string, string> | null {
+function journalFor(root: string, fresh = false): Map<string, JournalEntry> | null {
   const path = join(root, DISK_JOURNAL_DIR, JOURNAL_FILE);
   let mtimeMs: number;
   try {
@@ -726,17 +771,53 @@ function readOriginal(root: string, hash: string): Buffer {
   return readFileSync(join(dir, hash));
 }
 
+/**
+ * `file` planned again from its kept original with `settings`: the new code and its probe count,
+ * or null where the original is not kept, does not match its hash, or no longer plans.
+ */
+function planFromOriginal(
+  root: string,
+  file: string,
+  hash: string,
+  settings: { returnProbes: boolean; trivialFunctions: boolean; patchSites: boolean },
+): { code: string; probes: number } | null {
+  try {
+    const original = readOriginal(root, hash);
+    if (sha256(original) !== hash) return null;
+    const source = utf8(original);
+    const plan = source === null ? null : planProbes(source, { file, ...settings });
+    if (!plan || source === null || plan.prefix.startsWith('(unknown)@')) return null;
+    return { code: renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code, probes: plan.probes.length };
+  } catch {
+    return null;
+  }
+}
+
+/** A changed file's original, by hash, and the tier it was instrumented with. */
+interface JournalEntry {
+  hash: string;
+  patchSites: boolean;
+  returnProbes: boolean;
+}
+
+/** A journal line for a changed file: its original's hash, and the tier it was instrumented with. A later line replaces an earlier one. */
+function journalLine(root: string, rel: string, hash: string, tier: { patchSites: boolean; returnProbes: boolean }): void {
+  appendFileSync(join(root, DISK_JOURNAL_DIR, JOURNAL_FILE), `${JSON.stringify({ file: rel, hash, ...tier })}\n`);
+}
+
 /** The journal: each line one changed file. A later line for the same file replaces an earlier one. */
-function readJournal(root: string): Map<string, string> {
-  const entries = new Map<string, string>();
+function readJournal(root: string): Map<string, JournalEntry> {
+  const entries = new Map<string, JournalEntry>();
   try {
     const path = join(root, DISK_JOURNAL_DIR, JOURNAL_FILE);
     if (!lstatSync(path).isFile()) return entries;
     for (const line of readFileSync(path, 'utf8').split('\n')) {
       if (line === '') continue;
       try {
-        const entry = JSON.parse(line) as { file?: unknown; hash?: unknown };
-        if (typeof entry.file === 'string' && typeof entry.hash === 'string' && HASH.test(entry.hash)) entries.set(entry.file, entry.hash);
+        const entry = JSON.parse(line) as { file?: unknown; hash?: unknown; patchSites?: unknown; returnProbes?: unknown };
+        if (typeof entry.file === 'string' && typeof entry.hash === 'string' && HASH.test(entry.hash)) {
+          entries.set(entry.file, { hash: entry.hash, patchSites: entry.patchSites === true, returnProbes: entry.returnProbes === true });
+        }
       } catch {
         // A line cut off by an interrupted run: its file was not changed yet.
       }

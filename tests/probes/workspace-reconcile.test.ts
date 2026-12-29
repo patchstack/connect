@@ -4,6 +4,7 @@ import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { probeWiringDirs, unwireProbes } from '../../src/protect/install/probes.js';
 import { workspacePackageDirs } from '../../src/protect/install/workspaces.js';
+import type { AdvisoryList } from '../../src/probes/advisory-list.js';
 import { instrumentingApps, instrumentsOwn, reconcileAfterRemoval, reconcileTargets } from '../../src/probes/workspace.js';
 
 // A workspace whose root node_modules serves every application, built and changed in every order: after
@@ -76,8 +77,11 @@ function tiers(dir: string): Record<string, Tier> {
   return out;
 }
 
-/** Run an application's build script as its package manager would: the steps in-process, the bundler as `bundle`. */
-function build(dir: string, at: string, bundle: () => void): void {
+/**
+ * Run an application's build script as its package manager would: the steps in-process, the bundler as
+ * `bundle`. With `advisoryList`, its step's advisory lookup gives that list.
+ */
+function build(dir: string, at: string, bundle: () => void, advisoryList?: AdvisoryList): void {
   const app = join(dir, at);
   const scripts = (JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')) as { scripts?: Record<string, string> }).scripts ?? {};
   for (const part of (scripts.build ?? '').split('&&').map((p) => p.trim())) {
@@ -85,7 +89,7 @@ function build(dir: string, at: string, bundle: () => void): void {
       expect(reconcileTargets(app, { restore: true, instrument: false }).errors).toEqual([]);
     } else if (instrumentsOwn(part)) {
       const include = /--include "([^"]*)"/.exec(part)?.[1]?.split(',');
-      const done = reconcileTargets(app, { run: { app, settings: include ? { include } : {} } });
+      const done = reconcileTargets(app, { run: { app, settings: include ? { include } : {}, ...(advisoryList ? { advisoryList } : {}) } });
       expect(done.errors).toEqual([]);
       for (const one of done.results) expect(one.result?.failed ?? []).toEqual([]);
     } else {
@@ -302,6 +306,12 @@ describe('one reconcile for a shared node_modules', () => {
     expect(reconcileAfterRemoval(probeWiringDirs(join(dir, 'apps/api'))).errors).toEqual([]);
     expect(kept()).toBe(LIB);
     expect(readdirSync(join(lib, 'node_modules')).filter((name) => name.startsWith('.patchstack-probes'))).toEqual([]);
+  });
+
+  it("gives the building application's advisory list its tier in the shared node_modules", () => {
+    const dir = workspace('none', ['apps/api', 'apps/web']);
+    build(dir, 'apps/web', () => {}, { source: 'api', packages: ['api-lib'], returnProbes: ['api-lib'] });
+    expect(tiers(dir)['api-lib/index.js']).toEqual({ patch: true, ret: true });
   });
 
   it('leaves no journal anywhere but the root node_modules', () => {
