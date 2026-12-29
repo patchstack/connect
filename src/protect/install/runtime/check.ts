@@ -89,7 +89,7 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
  * result and how many instrumented packages are stale. Null for either the app did not print.
  */
 export function probeProof(output: string): { selfTest: string | null; stale: number | null; preloaded: number | null } {
-  const selfTest = /\[patchstack\] probe self-test: (working|not_instrumented|hooks_missing)\b/.exec(output)?.[1] ?? null;
+  const selfTest = /\[patchstack\] probe self-test: ([a-z_]+)\b/.exec(output)?.[1] ?? null;
   const stale = /\[patchstack\] probes stale: (\d+) package/.exec(output)?.[1];
   const preloaded = /\[patchstack\] probes: (\d+) packages? loaded before the guard/.exec(output)?.[1];
   return { selfTest, stale: stale === undefined ? null : Number(stale), preloaded: preloaded === undefined ? null : Number(preloaded) };

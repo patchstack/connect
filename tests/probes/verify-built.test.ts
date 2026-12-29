@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { probeVerifyPassed, verifyProbes } from '../../src/probes/verify.js';
@@ -203,4 +204,96 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
       remove();
     }
   });
+
+  it('with --runtime, passes an app whose started self-test says working though no file carries probes on disk', () => {
+    const { dir, remove } = scratchDir('verify-runtime');
+    try {
+      app(dir, '');
+      rmSync(join(dir, 'patchstack', 'guard.mjs'));
+      cpSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.cjs'), join(dir, 'patchstack', 'guard.cjs'));
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, main: 'server.js', scripts: { start: 'node server.js', postinstall: 'patchstack-connect probes instrument --best-effort' }, dependencies: { '@patchstack/connect': '*', 'tiny-dep': '1.0.0' } }));
+      writeFileSync(join(dir, 'server.js'), [
+        "const { patchstackMiddleware } = require('./patchstack/guard.cjs');",
+        "const { shout } = require('tiny-dep');",
+        "require('node:http').createServer((req, res) => patchstackMiddleware(req, res, () => res.end(shout('ok')))).listen(Number(process.env.PORT) || 3000);",
+      ].join('\n'));
+      expect(verifyProbes(dir).packages.size).toBe(0);
+      const run = cli(['probes', 'verify', dir, '--runtime']);
+      expect(run.stdout).toContain('probe self-test: working ✓');
+      expect(run.stdout).toContain("! the files here carry no probes on disk; the started app's self-test says working");
+      expect(run.stdout).toContain('probes verified ✓');
+      expect(run.status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
+  it('reads the JavaScript inside zipped functions, and the rules file zipped beside a guard', async () => {
+    const out = await bundle('build-zip-source', [patchstackProbesEsbuild({ include: ['*'] })]);
+    const functions = join(scratch.dir, '.netlify', 'functions');
+    mkdirSync(functions, { recursive: true });
+    writeFileSync(join(functions, 'api.zip'), zip({ 'api.mjs': readFileSync(join(out, 'server.mjs'), 'utf8') }));
+    writeFileSync(join(functions, 'beside.zip'), zip({
+      'lib/guard.mjs': GUARD_BESIDE,
+      'lib/rules.json': readFileSync(join(repoRoot, 'src', 'protect', 'templates', 'rules.json'), 'utf8'),
+    }, true));
+    writeFileSync(join(functions, 'missing.zip'), zip({ 'lib/guard.mjs': GUARD_BESIDE }));
+    const report = verifyProbes(functions);
+    expect(report.zips).toEqual([{ file: 'api.zip', read: true }, { file: 'beside.zip', read: true }, { file: 'missing.zip', read: true }]);
+    expect(report.files).toBe(3);
+    expect([...report.packages.keys()]).toContain('tiny-dep');
+    expect(report.canary).toBe('instrumented');
+    expect(report.rules).toEqual([
+      { file: 'api.zip!/api.mjs', ok: true, how: 'inlined in the file' },
+      { file: 'beside.zip!/lib/guard.mjs', ok: true, how: './rules.json beside it' },
+      { file: 'missing.zip!/lib/guard.mjs', ok: false, how: './rules.json is not beside it' },
+    ]);
+    rmSync(join(functions, 'missing.zip'));
+    const run = cli(['probes', 'verify', functions]);
+    expect(run.stdout).toContain('inside 2 zip archives too');
+    expect(run.status).toBe(0);
+  });
 });
+
+describe('probes verify with the started app\'s self-test', () => {
+  const report = { dir: '.', files: 1, packages: new Map(), canary: 'not_instrumented' as const, includedMissing: [], rules: [{ file: 'g.js', ok: true, how: 'inlined in the file' }], truncated: false, loadTimeHooks: false, zips: [] };
+
+  it('passes only on working, whatever is on disk', () => {
+    expect(probeVerifyPassed(report)).toBe(false);
+    expect(probeVerifyPassed(report, 'working')).toBe(true);
+    for (const result of ['partial', 'not_instrumented', 'hooks_missing', null]) expect(probeVerifyPassed(report, result)).toBe(false);
+    expect(probeVerifyPassed({ ...report, packages: new Map([['express', 3]]), canary: 'instrumented' }, 'partial')).toBe(false);
+  });
+
+  it('still fails on rules that cannot load', () => {
+    expect(probeVerifyPassed({ ...report, rules: [{ file: 'g.js', ok: false, how: 'x' }] }, 'working')).toBe(false);
+  });
+});
+
+/** A zip archive of these files: stored, or deflated. */
+function zip(files: Record<string, string>, deflate = false): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text, 'utf8');
+    const body = deflate ? deflateRawSync(data) : data;
+    const nameBytes = Buffer.from(name, 'utf8');
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(deflate ? 8 : 0, 8);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(body.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(nameBytes.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(deflate ? 8 : 0, 10);
+    central.writeUInt32LE(crc, 16); central.writeUInt32LE(body.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBytes, body);
+    centrals.push(central, nameBytes);
+    offset += 30 + nameBytes.length + body.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(files).length, 8); end.writeUInt16LE(Object.keys(files).length, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}

@@ -10,7 +10,8 @@
 // Fallback rules: a guard reads them from a file beside it (`./rules.json`, `./patchstack.rules.json`), or a
 // bundler inlined them. A guard whose rules file is not beside it, or whose bundle made `import.meta.url`
 // empty, starts with no local rules.
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { inflateRawSync } from 'node:zlib';
 import { basename, dirname, join, relative } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { includedPackageNames, PROBE_CANARY } from './include.js';
@@ -37,12 +38,15 @@ export interface ProbeVerifyReport {
    * their probes as the server loads them, so files without probes on disk are expected.
    */
   loadTimeHooks: boolean;
+  /** Zip archives found (zipped functions), and whether their entries could be read. */
+  zips: Array<{ file: string; read: boolean }>;
 }
 
 const JS_FILE = /\.(?:[cm]?js)$/;
 const SKIP_DIRS = new Set(['.git', '.cache']);
 const MAX_FILES = 200_000;
 const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_ZIP_BYTES = 512 * 1024 * 1024;
 /** The ID prefix argument of a probe registration: `__patchstack_probes.r("<key>", <count>, "<prefix>"`. */
 const REGISTRATION = /__patchstack_probes\.r\(\s*(["'`])[^"'`]*\1\s*,\s*\d+\s*,\s*(["'`])([^"'`]+)\2/g;
 /** A guard reading its fallback rules from a file beside it. */
@@ -83,13 +87,65 @@ function insideConnect(rel: string): boolean {
   return /(?:^|\/)node_modules\/@patchstack\/connect\//.test(rel);
 }
 
-function rulesFileLoads(path: string): boolean {
+function rulesTextLoads(text: string): boolean {
   try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    const parsed = JSON.parse(text) as unknown;
     return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
   } catch {
     return false;
   }
+}
+
+/**
+ * The entries of a zip archive, by path, as text: stored and deflated entries, read from the central
+ * directory. Null where the file is not a zip this reads (Zip64, encrypted, damaged) or is too large.
+ */
+export function readZip(path: string): Map<string, string> | null {
+  let buf: Buffer;
+  try {
+    if (statSync(path).size > MAX_ZIP_BYTES) return null;
+    buf = readFileSync(path);
+  } catch {
+    return null;
+  }
+  // The end-of-central-directory record: within the last 64 KiB (its comment) and 22 bytes.
+  let eocd = -1;
+  for (let at = buf.length - 22; at >= Math.max(0, buf.length - 22 - 0xffff); at--) {
+    if (buf.readUInt32LE(at) === 0x06054b50) {
+      eocd = at;
+      break;
+    }
+  }
+  if (eocd === -1) return null;
+  const count = buf.readUInt16LE(eocd + 10);
+  let at = buf.readUInt32LE(eocd + 16);
+  const out = new Map<string, string>();
+  try {
+    for (let i = 0; i < count; i++) {
+      if (buf.readUInt32LE(at) !== 0x02014b50) return null;
+      const flags = buf.readUInt16LE(at + 8);
+      const method = buf.readUInt16LE(at + 10);
+      const compressed = buf.readUInt32LE(at + 20);
+      const size = buf.readUInt32LE(at + 24);
+      const nameLength = buf.readUInt16LE(at + 28);
+      const extraLength = buf.readUInt16LE(at + 30);
+      const commentLength = buf.readUInt16LE(at + 32);
+      const local = buf.readUInt32LE(at + 42);
+      const name = buf.toString('utf8', at + 46, at + 46 + nameLength);
+      at += 46 + nameLength + extraLength + commentLength;
+      if (compressed === 0xffffffff || local === 0xffffffff) return null;
+      if (name.endsWith('/') || (flags & 1) !== 0 || size > MAX_BYTES) continue;
+      if (!JS_FILE.test(name) && !/(?:^|\/)(?:patchstack\.)?rules\.json$/.test(name)) continue;
+      if (buf.readUInt32LE(local) !== 0x04034b50) return null;
+      const data = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
+      const raw = buf.subarray(data, data + compressed);
+      const bytes = method === 0 ? raw : method === 8 ? inflateRawSync(raw, { maxOutputLength: MAX_BYTES }) : null;
+      if (bytes !== null) out.set(name, bytes.toString('utf8'));
+    }
+  } catch {
+    return null;
+  }
+  return out;
 }
 
 /** The package names the app's `probes instrument --include` names, among those it depends on directly. */
@@ -108,11 +164,80 @@ function includedDependencies(dir: string): string[] {
 }
 
 export function verifyProbes(dir: string): ProbeVerifyReport {
-  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false };
+  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [] };
   let canaryInstrumented = false;
   let canarySeen = false;
   let guardWithHooks = false;
   let hooksShipped = false;
+
+  /** The checks on one JavaScript file; `sibling` gives the text of a file beside it, or null. */
+  const examine = (rel: string, source: string, sibling: (name: string) => string | null): void => {
+    report.files++;
+    if (rel.endsWith(HOOKS_FILE)) hooksShipped = true;
+    if (source.includes(CANARY_FUNCTION) || basename(rel) === basename(PROBE_CANARY.rel)) canarySeen = true;
+    if (isInstrumented(source)) {
+      const seen = new Set<string>();
+      for (const match of source.matchAll(REGISTRATION)) {
+        const pkg = packageOfPrefix(match[3]!);
+        if (!pkg) continue;
+        if (pkg.name === PROBE_CANARY.name) {
+          if (pkg.rel === PROBE_CANARY.rel) canaryInstrumented = true;
+          continue;
+        }
+        // A bundle registers many files of one package: count files, not bundles.
+        const key = `${pkg.name}\u0000${pkg.rel}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        report.packages.set(pkg.name, (report.packages.get(pkg.name) ?? 0) + 1);
+      }
+    }
+    if (insideConnect(rel)) return;
+    // An unbundled guard that imports the protect build installs the load-time hooks as it loads.
+    if (GUARD_HOOKS.test(source) && CONNECT_IMPORT.test(source)) guardWithHooks = true;
+    // One verdict per file: a guard tries more than one way (a file beside it, then `require`, which a
+    // bundler inlines), and its rules load where any of them does.
+    if (INLINED_RULES.test(source)) {
+      report.rules.push({ file: rel, ok: true, how: 'inlined in the file' });
+      return;
+    }
+    let failed: string | null = null;
+    let loaded: string | null = null;
+    for (const match of source.matchAll(RULES_READ)) {
+      const name = match[2]!;
+      const base = match[4];
+      const text = sibling(name);
+      if (base !== undefined && base !== 'import.meta.url') {
+        // esbuild's CommonJS output replaces `import.meta` with an empty object: the URL cannot be formed.
+        failed ??= `reads ./${name} through ${base}, which a CommonJS bundle leaves empty`;
+      } else if (text !== null && rulesTextLoads(text)) {
+        loaded ??= `./${name} beside it`;
+      } else {
+        failed ??= `./${name} is not beside it${text !== null ? ' as valid JSON' : ''}`;
+      }
+    }
+    if (loaded !== null) report.rules.push({ file: rel, ok: true, how: loaded });
+    else if (failed !== null) report.rules.push({ file: rel, ok: false, how: failed });
+  };
+
+  /** A zipped function (Netlify, Lambda): its JavaScript entries, read in memory. */
+  const examineZip = (full: string, rel: string): void => {
+    const entries = readZip(full);
+    if (entries === null) {
+      report.zips.push({ file: rel, read: false });
+      return;
+    }
+    report.zips.push({ file: rel, read: true });
+    for (const [name, text] of entries) {
+      if (report.files >= MAX_FILES) {
+        report.truncated = true;
+        return;
+      }
+      if (!JS_FILE.test(name)) continue;
+      const folder = name.includes('/') ? name.slice(0, name.lastIndexOf('/') + 1) : '';
+      examine(`${rel}!/${name}`, text, (beside) => entries.get(folder + beside) ?? null);
+    }
+  };
+
   const visit = (abs: string): void => {
     if (report.truncated) return;
     let entries;
@@ -131,7 +256,13 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
         if (!SKIP_DIRS.has(entry.name)) visit(full);
         continue;
       }
-      if (!entry.isFile() || !JS_FILE.test(entry.name)) continue;
+      if (!entry.isFile()) continue;
+      const rel = relative(dir, full).split('\\').join('/');
+      if (entry.name.endsWith('.zip') && !rel.includes('node_modules/')) {
+        examineZip(full, rel);
+        continue;
+      }
+      if (!JS_FILE.test(entry.name)) continue;
       let source: string;
       try {
         if (statSync(full).size > MAX_BYTES) continue;
@@ -139,51 +270,13 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
       } catch {
         continue;
       }
-      report.files++;
-      const rel = relative(dir, full).split('\\').join('/');
-      if (rel.endsWith(HOOKS_FILE)) hooksShipped = true;
-      if (source.includes(CANARY_FUNCTION) || basename(full) === basename(PROBE_CANARY.rel)) canarySeen = true;
-      if (isInstrumented(source)) {
-        const seen = new Set<string>();
-        for (const match of source.matchAll(REGISTRATION)) {
-          const pkg = packageOfPrefix(match[3]!);
-          if (!pkg) continue;
-          if (pkg.name === PROBE_CANARY.name) {
-            if (pkg.rel === PROBE_CANARY.rel) canaryInstrumented = true;
-            continue;
-          }
-          // A bundle registers many files of one package: count files, not bundles.
-          const key = `${pkg.name}\u0000${pkg.rel}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          report.packages.set(pkg.name, (report.packages.get(pkg.name) ?? 0) + 1);
+      examine(rel, source, (name) => {
+        try {
+          return readFileSync(join(dirname(full), name), 'utf8');
+        } catch {
+          return null;
         }
-      }
-      if (insideConnect(rel)) continue;
-      // An unbundled guard that imports the protect build installs the load-time hooks as it loads.
-      if (GUARD_HOOKS.test(source) && CONNECT_IMPORT.test(source)) guardWithHooks = true;
-      // One verdict per file: a guard tries more than one way (a file beside it, then `require`, which a
-      // bundler inlines), and its rules load where any of them does.
-      if (INLINED_RULES.test(source)) {
-        report.rules.push({ file: rel, ok: true, how: 'inlined in the file' });
-        continue;
-      }
-      let failed: string | null = null;
-      let loaded: string | null = null;
-      for (const match of source.matchAll(RULES_READ)) {
-        const name = match[2]!;
-        const base = match[4];
-        if (base !== undefined && base !== 'import.meta.url') {
-          // esbuild's CommonJS output replaces `import.meta` with an empty object: the URL cannot be formed.
-          failed ??= `reads ./${name} through ${base}, which a CommonJS bundle leaves empty`;
-        } else if (existsSync(join(dirname(full), name)) && rulesFileLoads(join(dirname(full), name))) {
-          loaded ??= `./${name} beside it`;
-        } else {
-          failed ??= `./${name} is not beside it${existsSync(join(dirname(full), name)) ? ' as valid JSON' : ''}`;
-        }
-      }
-      if (loaded !== null) report.rules.push({ file: rel, ok: true, how: loaded });
-      else if (failed !== null) report.rules.push({ file: rel, ok: false, how: failed });
+      });
     }
   };
   visit(dir);
@@ -193,17 +286,31 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
   return report;
 }
 
-/** Whether the artefact ships working probes and loadable fallback rules. */
-export function probeVerifyPassed(report: ProbeVerifyReport): boolean {
+/**
+ * Whether the artefact ships working probes and loadable fallback rules. With `selfTest` (what the started
+ * app logged, `--runtime`), that decides the probes: only `working` passes, whatever is on disk.
+ */
+export function probeVerifyPassed(report: ProbeVerifyReport, selfTest?: string | null): boolean {
+  const rules = report.rules.every((r) => r.ok);
+  if (selfTest !== undefined) return rules && selfTest === 'working';
   const onDisk = report.packages.size > 0 && report.canary !== 'not_instrumented';
-  return (onDisk || report.loadTimeHooks) && report.rules.every((r) => r.ok);
+  return (onDisk || report.loadTimeHooks) && rules;
 }
 
-export function formatProbeVerify(report: ProbeVerifyReport): string[] {
-  const lines = [`patchstack probes verify (${report.dir}): ${report.files} JavaScript file${report.files === 1 ? '' : 's'} read${report.truncated ? ', stopped at the file limit' : ''}`];
+export function probeVerifyVerdict(report: ProbeVerifyReport, selfTest?: string | null): string {
+  return probeVerifyPassed(report, selfTest) ? 'probes verified ✓' : 'probes NOT verified ✗';
+}
+
+/** The report's lines, without the verdict (`probeVerifyVerdict`); `selfTest` as for `probeVerifyPassed`. */
+export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string | null): string[] {
+  const zipped = report.zips.filter((zip) => zip.read).length;
+  const lines = [`patchstack probes verify (${report.dir}): ${report.files} JavaScript file${report.files === 1 ? '' : 's'} read${zipped > 0 ? `, inside ${zipped} zip archive${zipped === 1 ? '' : 's'} too` : ''}${report.truncated ? ', stopped at the file limit' : ''}`];
+  for (const zip of report.zips.filter((z) => !z.read)) lines.push(`  ? ${zip.file}: a zip archive this cannot read (Zip64, encrypted or damaged); not checked`);
   const packages = [...report.packages.entries()].sort((a, b) => a[0].localeCompare(b[0]));
   const onDisk = packages.length > 0 && report.canary !== 'not_instrumented';
-  if (report.loadTimeHooks && !onDisk) {
+  if (selfTest === 'working' && !onDisk) {
+    lines.push('  ! the files here carry no probes on disk; the started app\'s self-test says working, so they are added as it loads');
+  } else if (report.loadTimeHooks && !onDisk && selfTest === undefined) {
     lines.push('  ! probes are added at load time by the guard (the files here carry none on disk); run `npx @patchstack/connect probes verify --runtime` to confirm');
   } else if (packages.length > 0) {
     const shown = packages.slice(0, 20).map(([name, files]) => `${name} (${files})`).join(', ');
@@ -217,7 +324,7 @@ export function formatProbeVerify(report: ProbeVerifyReport): string[] {
   lines.push(
     report.canary === 'instrumented'
       ? '  ✓ self-test canary instrumented'
-      : report.canary === 'not_instrumented' && report.loadTimeHooks && !onDisk
+      : report.canary === 'not_instrumented' && (report.loadTimeHooks || selfTest === 'working') && !onDisk
         ? '  ! self-test canary carries no probe on disk: the guard\'s load-time hooks add it as the server loads it'
         : report.canary === 'not_instrumented'
         ? '  ✗ self-test canary is in the output without probes: the probe step did not reach it'
@@ -228,6 +335,5 @@ export function formatProbeVerify(report: ProbeVerifyReport): string[] {
   } else {
     for (const rules of report.rules) lines.push(`  ${rules.ok ? '✓' : '✗'} fallback rules for ${rules.file}: ${rules.how}`);
   }
-  lines.push(probeVerifyPassed(report) ? 'probes verified ✓' : 'probes NOT verified ✗');
   return lines;
 }

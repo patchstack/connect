@@ -400,8 +400,13 @@ RUN npx --offline @patchstack/connect probes instrument --include "*,profile:adv
 RUN npx --offline @patchstack/connect probes verify
 ```
 
-`--runtime` also starts the app as `protect --check --runtime` does and exits 1 unless its self-test line
-says `working`.
+`--runtime` also starts the app as `protect --check --runtime` does, and then the self-test line decides
+the probes: it exits 1 unless that says `working` (`partial`, `not_instrumented`, `hooks_missing` or no
+line all fail), and a `working` app whose files carry no probes on disk gets a `!` line, not a failure.
+Rules that cannot load fail either way. Zip archives under `dir` (zipped functions, such as
+`.netlify/functions/*.zip`) are read in memory, their JavaScript checked like files, and a rules file
+zipped beside a guard counts as beside it. `probes verify` checks the folder it runs in: in a multi-stage
+image, run it in the final stage, not in the builder's `npm run build`.
 
 Supabase functions (`supabase/functions/*`) are deployed by the Supabase CLI from their own source and
 imports and run on the Supabase Edge Runtime: no probe path reaches them and Connect has no guard for that

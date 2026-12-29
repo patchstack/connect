@@ -3087,19 +3087,20 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     return 0;
   }
   if (action === 'verify') {
-    const { formatProbeVerify, probeVerifyPassed, verifyProbes } = await import('./probes/verify.js');
+    const { formatProbeVerify, probeVerifyPassed, probeVerifyVerdict, verifyProbes } = await import('./probes/verify.js');
     const report = verifyProbes(dir);
-    for (const line of formatProbeVerify(report)) console.log(line);
-    let passed = probeVerifyPassed(report);
+    // With --runtime the started app's self-test decides the probes: only `working` passes. The static
+    // lines are read in its light, since probes the guard adds as the app loads are on no file.
+    let selfTest: string | null | undefined;
+    let runtimeLines: string[] = [];
     if (args.flags.get('runtime') === true) {
-      console.log('');
       const runtimeReport = await runRuntimeCheck(dir);
-      for (const line of formatRuntimeCheck(runtimeReport)) console.log(line);
-      const { selfTest } = probeProof(runtimeReport.output);
-      if (selfTest === null) console.log('probe self-test: no line in the app\'s output ✗');
-      if (selfTest !== 'working') passed = false;
+      runtimeLines = ['', ...formatRuntimeCheck(runtimeReport)];
+      selfTest = probeProof(runtimeReport.output).selfTest;
+      if (selfTest === null) runtimeLines.push('probe self-test: no line in the app\'s output ✗');
     }
-    return passed ? 0 : 1;
+    for (const line of [...formatProbeVerify(report, selfTest), ...runtimeLines, probeVerifyVerdict(report, selfTest)]) console.log(line);
+    return probeVerifyPassed(report, selfTest) ? 0 : 1;
   }
   if (action === 'lint') {
     // A probe rule file: a list of rules, a rule bundle carrying them in `probes`, or one rule.
