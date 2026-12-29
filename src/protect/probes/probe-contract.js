@@ -79,6 +79,7 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "maxNodes",
     "maxBytes",
     "callDepth",
+    "calledFrom",
     "textDepth",
     "deniedKeys",
     "typeof",
@@ -108,6 +109,7 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "remember",
     "mark",
     "marked",
+    "reset",
     "fromRequest",
     "inherited",
     "noProxy"
@@ -173,7 +175,9 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "$request.<key>",
     "$instance.<key>",
     "$env.<NAME>",
-    "$now"
+    "$now",
+    "$addedKeys.Object",
+    "$addedKeys.Array"
   ],
   "env_variables": [
     "NO_PROXY",
@@ -274,8 +278,12 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
   },
   "patch_ops": [
     "delete",
+    "append",
     "set",
     "rename",
+    "copy",
+    "merge",
+    "filter",
     "rewrite",
     "clamp",
     "coerce",
