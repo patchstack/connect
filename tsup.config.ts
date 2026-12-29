@@ -101,6 +101,16 @@ export default defineConfig([
     external: ['typescript'],
   },
   {
+    // `node --import @patchstack/connect/probes/register`: the load-time path on its own.
+    entry: { 'probes-register': 'src/probes/register.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
     // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
     // the Next.js server's request seam.
     entry: { 'probes-next': 'src/probes/next.ts' },
