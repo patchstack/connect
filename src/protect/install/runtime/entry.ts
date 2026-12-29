@@ -13,8 +13,12 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-import { CODE_LOADING_FLAGS, NO_OPERAND_FLAGS, VALUED_FLAGS, flagName } from '../node-flags.js';
+import { CODE_LOADING_FLAGS, NO_OPERAND_FLAGS, VALUED_FLAGS, flagName, pnpPreload } from '../node-flags.js';
+
+/** Connect's load-time hooks, which a start script may import (`node --import @patchstack/connect/probes/register`). */
+const CONNECT_HOOKS = '@patchstack/connect/probes/register';
 
 export type EntryResolution =
   | {
@@ -109,8 +113,9 @@ function passable(token: string): boolean {
 }
 
 /**
- * A start script this may run itself, which means: the word `node`, flags from the bounded set above, a
- * file it can load — and, after that, whatever arguments the project passes its own app.
+ * A start script this may run itself, which means: the word `node` (or `yarn node`), flags from the bounded
+ * set above, Yarn Plug'n'Play's runtime and Connect's load-time hooks, a file it can load — and, after
+ * that, whatever arguments the project passes its own app.
  *
  * Anything else is somebody else's program, or a program this cannot read with confidence. `next start`
  * needs Next, `tsx server.ts` and `node server.ts` need a loader, `bun server.js` and `nodemon
@@ -128,13 +133,30 @@ function fromScript(cwd: string, script: string): { file: string; nodeArgs: stri
   // launch receives: operators and comments, quoting and escapes, substitutions, glob forms, tilde
   // expansion, and a newline that starts another command. Spaces and tabs remain the only separators.
   if (/[&|;><()#$`'"*?\[\]{}\\~\r\n]/.test(script)) return null;
-  const parts = script.trim().split(/\s+/);
+  let parts = script.trim().split(/\s+/);
+  // `yarn node` is `node` with Yarn Plug'n'Play's runtime preloaded.
+  if (parts[0] === 'yarn' && parts[1] === 'node') {
+    const pnp = ['.pnp.cjs', '.pnp.js'].map((name) => join(cwd, name)).find((path) => existsSync(path));
+    if (pnp === undefined) return null;
+    const loader = join(cwd, '.pnp.loader.mjs');
+    parts = ['node', `--require=${pnp}`, ...(existsSync(loader) ? [`--experimental-loader=${pathToFileURL(loader).href}`] : []), ...parts.slice(2)];
+  }
   if (parts[0] !== 'node') return null;
 
   const nodeArgs: string[] = [];
   let rest = parts.slice(1);
   while (rest.length > 0 && rest[0]!.startsWith('-')) {
     const token = rest[0]!;
+    const name = flagName(token);
+    // Yarn Plug'n'Play's runtime, and Connect's own load-time hooks: `-r ./.pnp.cjs`, `--import @patchstack/connect/probes/register`.
+    const operand = token.includes('=') ? token.slice(name.length + 1) : rest[1];
+    const separate = !token.includes('=');
+    const target = operand === undefined || operand === CONNECT_HOOKS || operand.startsWith('file://') ? operand : resolve(cwd, operand);
+    if (target !== undefined && (pnpPreload(name, target) || (name === '--import' && target === CONNECT_HOOKS))) {
+      nodeArgs.push(`${name === '-r' ? '--require' : name}=${target}`);
+      rest = rest.slice(separate ? 2 : 1);
+      continue;
+    }
     if (!passable(token)) return null;
     nodeArgs.push(token);
     rest = rest.slice(1);

@@ -3117,7 +3117,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       const found = probeProof(runtimeReport.output).selfTest;
       if (found === null && runtimeReport.outcome === 'unavailable') {
         unestablished = runtimeExitCode(runtimeReport) === 0 ? 0 : 2;
-        runtimeLines.push('probe self-test: not read, since the app was not started here; the result below rests on the files. Start the app yourself and look for `[patchstack] probe self-test: working` in its log');
+        runtimeLines.push('probe self-test: not read, since the app was not started here; the result below rests on the files. Start the production artefact, look for `[patchstack] probe self-test: working` in its log, and send it one request a rule protects');
       } else {
         selfTest = found;
         if (selfTest === null) runtimeLines.push('probe self-test: no line in the app\'s output, after a request to it ✗');
@@ -3125,6 +3125,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     }
     for (const line of [...formatProbeVerify(report, selfTest), ...runtimeLines, probeVerifyVerdict(report, selfTest)]) console.log(line);
     if (!probeVerifyPassed(report, selfTest)) return 1;
+    console.log('This shows the probes are in these files. Verify the folder you deploy after its final install; to confirm one rule, send a request to a route that uses its package.');
     return unestablished ?? 0;
   }
   if (action === 'lint') {

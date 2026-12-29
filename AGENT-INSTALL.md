@@ -606,7 +606,11 @@ It is server-only. Never put it in the widget tag, client bundles, or public env
    opens after the discovery window has closed — the app is asked to stop and its acknowledgement is
    what closes that window, so a run that never gets one is `2` as well. An inherited `NODE_OPTIONS`
    that would run code before the listener handling is in place — a `--require` or `--import` in your
-   environment — is `2` too, and is refused before the app is launched rather than after.
+   environment — is `2` too, and is refused before the app is launched rather than after. Two preloads
+   are accepted, in a start script and in an inherited `NODE_OPTIONS`: Yarn Plug'n'Play's own runtime
+   (`.pnp.cjs` and `.pnp.loader.mjs`, where the file exists; `yarn node <file>` is run as `node` with
+   them) and Connect's load-time hooks (`--import @patchstack/connect/probes/register`). Both load after
+   the listener handling.
 
    A worker handed a replacement environment that does not preserve the propagated `NODE_OPTIONS` is
    refused outright, because it would not load the listener handling. The app sees `EPERM`, and the run

@@ -1362,7 +1362,9 @@ instrumented, the canary is there without a probe, or a guard's rules cannot loa
 adds the probes at load time is named instead of failing, since its files carry none on disk; `--runtime`
 confirms it. Run it as the last
 build step; `--runtime` also starts the app (where it can, as `protect --check --runtime` does), and then its `probe self-test` line decides: only `working`
-passes, whatever the files carry on disk. Zipped functions (`.netlify/functions/*.zip`) are read inside.
+passes, whatever the files carry on disk. Zipped functions (`.netlify/functions/*.zip`) are read inside. A generated guard
+that no file imports fails; a folder with no dependency code (a `tsc` output) gets a `?` line instead. Under
+a Bun or Deno start command only probes on disk count, since Node's load-time hooks do not run there.
 It checks the folder it runs in, so in a multi-stage image it belongs in the final stage. In a Dockerfile, after
 the final install and the instrument step:
 

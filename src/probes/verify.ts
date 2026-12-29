@@ -12,7 +12,7 @@
 // empty, starts with no local rules.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
@@ -38,7 +38,8 @@ export interface ProbeVerifyReport {
   /** The walk stopped at its limit; the counts cover what was read. */
   truncated: boolean;
   /**
-   * An unbundled guard here imports the protect build, which installs the load-time hooks as it loads
+   * The start script loads the load-time hooks (`--import @patchstack/connect/probes/register`, as under
+   * Yarn Plug'n'Play), or an unbundled guard here imports the protect build, which installs them as it loads
    * (`probes-guard.cjs` ships beside it), and the project turns them on (a `probes instrument` step, or
    * `probes.enabled` in .patchstackrc.json) and not off: the dependencies get
    * their probes as the server loads them, so files without probes on disk are expected.
@@ -46,9 +47,26 @@ export interface ProbeVerifyReport {
   loadTimeHooks: boolean;
   /** Zip archives found (zipped functions), and whether their entries could be read. */
   zips: Array<{ file: string; read: boolean }>;
+  /** Generated guards (`patchstack/guard.*` importing the protect build) that no file or package script here imports. */
+  unimportedGuards: string[];
+  /**
+   * No dependency code here: no probes, no node_modules, no bundler notes (a `tsc` output, a server build
+   * that leaves its dependencies external). The app runs them from a node_modules this folder does not hold.
+   */
+  dependenciesElsewhere: boolean;
+  /** The start command runs Bun or Deno, where Node's load-time hooks do not run: probes must be on disk. */
+  runtime: 'bun' | 'deno' | null;
 }
 
 const JS_FILE = /\.(?:[cm]?js)$/;
+/** Outside node_modules, TypeScript sources are read too: a guard run under a loader (`tsx`) is one. */
+const SOURCE_FILE = /\.(?:[cm]?[jt]sx?)$/;
+const DECLARATION_FILE = /\.d\.[cm]?ts$/;
+const IN_NODE_MODULES = /(?:^|[\\/])node_modules[\\/]/;
+/** A guard `protect` generates, by its path. */
+const GUARD_FILE = /(?:^|\/)patchstack\/guard(?:\.server)?\.[cm]?[jt]sx?$/;
+/** A module specifier naming such a guard (`./patchstack/guard`, `@/integrations/patchstack/guard.js`). */
+const GUARD_SPECIFIER = /["'`](?:[^"'`\s]*\/)?patchstack\/guard(?:\.server)?(?:\.[cm]?[jt]sx?)?["'`]/;
 const SKIP_DIRS = new Set(['.git', '.cache']);
 const MAX_FILES = 200_000;
 const MAX_BYTES = 32 * 1024 * 1024;
@@ -56,7 +74,7 @@ const MAX_ZIP_BYTES = 512 * 1024 * 1024;
 /** The ID prefix argument of a probe registration: `__patchstack_probes.r("<key>", <count>, "<prefix>"`. */
 const REGISTRATION = /__patchstack_probes\.r\(\s*(["'`])[^"'`]*\1\s*,\s*\d+\s*,\s*(["'`])([^"'`]+)\2/g;
 /** A guard reading its fallback rules from a file beside it. */
-const RULES_READ = /(?:require\(\s*|new URL\(\s*)(["'])\.\/((?:patchstack\.)?rules\.json)\1(\s*,\s*([\w$.]+))?/g;
+const RULES_READ = /(?:require\(\s*|new URL\(\s*|\bfrom\s*)(["'])\.\/((?:patchstack\.)?rules\.json)\1(\s*,\s*([\w$.]+))?/g;
 /** The starter rule IDs every fallback rules file holds, whatever else it holds: proof they were inlined. */
 const INLINED_RULES = /ps-fallback-[a-z0-9-]+/;
 const CANARY_FUNCTION = 'function patchstackProbeCanary(';
@@ -88,9 +106,46 @@ function packageOfPrefix(prefix: string): { name: string; rel: string } | null {
   return match ? { name: match[1]!, rel: match[2]! } : null;
 }
 
-/** Whether a path is inside Connect's own package, whose templates hold guard code that never runs. */
-function insideConnect(rel: string): boolean {
-  return /(?:^|\/)node_modules\/@patchstack\/connect\//.test(rel);
+/** Whether a path is inside Connect's own package, whose templates and CLI hold guard code that never runs. */
+function insideConnect(path: string): boolean {
+  return /(?:^|\/)node_modules\/@patchstack\/connect\//.test(path.split('\\').join('/'));
+}
+
+function readText(path: string): string | null {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function packageScripts(dir: string): Record<string, unknown> {
+  try {
+    return (JSON.parse(readText(join(dir, 'package.json')) ?? '{}') as { scripts?: Record<string, unknown> }).scripts ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** Whether the start script loads the load-time hooks itself (`node --import @patchstack/connect/probes/register`). */
+function startsWithHooks(dir: string): boolean {
+  const start = packageScripts(dir).start;
+  return typeof start === 'string' && start.includes('@patchstack/connect/probes/register');
+}
+
+/**
+ * The runtime the app's start command names where it is not Node: `bun <file>`, `bun run <file>`,
+ * `bun --bun …`, or `deno …` (a package.json `start` or `serve` script, or the `start` task of deno.json).
+ * Bun installing the dependencies while `node` starts the app is Node.
+ */
+export function startRuntime(dir: string): 'bun' | 'deno' | null {
+  const scripts = packageScripts(dir);
+  const start = [scripts.start, scripts.serve].find((s): s is string => typeof s === 'string' && s.trim() !== '');
+  const deno = ['deno.json', 'deno.jsonc'].map((name) => readText(join(dir, name))).find((text) => text !== null);
+  const command = start ?? /"start"\s*:\s*"([^"]*)"/.exec(deno ?? '')?.[1] ?? '';
+  if (/^\s*deno\s/.test(command)) return 'deno';
+  if (/^\s*bunx?\s+--bun\b/.test(command) || /^\s*bun\s+(?:run\s+)?(?:-\S+\s+)*\S+\.[cm]?[jt]sx?(?:\s|$)/.test(command)) return 'bun';
+  return null;
 }
 
 function rulesTextLoads(text: string): boolean {
@@ -162,12 +217,13 @@ export function readZip(path: string, maxScripts = Infinity): Map<string, string
 
 /** A bundler's note of the dependency each part of a bundle came from (esbuild's comments, webpack's module ids). */
 const BUNDLED_FROM = /(?:^\s*\/\/ |["'`]\.\/)node_modules\/((?:@[^/\s"'`]+\/)?[^/\s"'`]+)\//gm;
+const BUNDLED_NOTE = new RegExp(BUNDLED_FROM.source, 'm');
 
 /**
  * The start script's entry, where it is a bundle that carries dependencies (named by the bundler's notes)
  * outside node_modules; null for any other entry, or where the bundler left no notes (minified output).
  */
-function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
+export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
   try {
     const entry = resolveEntry(dir);
     if (entry.kind !== 'entry') return null;
@@ -210,16 +266,23 @@ function includedDependencies(dir: string): string[] {
 }
 
 export function verifyProbes(dir: string): ProbeVerifyReport {
-  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [] };
+  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
   let canaryInstrumented = false;
   let canarySeen = false;
   let guardWithHooks = false;
   let hooksShipped = false;
+  const guards: string[] = [];
+  // A package script that loads the guard (`node -r ./patchstack/guard.cjs …`) imports it too.
+  let guardImported = Object.values(packageScripts(dir)).some((script) => typeof script === 'string' && GUARD_SPECIFIER.test(`"${script.split(/\s+/).join('" "')}"`));
+  let dependencyCode = false;
+  const root = resolve(dir);
 
   /** The checks on one JavaScript file; `sibling` gives the text of a file beside it, or null. */
   const examine = (rel: string, source: string, sibling: (name: string) => string | null): void => {
     report.files++;
     if (rel.endsWith(HOOKS_FILE)) hooksShipped = true;
+    // Dependency code: a node_modules, or a bundle whose bundler noted the packages in it.
+    if (!dependencyCode && (IN_NODE_MODULES.test(rel) || BUNDLED_NOTE.test(source))) dependencyCode = true;
     if (source.includes(CANARY_FUNCTION) || basename(rel) === basename(PROBE_CANARY.rel)) canarySeen = true;
     if (isInstrumented(source)) {
       const seen = new Set<string>();
@@ -237,7 +300,11 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
         report.packages.set(pkg.name, (report.packages.get(pkg.name) ?? 0) + 1);
       }
     }
-    if (insideConnect(rel)) return;
+    if (insideConnect(join(root, rel))) return;
+    if (!rel.includes('!/') && !IN_NODE_MODULES.test(rel)) {
+      if (GUARD_FILE.test(rel) && CONNECT_IMPORT.test(source)) guards.push(rel);
+      else if (GUARD_SPECIFIER.test(source)) guardImported = true;
+    }
     // An unbundled guard that imports the protect build installs the load-time hooks as it loads.
     if (GUARD_HOOKS.test(source) && CONNECT_IMPORT.test(source)) guardWithHooks = true;
     // One verdict per file: a guard tries more than one way (a file beside it, then `require`, which a
@@ -308,7 +375,7 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
         examineZip(full, rel);
         continue;
       }
-      if (!JS_FILE.test(entry.name)) continue;
+      if (!JS_FILE.test(entry.name) && (!SOURCE_FILE.test(entry.name) || DECLARATION_FILE.test(entry.name) || IN_NODE_MODULES.test(full))) continue;
       let source: string;
       try {
         if (statSync(full).size > MAX_BYTES) continue;
@@ -327,7 +394,11 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
   };
   visit(dir);
   report.canary = canaryInstrumented ? 'instrumented' : canarySeen ? 'not_instrumented' : 'absent';
-  report.loadTimeHooks = guardWithHooks && hooksShipped && hooksEnabled(dir);
+  // Node's module hooks: Bun and Deno run none.
+  report.loadTimeHooks = report.runtime === null && ((guardWithHooks && hooksShipped && hooksEnabled(dir)) || startsWithHooks(dir));
+  report.unimportedGuards = guardImported ? [] : guards;
+  // A zip that could not be read may hold some.
+  report.dependenciesElsewhere = !dependencyCode && report.packages.size === 0 && report.canary !== 'not_instrumented' && report.zips.every((zip) => zip.read);
   report.includedMissing = includedDependencies(dir).filter((name) => !report.packages.has(name));
   const bundle = entryBundle(dir);
   if (bundle !== null) report.entryBundle = bundle;
@@ -341,10 +412,10 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
 export function probeVerifyPassed(report: ProbeVerifyReport, selfTest?: string | null): boolean {
   // A bundled entry without probes fails whatever else passes: the canary the self-test calls can come
   // from node_modules while the server runs the bundle.
-  const rules = report.rules.every((r) => r.ok) && report.entryBundle?.instrumented !== false;
+  const rules = report.rules.every((r) => r.ok) && report.entryBundle?.instrumented !== false && report.unimportedGuards.length === 0;
   if (selfTest !== undefined) return rules && selfTest === 'working';
   const onDisk = report.packages.size > 0 && report.canary !== 'not_instrumented';
-  return (onDisk || report.loadTimeHooks) && rules;
+  return (onDisk || report.loadTimeHooks || report.dependenciesElsewhere) && rules;
 }
 
 export function probeVerifyVerdict(report: ProbeVerifyReport, selfTest?: string | null): string {
@@ -362,11 +433,16 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
     lines.push('  ! the files here carry no probes on disk; the started app\'s self-test says working, so they are added as it loads');
   } else if (report.loadTimeHooks && !onDisk && selfTest === undefined) {
     lines.push('  ! probes are added at load time by the guard (the files here carry none on disk); run `npx @patchstack/connect probes verify --runtime` to confirm');
+  } else if (report.dependenciesElsewhere && selfTest === undefined) {
+    lines.push('  ? no dependency code in this folder (no node_modules, no bundler notes): the app runs its dependencies from elsewhere; run verify where its node_modules is');
   } else if (packages.length > 0) {
     const shown = packages.slice(0, 20).map(([name, files]) => `${name} (${files})`).join(', ');
     lines.push(`  ✓ instrumented packages: ${packages.length} — ${shown}${packages.length > 20 ? ', …' : ''}`);
   } else {
     lines.push('  ✗ no instrumented dependency in this output — add a Connect build plugin, or run `npx @patchstack/connect probes instrument` after the final install');
+  }
+  if (report.runtime !== null && !onDisk && !report.dependenciesElsewhere) {
+    lines.push(`  ✗ the start command runs ${report.runtime === 'bun' ? 'Bun' : 'Deno'}, where the load-time hooks do not run: the probes must be on disk — run \`npx @patchstack/connect probes instrument\` after the final install`);
   }
   if (report.includedMissing.length > 0) {
     lines.push(`  ! named by the app's --include, with no probes here: ${report.includedMissing.join(', ')} (bundled away, or not instrumented)`);
@@ -384,6 +460,9 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
     lines.push('  ? no Patchstack guard found here: the fallback rules were not checked');
   } else {
     for (const rules of report.rules) lines.push(`  ${rules.ok ? '✓' : '✗'} fallback rules for ${rules.file}: ${rules.how}`);
+  }
+  for (const guard of report.unimportedGuards) {
+    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)`);
   }
   const bundle = report.entryBundle;
   if (bundle !== undefined) {

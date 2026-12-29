@@ -10,6 +10,8 @@
 // on, because the two things that make a flag safe to carry — it does not run code, and its meaning does
 // not depend on the token after it — cannot be decided by looking at a name nobody wrote down.
 
+import { existsSync } from 'node:fs';
+
 /** `--name=value` and `--name` both name the same flag. */
 export const flagName = (token: string): string => token.split('=')[0]!;
 
@@ -89,6 +91,17 @@ export const CODE_LOADING_FLAGS = new Set([
 const TAKES_NEXT_TOKEN = new Set(['--require', '-r', '--import', '--loader', '--experimental-loader', '--eval', '-e', '--print', '-p', '--inspect-port']);
 
 /**
+ * Yarn Plug'n'Play's own runtime, which `yarn node` and `yarn run` preload (`--require …/.pnp.cjs`,
+ * `--experimental-loader …/.pnp.loader.mjs`): without it a PnP app resolves no dependency. Accepted by
+ * file name, where that file exists; it loads after the listener reporter, which goes first.
+ */
+export function pnpPreload(name: string, value: string): boolean {
+  const path = value.startsWith('file://') ? decodeURIComponent(value.slice('file://'.length)) : value;
+  const file = ['--require', '-r'].includes(name) ? /(?:^|[\\/])\.pnp\.c?js$/ : ['--loader', '--experimental-loader', '--import'].includes(name) ? /(?:^|[\\/])\.pnp\.loader\.mjs$/ : null;
+  return file !== null && file.test(path) && existsSync(path);
+}
+
+/**
  * Split a `NODE_OPTIONS` value the way Node's own parser does: on whitespace, honouring double quotes.
  *
  * Returns null for an unbalanced quote. Node would split such a value somehow, but not necessarily the
@@ -129,8 +142,14 @@ export function classifyNodeOptions(value: string): NodeOptionsVerdict {
   const tokens = tokenizeNodeOptions(value);
   if (tokens === null) return { kind: 'refused', why: 'NODE_OPTIONS has an unbalanced double quote, so this cannot read it the way Node will' };
 
-  for (const token of tokens) {
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
     const name = flagName(token);
+    const operand = token.includes('=') ? token.slice(name.length + 1) : tokens[i + 1];
+    if (operand !== undefined && pnpPreload(name, operand)) {
+      if (!token.includes('=')) i++;
+      continue;
+    }
     if (CODE_LOADING_FLAGS.has(name)) {
       return { kind: 'refused', why: `NODE_OPTIONS carries ${name}, which runs code or opens a port before the listener reporter is in place` };
     }

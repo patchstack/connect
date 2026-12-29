@@ -425,6 +425,23 @@ none), that bundle must carry probes too, since the server runs it and not node_
 `.netlify/functions/*.zip`) are read in memory, their JavaScript checked like files, and a rules file
 zipped beside a guard counts as beside it.
 
+Outside node_modules it also reads TypeScript sources, so a guard run under a loader (`tsx`) is checked
+like a built one. A generated guard (`patchstack/guard.*`) that no file and no package script imports
+fails: it never runs. A folder with no dependency code at all (no probes, no node_modules, no bundler
+notes: a `tsc` output, a server build that leaves its dependencies external) gets a `?` line and passes;
+run `probes verify` where its node_modules is. Where the start command runs Bun or Deno (`bun <file>`,
+`bun run <file>`, `bun --bun …`, `deno …`, or a deno.json `start` task), Node's load-time hooks do not
+run, so only probes on disk count, and `protect --check` shows a deploy line for it that `--strict`
+fails; Bun as the installer with `node` as the start command is Node. A start script that loads the hooks
+itself (`node --import @patchstack/connect/probes/register`, as under Yarn Plug'n'Play) counts as the
+load-time hooks, and `--runtime` starts `node -r ./.pnp.cjs …` and `yarn node …` with Yarn's runtime,
+and keeps it in an inherited `NODE_OPTIONS`. `protect --check` shows the start script's bundled entry
+too, once built (an Astro server build's `dist/server/entry.mjs`), as a deploy line that `--strict`
+fails where it bundles dependencies without probes.
+
+A passing `probes verify` shows that the probes are in the files it read. Verify the folder you deploy,
+after its final install; to confirm one rule, send a request to a route that uses its package.
+
 Supabase functions (`supabase/functions/*`) are deployed by the Supabase CLI from their own source and
 imports and run on the Supabase Edge Runtime: no probe path reaches them and Connect has no guard for that
 runtime. `protect` prints `Supabase functions in supabase/functions/* are not covered by dormant probes or

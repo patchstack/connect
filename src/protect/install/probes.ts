@@ -37,6 +37,7 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
+import { entryBundle, startRuntime } from '../../probes/verify.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck } from './wrangler-build.js';
@@ -1241,8 +1242,16 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   // hooks in the start script do.
   const pnp = yarnPnp(cwd);
   const hooks = startsWithHooks(scripts);
-  const guardFile = nodeGuardWithHooks(cwd);
+  // Bun and Deno run none of Node's load-time hooks: there, only probes on disk count.
+  const runtime = startRuntime(cwd);
+  const guardFile = runtime === null ? nodeGuardWithHooks(cwd) : undefined;
   const guardHooks = guardFile !== undefined;
+  const runtimeName = runtime === 'bun' ? 'Bun' : 'Deno';
+  const runtimeGap: ProbeCheck[] = runtime !== null && !instrumented && !plugin && nodeGuardWithHooks(cwd) !== undefined
+    ? [{ group: 'probes', label: `the start command runs ${runtimeName}, where the guard's load-time hooks do not run`, ok: false, deploy: true,
+      hint: 'the probes must be on disk: run `npx @patchstack/connect probes instrument` after the final install (an install with `--ignore-scripts` skips a postinstall step)',
+      said: `the start command runs ${runtimeName}, where the guard's load-time hooks do not run. Run \`npx @patchstack/connect probes instrument\` after the final install.` }]
+    : [];
   // In an ES module entry, the hooks come after the static imports: a deploy that skips the step still misses those.
   const guardCovers = guardFile !== undefined && !esmGuard(cwd, guardFile);
   // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
@@ -1250,7 +1259,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     return [{ group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true,
       hint: pnp
         ? `to add them under Yarn Plug'n'Play, start the server with \`node ${REGISTER_FLAG}\`, or set \`nodeLinker: node-modules\` in .yarnrc.yml and run \`npx @patchstack/connect protect\` again`
-        : 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install' }];
+        : 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install' }, ...runtimeGap];
   }
   const now = 'Run `npx @patchstack/connect probes instrument` to add them now.';
   // When the probes get into node_modules, as `protect` says it once it has set them up.
@@ -1290,6 +1299,17 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         said: 'before Next.js 15, add `experimental: { instrumentationHook: true }` to next.config, or the first request after a start is not checked.' }]
       : []),
     ...mechanismCheck(cwd, scripts, stepIn, pnp && hooks),
+    ...runtimeGap,
+    // The start script's entry, where it is a bundle of dependencies outside node_modules (an Astro or
+    // esbuild server build): the server runs that file, so probes in node_modules do not reach them.
+    ...((): ProbeCheck[] => {
+      const bundle = entryBundle(cwd);
+      if (!bundle) return [];
+      const label = `the start script's entry ${bundle.file} carries probes for what it bundles`;
+      if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
+      const fix = `it bundles ${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
+      return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${bundle.file} ${fix.slice(3)}.` }];
+    })(),
     // Worded for the state it reports, so a `!` line says what is missing rather than what is there.
     { group: 'probes', label: carriesNow ? 'node_modules carries probes now' : 'node_modules carries no probes yet', ok: carriesNow, optional: true,
       hint: plugin

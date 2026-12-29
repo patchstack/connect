@@ -423,7 +423,7 @@ describe('zip archives in probes verify', () => {
 });
 
 describe('probes verify with the started app\'s self-test', () => {
-  const report = { dir: '.', files: 1, packages: new Map(), canary: 'not_instrumented' as const, includedMissing: [], rules: [{ file: 'g.js', ok: true, how: 'inlined in the file' }], truncated: false, loadTimeHooks: false, zips: [] };
+  const report = { dir: '.', files: 1, packages: new Map(), canary: 'not_instrumented' as const, includedMissing: [], rules: [{ file: 'g.js', ok: true, how: 'inlined in the file' }], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: null };
 
   it('passes only on working, whatever is on disk', () => {
     expect(probeVerifyPassed(report)).toBe(false);
@@ -434,6 +434,138 @@ describe('probes verify with the started app\'s self-test', () => {
 
   it('still fails on rules that cannot load', () => {
     expect(probeVerifyPassed({ ...report, rules: [{ file: 'g.js', ok: false, how: 'x' }] }, 'working')).toBe(false);
+  });
+});
+
+describe.skipIf(!built)('probes verify: guards, runtimes and output folders', () => {
+  const HOOKS_GUARD = () => readFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.js'), 'utf8');
+  const withScripts = (dir: string, scripts: Record<string, string>) => {
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts }));
+  };
+
+  it('fails where no file imports the generated guard, and passes once one does', () => {
+    const { dir, remove } = scratchDir('verify-unimported-guard');
+    try {
+      app(dir, HOOKS_GUARD());
+      withScripts(dir, { postinstall: 'patchstack-connect probes instrument --best-effort' });
+      rmSync(join(dir, 'server.mjs'));
+      writeFileSync(join(dir, 'app.js'), 'module.exports = async function (server) {};\n');
+      const report = verifyProbes(dir);
+      expect(report.unimportedGuards).toEqual(['patchstack/guard.mjs']);
+      expect(probeVerifyPassed(report)).toBe(false);
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain('✗ patchstack/guard.mjs is not imported by any file here');
+      expect(run.status).toBe(1);
+      // Loaded by a package script, it runs.
+      withScripts(dir, { postinstall: 'patchstack-connect probes instrument --best-effort', start: 'node --import ./patchstack/guard.mjs app.js' });
+      expect(verifyProbes(dir).unimportedGuards).toEqual([]);
+      // Imported by the app, it runs.
+      withScripts(dir, { postinstall: 'patchstack-connect probes instrument --best-effort' });
+      writeFileSync(join(dir, 'app.js'), "require('./patchstack/guard.mjs');\nmodule.exports = async function (server) {};\n");
+      const passed = cli(['probes', 'verify', dir]);
+      expect(passed.status).toBe(0);
+      expect(passed.stdout).toContain('This shows the probes are in these files. Verify the folder you deploy after its final install');
+    } finally {
+      remove();
+    }
+  });
+
+  it('passes a compiled output folder that holds no dependencies, and reads its ES module guard\'s rules', () => {
+    const { dir, remove } = scratchDir('verify-tsc-output');
+    try {
+      mkdirSync(join(dir, 'patchstack'), { recursive: true });
+      writeFileSync(join(dir, 'main.js'), 'import "./patchstack/guard.js";\nimport { start } from "tiny-dep";\nstart();\n');
+      writeFileSync(join(dir, 'patchstack', 'guard.js'), 'import { createProtection, startGuardProbeRules } from "@patchstack/connect/protect";\nimport fallbackRules from "./rules.json";\nexport const protection = createProtection({ rules: fallbackRules });\nstartGuardProbeRules({});\n');
+      cpSync(join(repoRoot, 'src', 'protect', 'templates', 'rules.json'), join(dir, 'patchstack', 'rules.json'));
+      const report = verifyProbes(dir);
+      expect(report.dependenciesElsewhere).toBe(true);
+      expect(report.rules).toEqual([{ file: 'patchstack/guard.js', ok: true, how: './rules.json beside it' }]);
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain('? no dependency code in this folder');
+      expect(run.status).toBe(0);
+      // A bundle whose bundler noted the dependencies in it is dependency code: without probes it fails.
+      writeFileSync(join(dir, 'main.js'), '// node_modules/tiny-dep/index.js\nfunction start() {}\nimport "./patchstack/guard.js";\n');
+      expect(verifyProbes(dir).dependenciesElsewhere).toBe(false);
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
+    } finally {
+      remove();
+    }
+  });
+
+  it('reads a TypeScript guard run under a loader, and its rules', () => {
+    const { dir, remove } = scratchDir('verify-ts-guard');
+    try {
+      app(dir, '');
+      rmSync(join(dir, 'patchstack', 'guard.mjs'));
+      cpSync(join(repoRoot, 'src', 'protect', 'templates', 'generic-guard.ts'), join(dir, 'patchstack', 'guard.ts'));
+      writeFileSync(join(dir, 'server.mjs'), "import './patchstack/guard.ts';\n");
+      withScripts(dir, { start: 'tsx server.mjs', postinstall: 'patchstack-connect probes instrument --best-effort' });
+      const report = verifyProbes(dir);
+      expect(report.rules).toEqual([{ file: 'patchstack/guard.ts', ok: true, how: './rules.json beside it' }]);
+      expect(report.loadTimeHooks).toBe(true);
+      expect(report.unimportedGuards).toEqual([]);
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
+  it('gives no load-time hooks to an app Bun or Deno starts, and keeps them where Bun only installs', () => {
+    const { dir, remove } = scratchDir('verify-bun-deno');
+    try {
+      app(dir, HOOKS_GUARD());
+      const step = 'patchstack-connect probes instrument --best-effort';
+      withScripts(dir, { start: 'node server.mjs', postinstall: step, preinstall: 'bun install' });
+      expect(verifyProbes(dir).loadTimeHooks).toBe(true);
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      for (const start of ['bun server.mjs', 'bun run server.mjs', 'deno run -A server.mjs']) {
+        withScripts(dir, { start, postinstall: step });
+        const report = verifyProbes(dir);
+        expect(report.runtime).toBe(start.startsWith('deno') ? 'deno' : 'bun');
+        expect(report.loadTimeHooks).toBe(false);
+        const run = cli(['probes', 'verify', dir]);
+        expect(run.stdout).toContain(`✗ the start command runs ${start.startsWith('deno') ? 'Deno' : 'Bun'}, where the load-time hooks do not run`);
+        expect(run.status).toBe(1);
+      }
+      // A deno.json start task, with no package.json start script.
+      withScripts(dir, { postinstall: step });
+      writeFileSync(join(dir, 'deno.json'), JSON.stringify({ tasks: { start: 'deno run -A server.mjs' } }));
+      expect(verifyProbes(dir).runtime).toBe('deno');
+      // On disk, the probes run under any runtime.
+      instrumentOnDisk(dir, {});
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
+  it('counts the load-time hooks a start script loads, as under Yarn Plug\'n\'Play', () => {
+    const { dir, remove } = scratchDir('verify-start-hooks');
+    try {
+      app(dir, GUARD_BESIDE);
+      writeFileSync(join(dir, '.pnp.cjs'), '');
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      withScripts(dir, { start: 'node -r ./.pnp.cjs --import @patchstack/connect/probes/register server.mjs' });
+      expect(verifyProbes(dir).loadTimeHooks).toBe(true);
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
+  it('does not take Connect\'s own files for guards when pointed at node_modules', () => {
+    const { dir, remove } = scratchDir('verify-node-modules');
+    try {
+      app(dir, GUARD_BESIDE);
+      instrumentOnDisk(dir, {});
+      const report = verifyProbes(join(dir, 'node_modules'));
+      expect(report.rules).toEqual([]);
+      expect(report.unimportedGuards).toEqual([]);
+      expect(cli(['probes', 'verify', join(dir, 'node_modules')]).status).toBe(0);
+    } finally {
+      remove();
+    }
   });
 });
 
