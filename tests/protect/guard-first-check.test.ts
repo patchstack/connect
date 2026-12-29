@@ -117,7 +117,7 @@ describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
     expect(run(dir, ['--check', '--strict']).status).toBe(0);
   }, 120_000);
 
-  it('--check --runtime --strict fails where the started app\'s self-test says partial', () => {
+  it('--check --runtime reads a partial self-test; --strict fails where nothing in the project adds probes', () => {
     const dir = app();
     // Connect as its package ships (the hooks instrument files under node_modules, the canary among them).
     const connect = join(dir, 'node_modules', '@patchstack', 'connect');
@@ -126,17 +126,19 @@ describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
     cpSync(join(root, 'dist'), join(connect, 'dist'), { recursive: true, filter: (src) => !src.endsWith('.map') });
     for (const name of ['express', 'typescript']) symlinkSync(join(root, 'node_modules', name), join(dir, 'node_modules', name), 'dir');
     expect(run(dir, []).status).toBe(0);
-    // Probes switched on by the environment alone, so the static check has nothing to name.
+    // Probes switched on by the environment alone: nothing in the project shows they run, and --strict fails.
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, scripts: { start: 'node server.js' } }, null, 2));
     guardSecond(dir);
     const env = { PATCHSTACK_PROBES: '1' };
-    expect(run(dir, ['--check', '--strict'], env).status).toBe(0);
+    expect(run(dir, ['--check', '--strict'], env).status).toBe(1);
     const plain = run(dir, ['--check', '--runtime'], env);
     expect(plain.stdout).toContain('probe self-test: partial ✗');
     expect(plain.status, plain.stdout).toBe(0);
+    // Under --strict the static line fails first; a self-test that is not `working` fails it too (unit-tested
+    // with selfTestFailsStrict).
     const strict = run(dir, ['--check', '--runtime', '--strict'], env);
-    expect(strict.stdout).toContain("the started app's probe self-test is not working ✗");
+    expect(strict.stdout).toContain('dormant probes are optional and not set up');
     expect(strict.status).toBe(1);
   }, 180_000);
 });

@@ -548,10 +548,15 @@ describe('protect --probes', () => {
 
   it('say in protect --check whether the build adds probes and whether node_modules carries them', () => {
     const bare = app({}, { express: '4' }, { start: 'node server.js' });
-    // A project that never set probes up is told they are optional, and how to add them: nothing fails.
+    // A project with no probe step and no opt-out recorded: nothing shows its deploy carries probes, so the
+    // line fails `--strict` (a `!`, optional otherwise), and says how to add them or record the opt-out.
     const notSetUp = probeChecks(bare, false);
-    expect(notSetUp.map((c) => [c.label, c.ok, c.info])).toEqual([['dormant probes are optional and not set up', true, true]]);
-    expect(notSetUp[0].hint).toMatch(/npx @patchstack\/connect protect/);
+    expect(notSetUp.map((c) => [c.label, c.ok, c.info, c.optional, c.deploy])).toEqual([['dormant probes are optional and not set up', false, undefined, true, true]]);
+    expect(notSetUp[0].hint).toMatch(/npx @patchstack\/connect protect.*--no-probes/);
+    // With the opt-out recorded (`protect --no-probes`), it is information, and nothing fails.
+    writeFileSync(path.join(bare, '.patchstackrc.json'), JSON.stringify({ probes: { enabled: false } }));
+    expect(probeChecks(bare, false).map((c) => [c.label, c.ok, c.info])).toEqual([['dormant probes are optional and not set up', true, true]]);
+    rmSync(path.join(bare, '.patchstackrc.json'));
     // Set up on disk only: what the install still has to do is said.
     expect(probeChecks(bare, true).map((c) => [c.label, c.ok])).toEqual([
       ['the build or install adds dormant probes', false],
@@ -589,8 +594,10 @@ describe('protect --probes', () => {
 
   it('say after protect where dormant probes stand, in the words of each case', () => {
     const instrumentNow = 'Run `npx @patchstack/connect probes instrument` to add them now.';
-    // Not set up: nothing to say.
-    expect(probeSetupLines(app({}, { express: '4' }, { start: 'node server.js' }), false)).toEqual([]);
+    // Not set up, with no opt-out recorded: said, with how to add them or record the opt-out.
+    expect(probeSetupLines(app({}, { express: '4' }, { start: 'node server.js' }), false)).toEqual([
+      'dormant probes: not set up: no build or install step adds them. Run `npx @patchstack/connect protect` again, or `npx @patchstack/connect protect --no-probes` if this app goes without them.',
+    ]);
     // A postinstall step: the next install adds them.
     const postinstall = app({}, { express: '4' }, { postinstall: 'patchstack-connect probes instrument' });
     expect(probeSetupLines(postinstall, false)).toEqual([
@@ -609,7 +616,9 @@ describe('protect --probes', () => {
     const own = app({}, { express: '4' }, { prepare: 'patchstack-connect probes instrument' });
     expect(probeSetupLines(own, false)[0]).toBe(`dormant probes: set up. They are added to your dependencies when the \`prepare\` script runs. ${instrumentNow}`);
     // A step in a script only run by hand sets nothing up.
-    expect(probeSetupLines(app({}, { express: '4' }, { 'deps:probes': 'patchstack-connect probes instrument' }), false)).toEqual([]);
+    expect(probeSetupLines(app({}, { express: '4' }, { 'deps:probes': 'patchstack-connect probes instrument' }), false)).toEqual([
+      expect.stringContaining('dormant probes: not set up'),
+    ]);
     // A build plugin: the next build adds them.
     const vite = app({ 'vite.config.ts': "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n" }, { vite: '6' });
     expect(probeSetupLines(vite, false)).toEqual(['dormant probes: set up. The next build adds them (the Connect build plugin in the build config).']);

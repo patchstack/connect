@@ -39,15 +39,21 @@ import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { entryBundle, startRuntime } from '../../probes/verify.js';
 import { probeSettings } from '../../probes/settings.js';
-import { deployPaths, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
+import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
-import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck } from './wrangler-build.js';
+import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 /** Whether a build-script step in `cwd` bundles the server for Node: esbuild and ncc by their flags, webpack and rollup by their config. */
 function serverBundle(cwd: string): (step: string) => boolean {
   const bundler = nodeBundlerStep(cwd);
   return (step) => NODE_BUNDLE(step) || bundler(step);
+}
+
+/** A server bundle that is a step of its own, with no other command joined to it by `;`, `&` or `|`. */
+function plainBundle(cwd: string): (step: string) => boolean {
+  const bundle = serverBundle(cwd);
+  return (step) => bundle(step) && !/[;&|]/.test(step.trim());
 }
 
 const MODULE = '@patchstack/connect/probes';
@@ -528,13 +534,16 @@ export function nextTurbopackWithoutRules(cwd: string): boolean {
 
 /**
  * A Worker that wrangler bundles: the generic guard, a wrangler config or dependency, and no client bundler
- * in the build script (whose output a step after install would reach).
+ * in the build script or wrangler's build command, through the package scripts they run (whose output a
+ * step after install, or one first in wrangler's build command, would reach).
  */
 export function wranglerWorker(cwd: string, stack: string): boolean {
   if (stack !== 'generic') return false;
   if (!EDGE_CONFIG.some((name) => existsSync(join(cwd, name))) && !hasDependency(cwd, 'wrangler')) return false;
-  const build = (readPackageJson(cwd)?.data.scripts as Record<string, unknown> | undefined)?.build;
-  return typeof build !== 'string' || !sequentialSteps(build).some((step) => clientBundlerBuild(step));
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  const commands = [scripts.build, wranglerBuildCommand(cwd)].filter((command): command is string => typeof command === 'string');
+  // The scripts written out in place, grouped in parentheses: each command inside is a step of its own here.
+  return !commands.some((command) => sequentialSteps(expandScripts(command, scripts).replace(/[()]/g, ' ')).some((step) => clientBundlerBuild(step)));
 }
 
 function wireConfig(cwd: string, kind: Kind, plugin?: string): ProbeWiring {
@@ -916,7 +925,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // A step this or an earlier version wrote after a step that bundles the server moves before it: the
     // bundle carries the files as they are when it runs.
-    const bundleAt = parts.findIndex(serverBundle(cwd));
+    const bundleAt = parts.findIndex(plainBundle(cwd));
     const stepAt = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     if (existingName === 'build' && bundleAt >= 0 && stepAt > bundleAt && WRITTEN_STEP.test(parts[stepAt]!.trim())) {
       const [written] = parts.splice(stepAt, 1);
@@ -926,7 +935,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // Steps after the bundle (a browser build) read the originals: they are put back straight after it,
     // and node_modules is instrumented again at the end, for the packages the bundle left out.
-    const bundled = parts.findIndex(serverBundle(cwd));
+    const bundled = parts.findIndex(plainBundle(cwd));
     const first = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     if (existingName === 'build' && bundled >= 0 && bundled > first && bundled < parts.length - 1) {
       if (!RESTORE_STEP.test(parts[bundled + 1]!.trim())) {
@@ -975,6 +984,14 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       // A step that bundles the server for Node takes the files as they are: the step goes before it, and
       // node_modules stays instrumented after the build, as it does where the step comes last.
       const parts = build.split(' && ');
+      // A server bundle in one step with other commands: no placement keeps a browser build beside it from
+      // reading probes, so the step is left to the app.
+      const mixed = parts.find((part) => serverBundle(cwd)(part) && !plainBundle(cwd)(part));
+      if (mixed !== undefined) {
+        const hint = `dormant probes: the build script bundles the server in a step that runs other commands too (\`${mixed.trim()}\`), so no \`probes instrument\` step was added; split it with \`&&\` and run \`npx @patchstack/connect protect\` again, or add \`${command}\` straight before the server bundle and \`${RESTORE}\` straight after it`;
+        log(hint);
+        return { changed: [], hint, manual: [hint] };
+      }
       const bundle = parts.findIndex(serverBundle(cwd));
       // After a build that changes folder (`cd web && vite build`), the step names the package's.
       const before = bundle >= 0 ? parts.slice(0, bundle).join(' && ') : build;
@@ -1194,6 +1211,11 @@ function unwirePnpStart(cwd: string): string[] {
  * through `npx @patchstack/connect` too, so one written by hand is not doubled.
  */
 const RESTORE = 'patchstack-connect probes restore --best-effort';
+/**
+ * A step that bundles the server and runs nothing else: one with `;`, `&` or `|` in it runs other commands
+ * beside the bundle (a browser build after it), which no step placed around it can keep apart.
+ */
+
 const RESTORE_STEP = /^(?:patchstack-connect|npx @patchstack\/connect) probes restore(?: --best-effort)?$/;
 /** A restore this, or an earlier version, wrote: what `--remove-probes` takes out with its step. */
 const WRITTEN_RESTORE = /^patchstack-connect probes restore(?: --best-effort)?$/;
@@ -1322,12 +1344,19 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   }
   // In an ES module entry, the hooks come after the static imports: a deploy that skips the step still misses those.
   const guardCovers = guardFile !== undefined && !esmGuard(cwd, guardFile);
-  // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
+  // Dormant probes are optional: a project that opted out (`protect --no-probes`) is told how to add them,
+  // and nothing fails. One with no opt-out recorded has lost the step `protect` added, or never ran it:
+  // `--strict` fails there, since nothing shows the deploy carries probes.
   if (!step && !plugin && !hooks && !guardHooks && !instrumented) {
-    return [{ group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true,
-      hint: pnp
-        ? `to add them under Yarn Plug'n'Play, start the server with \`node ${REGISTER_FLAG}\`, or set \`nodeLinker: node-modules\` in .yarnrc.yml and run \`npx @patchstack/connect protect\` again`
-        : 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install' }, ...runtimeGap];
+    const optedOut = probesOptedOut(cwd);
+    const add = pnp
+      ? `to add them under Yarn Plug'n'Play, start the server with \`node ${REGISTER_FLAG}\`, or set \`nodeLinker: node-modules\` in .yarnrc.yml and run \`npx @patchstack/connect protect\` again`
+      : 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install';
+    return [optedOut
+      ? { group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true, hint: `switched off in .patchstackrc.json; ${add}` }
+      : { group: 'probes', label: 'dormant probes are optional and not set up', ok: false, optional: true, deploy: true,
+        hint: `${add}; or record that this app goes without them with \`npx @patchstack/connect protect --no-probes\``,
+        said: 'not set up: no build or install step adds them. Run `npx @patchstack/connect protect` again, or `npx @patchstack/connect protect --no-probes` if this app goes without them.' }, ...runtimeGap];
   }
   const now = 'Run `npx @patchstack/connect probes instrument` to add them now.';
   // When the probes get into node_modules, as `protect` says it once it has set them up.
@@ -1954,6 +1983,18 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     changed.push(file);
   }
   return changed;
+}
+
+/** Whether `.patchstackrc.json` in `dir` records the opt-out from dormant probes (`"probes": { "enabled": false }`). */
+export function probesOptedOut(dir: string): boolean {
+  const file = join(dir, '.patchstackrc.json');
+  if (!existsSync(file)) return false;
+  try {
+    const data = JSON.parse(read(file)) as { probes?: { enabled?: unknown } } | null;
+    return data?.probes?.enabled === false;
+  } catch {
+    return false;
+  }
 }
 
 /**

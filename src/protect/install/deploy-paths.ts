@@ -86,7 +86,9 @@ const reinstallProblem = (install: string): string =>
   `\`${install}\` runs after \`probes instrument\` and replaces node_modules with files that carry no probes: add \`&& npx @patchstack/connect probes instrument\` after it`;
 
 /** What a command does to a step that runs from `stepIn`: null where it runs it. `scripts` are the package's. */
-function judge(raw: string, stepIn: string, kind: 'build' | 'install' | 'both', scripts: Record<string, unknown> = {}): string | null {
+function judge(raw: string, stepIn: string, kind: 'build' | 'install' | 'both', scripts: Record<string, unknown> = {}, hosting = false): string | null {
+  // A value over several lines (a YAML block, a TOML multi-line string) is not read: nothing shows it runs the step.
+  if (raw === MULTI_LINE) return 'this command spans several lines, which this does not read: put it on one line, or check by hand that it runs the package\'s build script (`npm run build`)';
   const command = expandScripts(raw, scripts);
   // An install after the step (a production reinstall at the end of the build) takes the probes back out.
   const reinstall = kind !== 'install' ? reinstallAfterStep(command, scripts) : null;
@@ -101,6 +103,10 @@ function judge(raw: string, stepIn: string, kind: 'build' | 'install' | 'both', 
   if (BUILD_STEPS.has(stepIn) && kind !== 'install' && !RUNS_BUILD_SCRIPT.test(raw) && DIRECT_BUILD.test(raw)) {
     return `the build command runs the build tool directly, so the \`${stepIn}\` script (which runs \`probes instrument\`) never runs: use the package's build script (\`npm run build\`) instead`;
   }
+  // A hosting build command that only installs: the package's build script never runs.
+  if (BUILD_STEPS.has(stepIn) && kind !== 'install' && hosting && INSTALL.test(command) && !RUNS_BUILD_SCRIPT.test(command) && !DIRECT_BUILD.test(command) && command === raw) {
+    return `the build command only installs, so the \`${stepIn}\` script (which runs \`probes instrument\`) never runs: add \`&& npm run build\` to it`;
+  }
   // A package script that never reaches the step (`npm run build:prod`, where that is `vite build`).
   // Not where it hands the build to other packages (a workspace runner, another folder): their scripts are not these.
   if (BUILD_STEPS.has(stepIn) && kind !== 'install' && command !== raw && !/\b(?:turbo|nx|lerna)\b|--workspaces?\b|--filter\b|--prefix\b|\s-[wr]\b|--recursive\b|(?:^|[\s;&|(])cd\s/.test(command)) {
@@ -109,7 +115,13 @@ function judge(raw: string, stepIn: string, kind: 'build' | 'install' | 'both', 
   return null;
 }
 
-/** The value of `key` in a TOML `[section]`: a string, or the strings of an array joined by spaces. */
+/** What a config gives for a command written over several lines, which this does not read. */
+const MULTI_LINE = '(a command over several lines)';
+
+/**
+ * The value of `key` in a TOML `[section]`: a string, or the strings of an array joined by spaces;
+ * MULTI_LINE for a multi-line string.
+ */
 function tomlValue(text: string, section: string, key: string): string | null {
   let inSection = false;
   for (const raw of text.split('\n')) {
@@ -123,6 +135,7 @@ function tomlValue(text: string, section: string, key: string): string | null {
     const m = new RegExp(`^${key}\\s*=\\s*(.+)$`).exec(line);
     if (!m) continue;
     const value = m[1]!.trim();
+    if (/^(?:"""|''')/.test(value)) return MULTI_LINE;
     const strings = [...value.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((s) => s[1] ?? s[2] ?? '');
     return strings.length > 0 ? strings.join(' ') : null;
   }
@@ -167,7 +180,9 @@ function configsIn(dir: string): { file: string; command: string; kind: 'build' 
     if (install) found.push({ file: at('vercel.json'), command: install, kind: 'install' });
   }
   if (existsSync(at('netlify.toml'))) {
-    const command = tomlValue(read(at('netlify.toml')), 'build', 'command');
+    const text = read(at('netlify.toml'));
+    // A production context's command replaces the [build] one where the site deploys from.
+    const command = tomlValue(text, 'context.production', 'command') ?? tomlValue(text, 'build', 'command');
     if (command) found.push({ file: at('netlify.toml'), command, kind: 'both' });
   }
   for (const name of ['wrangler.toml']) {
@@ -185,7 +200,8 @@ function configsIn(dir: string): { file: string; command: string; kind: 'build' 
   for (const name of ['render.yaml', 'render.yml']) {
     if (!existsSync(at(name))) continue;
     for (const m of read(at(name)).matchAll(/^\s*buildCommand:\s*(.+)$/gm)) {
-      const command = m[1]!.trim().replace(/^(["'])(.*)\1$/, '$2');
+      const value = m[1]!.trim();
+      const command = /^[|>][-+]?\d*(?:\s*#.*)?$/.test(value) ? MULTI_LINE : value.replace(/^(["'])(.*)\1$/, '$2');
       if (command) found.push({ file: at(name), command, kind: 'both' });
     }
   }
@@ -251,10 +267,18 @@ export function deployPaths(cwd: string, stepIn: string, root: string | null = n
     const reinstall = reinstallAfterStep(expandScripts(build, scriptsIn(cwd)), scriptsIn(cwd));
     if (reinstall !== null) out.push({ file: 'package.json', command: build, problem: reinstallProblem(reinstall) });
   }
+  // Vercel runs `vercel-build` and Heroku `heroku-postbuild` in place of the build script where they exist.
+  if (BUILD_STEPS.has(stepIn)) {
+    const scripts = scriptsIn(cwd);
+    for (const name of ['vercel-build', 'heroku-postbuild']) {
+      if (typeof scripts[name] !== 'string') continue;
+      out.push({ file: 'package.json', command: `${name}: ${scripts[name] as string}`, problem: judge(`npm run ${name}`, stepIn, 'build', scripts) });
+    }
+  }
   for (const dir of dirs) {
     const scripts = scriptsIn(dir);
     for (const config of configsIn(dir)) {
-      const problem = judge(config.command, stepIn, config.kind, scripts);
+      const problem = judge(config.command, stepIn, config.kind, scripts, !/Dockerfile/i.test(config.file));
       // Only configs that say something about this step: a build command says nothing about an install step
       // unless it installs.
       const relevant = problem !== null
