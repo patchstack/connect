@@ -89,7 +89,6 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
   return report.outcome === 'not-traversed' ? 1 : 2;
 }
 
-/** The lines the CLI prints. Kept here so what the command says is covered by tests. */
 /** Under `--strict`: a probe self-test the started app logged that is not `working` fails the check. */
 export function selfTestFailsStrict(output: string): boolean {
   const { selfTest } = probeProof(output);
@@ -107,6 +106,7 @@ export function probeProof(output: string): { selfTest: string | null; stale: nu
   return { selfTest, stale: stale === undefined ? null : Number(stale), preloaded: preloaded === undefined ? null : Number(preloaded) };
 }
 
+/** The lines the CLI prints. Kept here so what the command says is covered by tests. */
 export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
   const lines = ['runtime traversal (--runtime):'];
   if (report.notApplicable !== undefined) return [...lines, `  ${report.notApplicable}`];

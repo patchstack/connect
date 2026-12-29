@@ -136,7 +136,7 @@ describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
     expect(plain.stdout).toContain('probe self-test: partial ✗');
     expect(plain.status, plain.stdout).toBe(0);
     const strict = run(dir, ['--check', '--runtime', '--strict'], env);
-    expect(strict.stdout).toContain('the started app has packages without dormant probes ✗');
+    expect(strict.stdout).toContain("the started app's probe self-test is not working ✗");
     expect(strict.status).toBe(1);
   }, 180_000);
 });

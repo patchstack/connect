@@ -1521,7 +1521,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     const exit = runtimeExitCode(runtimeReport);
     // `--strict`: a self-test seen and not `working` fails too (partial, not_instrumented, hooks_missing).
     if (strict && exit === 0 && selfTestFailsStrict(runtimeReport.output)) {
-      console.log('the started app has packages without dormant probes ✗ (see the probe self-test line above)');
+      console.log('the started app\'s probe self-test is not working ✗ (see the probe self-test line above)');
       return 1;
     }
     return exit;
