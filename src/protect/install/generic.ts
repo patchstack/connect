@@ -211,6 +211,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     '    (patchstackHeadersMiddleware leaves the body to the app: rule conditions on the request body do not apply there;',
     '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
+    ...nitroSteps(cwd, dir, target.specifier),
     entries.length
       ? `Likely server ${entries.length === 1 ? 'entry' : 'entries'}: ${entries.join(', ')}${express ? '  (Express detected)' : ''}.`
       : noRequestEntry(cwd)
@@ -220,6 +221,32 @@ export function wiringPlan(cwd: string, dir: string): string {
     ...workerEnvNote(cwd),
   ];
   return lines.join('\n');
+}
+
+/**
+ * A standalone Nitro server: none of the entries above exists in its source (Nitro builds the server), so
+ * the guard goes in a server middleware, and dormant probes reach the bundled server through the Nitro
+ * module. Nitro 3 (`nitro`) only: the middleware is written against its h3, where `event.req` is a Request.
+ */
+function nitroSteps(cwd: string, dir: string, specifier: string): string[] {
+  if (hasDependency(cwd, 'nuxt')) return [];
+  if (hasDependency(cwd, 'nitro')) {
+    // The guard is in server/patchstack where the app has a server/ folder: the middleware sits beside it.
+    const beside = dir.startsWith('server/');
+    const from = beside ? `../${dir.slice('server/'.length)}/${specifier}` : `<the path from it to ${dir}/${specifier}>`;
+    return [
+      `  • Nitro:            ${beside ? 'server/middleware' : 'middleware/ in your Nitro serverDir'}/0.patchstack.ts, so it runs before the other middleware:`,
+      `                      import { protectFetch } from "${from}";`,
+      '                      import { defineMiddleware, toResponse } from "nitro/h3";',
+      '                      export default defineMiddleware((event, next) => protectFetch(async () => toResponse(await next(), event))(event.req));',
+      '                    and, for dormant probes in the server Nitro bundles, `modules: [patchstackProbesNitro()]` in nitro.config',
+      '                    (import { patchstackProbesNitro } from "@patchstack/connect/probes"): the build script\'s `probes instrument` step does not reach it.',
+    ];
+  }
+  if (hasDependency(cwd, 'nitropack')) {
+    return ['  • Nitro 2 (nitropack): no step here is known to work for it; it is not covered by this guard yet.'];
+  }
+  return [];
 }
 
 /**

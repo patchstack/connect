@@ -74,7 +74,7 @@ export const SSR_COMPANIONS = ['vike', 'vite-plugin-ssr', '@react-router/node', 
 export const SERVER_DEPENDENCIES = [
   'express', 'fastify', 'hono', 'koa', '@nestjs/core', '@hapi/hapi', 'h3', 'polka', 'restify',
   '@tanstack/react-start', '@tanstack/start', '@tanstack/solid-start', 'nuxt', 'remix',
-  '@remix-run/node', '@remix-run/server-runtime',
+  '@remix-run/node', '@remix-run/server-runtime', 'nitro', 'nitropack', '@adonisjs/core', 'directus',
 ];
 
 /**

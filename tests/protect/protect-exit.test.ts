@@ -58,6 +58,35 @@ describe.skipIf(!existsSync(cli))('protect, where it wires nothing', () => {
     expect(again.stdout).not.toContain('the guard is not wired into the server yet');
   });
 
+  it.each([
+    ['AdonisJS', { '@adonisjs/core': '^7.0.0' }],
+    ['Directus', { directus: '^12.0.0' }],
+    ['standalone Nitro', { nitro: '^3.0.0' }],
+  ])('exits 1 for %s, a server with no entry it can wire', (_name, dependencies) => {
+    const dir = project({ 'package.json': JSON.stringify({ name: 'app', type: 'module', dependencies }) });
+    const run = protect(dir);
+    expect(run.status, run.stdout).toBe(1);
+    expect(run.stdout).toContain('the guard is not wired into the server yet ✗');
+  });
+
+  it('prints the Nitro middleware and module for standalone Nitro, and exits 0 once the middleware is there', () => {
+    // Nitro's Vite layout: `nitro()` in vite.config, the server code in server/.
+    const dir = project({
+      'package.json': JSON.stringify({ name: 'app', type: 'module', scripts: { build: 'vite build' }, dependencies: { nitro: '^3.0.0' }, devDependencies: { vite: '^8.0.0' } }),
+      'vite.config.ts': 'import { defineConfig } from "vite";\nimport { nitro } from "nitro/vite";\nexport default defineConfig({ plugins: [nitro()] });\n',
+      'nitro.config.ts': 'import { defineConfig } from "nitro";\nexport default defineConfig({ serverDir: "./server" });\n',
+      'server/routes/cap.ts': 'export default () => "ok";\n',
+    });
+    const run = protect(dir);
+    expect(run.stdout).toContain('• Nitro:            server/middleware/0.patchstack.ts');
+    expect(run.stdout).toContain('modules: [patchstackProbesNitro()]');
+    const line = run.stdout.split('\n').find((text) => text.includes('import { protectFetch } from'))!.trim();
+    mkdirSync(join(dir, 'server/middleware'));
+    writeFileSync(join(dir, 'server/middleware/0.patchstack.ts'), `${line}\nimport { defineMiddleware, toResponse } from "nitro/h3";\nexport default defineMiddleware((event, next) => protectFetch(async () => toResponse(await next(), event))(event.req));\n`);
+    const again = protect(dir);
+    expect(again.status, again.stdout).toBe(0);
+  });
+
   it('exits 0 where it wired the guard', () => {
     const dir = project({
       'package.json': JSON.stringify({ name: 'app', scripts: { start: 'node server.js' }, dependencies: { express: '^5.0.0' } }),
