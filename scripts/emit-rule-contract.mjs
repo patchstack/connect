@@ -13,35 +13,43 @@
 // version they copied, which is what makes the version field load-bearing. Shipping it in the tarball would
 // invite reading it at runtime from an installed copy, where its version says nothing about the engine the
 // consumer is actually talking to.
+//
+// It also writes `probe-target-overlap.json` beside it (see scripts/probe-target-overlap.mjs): cases of how
+// two probe targets compare, which the same layers vendor with the contract. `--check` checks both.
 import { writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { publishedRuleContract } from '../src/protect/rules/published-contract.js';
+import { targetOverlapDocument } from './probe-target-overlap.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const out = join(root, 'rule-contract.json');
 
 const document = {
   $comment: 'Generated from src/protect/rules/contract.js by scripts/emit-rule-contract.mjs. Do not edit.',
   ...publishedRuleContract(),
 };
 
-const text = JSON.stringify(document, null, 2) + '\n';
+const files = [
+  ['rule-contract.json', JSON.stringify(document, null, 2) + '\n'],
+  ['probe-target-overlap.json', JSON.stringify(targetOverlapDocument(), null, 2) + '\n'],
+];
 
 if (process.argv.includes('--check')) {
-  let current = '';
-  try {
-    current = readFileSync(out, 'utf8');
-  } catch {
-    console.error('rule-contract.json is missing — run `npm run rule-contract` and commit the result.');
-    process.exit(1);
+  for (const [name, text] of files) {
+    let current = '';
+    try {
+      current = readFileSync(join(root, name), 'utf8');
+    } catch {
+      console.error(`${name} is missing — run \`npm run rule-contract\` and commit the result.`);
+      process.exit(1);
+    }
+    if (current !== text) {
+      console.error(`${name} is stale — run \`npm run rule-contract\` and commit the result.`);
+      process.exit(1);
+    }
   }
-  if (current !== text) {
-    console.error('rule-contract.json is stale — run `npm run rule-contract` and commit the result.');
-    process.exit(1);
-  }
-  console.log('rule-contract.json is up to date.');
+  console.log('rule-contract.json and probe-target-overlap.json are up to date.');
 } else {
-  writeFileSync(out, text);
-  console.log(`wrote ${out} (contract version ${document.version})`);
+  for (const [name, text] of files) writeFileSync(join(root, name), text);
+  console.log(`wrote rule-contract.json (contract version ${document.version}) and probe-target-overlap.json`);
 }

@@ -25,9 +25,11 @@
 // it would have blocked. `scope` says where a block may throw: `request` (the default) only where the
 // request handler receives the error; `caller` also outside a request, for a target whose callers are
 // known to catch what it throws (a parser called inside a library's own try/catch).
-import { checkProblem } from './checks.js';
+import { checkProblem, compileCheck } from './checks.js';
 import { patchProblem } from './patch.js';
-import { isReadableRange } from './semver.js';
+import { isReadableRange, overlaps } from './semver.js';
+import { hostHasPort } from './hosts.js';
+import { normalizeHost } from './site.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 
 export const PROBE_RULE_ACTIONS = PROBE_CONTRACT.actions;
@@ -132,6 +134,22 @@ export function probeTargetKey(target) {
 }
 
 /**
+ * How the functions two targets bind compare, by their function names and fingerprints alone (package,
+ * file and versions aside), read by probeTargetKey as the runtime reads them. Where both give a
+ * fingerprint, equal fingerprints are the same target whatever the names, and different ones are disjoint;
+ * where neither does, the names decide the same way. Where only one gives a fingerprint, it binds by that
+ * and the other by its name: they meet where the named function has that fingerprint, and each can bind
+ * one the other does not, so they overlap. `same`, `disjoint` or `overlap`. The cases in
+ * probe-target-overlap.json are the agreement other implementations check against.
+ */
+export function probeTargetRelation(a, b) {
+  const keyA = probeTargetKey(a);
+  const keyB = probeTargetKey(b);
+  if (keyA === null || keyB === null || (keyA.fingerprint === undefined) !== (keyB.fingerprint === undefined)) return 'overlap';
+  return (keyA.fingerprint ?? keyA.function) === (keyB.fingerprint ?? keyB.function) ? 'same' : 'disjoint';
+}
+
+/**
  * Advice about a usable probe rule: targets that work today but break with the next release of the
  * package. Rules for packages that ship hashed chunks should leave `file` out and target the function by
  * name, fingerprint or both.
@@ -174,6 +192,15 @@ function kindOnly(check, depth = 0) {
   for (const key of ['all', 'any']) if (Array.isArray(check[key])) return check[key].length > 0 && check[key].every((c) => kindOnly(c, depth + 1));
   if (check.not) return kindOnly(check.not, depth + 1);
   return check.match === undefined && check.ref === undefined && KIND_TYPES.has(check.type);
+}
+
+/** The `on` of each leaf under a `not` whose path reads every element (`*` or `**`). */
+function wildcardsUnderNot(check, negated = false, out = [], depth = 0) {
+  if (!check || typeof check !== 'object' || depth > 16) return out;
+  for (const key of ['all', 'any']) if (Array.isArray(check[key])) for (const c of check[key]) wildcardsUnderNot(c, negated, out, depth + 1);
+  if (check.not) wildcardsUnderNot(check.not, true, out, depth + 1);
+  if (negated && typeof check.on === 'string' && check.on.split('.').some((seg) => seg === '*' || seg === '**')) out.push(check.on);
+  return out;
 }
 
 /** Leaves of a check tree, `where` included. */
@@ -295,6 +322,33 @@ export function checkKeepsState(check, depth = 0) {
   return false;
 }
 
+/** The table a rule's check runs from, as the runtime compiles it: `return` or `entry`; null when it cannot be read. */
+function checkPhase(check) {
+  try {
+    return checkProblem(check) === null ? compileCheck(check).phase : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * How two patch rules' targets compare in one phase, as the runtime binds them: `disjoint` unless their
+ * checks run from the same table (entry or return; one that cannot be read may be either), they name the
+ * same package, files one module can match (an absent file matches any) and version ranges with a version
+ * in common; then their functions compare as probeTargetRelation says.
+ */
+function patchTargetRelation(ruleA, ruleB) {
+  const phaseA = checkPhase(ruleA?.check);
+  const phaseB = checkPhase(ruleB?.check);
+  if (phaseA !== null && phaseB !== null && phaseA !== phaseB) return 'disjoint';
+  const a = ruleA?.probe;
+  const b = ruleB?.probe;
+  if (!a || typeof a !== 'object' || !b || typeof b !== 'object' || a.package !== b.package) return 'disjoint';
+  if (a.file !== undefined && b.file !== undefined && !probeFileMatches(a.file, b.file) && !probeFileMatches(b.file, a.file)) return 'disjoint';
+  const relation = probeTargetRelation(a, b);
+  return relation === 'disjoint' || !overlaps(a.versions, b.versions) ? 'disjoint' : relation;
+}
+
 /**
  * What `probes lint` holds against rules the runtime would take: `errors` for rules that should not be
  * delivered as they are, `warnings` for what to look at. `allowRisky` turns the errors for patches that
@@ -326,6 +380,17 @@ export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } =
   if (leaves.some((l) => l.type === 'hostIn' && l.ref === '$request.host')) {
     errors.push('hostIn with $request.host is decided by the request being checked, and inconclusive behind a proxy that is not trusted: compare with $site.hosts');
   }
+  // A listed host is compared without its port, so `example.com:8080` holds for example.com on every port.
+  const ported = leaves.filter((l) => l.type === 'hostIn' && Array.isArray(l.value)).flatMap((l) => l.value).filter(hostHasPort);
+  if (ported.length > 0) {
+    warnings.push(`hostIn compares hostnames without their port: "${String(ported[0]).slice(0, 64)}" holds for that host on every port`);
+  }
+  // A `*.` pattern is read the same written as a hostname or inside a URL; the hostname form says what it matches.
+  const patternUrl = leaves.filter((l) => l.type === 'hostIn' && Array.isArray(l.value)).flatMap((l) => l.value)
+    .find((h) => typeof h === 'string' && h.includes('://') && normalizeHost(h)?.startsWith('*.'));
+  if (patternUrl !== undefined) {
+    warnings.push(`hostIn value "${patternUrl.slice(0, 64)}" is a *. pattern written as a URL: list it as the plain pattern "${normalizeHost(patternUrl)}"`);
+  }
   if (leaves.some((l) => WALKING_TYPES.has(l.type) || (typeof l.on === 'string' && l.on.split('.').some((seg) => seg === '*' || seg === '**')) || (l.type === 'fromRequest' && l.value === undefined))) {
     warnings.push('the check walks the value (keys, depth, every element or every request input): on a function called often with large values it costs CPU on each call; a monitor rule pauses past 100 ms a second');
   }
@@ -339,9 +404,23 @@ export function probeRuleLintProblems(rule, { allowRisky = false, rules = [] } =
     warnings.push(`the check reads ${inherited.slice(0, 4).join(', ')}, usually inherited rather than own: checks read own data properties only, so it reads as absent on most objects; read an own field, or the call that receives the value`);
   }
   if (rule?.outsideRequest === 'block') warnings.push('outsideRequest: block throws at startup, in timers and in jobs too: only for a target whose callers there catch');
+  const negated = wildcardsUnderNot(rule?.check);
+  if (negated.length > 0) {
+    warnings.push(`not over ${String(negated[0]).slice(0, 64)} holds only where no element matches, so one more element that does (another header named or valued so, in a list the request fills) turns it off: read the one element meant (headers.transfer-encoding, not rawHeaders.*)`);
+  }
   if (patch) {
-    const same = rules.filter((r) => r !== rule && r?.action === 'patch' && JSON.stringify(r.probe) === JSON.stringify(rule.probe));
-    if (same.length > 0) errors.push(`another patch rule (${String(same[0].id)}) has the same target: the first that applies wins, so the result depends on their order`);
+    // An error either way: where both bind one function, the first that applies wins and the result
+    // depends on the order of the rules. Two targets that meet only maybe are kept apart by giving both a
+    // fingerprint.
+    for (const other of rules) {
+      if (other === rule || other?.action !== 'patch') continue;
+      const relation = patchTargetRelation(other, rule);
+      if (relation === 'disjoint') continue;
+      errors.push(relation === 'same'
+        ? `another patch rule (${String(other.id)}) has the same target: the first that applies wins, so the result depends on their order`
+        : `another patch rule (${String(other.id)}) can bind the same target: one targets by fingerprint and the other by function name, so they meet where that function has that fingerprint, and there the first that applies wins: give both a fingerprint`);
+      break;
+    }
   }
   return { errors, warnings };
 }

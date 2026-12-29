@@ -44,7 +44,7 @@ import { matchValue } from '../engine/engine.js';
 import { probePatternProblem, probeRegExp } from './linear-regex.js';
 import { MATCH_TYPES } from '../rules/contract.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
-import { hostInSet } from './hosts.js';
+import { hostInSet, urlHostProblem } from './hosts.js';
 import { hostList, normalizeHost } from './site.js';
 import { fixedNoProxyMatcher } from './no-proxy.js';
 import { isProxyValue, proxiesTold } from './core.js';
@@ -355,7 +355,12 @@ function leafProblem(type, value) {
   if (type === 'in' || type === 'hostIn') {
     if (!Array.isArray(value) || value.length === 0 || value.length > CHECK_LIMITS.maxListItems) return `${type} needs a non-empty list or a ref`;
     if (type === 'in') return value.every(isListScalar) ? null : 'in lists scalars';
-    return value.every((h) => normalizeHost(h) !== null) ? null : 'hostIn lists hostnames or *. patterns';
+    if (!value.every((h) => normalizeHost(h) !== null)) return 'hostIn lists hostnames or *. patterns';
+    for (const h of value) {
+      const why = urlHostProblem(h);
+      if (why !== null) return `hostIn value "${String(h).slice(0, 64)}": ${why}`;
+    }
+    return null;
   }
   if (type === 'brand') {
     const list = Array.isArray(value) ? value : [value];
