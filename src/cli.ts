@@ -344,7 +344,8 @@ Usage:
                                                      It reads the app's source and never runs it.
                                                      --check --strict also exits 1 where a deploy
                                                      config or a Docker final stage starts the
-                                                     app without dormant probes.
+                                                     app without dormant probes, or another
+                                                     dormant-probe line is marked ✗.
                                                      --check --runtime additionally STARTS THE APP
                                                      on a loopback port and sends it one request,
                                                      to establish that a request reaches the
@@ -1456,6 +1457,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     const report = runVerify(process.cwd());
     const strict = args.flags.get('strict') === true;
     let deployGap = false;
+    let probeFailed = false;
     console.log(`patchstack protect --check (${report.stack}):`);
     const line = (c: (typeof report.checks)[number]) => {
       // Three states, not two. A check this machine cannot answer is marked `?` and always prints its
@@ -1492,6 +1494,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       for (const c of probes) line(c);
       for (const c of separate) line(c);
       deployGap = [...probes, ...separate].some((c) => c.deploy === true && !c.ok);
+      probeFailed = [...probes, ...separate].some((c) => !c.ok && !c.optional && !c.info && !c.unverifiable);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1505,6 +1508,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     // `--strict`: a deploy known to start the app without probes fails too.
     if (strict && deployGap) {
       console.log('a deploy starts the app without dormant probes ✗ (see the ✗ lines above)');
+      return 1;
+    }
+    // `--strict`: so does any other dormant-probe line it marks ✗, such as a build that no longer adds them.
+    if (strict && probeFailed) {
+      console.log('dormant probes are not fully set up ✗ (see the ✗ lines above)');
       return 1;
     }
     if (runtimeUrl) {

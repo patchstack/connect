@@ -120,6 +120,11 @@ export interface DiskProbeOptions {
   /** Report what would change without writing anything. */
   dryRun?: boolean;
   /**
+   * How long to wait for another run (a parallel build of another workspace package) to finish with the
+   * folder, in milliseconds. Default: two minutes.
+   */
+  lockWaitMs?: number;
+  /**
    * The Connect version the run records, and compares with the version the files already carrying probes
    * were instrumented by. Default: this package's version.
    */
@@ -211,7 +216,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     const fallback = [...(production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']), ...rulePackages];
     const selects = fileFilter(include, options.exclude, fallback, tiered);
     const patches = patchSiteFilter(patchSites, tiered);
-    const release = options.dryRun ? () => {} : lock(root);
+    const release = options.dryRun ? () => {} : lock(root, options.lockWaitMs ?? LOCK_WAIT_MS);
     try {
       if (!options.dryRun) mkdirSync(join(root, DISK_JOURNAL_DIR), { recursive: true });
     } catch (error) {
@@ -821,23 +826,32 @@ function holdForTest(variable: string): void {
   for (let i = 0; i < 6000 && !existsSync(join(at, 'go')); i++) Atomics.wait(wait, 0, 0, 10);
 }
 
+const LOCK_WAIT_MS = 120_000;
+
 /**
- * Take the folder's lock, or say who holds it. Returns the release. A lock left by a run that died (its
- * process is gone) is taken over.
+ * Take the folder's lock, waiting up to `waitMs` for another run to release it, or say who holds it.
+ * Returns the release. A lock left by a run that died (its process is gone) is taken over.
  */
-function lock(root: string): () => void {
+function lock(root: string, waitMs = 0): () => void {
   const path = join(root, LOCK_FILE);
+  const until = Date.now() + waitMs;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
   let fd: number | undefined;
-  for (let attempt = 0; fd === undefined; attempt++) {
+  while (fd === undefined) {
     try {
       fd = openSync(path, 'wx');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (attempt === 0 && !holderAlive(path)) {
+      if (!holderAlive(path)) {
         rmSync(path, { force: true });
         continue;
       }
-      throw new Error(`another \`probes instrument\` or \`probes restore\` is working on ${root}; if none is, remove ${path}`);
+      if (Date.now() >= until) {
+        const seconds = Math.ceil(waitMs / 1000);
+        const waited = waitMs > 0 ? ` and did not finish within ${seconds} second${seconds === 1 ? '' : 's'}` : '';
+        throw new Error(`another \`probes instrument\` or \`probes restore\` is working on ${root}${waited}; if none is, remove ${path}`);
+      }
+      Atomics.wait(pause, 0, 0, 100);
     }
   }
   try {
