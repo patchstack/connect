@@ -27,14 +27,19 @@ export const FLAG_PREFIX = '$ps';
  */
 export const PROVIDED_RUNTIME = Symbol.for(`@patchstack/connect.probeRuntime:${PROBE_CONTRACT_VERSION}`);
 
+// It runs at the top of a dependency's own file, so every name it looks up resolves in that file's scope
+// first: a module that declares its own `Object` (TypeBox) or `globalThis` (global-agent), or a polyfill
+// that declares them before assigning them (core-js), would hand it that value or throw. So it takes
+// `Object` from an object literal and makes strings by concatenation, and looks up one name only,
+// `globalThis`; the transform leaves a file that declares `globalThis` without probes.
 export const STUB_SOURCE =
-  '(function(g){var o=Object.prototype.hasOwnProperty,d=Object.defineProperty,' +
+  '(function(g){var O={}.constructor,o=O.prototype.hasOwnProperty,d=O.defineProperty,' +
   'p=o.call(g,"__patchstack_probes")?g.__patchstack_probes:null;if(p&&typeof p=="object"&&p.v===2)return;' +
   'p={v:2,m:[],k:{},l:[],' +
-  'r:function(k,c,x,f,n,h){k=String(k);var s=x+" "+c;if(o.call(this.k,k)){if(this.k[k]!==s)this.m.push([k,c,x,-1]);return}this.k[k]=s;' +
+  'r:function(k,c,x,f,n,h){k=""+k;var s=x+" "+c;if(o.call(this.k,k)){if(this.k[k]!==s)this.m.push([k,c,x,-1]);return}this.k[k]=s;' +
   'try{for(var i=0;i<c;i++){var q="$ps"+k+i.toString(36);if(!o.call(g,q))d(g,q,{value:0,writable:true,configurable:true})}}catch(e){return}' +
   'this.m.push([k,c,x,f|0,n,h])},' +
-  'u:function(u){this.l.push(String(u))}};' +
+  'u:function(u){this.l.push(""+u)}};' +
   'try{d(g,"__patchstack_probes",{value:p,writable:true,configurable:true})}catch(e){}})(globalThis);';
 
 /** The registry, or null when this global scope already holds something else under its name. */
@@ -75,7 +80,7 @@ export function ensureRegistry() {
       this.m.push([k, c, x, f | 0, n, h]);
     },
     u(u) {
-      this.l.push(String(u));
+      this.l.push(""+u);
     },
   };
   try {

@@ -179,7 +179,7 @@ describe('esbuild plugin', () => {
       sourcemap: true, logLevel: 'silent', absWorkingDir: dir, plugins: [patchstackProbesEsbuild()],
     });
     const code = readFileSync(join(dir, 'out', 'entry.js'), 'utf8');
-    expect(code.startsWith(';(function(g){var o=Object.prototype.hasOwnProperty')).toBe(true);
+    expect(code.startsWith(';(function(g){var O={}.constructor,o=O.prototype.hasOwnProperty')).toBe(true);
     expect(code).not.toContain('/*__patchstack_probes__*/');
     const map = JSON.parse(readFileSync(join(dir, 'out', 'patchstack-probes.json'), 'utf8'));
     expect(Object.values(map.modules).map((m: any) => m.prefix)).toContain('edgecases@1.0.0:index.js:');
@@ -322,7 +322,7 @@ describe('Vite plugin', () => {
     const serverCode = server.filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, 'server', f), 'utf8')).join('');
     // Rolldown reprints the code, so look for the stub's first statement rather than its exact text, and
     // check it comes before the first probe.
-    const stub = serverCode.search(/\(function\s*\(g\)\s*\{\s*var o = Object\.prototype\.hasOwnProperty/);
+    const stub = serverCode.search(/\(function\s*\(g\)\s*\{\s*var O = \{\}\.constructor, o = O\.prototype\.hasOwnProperty/);
     const probe = serverCode.search(/typeof \$ps_?[0-9a-z]{9,} == "function"/);
     expect(stub).toBeGreaterThanOrEqual(0);
     expect(probe).toBeGreaterThan(stub);
@@ -775,7 +775,7 @@ describe('Turbopack production builds for Node', () => {
       const cjs = run(cjsFile, readFileSync(cjsFile, 'utf8'));
       expect(cjs).toContain(`;require(${JSON.stringify(TURBOPACK_STUB)});`);
       expect(cjs).not.toContain(STUB_SOURCE);
-      const key = /__patchstack_probes\.r\("(_?[0-9a-z]{10})",\d+,"edgecases@1\.0\.0:index\.js:",\d\)/.exec(cjs)![1]!;
+      const key = /__patchstack_probes\.r\("(_?[0-9a-z]{10})",\d+,"edgecases@1\.0\.0:index\.js:",\d+\)/.exec(cjs)![1]!;
       expect(JSON.parse(readFileSync(join(records, `${key}.json`), 'utf8')).names.length).toBeGreaterThan(0);
       const esm = run(join(dir, 'node_modules', 'm', 'index.mjs'), 'export function parse(a) { return a.split(","); }\n');
       // Not an instrumented package path: unchanged. The ESM form is covered through the session.

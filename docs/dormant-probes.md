@@ -72,6 +72,13 @@ declaration in its body) has no way to see the value passed. It is left without 
 `skipped` with `reason: "own-arguments"`, so a rule aimed at it is reported `unsupported`, naming the
 function, instead of running blind.
 
+Each instrumented file starts with the registry stub, which looks up one name in the file's own scope,
+`globalThis` (it takes `Object` from an object literal, so a module that declares its own `Object` or
+`String`, as TypeBox and core-js do, keeps working). A file that declares `globalThis` itself (core-js's
+modules, global-agent) gets no probes. `probes instrument` plans again, from the kept originals, the files
+an earlier version wrote with another stub, so upgrading and installing again repairs them without a
+clean `node_modules`.
+
 Functions of at most 120 characters with plain parameters whose body is empty or a single `return` of an
 expression without calls, assignments, computed-key reads, `in`, `instanceof`, `++`/`--` or `arguments`
 are left without a probe: a getter, an identity function, `a + b`. They cannot reach anything by

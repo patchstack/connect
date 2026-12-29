@@ -2888,6 +2888,9 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       totalInstrumented += args.flags.has('dry-run') ? 0 : result.instrumented;
       const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
       console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+      if (result.repaired > 0) {
+        console.log(`${args.flags.has('dry-run') ? 'Would update' : 'Updated'} ${result.repaired} files instrumented by an earlier version of Connect.`);
+      }
       if (result.raised.length > 0) {
         const named = `${result.raised.slice(0, 5).join(', ')}${result.raised.length > 5 ? ', …' : ''}`;
         console.log(`${args.flags.has('dry-run') ? 'Would re-instrument' : 'Re-instrumented'} the files of ${named}, which now get a higher tier.`);

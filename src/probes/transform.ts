@@ -62,7 +62,7 @@ import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 export const INSTRUMENTED_HEADER = ['/*patchstack', 'instrumented*/'].join(':');
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 11;
+export const TRANSFORM_VERSION = 12;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -376,6 +376,9 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
   }
   const diagnostics = (sf as TS.SourceFile & { parseDiagnostics?: unknown[] }).parseDiagnostics;
   if (!Array.isArray(diagnostics) || diagnostics.length > 0) return null;
+  // The stub looks up `globalThis` at the top of the file (see `STUB_SOURCE`): a file that declares that
+  // name anywhere is left as it is.
+  if (/(?<![\w$])globalThis(?![\w$])/.test(source) && declaresName(ts, sf, 'globalThis')) return null;
 
   const pkg = options.package ?? packageInfo(options.file);
   const prefix = probeIdPrefix(pkg, options.file);
@@ -388,11 +391,15 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
     return null;
   }
   if (planner.probes.length === 0) return null;
+  const key = fileKey(prefix, source, returnProbes, options.trivialFunctions === true, options.patchSites !== false);
+  // The flags the probes read (`$ps<key>0`…) take the key, which comes from the file's own hash: only a
+  // file written to hold one can name one, and it is left as it is.
+  if (source.includes(FLAG_PREFIX + key)) return null;
 
   return {
     transform: TRANSFORM_VERSION,
     prefix,
-    key: fileKey(prefix, source, returnProbes, options.trivialFunctions === true, options.patchSites !== false),
+    key,
     returnProbes,
     trivialFunctions: options.trivialFunctions === true,
     patchSites: options.patchSites !== false,
@@ -406,6 +413,26 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
     ops: planner.ops.sort((a, b) => a[0] - b[0]),
     skipped: planner.skipped,
   };
+}
+
+/**
+ * Whether any declaration in the file binds `name`, at any depth: a variable, parameter, function, class,
+ * import, enum or namespace, including inside a destructuring pattern.
+ */
+function declaresName(ts: typeof TS, sf: TS.SourceFile, name: string): boolean {
+  const binds = (n: TS.Node): boolean =>
+    ts.isVariableDeclaration(n) || ts.isBindingElement(n) || ts.isParameter(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)
+    || ts.isClassDeclaration(n) || ts.isClassExpression(n) || ts.isImportClause(n) || ts.isImportSpecifier(n) || ts.isNamespaceImport(n)
+    || ts.isImportEqualsDeclaration(n) || ts.isEnumDeclaration(n) || ts.isModuleDeclaration(n);
+  let found = false;
+  const visit = (n: TS.Node): void => {
+    if (found) return;
+    const declared = binds(n) ? (n as TS.Node & { name?: TS.Node }).name : undefined;
+    if (declared && ts.isIdentifier(declared) && declared.text === name) found = true;
+    else ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
 }
 
 const IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;

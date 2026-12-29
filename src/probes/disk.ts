@@ -44,6 +44,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
 import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
 import { compiler, planProbes, renderPlan, INSTRUMENTED_HEADER } from './transform.js';
+import { STUB_SOURCE } from '../protect/probes/stub.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
 import type { AdvisoryList } from './advisory-list.js';
@@ -127,6 +128,11 @@ export interface DiskProbeResult {
   raised: string[];
   /** Packages named for patch sites that no `node_modules` here holds. */
   patchSitesMissing: string[];
+  /**
+   * Files an earlier version instrumented with another registry stub, planned again from their originals
+   * (or put back as they were, where they no longer get probes).
+   */
+  repaired: number;
 }
 
 /**
@@ -137,7 +143,7 @@ export interface DiskProbeResult {
  */
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
-  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [] };
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [], repaired: 0 };
   // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
   // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
   // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
@@ -186,6 +192,10 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     const sameSettings = earlier === null || earlier === settings;
     let journal: Map<string, JournalEntry> | null = null;
     try {
+      // Files an earlier version instrumented with another stub, before anything else.
+      result.repaired += repairStubs(root, options, (name, rel) => (selects(name, rel)
+        ? { patchSites: patches(name, rel), returnProbes: returnProbesFor(name, options.returnProbes, options.advisoryList?.returnProbes) }
+        : null));
       for (const file of scripts(root)) {
         const found = packageFileOf(file);
         if (found !== null) named.delete(found.name);
@@ -769,6 +779,54 @@ function readOriginal(root: string, hash: string): Buffer {
   const compressed = join(dir, `${hash}.gz`);
   if (existsSync(compressed)) return gunzipSync(readFileSync(compressed), { maxOutputLength: 256 * 1024 * 1024 });
   return readFileSync(join(dir, hash));
+}
+
+/**
+ * Plan again, from its kept original, every journaled file that carries probes with a registry stub other
+ * than this version's: an earlier stub may not run in that file (one that looked up `Object` failed in a
+ * module declaring its own). A file now left out, or that no longer gets probes, gets its original back.
+ * A file whose original is not there keeps what it has. Returns how many files changed.
+ */
+function repairStubs(
+  root: string,
+  options: DiskProbeOptions,
+  tierOf: (name: string, rel: string) => { patchSites: boolean; returnProbes: boolean } | null,
+): number {
+  let repaired = 0;
+  for (const [rel, had] of readJournal(root)) {
+    const file = join(root, ...rel.split('/'));
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(file);
+    } catch {
+      continue;
+    }
+    if (!bytes.includes(MARKER) || bytes.includes(STUB_SOURCE)) continue;
+    let original: Buffer;
+    try {
+      original = readOriginal(root, had.hash);
+      if (sha256(original) !== had.hash) continue;
+    } catch {
+      continue;
+    }
+    const found = packageFileOf(file);
+    const tier = found === null || found.name.startsWith('.') ? null : tierOf(found.name, found.rel);
+    const again = tier === null ? null : planFromOriginal(root, file, had.hash, {
+      patchSites: tier.patchSites || had.patchSites,
+      returnProbes: tier.returnProbes || had.returnProbes,
+      trivialFunctions: options.trivialFunctions === true,
+    });
+    repaired++;
+    if (options.dryRun) continue;
+    try {
+      replaceFile(file, again === null ? original : again.code);
+      if (again !== null && tier !== null) journalLine(root, rel, had.hash, { patchSites: tier.patchSites || had.patchSites, returnProbes: tier.returnProbes || had.returnProbes });
+    } catch {
+      // Left as it is: the next run tries again.
+      repaired--;
+    }
+  }
+  return repaired;
 }
 
 /**
