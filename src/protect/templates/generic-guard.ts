@@ -85,7 +85,9 @@ function psStepAside(err: unknown) {
 }
 // --- Web Fetch (Cloudflare Workers, Bun, Deno, Hono, Next edge, TanStack server.ts) ---------
 // Wrap your fetch handler:  export default { fetch: protectFetch(originalFetch) }
-export function protectFetch<H extends (request: Request, ...rest: unknown[]) => unknown>(handler: H): H {
+// `any` for the arguments after the request: a handler's own types for them (Hono's env and execution
+// context, a Worker's) are kept in H, which is what this returns.
+export function protectFetch<H extends (request: Request, ...rest: any[]) => unknown>(handler: H): H {
   return (async (request: Request, ...rest: unknown[]) => {
     // `protect --check --runtime` asks whether a request actually reaches this seam. The answer is
     // derived from a challenge the verifying process mints per run, which rules out an app matching it

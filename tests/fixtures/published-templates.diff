@@ -487,7 +487,7 @@ index 175d516..1a65809 100644
 -      (active) => active.node({ screenResponses: true })(req, res, carryOn),
 +      (active) => active.node(nodeOptions)(req, res, carryOn),
 diff --git a/src/protect/templates/generic-guard.ts b/src/protect/templates/generic-guard.ts
-index ed50fff..fe499db 100644
+index ed50fff..dd9fbc3 100644
 --- a/src/protect/templates/generic-guard.ts
 +++ b/src/protect/templates/generic-guard.ts
 @@ -7 +7 @@
@@ -523,12 +523,17 @@ index ed50fff..fe499db 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
-@@ -93 +105,3 @@ export function protectFetch<H extends (request: Request, ...rest: unknown[]) =>
+@@ -76 +88,3 @@ function psStepAside(err: unknown) {
+-export function protectFetch<H extends (request: Request, ...rest: unknown[]) => unknown>(handler: H): H {
++// `any` for the arguments after the request: a handler's own types for them (Hono's env and execution
++// context, a Worker's) are kept in H, which is what this returns.
++export function protectFetch<H extends (request: Request, ...rest: any[]) => unknown>(handler: H): H {
+@@ -93 +107,3 @@ export function protectFetch<H extends (request: Request, ...rest: unknown[]) =>
 -    return protection.screenResponse(await handler(request, ...rest) as Response, request);
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
 +    // answers 403.
 +    return protection.screenResponse(await protection.probeRequest(request, () => handler(request, ...rest)) as Response, request);
-@@ -100,0 +115,82 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
+@@ -100,0 +117,82 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
 +  screenNode(req, res, next, { screenResponses: true });
 +}
 +
@@ -611,7 +616,7 @@ index ed50fff..fe499db 100644
 +}
 +
 +function screenNode(req: unknown, res: unknown, next: (err?: unknown) => void, nodeOptions: { screenResponses: boolean; inspectBody?: boolean }) {
-@@ -118 +214 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
+@@ -118 +216 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
 -      (protection) => (protection.node({ screenResponses: true }) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
 +      (protection) => (protection.node(nodeOptions) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
 diff --git a/src/protect/templates/guard.ts b/src/protect/templates/guard.ts
@@ -700,6 +705,13 @@ index 2eb0fc6..c19feea 100644
 -  return protection.screenResponse(await next(), request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
 +  return protection.screenResponse(await protection.probeRequest(request, next), request);
+diff --git a/src/protect/templates/rules.json b/src/protect/templates/rules.json
+index cf4a25f..8f35333 100644
+--- a/src/protect/templates/rules.json
++++ b/src/protect/templates/rules.json
+@@ -2 +2 @@
+-  "_comment": "Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset. The guard blocks by default, so these are deliberately HIGH-PRECISION signatures (structural markers legitimate traffic doesn't carry) to avoid false positives before a token is configured. Once a token is set the guard fetches the per-site, version-scoped corpus from the Patchstack API (api.patchstack.com/api/get-rules/3, cached to disk) and this file is no longer used. For a broad, many-class DEMONSTRATION (SQLi/XSS/XXE/SSRF/PII/…), seed this file from examples/protect/demo-rules.json — see that folder's README.",
++  "_comment": "Bundled fallback rules. The guard uses them until it fetches this site's rules from Patchstack (after `npx @patchstack/connect setup` connects the site), and whenever a fetch fails. They are high-precision signatures, so they block only requests that carry structural markers ordinary traffic does not. Server-side only: never import this file into browser code.",
 diff --git a/src/protect/templates/sveltekit-hooks.ts b/src/protect/templates/sveltekit-hooks.ts
 index c266ba7..52c61ca 100644
 --- a/src/protect/templates/sveltekit-hooks.ts

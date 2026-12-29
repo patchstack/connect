@@ -311,7 +311,7 @@ describe('Express adapter', () => {
     }
   });
 
-  it('scaffolds but does not claim full wiring when no JSON body parser is present', () => {
+  it('registers the guard straight after express() when the app has no body parser, before every route', () => {
     const dir = tmp('ps-express-no-parser-');
     writeFileSync(
       path.join(dir, 'package.json'),
@@ -321,9 +321,11 @@ describe('Express adapter', () => {
     writeFileSync(path.join(dir, 'server.js'), original);
     try {
       runProtect(dir);
-      expect(read(dir, 'server.js')).toBe(original);
+      const lines = read(dir, 'server.js').split('\n');
+      expect(lines.indexOf('app.use(patchstackMiddleware);')).toBeGreaterThan(lines.indexOf('const app = express();'));
+      expect(lines.indexOf('app.use(patchstackMiddleware);')).toBeLessThan(lines.indexOf("app.post('/api/tasks', handler);"));
       expect(existsSync(path.join(dir, 'patchstack/guard.js'))).toBe(true);
-      expect(runVerify(dir).wired).toBe(false);
+      expect(runVerify(dir).wired).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

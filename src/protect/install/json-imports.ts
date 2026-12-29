@@ -122,11 +122,17 @@ function addCompilerOption(cwd: string, project: TsProject, name: string, why: s
  */
 export function jsonImportStyle(cwd: string, project = tsProject(cwd), entryRel?: string): JsonLoad {
   if (nodeRunsTypeScript(cwd, entryRel)) return 'attribute';
-  if (!project) return 'import';
   try {
     if (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')).type !== 'module') return 'import';
   } catch {
     return 'import';
+  }
+  if (!project) {
+    // No TypeScript of the project's own to ask (not installed yet, or run through a global one): the
+    // `module` its tsconfig.json names, where it names one itself.
+    const kind = tsconfigModule(cwd);
+    if (kind === 'node16') return 'require';
+    return kind !== null && /^node(?:18|20|next)$/.test(kind) ? 'attribute' : 'import';
   }
   const { ts, options } = project;
   const kind = options.module;
@@ -146,4 +152,36 @@ export function nodeLoadsRules(cwd: string, guardRel: string, entryRel?: string)
     ok,
     hint: ok ? 'nothing to do' : `${guardRel} imports rules.json without \`with { type: "json" }\`, which Node refuses at start — run \`patchstack-connect protect\` again`,
   };
+}
+
+/** `compilerOptions.module` as `tsconfig.json` itself writes it, lower-cased; null where it does not. */
+function tsconfigModule(cwd: string): string | null {
+  try {
+    const config = JSON.parse(jsonWithoutComments(readFileSync(join(cwd, 'tsconfig.json'), 'utf8'))) as { compilerOptions?: { module?: unknown } };
+    const kind = config.compilerOptions?.module;
+    return typeof kind === 'string' ? kind.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** JSON with comments and trailing commas (as tsconfig.json allows) as plain JSON; strings kept whole. */
+function jsonWithoutComments(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!;
+    if (char === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+      out += text.slice(i, end + 1);
+      i = end;
+    } else if (char === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      out += '\n';
+    } else if (char === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 1;
+    } else out += char;
+  }
+  return out.replace(/,(\s*[}\]])/g, '$1');
 }

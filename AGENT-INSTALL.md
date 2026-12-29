@@ -652,7 +652,7 @@ a generic guard file and lists the wiring under `To do`. This finishes it for an
 
    | The request entry is | Use | For example |
    | --- | --- | --- |
-   | `fetch(request, …)` returning a `Response`: Cloudflare Workers, Bun, Deno, Hono, an `export default { fetch }` module | `protectFetch` | `export default { fetch: protectFetch(app.fetch.bind(app)) }` |
+   | `fetch(request, …)` returning a `Response`: Cloudflare Workers, Bun, Deno, Hono, an `export default { fetch }` module | `protectFetch` | `export default { fetch: protectFetch(app.fetch.bind(app)) }`; on `@hono/node-server`, `serve({ fetch: protectFetch(app.fetch.bind(app)), port })` |
    | Koa's `(ctx, next)` | `patchstackKoa`, after the body parser and before the routes: it screens the body the parser kept or parsed (koa-bodyparser, @koa/bodyparser, koa-body), not uploaded files, and not the response | `app.use(bodyParser()); app.use(patchstackKoa);` |
    | `(req, res)` on Node's `http` server | `patchstackHeadersMiddleware`, which leaves the body to the app (rules on the request body do not apply); `patchstackMiddleware` reads the body itself, which a handler that reads it would then wait for | `http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))` |
    | Express or Connect | The generic guard's `patchstackMiddleware`, before body parsers and routes. It reads the request stream itself. If the guard file is the Express guard `protect` wrote, register it after the body parser instead: it reads the parsed `req.body` and never the stream | `app.use(patchstackMiddleware)` |
@@ -660,6 +660,8 @@ a generic guard file and lists the wiring under `To do`. This finishes it for an
 
    Keep any extra arguments the host passes (`env`, `ctx`) flowing through to the handler. The wrapped
    handler is called once for an allowed request; a blocked one gets the guard's response instead.
+   Then run the project's build and typecheck (for example `npm run build`): `protect --check` reads
+   source only, and passes even when the build fails.
 3. **Run `npx @patchstack/connect setup` again.** It writes the site's current rules and the read-only
    credential into the guard's rules file. Then `npx @patchstack/connect protect --check` must exit 0.
 4. **Check that a request reaches it:** `protect --check --runtime` when the entry runs under plain
@@ -697,7 +699,7 @@ which integration API is available.
 | [Gatsby](https://www.gatsbyjs.com/docs/reference/functions/) | Static pages need no request guard, but `src/api` functions and SSR deployments need their own server entry review. |
 | [Docusaurus](https://docusaurus.io/docs/deployment) | Confirm static output; inspect any separately deployed API or custom server without adding a guard to browser code. |
 | [Eleventy](https://www.11ty.dev/docs/) | Confirm static output; review accompanying functions or a custom server separately from build-time templates. |
-| [Express](https://expressjs.com/en/guide/using-middleware/) | Register the generated Express guard after its body parser and before routers, for every app that actually serves traffic. When the parser shares one call with its handlers, `app.use('/api', express.json(), router)`, `protect` rewrites it as `app.use('/api', express.json());` and `app.use('/api', router);` and registers the guard between them; it leaves the call alone when the first argument is a name or a call rather than a written-out path, or when more than one call has that shape. Middleware above the guard passes `protect --check` only when it is declared in the same file as a `(req, res, next)` function that uses the response for headers, cookies, `res.locals` and listeners alone and calls `next`. |
+| [Express](https://expressjs.com/en/guide/using-middleware/) | Register the generated Express guard after its body parser and before routers, for every app that actually serves traffic. An app that registers no body parser (a GET-only API) gets the guard straight after `express()`, before every route: it screens the query, headers and path there, and reads no body. When the parser shares one call with its handlers, `app.use('/api', express.json(), router)`, `protect` rewrites it as `app.use('/api', express.json());` and `app.use('/api', router);` and registers the guard between them; it leaves the call alone when the first argument is a name or a call rather than a written-out path, or when more than one call has that shape. Middleware above the guard passes `protect --check` only when it is declared in the same file as a `(req, res, next)` function that uses the response for headers, cookies, `res.locals` and listeners alone and calls `next`. |
 | [NestJS](https://docs.nestjs.com/middleware) | Inspect `NestFactory.create` and the selected HTTP adapter. Express-style middleware is not proof of Fastify compatibility or microservice/WebSocket coverage. |
 | [Fastify](https://fastify.dev/docs/latest/Reference/Hooks/) | Register the generated plugin in the root scope before route plugins; inspect encapsulation and every server instance. |
 | [Hono](https://hono.dev/docs/api/hono) | Inspect the deployed Fetch entry and preserve environment/context arguments; check mounted apps and any other exported handlers. |

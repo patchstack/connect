@@ -29,6 +29,11 @@ const bodyParserRe = (appVar: string) =>
       `(?:\\s*,\\s*${CALL})*\\s*,?\\s*\\)`,
   );
 
+// Anything that reads a request body: a parser call in an `app.use(...)`/`router.use(...)`, or one of the
+// body-parsing packages by name. Without one the app reads no body, and the guard (which screens the
+// query, headers and path, and a body only once it is parsed) goes straight after `express()`.
+const BODY_READER = /\.use\((?:[^()]|\([^()]*\))*?\b(?:json|urlencoded|text|raw)\s*\(|\bbody-?[pP]arser\b|\bmulter\b|\bbusboy\b|\bformidable\b|express-fileupload/;
+
 const SPEC: RegisterSpec = {
   appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*express\(\)/,
   guardTemplate: 'express-guard.ts',
@@ -38,6 +43,7 @@ const SPEC: RegisterSpec = {
   call: (v) => `${v}.use(patchstackMiddleware);`,
   callAfter: bodyParserRe,
   requireCallAfter: true,
+  withoutAnchor: (code) => !BODY_READER.test(code),
   isolateAnchor: splitParserFromHandlers,
   passThrough: passThroughMiddleware,
   label: 'Express app',
