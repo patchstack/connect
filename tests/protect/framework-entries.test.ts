@@ -392,4 +392,23 @@ export default createServerEntry({ fetch: protectFetch(handler.fetch.bind(handle
     expect(labels).toContain('live rule updates use the read-only rules credential in the guard rules file');
     expect(labels).not.toContain('live rule updates need PATCHSTACK_API_KEY in the deployment environment');
   });
+
+  it("asks a hosted builder's project for no key, with or without the read-only credential", () => {
+    const cwd = worker();
+    const pkg = JSON.parse(read(cwd, 'package.json'));
+    put(cwd, 'package.json', JSON.stringify({ ...pkg, devDependencies: { ...pkg.devDependencies, '@lovable.dev/vite-tanstack-config': '^2' } }));
+    put(cwd, '.patchstackrc.json', JSON.stringify({ siteUuid: '11111111-1111-4111-8111-111111111111' }));
+    runProtect(cwd);
+    const said = () => runVerify(cwd).checks.map(check => `${check.label} ${check.hint ?? ''}`).join('\n');
+
+    expect(said()).toContain('npx @patchstack/connect setup');
+    expect(said()).not.toContain('PATCHSTACK_API_KEY');
+
+    const rules = JSON.parse(read(cwd, 'src/patchstack/rules.json'));
+    put(cwd, 'src/patchstack/rules.json', JSON.stringify({ ...rules, _patchstack: { ...rules._patchstack, rules_reader: `rr_${'a'.repeat(48)}-7` } }));
+    expect(said()).toContain('needs no key');
+    expect(said()).not.toContain('PATCHSTACK_API_KEY');
+    // The guard reports on that credential, so a copy without the key is not one that reports nothing.
+    expect(said()).not.toContain('unavailable-no-credential');
+  });
 });

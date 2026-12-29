@@ -145,7 +145,7 @@ export function explainReportingState(state) {
     case 'unavailable-no-credential':
       return 'Reporting is unavailable because no API credential resolved, so a report would be refused.';
     case 'on-unverified':
-      return 'Security events are reported to Patchstack on the read-only rules credential; the platform stores them unverified (set PATCHSTACK_API_KEY to report as verified).';
+      return 'Security events are reported to Patchstack on the read-only rules credential; the platform stores them unverified. No key is needed for this.';
     default:
       return `Unrecognised reporting state: ${String(state)}.`;
   }

@@ -146,6 +146,12 @@ export interface Config {
    * Optional on the same terms as `siteUrl`.
    */
   hostedBuilder?: string | null;
+  /**
+   * Whether this copy is inside a hosted builder: its workspace or its publish. Unlike `hostedBuilder`, it
+   * also covers a builder that leaves no dependency behind, and is false on another deploy platform.
+   * Optional on the same terms as `siteUrl`.
+   */
+  inHostedBuilder?: boolean;
 }
 
 /**

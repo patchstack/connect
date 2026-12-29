@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { buildRulesUrl, DEFAULT_ENDPOINT, fetchRulesReader } from './client.js';
+import { buildRulesUrl, DEFAULT_ENDPOINT, fetchRulesReader, restoresKeyWithLogin } from './client.js';
 import { ensureIgnored } from './config.js';
 import { assertConnectableEndpoint, isCanonicalUuid } from './endpoint-policy.js';
 import { runMapDetailed, type MapResult, type MapOptions } from './map-command.js';
@@ -41,7 +41,11 @@ export async function syncSetupProtection(cwd: string, config: Config, { waitMs 
     map, rules: { ok: false, count: 0, origin: 'empty', mapRules: 'unknown', error }, notices, warnings,
   });
   if (!isCanonicalUuid(config.siteUuid)) return unavailable('No site UUID is configured.');
-  if (!config.pulseAuth) return unavailable('Set PATCHSTACK_API_KEY or run patchstack-connect login to fetch live rules.');
+  if (!config.pulseAuth) {
+    return unavailable(restoresKeyWithLogin(config)
+      ? 'Run npx @patchstack/connect login to fetch live rules. Do not ask the person for a key.'
+      : 'Set PATCHSTACK_API_KEY or run patchstack-connect login to fetch live rules.');
+  }
 
   try {
     const rulesUrl = buildRulesUrl(config.endpoint, config.siteUuid);

@@ -103,9 +103,11 @@ export function buildEndpointUrl(base: string, siteUuid?: string | null): string
  * True in a hosted builder's project. The person there has never been shown the key, so they have
  * nothing to paste into the builder's secrets, and the builder's workspace may not keep the git-ignored
  * file the key lives in. A deploy platform that identified itself is the exception, even for a project a
- * builder generated: its own environment is where the key belongs.
+ * builder generated: its own environment is where the key belongs. A builder that is itself the platform,
+ * as Replit is, still counts as the builder (see inHostedBuilder in go-live.ts).
  */
 export function restoresKeyWithLogin(config: Config): boolean {
+  if (config.inHostedBuilder === true) return true;
   return typeof config.hostedBuilder === 'string' && config.environmentSource !== 'platform';
 }
 
