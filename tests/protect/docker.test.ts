@@ -133,6 +133,32 @@ describe('a Docker final stage', () => {
     expect(lineAfter(readFileSync(join(other, 'Dockerfile'), 'utf8'), 'COPY --from=deps /app/node_modules ./node_modules')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
   });
 
+  it('puts the line after the final stage\'s WORKDIR, as in the React Router template\'s Dockerfile, and moves one placed before it', () => {
+    // The Dockerfile React Router's create-react-router template ships.
+    const template = [
+      'FROM node:24-alpine AS development-dependencies-env', 'COPY . /app', 'WORKDIR /app', 'RUN npm ci', '',
+      'FROM node:24-alpine AS production-dependencies-env', 'COPY ./package.json package-lock.json /app/', 'WORKDIR /app', 'RUN npm ci --omit=dev', '',
+      'FROM node:24-alpine AS build-env', 'COPY . /app/', 'COPY --from=development-dependencies-env /app/node_modules /app/node_modules', 'WORKDIR /app', 'RUN npm run build', '',
+      'FROM node:24-alpine', 'COPY ./package.json package-lock.json /app/', 'COPY --from=production-dependencies-env /app/node_modules /app/node_modules',
+      'COPY --from=build-env /app/build /app/build', 'WORKDIR /app', 'CMD ["npm", "run", "start"]', '',
+    ].join('\n');
+    const dir = app({ Dockerfile: template });
+    wireProbes(dir, 'express');
+    const wired = readFileSync(join(dir, 'Dockerfile'), 'utf8');
+    const lines = wired.split('\n');
+    expect(lines.slice(lines.lastIndexOf('WORKDIR /app') + 1, lines.lastIndexOf('WORKDIR /app') + 4)).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE), 'CMD ["npm", "run", "start"]']);
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: 'the final stage of Dockerfile instruments the dependencies it installs', ok: true }));
+
+    // A line before the WORKDIR runs in `/`, with no app there: a ✗ under --check, and the next protect moves it.
+    const before = template.replace('COPY --from=build-env /app/build /app/build\n', `COPY --from=build-env /app/build /app/build\n${DOCKER_MARK}\n${dockerInstrumentLine(INCLUDE)}\n`);
+    writeFileSync(join(dir, 'Dockerfile'), before);
+    expect(probeChecks(dir, false).find((c) => c.label === 'the final stage of Dockerfile instruments the dependencies it installs')).toMatchObject({ ok: false });
+    expect(wireProbes(dir, 'express').changed).toContain('Dockerfile');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(wired);
+    expect(unwireProbes(dir).changed).toContain('Dockerfile');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(template);
+  });
+
   it('without the line is a ✗ that names the file and the fix, marked as a deploy gap', () => {
     const dir = app({ Dockerfile: IGNORING });
     wireProbes(dir, 'express');

@@ -115,11 +115,15 @@ export function finalStage(text: string): FinalStage | null {
   // The step records the app's direct dependencies from its package.json: where the stage copies that in
   // only after node_modules, the line goes after that copy.
   const manifest = stage.slice(0, anchor).some(bringsManifest) ? undefined : stage.slice(anchor + 1).find(bringsManifest);
-  const place = manifest ?? installs;
+  // A RUN runs in the stage's working directory: before a later WORKDIR it runs where there is no app (`/`).
+  const workdir = stage.map((ins) => ins.keyword).lastIndexOf('WORKDIR');
+  const placed = manifest ?? installs;
+  const place = workdir > stage.indexOf(placed) ? stage[workdir]! : placed;
+  const runsFrom = Math.max(anchor, workdir);
   return {
     after: place.last,
     installs: place.text,
-    instrumented: stage.slice(anchor + 1).some((ins) => ins.keyword === 'RUN' && INSTRUMENTS.test(ins.text)),
+    instrumented: stage.slice(runsFrom + 1).some((ins) => ins.keyword === 'RUN' && INSTRUMENTS.test(ins.text)),
     noShell: bun || NO_SHELL.test(all[from]?.text ?? ''),
     runsScripts: installs.keyword === 'RUN' && !bun && !IGNORE_SCRIPTS.test(installs.text)
       && !stage.slice(0, anchor).some((ins) => ins.keyword === 'ENV' && IGNORE_SCRIPTS.test(ins.text)),
@@ -168,14 +172,22 @@ export function wireDockerfiles(cwd: string, include: string): { changed: string
   const hints: string[] = [];
   const onInstall = instrumentsOnInstall(cwd);
   for (const file of dockerfilesIn(cwd)) {
-    const text = read(join(cwd, file));
+    const read0 = read(join(cwd, file));
+    // A line an earlier run put where it does not run (before the stage's WORKDIR) is put in its place.
+    const text = finalStage(read0)?.instrumented === false ? withoutAdded(read0) : read0;
     const stage = finalStage(text);
     const needs = stage === null ? 'ok' : stageNeeds(stage, onInstall);
     if (needs === 'manual') {
       hints.push(manualDockerHint(file, include));
       log(manualDockerHint(file, include));
     }
-    if (stage === null || needs !== 'line') continue;
+    if (stage === null || needs !== 'line') {
+      if (text !== read0) {
+        writeFileSync(join(cwd, file), text);
+        changed.push(file);
+      }
+      continue;
+    }
     const lines = text.split('\n');
     lines.splice(stage.after + 1, 0, DOCKER_MARK, dockerInstrumentLine(include));
     writeFileSync(join(cwd, file), lines.join('\n'));
@@ -184,17 +196,23 @@ export function wireDockerfiles(cwd: string, include: string): { changed: string
   return { changed, hint: hints.length > 0 ? hints.join('\n') : null };
 }
 
+/** `text` without the lines `wireDockerfiles` adds. */
+function withoutAdded(text: string): string {
+  const lines = text.split('\n');
+  return lines.filter((line, i) => line.trim() !== DOCKER_MARK
+    && !(i > 0 && lines[i - 1]!.trim() === DOCKER_MARK && /^\s*RUN\s+npx\s+--offline\s+@patchstack\/connect\s+probes\s+instrument\b/.test(line))).join('\n');
+}
+
 /** Take out the lines `wireDockerfiles` added. Returns the files changed. */
 export function unwireDockerfiles(cwd: string): string[] {
   const changed: string[] = [];
   for (const file of dockerfilesIn(cwd)) {
     const path = join(cwd, file);
     if (!existsSync(path)) continue;
-    const lines = read(path).split('\n');
-    const kept = lines.filter((line, i) => line.trim() !== DOCKER_MARK
-      && !(i > 0 && lines[i - 1]!.trim() === DOCKER_MARK && /^\s*RUN\s+npx\s+--offline\s+@patchstack\/connect\s+probes\s+instrument\b/.test(line)));
-    if (kept.length === lines.length) continue;
-    writeFileSync(path, kept.join('\n'));
+    const text = read(path);
+    const kept = withoutAdded(text);
+    if (kept === text) continue;
+    writeFileSync(path, kept);
     changed.push(file);
   }
   return changed;
