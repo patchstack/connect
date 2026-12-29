@@ -862,14 +862,25 @@ function lock(root: string, waitMs = 0): () => void {
   return () => rmSync(path, { force: true });
 }
 
+/** A lock with no process id this old was left by a run that died between creating it and writing its id. */
+const EMPTY_LOCK_STALE_MS = 5_000;
+/**
+ * A lock this old is stale whatever process id it names: in a node_modules restored from a cache, or in a
+ * new container, the id can belong to an unrelated process. Longer than any run holds the lock.
+ */
+const LOCK_STALE_MS = 10 * 60_000;
+
 function holderAlive(path: string): boolean {
   let pid: number;
+  let age: number;
   try {
-    pid = Number(readFileSync(path, 'utf8'));
+    pid = Number(readFileSync(path, 'utf8').trim() || NaN);
+    age = Date.now() - statSync(path).mtimeMs;
   } catch {
     return true;
   }
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (age > LOCK_STALE_MS) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return age <= EMPTY_LOCK_STALE_MS;
   try {
     process.kill(pid, 0);
     return true;

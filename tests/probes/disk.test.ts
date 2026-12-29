@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { instrumentOnDisk, instrumentTargets, instrumentedOnDisk, onDiskOriginal, restoreOnDisk, DISK_JOURNAL_DIR } from '../../src/probes/disk.js';
@@ -421,6 +421,34 @@ describe('on-disk probes', () => {
       writeFileSync(join(dir, 'node_modules', `${DISK_JOURNAL_DIR}.lock`), String(process.pid));
       expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);
       expect(() => instrumentOnDisk(dir, { lockWaitMs: 300 })).toThrow(/did not finish within 1 second;/);
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
+    } finally {
+      remove();
+    }
+  });
+
+  it('take over at once a lock left empty, or one too old for any run to hold it', () => {
+    const { dir, remove } = scratchDir('disk-stale-lock');
+    try {
+      const { file } = app(dir);
+      const lockFile = join(dir, 'node_modules', `${DISK_JOURNAL_DIR}.lock`);
+      const age = (path: string, ms: number) => { const at = new Date(Date.now() - ms); utimesSync(path, at, at); };
+      // A run that died between creating the lock and writing its id, ten seconds ago.
+      writeFileSync(lockFile, '');
+      age(lockFile, 10_000);
+      const started = Date.now();
+      expect(instrumentOnDisk(dir).instrumented).toBe(1);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      // An id that names a live process, in a lock written an hour ago: a node_modules restored from a cache.
+      writeFileSync(lockFile, String(process.pid));
+      age(lockFile, 60 * 60_000);
+      expect(instrumentOnDisk(dir, { lockWaitMs: 0 }).instrumented).toBe(1);
+      expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      // An empty lock just created is a run about to write its id: it is waited for.
+      writeFileSync(lockFile, '');
+      expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);
+      rmSync(lockFile);
       expect(readFileSync(file, 'utf8')).toBe(LIB);
     } finally {
       remove();
