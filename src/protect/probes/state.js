@@ -102,6 +102,12 @@ export function activationHeader(now) {
   const others = ['uninstrumented', 'unaffected', 'missing', 'pending', 'rebuild', 'unsupported']
     .flatMap((key) => ids(split[key]).split(',').filter(Boolean).map((text) => ({ key, text })));
   const rejected = annotated(now.rejected, [['nonlinear', nonlinear]]).map((e) => ({ key: 'rejected', ...e }));
-  const text = stateHeader(keys, [...active, ...strays, ...others, ...rejected]);
-  return text;
+  // The rules that name an advisory, grouped by it (`advisory=<advisory>:id+id,<advisory>:id`), so the version
+  // bands of one advisory read together. Last, as the least needed: a header cut short drops it first,
+  // and whole groups only, keeping `advisory=` itself. An advisory id holds none of `:+,;=`, and the rule
+  // ids are URL-encoded.
+  const advisories = now.advisories && typeof now.advisories === 'object' ? Object.keys(now.advisories).sort() : [];
+  keys.push({ name: 'advisory', always: advisories.length > 0 });
+  const groups = advisories.map((a) => ({ key: 'advisory', text: `${encodeURIComponent(a)}:${(now.advisories[a] ?? []).map((id) => encodeURIComponent(id)).join('+')}` }));
+  return stateHeader(keys, [...active, ...strays, ...others, ...rejected, ...groups]);
 }

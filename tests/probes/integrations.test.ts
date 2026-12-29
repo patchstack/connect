@@ -7,7 +7,7 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ProbeBuildSession, prologueEnd } from '../../src/probes/build.js';
 import { patchstackProbesEsbuild, placeBanner } from '../../src/probes/esbuild.js';
-import { ADVISORY_PACKAGES } from '../../src/probes/advisory-packages.js';
+import { ADVISORY_PACKAGES, RETURN_PROBE_PACKAGES } from '../../src/probes/advisory-packages.js';
 import { TRANSFORM_VERSION, transformProbes } from '../../src/probes/transform.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { PLAN_FOLDER } from '../../src/probes/plan-cache.js';
@@ -78,7 +78,7 @@ describe('build sessions', () => {
     expect(new ProbeBuildSession({ returnProbes: ['edgecases'] }).plan(readFileSync(file, 'utf8'), file)!.returnProbes).toBe(true);
   });
 
-  it('compile return probes in for crypto-js, node-forge and nodemailer unless returnProbes is false', () => {
+  it('compile return probes in for crypto-js, minimatch, node-forge and nodemailer unless returnProbes is false', () => {
     const code = 'exports.parse = function parse(s) { return { s }; };';
     const root = mkdtempSync(join(tmpdir(), 'ps-return-'));
     const pkg = (name: string) => {
@@ -87,13 +87,19 @@ describe('build sessions', () => {
       return join(root, 'node_modules', name, 'lib', 'index.js');
     };
     const other = pkg('other');
-    for (const name of ['crypto-js', 'node-forge', 'nodemailer']) {
+    expect([...RETURN_PROBE_PACKAGES].sort()).toEqual(['crypto-js', 'minimatch', 'node-forge', 'nodemailer']);
+    for (const name of ['crypto-js', 'minimatch', 'node-forge', 'nodemailer']) {
       const file = pkg(name);
       expect(new ProbeBuildSession({ include: '*' }, 'node').plan(code, file)!.returnProbes, name).toBe(true);
       expect(new ProbeBuildSession({ include: '*', returnProbes: ['other'] }, 'node').plan(code, file)!.returnProbes, name).toBe(true);
       expect(new ProbeBuildSession({ include: '*', returnProbes: false }, 'node').plan(code, file)!.returnProbes, name).toBe(false);
     }
     expect(new ProbeBuildSession({ include: '*' }, 'node').plan(code, other)!.returnProbes).toBe(false);
+    // A minimatch-like package under the build's defaults: its returns pass through the return probe.
+    const minimatch = join(root, 'node_modules', 'minimatch', 'minimatch.js');
+    writeFileSync(minimatch, 'function Minimatch(pattern) { if (!pattern) return null; return { set: [pattern] }; }\nmodule.exports = Minimatch;');
+    const out = new ProbeBuildSession({}, 'node').transform(readFileSync(minimatch, 'utf8'), minimatch)!;
+    expect(out.code.match(/__psv=\(/g)).toHaveLength(2);
   });
 
   it('describe every module by key in the probe map, and keep names out of the code for Node targets', () => {
@@ -177,6 +183,10 @@ describe('esbuild plugin', () => {
     expect(code).not.toContain('/*__patchstack_probes__*/');
     const map = JSON.parse(readFileSync(join(dir, 'out', 'patchstack-probes.json'), 'utf8'));
     expect(Object.values(map.modules).map((m: any) => m.prefix)).toContain('edgecases@1.0.0:index.js:');
+    // Each function left without a probe is listed with why.
+    const skipped = Object.values(map.modules).flatMap((m: any) => m.skipped);
+    expect(skipped).toContainEqual({ name: expect.any(String), reason: 'trivial' });
+    expect(skipped.every((s: any) => typeof s.name === 'string' && ['trivial', 'asm', 'source-read'].includes(s.reason))).toBe(true);
     const sourceMap = JSON.parse(readFileSync(join(dir, 'out', 'entry.js.map'), 'utf8'));
     expect(sourceMap.sources.some((s: string) => s.endsWith('node_modules/edgecases/index.js'))).toBe(true);
     // Written by esbuild exactly as it writes the application's own files: the map the transform hands it
