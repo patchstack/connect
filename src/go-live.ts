@@ -204,7 +204,7 @@ const GUIDES: Record<Exclude<Host, keyof typeof BUILDER_PUBLISH>, HostGuide> = {
   heroku: {
     addKey: { command: `heroku config:set PATCHSTACK_API_KEY=${KEY_FROM_FILE}` },
     markProduction: [
-      'Heroku does not say which build is production. Run:',
+      'Heroku does not say which build is production. An app on Cloud Native Buildpacks also needs the Build Time Config Vars feature turned on. Run:',
       'heroku config:set PATCHSTACK_ENVIRONMENT=production',
     ],
     deploy: 'Push to your Heroku remote: git push heroku main',
