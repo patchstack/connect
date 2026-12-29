@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { probeChecks, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
@@ -50,7 +50,8 @@ describe("wrangler's build command", () => {
     const wired = text(dir, file);
     expect(wireProbes(dir, 'generic').changed).not.toContain(file);
     expect(text(dir, file)).toBe(wired);
-    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: `\`wrangler deploy\` bundles instrumented dependencies (${file})`, ok: true }));
+    // An environment with a build of its own runs that one there: not a ✓.
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: `\`wrangler deploy\` bundles instrumented dependencies (${file})`, ok: !original.includes('"env"') }));
 
     expect(unwireProbes(dir).changed).toContain(file);
     expect(wranglerBuildCommand(dir)).toBe(command === STEP ? null : command.slice(STEP.length + 4));
@@ -151,4 +152,31 @@ describe("wrangler's build command", () => {
     expect(strict.status).toBe(1);
     expect(run('--check').stdout).toContain('✗ `wrangler deploy` bundles');
   }, 60_000);
+
+  it('leaves a wrangler.toml that links to a file outside the project unedited, and says what to add', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'ps-wrangler-outside-'));
+    dirs.push(outside);
+    const shared = 'name = "app"\nmain = "src/index.ts"\n';
+    writeFileSync(join(outside, 'wrangler.toml'), shared);
+    const dir = worker({});
+    symlinkSync(join(outside, 'wrangler.toml'), join(dir, 'wrangler.toml'));
+    const wired = wireProbes(dir, 'generic');
+    expect(readFileSync(join(outside, 'wrangler.toml'), 'utf8')).toBe(shared);
+    expect(wired.changed).not.toContain('wrangler.toml');
+    expect(wired.hint).toContain('wrangler.toml has a build command this cannot edit safely');
+  });
+
+  it.each([
+    ['an environment with its own build', 'wrangler.toml', `name = "app"\nmain = "src/index.ts"\n\n[build]\ncommand = '${STEP}'\n\n[env.production.build]\ncommand = "npm run build:prod"\n`],
+    ['a build run in another folder', 'wrangler.toml', `name = "app"\nmain = "src/index.ts"\n\n[build]\ncommand = '${STEP}'\ncwd = "worker"\n`],
+    ['an environment with its own build, in JSON', 'wrangler.json', JSON.stringify({ name: 'app', main: 'src/index.ts', build: { command: STEP }, env: { production: { build: { command: 'npm run build:prod' } } } }, null, 2)],
+  ])('is a ? under --check, not a ✓, for %s', (_name, file, config) => {
+    const dir = worker({ [file]: config });
+    wireProbes(dir, 'generic');
+    expect(text(dir, file)).toBe(config);
+    const line = probeChecks(dir, false).find((c) => c.label === `\`wrangler deploy\` bundles instrumented dependencies (${file})`);
+    expect(line).toMatchObject({ ok: false, deploy: true, unverifiable: true });
+    // node_modules instrumented now is still a pass for a deploy from here.
+    expect(probeChecks(dir, true)).toContainEqual(expect.objectContaining({ label: `\`wrangler deploy\` bundles instrumented dependencies (${file})`, ok: true }));
+  });
 });

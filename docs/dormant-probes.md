@@ -1533,7 +1533,11 @@ function from mock versions of a vulnerable and a fixed function.
   --best-effort` in front of wrangler's build command (`[build] command` in wrangler.toml, `build.command`
   in wrangler.json/jsonc), or makes it the command where there is none: wrangler runs it before every
   deploy. A second run adds nothing, and `--remove-probes` takes it out. `protect --check --strict` fails
-  a Worker whose build command has no such step while `node_modules` carries no probes.
+  a Worker whose build command has no such step while `node_modules` carries no probes. Where an
+  environment has a build of its own (`[env.production.build]`) or the build runs in another folder
+  (`[build] cwd`), the step in the top-level command says nothing about that deploy: `--check` marks it
+  `?`. A wrangler config that links to a file outside the project is not edited; `protect` says what to
+  add.
 - `protect --check` exits 0 once the guard is wired, whatever the probe lines say. `protect --check
   --strict` also exits 1 where a hosting config or a Docker final stage starts the app without probes
   (the `✗` lines of the probes section), and 2 where whether a deploy ships them cannot be told from the

@@ -9,10 +9,20 @@
 // and written only where everything but the build command is as it was; a config this cannot edit that
 // way is left alone, with the step to add by hand.
 
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { log, read } from './util.js';
+import { writeProjectFileSync } from '../../safe-file.js';
+
+/** A config that is a link to a file elsewhere: an edit through it would change that file, outside the project. */
+const linked = (path: string) => {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
 
 const CONFIGS = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
 const STEP = /npx --offline @patchstack\/connect probes instrument --include "[^"]*" --best-effort/;
@@ -106,6 +116,34 @@ function tomlTopLevelBuild(lines: string[]): number {
   return lines.slice(0, firstTable < 0 ? lines.length : firstTable).findIndex((line) => /^\s*build\s*[.=]/.test(line));
 }
 
+/** Where the config gives an environment a build of its own, or runs the build in another folder: what it does. */
+function buildOverride(file: string, text: string): string | null {
+  if (file.endsWith('.toml')) {
+    const lines = text.split('\n');
+    // `[env.production.build]`, or a dotted `build.command` / inline `build = {…}` in an `[env.*]` table.
+    let table = '';
+    const envBuild = lines.find((line) => {
+      if (TOML_TABLE.test(line)) table = line.trim();
+      return /^\s*\[\s*env\.[^\]]+\.build\s*\]/.test(line) || (/^\[\s*env\./.test(table) && /^\s*build\s*[.=]/.test(line));
+    });
+    if (envBuild) return `${file} gives an environment its own build (\`${envBuild.trim()}\`)`;
+    const found = tomlBuild(lines);
+    if (found) {
+      for (let i = found.header + 1; i < lines.length && !TOML_TABLE.test(lines[i]!); i++) {
+        if (/^\s*cwd\s*=/.test(lines[i]!) && !/^\s*cwd\s*=\s*["']\.\/?["']/.test(lines[i]!)) return `${file} runs the build command in another folder (\`${lines[i]!.trim()}\`)`;
+      }
+    }
+    return null;
+  }
+  const config = parseConfig(text, file.endsWith('.jsonc'));
+  const envs = config?.env !== null && typeof config?.env === 'object' ? Object.entries(config.env as Record<string, unknown>) : [];
+  const named = envs.find(([, value]) => value !== null && typeof value === 'object' && 'build' in (value as object));
+  if (named) return `${file} gives the \`${named[0]}\` environment its own build`;
+  const cwd = topBuild(config)?.cwd;
+  if (typeof cwd === 'string' && cwd !== '.' && cwd !== './') return `${file} runs the build command in another folder (\`cwd: ${cwd}\`)`;
+  return null;
+}
+
 /** A Worker: a wrangler config that names a `main` script. */
 export function deploysWorker(cwd: string): boolean {
   const file = wranglerConfig(cwd);
@@ -182,6 +220,7 @@ export function wireWranglerBuild(cwd: string, include: string): { changed: stri
   const path = join(cwd, file);
   const text = read(path);
   const step = wranglerInstrumentStep(include);
+  if (linked(path)) return STEP.test(text) ? { changed: [], hint: null } : manual(file, step);
   let out: string | null;
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
@@ -216,7 +255,7 @@ export function wireWranglerBuild(cwd: string, include: string): { changed: stri
     if (out === null) return manual(file, step);
   }
   if (out === text) return { changed: [], hint: null };
-  writeFileSync(path, out);
+  writeProjectFileSync(cwd, file, out, { encoding: 'utf8' });
   return { changed: [file], hint: null };
 }
 
@@ -230,6 +269,10 @@ export function unwireWranglerBuild(cwd: string): string[] {
   const rest = existing.replace(new RegExp(`${STEP.source}(?:\\s*&&\\s*)?`), '').trim();
   const path = join(cwd, file);
   const text = read(path);
+  if (linked(path)) {
+    log(`dormant probes: remove \`${found[0]}\` from the build command in ${file} by hand`);
+    return [];
+  }
   let out: string | null;
   if (file.endsWith('.toml')) {
     const lines = text.split('\n');
@@ -273,7 +316,7 @@ export function unwireWranglerBuild(cwd: string): string[] {
       return [];
     }
   }
-  writeFileSync(path, out);
+  writeProjectFileSync(cwd, file, out, { encoding: 'utf8' });
   return [file];
 }
 
@@ -281,10 +324,16 @@ export function unwireWranglerBuild(cwd: string): string[] {
  * The `protect --check` line for a Worker: probes reach it where wrangler's build command instruments,
  * or where node_modules carries them now. Null where the app deploys no Worker.
  */
-export function workerCheck(cwd: string, instrumented: boolean, include: string): { label: string; ok: boolean; hint?: string } | null {
+export function workerCheck(cwd: string, instrumented: boolean, include: string): { label: string; ok: boolean; unknown?: true; hint?: string } | null {
   if (!deploysWorker(cwd)) return null;
   const file = wranglerConfig(cwd)!;
   const label = `\`wrangler deploy\` bundles instrumented dependencies (${file})`;
-  if (STEP.test(wranglerBuildCommand(cwd) ?? '') || instrumented) return { label, ok: true };
+  if (instrumented) return { label, ok: true };
+  const step = STEP.test(wranglerBuildCommand(cwd) ?? '');
+  // The top-level build command is not the one that runs where an environment has its own, or where it
+  // runs in another folder: whether that one instruments is not told here.
+  const override = step ? buildOverride(file, read(join(cwd, file))) : null;
+  if (override) return { label, ok: false, unknown: true, hint: `${override}, so whether the deploy runs \`probes instrument\` in this app's folder is not told here: put \`${wranglerInstrumentStep(include)} && \` in front of the command that deploy runs, in this folder, or run \`npx @patchstack/connect probes instrument\` before each deploy` };
+  if (step) return { label, ok: true };
   return { label, ok: false, hint: `wrangler bundles node_modules as they are, and a Worker has no load-time hooks: run \`npx @patchstack/connect protect\` to put \`${wranglerInstrumentStep(include)}\` in wrangler's build command, or run \`npx @patchstack/connect probes instrument\` before each deploy` };
 }

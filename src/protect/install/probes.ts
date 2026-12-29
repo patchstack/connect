@@ -1440,6 +1440,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     ...((): ProbeCheck[] => {
       const found = workerCheck(cwd, instrumented, /--include\s+["']?([^"'\s]+)/.exec(String(stepIn !== undefined ? scripts[stepIn] ?? '' : ''))?.[1] ?? '*,profile:advisories');
       if (found === null) return [];
+      if (found.unknown) return [{ group: 'probes', label: found.label, ok: false, deploy: true, unverifiable: true, hint: found.hint }];
       return [found.ok ? { group: 'probes', label: found.label, ok: true }
         : { group: 'probes', label: found.label, ok: false, deploy: true, hint: found.hint, said: `A Worker deploy ships no probes: ${found.hint}.` }];
     })(),
