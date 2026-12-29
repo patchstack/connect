@@ -7,6 +7,7 @@ import {
   clientOnlyBundle,
   CONDITIONAL_SERVER_DEPENDENCIES,
   nodeHttpServerEntries,
+  noSourceTakesRequests,
   PLAIN_HTML_LABEL,
   plainHtmlSite,
   SERVER_DEPENDENCIES,
@@ -451,6 +452,15 @@ export function serverSigns(cwd: string): string[] {
   } catch {
     return ['the project could not be read'];
   }
+}
+
+/**
+ * Whether nothing in the project takes HTTP requests: no server sign, and every source file read with none
+ * that serves or exports a request handler (a queue worker, a script). A request guard has nothing to
+ * screen there.
+ */
+export function noRequestEntry(cwd: string): boolean {
+  return serverSigns(cwd).length === 0 && noSourceTakesRequests(cwd);
 }
 
 export function classifyArchitecture(cwd: string): ArchitectureVerdict {

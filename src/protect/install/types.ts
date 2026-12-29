@@ -57,6 +57,8 @@ export interface VerifyCheck {
 export interface VerifyResult {
   wired: boolean;
   checks: VerifyCheck[];
+  /** The verdict line `protect --check` prints in place of "guard is wired", where that would say more than is so. */
+  verdict?: string;
 }
 
 export interface Adapter {

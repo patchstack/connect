@@ -118,6 +118,18 @@ const SCRIPT_FILE = /\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
 const PLAIN_SITE_MAX_FILES = 2000;
 const PLAIN_SITE_MAX_BYTES = 2 * 1024 * 1024;
 
+/** Source that takes requests through an exported handler, not a call that serves: AWS Lambda, Netlify functions, route handlers. */
+const EXPORTS_HANDLER = /\b(?:module\.)?exports\.handler\b|\bexport\s+(?:const|let|var|async\s+function|function)\s+(?:handler|GET|POST|PUT|PATCH|DELETE)\b/;
+
+/**
+ * Whether every script file in the project was read and none serves requests or exports a request
+ * handler, and none is named as server code: a queue worker, a script, a CLI. The guard helper this package writes is read without its
+ * comments, which show how to wire it into a server.
+ */
+export function noSourceTakesRequests(cwd: string): boolean {
+  return noSourceServes(cwd, { alsoRefuse: EXPORTS_HANDLER, refuseName: SERVER_NAME, commentsIgnoredIn: GUARD_HELPERS });
+}
+
 /** What `noSourceServes` reads past, and what it refuses on top of a file that serves. */
 interface SourceReadOptions {
   /** Further text that means the project is not a static one. */

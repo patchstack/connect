@@ -15,6 +15,7 @@ import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsPr
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
 import { recordRulesFile } from './rules-record.js';
+import { noRequestEntry } from '../../architecture.js';
 import {
   stripComments,
   maskStringContents,
@@ -181,6 +182,13 @@ function candidateEntries(cwd: string): string[] {
   return [...new Set(hits)];
 }
 
+/** Said where nothing in the project takes HTTP requests (a queue worker, a script). */
+const NO_REQUEST_ENTRY =
+  'Could not locate a server entry, and no HTTP server was found: nothing here listens, serves or exports a request handler (a queue worker or a script, say). ' +
+  'The request guard has no request to screen, so `protect --check` does not ask for it to be wired. ' +
+  'Dormant probes still go into the dependencies; outside a request a probe rule reports and cannot block. ' +
+  'If requests do reach this app, wire the guard where they enter, as above.';
+
 export function wiringPlan(cwd: string, dir: string): string {
   const entries = candidateEntries(cwd);
   const express = hasDependency(cwd, 'express');
@@ -205,7 +213,9 @@ export function wiringPlan(cwd: string, dir: string): string {
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
     entries.length
       ? `Likely server ${entries.length === 1 ? 'entry' : 'entries'}: ${entries.join(', ')}${express ? '  (Express detected)' : ''}.`
-      : 'Could not locate a server entry — wire it wherever requests enter your app.',
+      : noRequestEntry(cwd)
+        ? NO_REQUEST_ENTRY
+        : 'Could not locate a server entry — wire it wherever requests enter your app.',
     'Then confirm it is hooked up:  npx @patchstack/connect protect --check',
     ...workerEnvNote(cwd),
   ];
@@ -411,6 +421,18 @@ export function genericVerify(cwd: string): VerifyResult {
   const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
   const rulesLoad = present === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${present}`) : null;
   const workerEnv = workerEnvNote(cwd);
+  // Nothing takes HTTP requests (a queue worker): there is no request path to put the guard in.
+  if (scaffolded && helperVerified && !imported && noRequestEntry(cwd)) {
+    return {
+      wired: true,
+      verdict: 'no HTTP server to guard — nothing to wire',
+      checks: [
+        { label: 'generic guard scaffolded', ok: true },
+        { label: 'guard helper implementation verified', ok: true },
+        { label: 'no HTTP server found', ok: true, info: true, hint: 'nothing here listens, serves or exports a request handler, so the request guard has no request to screen; if requests do reach this app, wire the guard where they enter. Dormant probes still apply (see below); outside a request a probe rule reports and cannot block' },
+      ],
+    };
+  }
   return {
     wired: scaffolded && helperVerified && imported && rulesLoad?.ok !== false,
     checks: [

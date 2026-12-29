@@ -1474,7 +1474,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       !report.applicable
         ? 'no guard to wire — this project has no request path'
         : report.wired
-          ? 'guard is wired ✓'
+          ? report.verdict ?? 'guard is wired ✓'
           : 'guard is NOT fully wired ✗',
     );
 
@@ -1776,7 +1776,8 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
     for (const file of protection.install.changed) recordChange(report, file, what);
     reportProbesManual(protection.install.manual, report);
   }
-  if (protection.verification.wired) {
+  // Where nothing takes requests, `--check` passes with nothing wired: said below as no server found.
+  if (protection.verification.wired && !(scaffoldedWithoutServer && protection.verification.verdict !== undefined)) {
     const changed = protection.install.status === 'wired' && protection.install.changed.length > 0;
     report.done.push(
       changed
