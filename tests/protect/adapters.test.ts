@@ -200,6 +200,43 @@ describe('Express adapter', () => {
     });
   }
 
+  it('splits a mounted call where a call after the parser is the handler (Apollo), and puts the guard between', () => {
+    const apollo = "app.use('/graphql', cors(), express.json(), expressMiddleware(server));";
+    const dir = esmApp(
+      'ps-express-apollo-',
+      `import express from 'express';\nimport cors from 'cors';\nimport { expressMiddleware } from '@as-integrations/express5';\nconst app = express();\nconst server = {};\n${apollo}\napp.listen(3000);\n`,
+    );
+    try {
+      runProtect(dir);
+      const server = read(dir, 'server.js');
+      expect(server).toContain("app.use('/graphql', cors(), express.json());\n");
+      expect(server).toContain("app.use('/graphql', expressMiddleware(server));");
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeGreaterThan(server.indexOf('express.json()'));
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeLessThan(server.indexOf('expressMiddleware(server))'));
+      expect(runVerify(dir).wired).toBe(true);
+      // A guard an earlier version registered after the whole call leaves /graphql unscreened: not ticked.
+      writeFileSync(path.join(dir, 'server.js'), server.replace("app.use('/graphql', cors(), express.json());\n", '').replace(/(\n)(\/\/ #region patchstack)/, `$1${apollo}\n$2`).replace("app.use('/graphql', expressMiddleware(server));\n", ''));
+      const verdict = runVerify(dir);
+      expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(false);
+      expect(verdict.wired).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an unmounted parser call with middleware after it as the anchor', () => {
+    const dir = esmApp('ps-express-unmounted-', "import express from 'express';\nimport cors from 'cors';\nconst app = express();\napp.use(express.json(), cors());\napp.get('/', (req, res) => res.end());\napp.listen(3000);\n");
+    try {
+      runProtect(dir);
+      const server = read(dir, 'server.js');
+      expect(server).toContain('app.use(express.json(), cors());\n');
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeGreaterThan(server.indexOf('app.use(express.json(), cors())'));
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the indentation of a shared call inside a bootstrap function', () => {
     const dir = esmApp(
       'ps-express-shared-call-nested-',

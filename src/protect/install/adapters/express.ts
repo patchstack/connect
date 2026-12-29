@@ -22,14 +22,21 @@ const CALL = `[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*\\(${BALANCED}\\)`;
 // destructured `json(` / `urlencoded(` / `text(` / `raw(`.
 //
 // The parser may follow a mount path or other middleware in the same call, and the call may span lines.
-// Only call expressions (`cors()`) may follow it: a bare identifier or inline handler after the parser can
-// be a router the parser feeds, which the guard cannot be registered after — `isolateAnchor` splits such a
+// Only call expressions (`cors()`) may follow it, and only where the call has no mount path: a bare
+// identifier or inline handler after the parser can be a router the parser feeds, and on a mounted call a
+// call after it can be the handler (Apollo's `app.use('/graphql', cors(), express.json(),
+// expressMiddleware(server))`), which the guard cannot be registered after — `isolateAnchor` splits such a
 // call first. Matched from the start of the text, so callers pass the source from the line being asked
 // about onwards.
+const PARSER = `(?<![\\w$.])(?:[A-Za-z_$][\\w$]*\\.)?(?:json|urlencoded|text|raw)\\(${BALANCED}\\)`;
 const bodyParserRe = (appVar: string) =>
   new RegExp(
-    `^\\s*${appVar}\\.use\\(\\s*(?:${BALANCED},\\s*)?(?:[A-Za-z_$][\\w$]*\\.)?(?:json|urlencoded|text|raw)\\(${BALANCED}\\)` +
-      `(?:\\s*,\\s*${CALL})*\\s*,?\\s*\\)`,
+    `^\\s*${appVar}\\.use\\(\\s*(?:` +
+      // Mounted on a path: the parser ends the call.
+      `(?=['"\`\\[/])${BALANCED},\\s*${PARSER}\\s*,?\\s*\\)` +
+      // Unmounted: middleware calls may follow the parser.
+      `|(?!['"\`\\[/])(?:${BALANCED},\\s*)?${PARSER}(?:\\s*,\\s*${CALL})*\\s*,?\\s*\\)` +
+      `)`,
   );
 
 // Anything that reads a request body: a parser call in an `app.use(...)`/`router.use(...)`, Express's own
