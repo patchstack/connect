@@ -256,6 +256,27 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     }
   });
 
+  it('with --runtime, does not wait on an answer that never ends', () => {
+    const { dir, remove } = scratchDir('verify-runtime-stream');
+    try {
+      // Every request is a stream of server-sent events that never ends.
+      hooksApp(dir, [
+        "require('node:http').createServer((req, res) => {",
+        "  res.writeHead(200, { 'content-type': 'text/event-stream' });",
+        "  setInterval(() => res.write('data: tick\\n\\n'), 100);",
+        '}).listen(Number(process.env.PORT) || 3000);',
+      ].join('\n'));
+      const started = Date.now();
+      const run = cli(['probes', 'verify', dir, '--runtime']);
+      // Cut at the budget rather than read for as long as the stream lasts: could not be established.
+      expect(run.stdout).toContain('could not be established');
+      expect(run.status).toBe(2);
+      expect(Date.now() - started).toBeLessThan(30_000);
+    } finally {
+      remove();
+    }
+  }, 60_000);
+
   it('with --runtime, rests on the files where it cannot start the app, as protect --check --runtime does', () => {
     const { dir, remove } = scratchDir('verify-runtime-unstartable');
     try {

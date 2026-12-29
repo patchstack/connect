@@ -16,6 +16,7 @@
 // depend on them for the rest: it reads its settings again as it builds its protection, after the entry's
 // own startup code has run.
 
+import { isBuiltin } from 'node:module';
 import type tsType from 'typescript';
 
 import { parsedSource, type Compiler } from './syntax.js';
@@ -139,14 +140,18 @@ export function guardInsertLine(ts: Compiler, tree: tsType.SourceFile, skip?: ts
   return kept && before < afterKept ? afterKept : before;
 }
 
-/** Whether a statement loads a module: a value import, or a `require(...)` or `import(...)` anywhere in it. */
+/** Whether a statement loads a dependency: a value import, or a `require(...)` or `import(...)` anywhere in it, of anything but a Node built-in. */
 function loadsModule(ts: Compiler, statement: tsType.Statement): boolean {
-  if (ts.isImportDeclaration(statement)) return statement.importClause?.isTypeOnly !== true;
-  if (ts.isImportEqualsDeclaration(statement)) return !statement.isTypeOnly && ts.isExternalModuleReference(statement.moduleReference);
+  // Node's built-in modules carry no probes, so loading one above the guard changes nothing.
+  const dependency = (specifier: tsType.Node | undefined): boolean => !(specifier && ts.isStringLiteralLike(specifier) && isBuiltin(specifier.text));
+  if (ts.isImportDeclaration(statement)) return statement.importClause?.isTypeOnly !== true && dependency(statement.moduleSpecifier);
+  if (ts.isImportEqualsDeclaration(statement)) {
+    return !statement.isTypeOnly && ts.isExternalModuleReference(statement.moduleReference) && dependency(statement.moduleReference.expression);
+  }
   let found = false;
   const visit = (node: tsType.Node): void => {
     if (found) return;
-    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || requiredModule(ts, node) !== undefined)) {
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || requiredModule(ts, node) !== undefined) && dependency(node.arguments[0])) {
       found = true;
       return;
     }

@@ -54,6 +54,12 @@ describe('what loads before the guard', () => {
     expect(before('server.js', GUARD, 'const express = require("express");')).toBe(false);
   });
 
+  it('counts no Node built-in, which carries no probes', () => {
+    expect(before('server.mjs', "import process from 'node:process';", "import path from 'path';", GUARD)).toBe(false);
+    expect(before('server.js', 'const http = require("node:http");', 'const fs = require("fs");', GUARD)).toBe(false);
+    expect(before('server.mjs', "import process from 'node:process';", "import express from 'express';", GUARD)).toBe(true);
+  });
+
   it('counts a require or an import of a package above it', () => {
     expect(before('server.js', 'const express = require("express");', GUARD)).toBe(true);
     expect(before('server.js', 'const PORT = Number(require("./config").port);', GUARD)).toBe(true);

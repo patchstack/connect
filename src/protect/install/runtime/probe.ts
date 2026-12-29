@@ -162,10 +162,10 @@ function plainRequest(listener: { scheme: 'http' | 'https'; host: string; port: 
   const options: Record<string, unknown> = { host: listener.host, port: listener.port, path: '/', method: 'GET', timeout: budgetMs };
   if (listener.scheme === 'https') options.agent = new HttpsAgent({ rejectUnauthorized: false });
   return new Promise((resolve) => {
+    // The answer is not read, and a streamed one (server-sent events) would never end: close on the headers.
     const req = send(options as never, (res) => {
-      res.resume();
-      res.on('end', () => resolve());
-      res.on('close', () => resolve());
+      res.destroy();
+      resolve();
     });
     req.on('timeout', () => req.destroy(new Error('timed out')));
     req.on('error', () => resolve());
@@ -288,6 +288,9 @@ async function askListener(
       res.on('close', finish); // a body this stopped reading ends here rather than at `end`
     });
     req.on('timeout', () => req.destroy(new Error('timed out')));
+    // `timeout` counts only silence; an answer that keeps streaming is cut at the budget instead.
+    const deadline = setTimeout(() => req.destroy(new Error('timed out')), budgetMs);
+    req.on('close', () => clearTimeout(deadline));
     req.on('error', (err) => resolve({ ...listener, outcome: 'unreachable', detail: (err as Error).message }));
     req.end();
   });
