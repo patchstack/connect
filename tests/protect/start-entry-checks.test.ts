@@ -93,6 +93,16 @@ describe('a start command under Bun or Deno in protect --check', () => {
     }
   });
 
+  it('is a deploy line for a Cloudflare Worker, and the guard\'s hooks are never the mechanism there', () => {
+    const dir = guarded('wrangler dev');
+    expect(probeChecks(dir, false).find((c) => /at load time by the guard/.test(c.label))).toBeDefined();
+    writeFileSync(join(dir, 'wrangler.jsonc'), JSON.stringify({ name: 'app', main: 'worker/index.ts' }));
+    const checks = probeChecks(dir, false);
+    expect(checks.find((c) => c.label.startsWith('the app runs on Cloudflare Workers'))).toMatchObject({ label: "the app runs on Cloudflare Workers, where the guard's load-time hooks do not run", ok: false, deploy: true });
+    expect(checks.find((c) => /at load time by the guard/.test(c.label))).toBeUndefined();
+    expect(probeChecks(dir, true).find((c) => c.label.startsWith('the app runs on Cloudflare Workers'))).toBeUndefined();
+  });
+
   it('is a deploy line where package.json starts Deno itself, skipping the deno.json task\'s step', () => {
     const dir = project({ start: 'deno run -A main.ts' });
     writeFileSync(join(dir, 'deno.json'), JSON.stringify({ nodeModulesDir: 'auto', tasks: { start: 'deno run -A ./node_modules/@patchstack/connect/dist/cli.js probes instrument --best-effort && deno run -A main.ts' } }));

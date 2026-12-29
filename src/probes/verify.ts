@@ -17,6 +17,7 @@ import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
+import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
 export interface ProbeVerifyReport {
   dir: string;
@@ -56,8 +57,11 @@ export interface ProbeVerifyReport {
    * that leaves its dependencies external). The app runs them from a node_modules this folder does not hold.
    */
   dependenciesElsewhere: boolean;
-  /** The start command runs Bun or Deno, where Node's load-time hooks do not run: probes must be on disk. */
-  runtime: 'bun' | 'deno' | null;
+  /**
+   * The start command runs Bun or Deno, or the app is a Cloudflare Worker (a wrangler config), where
+   * Node's load-time hooks do not run: probes must be on disk, or added by a build plugin.
+   */
+  runtime: 'bun' | 'deno' | 'workers' | null;
 }
 
 const JS_FILE = /\.(?:[cm]?js)$/;
@@ -142,13 +146,14 @@ function startsWithHooks(dir: string): boolean {
  * `bun --bun …`, or `deno …` (a package.json `start` or `serve` script, or the `start` task of deno.json).
  * Bun installing the dependencies while `node` starts the app is Node.
  */
-export function startRuntime(dir: string): 'bun' | 'deno' | null {
+export function startRuntime(dir: string): 'bun' | 'deno' | 'workers' | null {
   const scripts = packageScripts(dir);
   const start = [scripts.start, scripts.serve].find((s): s is string => typeof s === 'string' && s.trim() !== '');
   const deno = ['deno.json', 'deno.jsonc'].map((name) => readText(join(dir, name))).find((text) => text !== null);
   const command = start ?? /"start"\s*:\s*"([^"]*)"/.exec(deno ?? '')?.[1] ?? '';
   if (/^\s*deno\s/.test(command)) return 'deno';
   if (/^\s*bunx?\s+--bun\b/.test(command) || /^\s*bun\s+(?:run\s+)?(?:-\S+\s+)*\S+\.[cm]?[jt]sx?(?:\s|$)/.test(command)) return 'bun';
+  if (wranglerConfig(dir) !== null) return 'workers';
   return null;
 }
 
@@ -503,7 +508,9 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
     lines.push('  ✗ no instrumented dependency in this output — add a Connect build plugin, or run `npx @patchstack/connect probes instrument` after the final install');
   }
   if (report.runtime !== null && !onDisk && !report.dependenciesElsewhere) {
-    lines.push(`  ✗ the start command runs ${report.runtime === 'bun' ? 'Bun' : 'Deno'}, where the load-time hooks do not run: the probes must be on disk — run \`npx @patchstack/connect probes instrument\` after the final install`);
+    lines.push(report.runtime === 'workers'
+      ? '  ✗ the app runs on Cloudflare Workers, where the load-time hooks do not run: the probes must be in the build — add the Connect build plugin, or run `npx @patchstack/connect probes instrument` before wrangler bundles'
+      : `  ✗ the start command runs ${report.runtime === 'bun' ? 'Bun' : 'Deno'}, where the load-time hooks do not run: the probes must be on disk — run \`npx @patchstack/connect probes instrument\` after the final install`);
   }
   if (report.includedMissing.length > 0) {
     lines.push(`  ! named by the app's --include, with no probes here: ${report.includedMissing.join(', ')} (bundled away, or not instrumented)`);

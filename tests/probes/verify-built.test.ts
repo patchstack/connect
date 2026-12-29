@@ -550,6 +550,14 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
         expect(run.stdout).toContain(`✗ the start command runs ${start.startsWith('deno') ? 'Deno' : 'Bun'}, where the load-time hooks do not run`);
         expect(run.status).toBe(1);
       }
+      // A Cloudflare Worker: a wrangler config.
+      withScripts(dir, { start: 'wrangler dev', postinstall: step });
+      writeFileSync(join(dir, 'wrangler.toml'), 'name = "app"\nmain = "server.mjs"\n');
+      expect(verifyProbes(dir)).toMatchObject({ runtime: 'workers', loadTimeHooks: false });
+      const worker = cli(['probes', 'verify', dir]);
+      expect(worker.stdout).toContain('✗ the app runs on Cloudflare Workers, where the load-time hooks do not run');
+      expect(worker.status).toBe(1);
+      rmSync(join(dir, 'wrangler.toml'));
       // A deno.json start task, with no package.json start script.
       withScripts(dir, { postinstall: step });
       writeFileSync(join(dir, 'deno.json'), JSON.stringify({ tasks: { start: 'deno run -A server.mjs' } }));

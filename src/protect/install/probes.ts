@@ -1331,15 +1331,16 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   // hooks in the start script do.
   const pnp = yarnPnp(cwd);
   const hooks = startsWithHooks(scripts);
-  // Bun and Deno run none of Node's load-time hooks: there, only probes on disk count.
+  // Bun, Deno and Cloudflare Workers run none of Node's load-time hooks: there, only probes on disk or a
+  // build plugin count.
   const runtime = startRuntime(cwd);
   const guardFile = runtime === null ? nodeGuardWithHooks(cwd) : undefined;
   const guardHooks = guardFile !== undefined;
-  const runtimeName = runtime === 'bun' ? 'Bun' : 'Deno';
+  const where = runtime === 'workers' ? 'the app runs on Cloudflare Workers' : `the start command runs ${runtime === 'bun' ? 'Bun' : 'Deno'}`;
   const runtimeGap: ProbeCheck[] = runtime !== null && !instrumented && !plugin && nodeGuardWithHooks(cwd) !== undefined
-    ? [{ group: 'probes', label: `the start command runs ${runtimeName}, where the guard's load-time hooks do not run`, ok: false, deploy: true,
+    ? [{ group: 'probes', label: `${where}, where the guard's load-time hooks do not run`, ok: false, deploy: true,
       hint: 'the probes must be on disk: run `npx @patchstack/connect probes instrument` after the final install (an install with `--ignore-scripts` skips a postinstall step)',
-      said: `the start command runs ${runtimeName}, where the guard's load-time hooks do not run. Run \`npx @patchstack/connect probes instrument\` after the final install.` }]
+      said: `${where}, where the guard's load-time hooks do not run. Run \`npx @patchstack/connect probes instrument\` after the final install.` }]
     : [];
   // package.json's own start script running Deno skips the deno.json start task and the step in it.
   const pkgStart = [scripts.start, scripts.serve].find((v): v is string => typeof v === 'string' && v.trim() !== '');
@@ -1535,7 +1536,8 @@ function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: s
   const skipped = (name: string) => `the \`${name}\` script (skipped by ${SKIPPED_BY[name] ?? BUILD_SKIPS})`;
   const vite = config('vite.config') ?? config('astro.config');
   const next = config('next.config');
-  const guard = nodeGuardWithHooks(cwd);
+  // Load-time hooks only run on Node.
+  const guard = startRuntime(cwd) === null ? nodeGuardWithHooks(cwd) : undefined;
   let how: string | null = null;
   if (config('nuxt.config')) how = 'added by the Nuxt module in nuxt.config, to the server output and the dependencies it copies';
   else if (next) how = `added by the Next.js config wrapper in ${next} to the server bundle${script ? `; Next.js's own server and its external packages by ${skipped(script)}` : ''}`;
