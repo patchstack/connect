@@ -11,6 +11,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { finalStage } from './docker.js';
 import { read } from './util.js';
+import { nodeBundlerStep } from './node-bundle.js';
 
 export interface DeployPath {
   /** The config, relative to the app's folder. */
@@ -241,7 +242,8 @@ export function deployPaths(cwd: string, stepIn: string, root: string | null = n
   const build = scriptsIn(cwd).build;
   if (stepIn === 'build' && typeof build === 'string') {
     const parts = build.split(' && ');
-    const bundle = parts.findIndex(NODE_BUNDLE);
+    const bundler = nodeBundlerStep(cwd);
+    const bundle = parts.findIndex((part) => NODE_BUNDLE(part) || bundler(part));
     const step = parts.findIndex((part) => /probes\s+instrument\b/.test(part));
     if (bundle >= 0 && step > bundle) {
       out.push({ file: 'package.json', command: parts[bundle]!.trim(), bundled: true, problem: 'the build script bundles the server before `probes instrument` runs, so the bundle carries no probes: run `npx @patchstack/connect protect` again, which puts the step before the bundle, or move it there' });

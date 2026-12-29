@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -142,4 +142,73 @@ describe('a build script that bundles the server for Node', () => {
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
     expect(readFileSync(join(dir, 'dist', 'server.cjs'), 'utf8')).toContain('__patchstack_probes');
   }, 60_000);
+});
+
+// webpack and rollup say in their config whether they bundle for Node: where the command or config says so,
+// and nothing in it builds for the browser, the step goes before them as it does for esbuild.
+describe('a webpack or rollup build of the server', () => {
+  const RESTORE = 'patchstack-connect probes restore --best-effort';
+  const wiredWith = (build: string, files: Record<string, string>) => {
+    const dir = app(build);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    const said: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { said.push(String(line)); });
+    try {
+      wireProbes(dir, 'express');
+    } finally {
+      spy.mockRestore();
+    }
+    return { dir, parts: buildScript(dir).split(' && '), said: said.join('\n') };
+  };
+
+  it('puts the step before webpack --target node', () => {
+    const { parts } = wiredWith('webpack --mode production --target node', {});
+    expect(parts[0]).toBe(RESTORE);
+    expect(parts[1]).toMatch(/^patchstack-connect probes instrument /);
+    expect(parts[2]).toBe('webpack --mode production --target node');
+    expect(parts).toHaveLength(3);
+  });
+
+  it("puts the step before webpack where its config's only target is node, and --check sees nothing to fix", () => {
+    const { parts, dir } = wiredWith('webpack --mode production', { 'webpack.config.js': "module.exports = { entry: './server.js', target: 'node', output: { filename: 'server.cjs' } };\n" });
+    expect(parts[1]).toMatch(/^patchstack-connect probes instrument /);
+    expect(parts[2]).toBe('webpack --mode production');
+    expect(probeChecks(dir).some((line) => /bundles the server before/.test(line.hint ?? ''))).toBe(false);
+  });
+
+  it('puts the step before rollup -c where the config resolves for node and builds no browser output', () => {
+    const config = "import resolve from '@rollup/plugin-node-resolve';\nexport default { input: 'server.js', output: { file: 'dist/server.cjs', format: 'cjs' }, plugins: [resolve({ exportConditions: ['node'] })] };\n";
+    const { parts } = wiredWith('rollup -c', { 'rollup.config.mjs': config });
+    expect(parts[1]).toMatch(/^patchstack-connect probes instrument /);
+    expect(parts[2]).toBe('rollup -c');
+  });
+
+  it('moves a step written after a node-only rollup build to before it', () => {
+    const config = "import { builtinModules } from 'node:module';\nexport default { input: 'server.js', output: { file: 'dist/server.cjs', format: 'cjs' }, external: builtinModules };\n";
+    // Wired by a version that put the step after any rollup build.
+    const { dir, parts: before } = wiredWith('rollup -c', {});
+    expect(before[1]).toBe('rollup -c');
+    writeFileSync(join(dir, 'rollup.config.mjs'), config);
+    expect(probeChecks(dir).some((line) => /bundles the server before/.test(line.hint ?? ''))).toBe(true);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    wireProbes(dir, 'express');
+    vi.restoreAllMocks();
+    const parts = buildScript(dir).split(' && ');
+    expect(parts.indexOf('rollup -c')).toBeGreaterThan(parts.findIndex((part) => /probes instrument/.test(part)));
+  });
+
+  it('keeps the step after a webpack config that also builds for the browser, and says the server bundle is not covered', () => {
+    const config = "module.exports = [{ entry: './server.js', target: 'node' }, { entry: './client.js' }];\n";
+    const { parts, said } = wiredWith('webpack', { 'webpack.config.js': config });
+    expect(parts[0]).toBe(RESTORE);
+    expect(parts[1]).toBe('webpack');
+    expect(parts[2]).toMatch(/^patchstack-connect probes instrument /);
+    expect(said).toMatch(/runs webpack, and its config does not show it bundles the server for Node only.*carries no probes: put `patchstack-connect probes instrument[^`]*` before webpack.*PatchstackProbesWebpackPlugin/s);
+  });
+
+  it('says a rollup build whose config it cannot find is not covered', () => {
+    const { parts, said } = wiredWith('rollup -c', {});
+    expect(parts[2]).toMatch(/^patchstack-connect probes instrument /);
+    expect(said).toMatch(/runs rollup, and its config does not show/);
+  });
 });

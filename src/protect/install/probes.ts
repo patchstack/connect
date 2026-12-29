@@ -40,8 +40,15 @@ import { denoProject } from './generic.js';
 import { entryBundle, startRuntime } from '../../probes/verify.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
+import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
 import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
+
+/** Whether a build-script step in `cwd` bundles the server for Node: esbuild and ncc by their flags, webpack and rollup by their config. */
+function serverBundle(cwd: string): (step: string) => boolean {
+  const bundler = nodeBundlerStep(cwd);
+  return (step) => NODE_BUNDLE(step) || bundler(step);
+}
 
 const MODULE = '@patchstack/connect/probes';
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs', 'cjs', 'cts'];
@@ -899,7 +906,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // A step this or an earlier version wrote before the build, where no build plugin now gives a browser
     // bundle the originals, moves after it.
-    if (options.beforeBuild !== true && existingName === 'build' && at === 0 && parts.length > 1 && WRITTEN_STEP.test(parts[0]!.trim()) && !parts.some(NODE_BUNDLE)) {
+    if (options.beforeBuild !== true && existingName === 'build' && at === 0 && parts.length > 1 && WRITTEN_STEP.test(parts[0]!.trim()) && !parts.some(serverBundle(cwd))) {
       parts.shift();
       const moved = stepAfter(parts.join(' && '), command, base);
       if (moved === null) return folderLost(parts.join(' && '), command);
@@ -909,7 +916,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // A step this or an earlier version wrote after a step that bundles the server moves before it: the
     // bundle carries the files as they are when it runs.
-    const bundleAt = parts.findIndex(NODE_BUNDLE);
+    const bundleAt = parts.findIndex(serverBundle(cwd));
     const stepAt = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     if (existingName === 'build' && bundleAt >= 0 && stepAt > bundleAt && WRITTEN_STEP.test(parts[stepAt]!.trim())) {
       const [written] = parts.splice(stepAt, 1);
@@ -919,7 +926,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // Steps after the bundle (a browser build) read the originals: they are put back straight after it,
     // and node_modules is instrumented again at the end, for the packages the bundle left out.
-    const bundled = parts.findIndex(NODE_BUNDLE);
+    const bundled = parts.findIndex(serverBundle(cwd));
     const first = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     if (existingName === 'build' && bundled >= 0 && bundled > first && bundled < parts.length - 1) {
       if (!RESTORE_STEP.test(parts[bundled + 1]!.trim())) {
@@ -968,7 +975,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       // A step that bundles the server for Node takes the files as they are: the step goes before it, and
       // node_modules stays instrumented after the build, as it does where the step comes last.
       const parts = build.split(' && ');
-      const bundle = parts.findIndex(NODE_BUNDLE);
+      const bundle = parts.findIndex(serverBundle(cwd));
       // After a build that changes folder (`cd web && vite build`), the step names the package's.
       const before = bundle >= 0 ? parts.slice(0, bundle).join(' && ') : build;
       const after = before === '' ? command : stepAfter(before, command, base);
@@ -981,6 +988,11 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       scripts.build = bundle >= 0
         ? [RESTORE, ...parts.slice(0, bundle), after, parts[bundle]!, ...(following.length > 0 ? [RESTORE, ...following, again!] : [])].join(' && ')
         : `${RESTORE} && ${build} && ${after}`;
+      // A webpack or rollup build not known to be the server's: the step after it does not reach a server bundle.
+      const unclear = bundle < 0 ? unclearBundler(cwd, build) : null;
+      if (unclear !== null) {
+        log(`dormant probes: the build script runs ${unclear}, and its config does not show it bundles the server for Node only, so the step runs after it. If the server runs that bundle, it carries no probes: put \`${command}\` before ${unclear} in the build script and \`${RESTORE}\` after it${unclear === 'webpack' ? ', or add `new PatchstackProbesWebpackPlugin()` from @patchstack/connect/probes to its plugins' : ''}.`);
+      }
     }
   } else if (build === undefined) {
     if (postinstall !== undefined && (typeof postinstall !== 'string' || postinstall.trim() === '')) return manual('the postinstall script is not a command this can extend');
