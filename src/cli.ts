@@ -2030,7 +2030,7 @@ async function connectedFindings(config: Config, color: boolean): Promise<string
 
   const { findings } = result;
   const summary: PackageSummary = {
-    vulnerable: findings.packagesTotal,
+    vulnerable: findings.packagesTotal > 0 ? findings.packagesTotal : findings.vulnerable,
     outdated: findings.outdated,
     total: findings.total,
     severity: { high: 0, medium: 0, low: 0, unknown: 0 },
