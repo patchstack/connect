@@ -283,10 +283,19 @@ export function setCompilerLoader(load: ((from: string) => unknown) | null): voi
 
 /** The key of a file with this prefix and source, under these options. */
 export function fileKey(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false, patchSites = true): string {
-  const hex = createHash('sha256')
+  return keyOfHash(fileHash(prefix, source, returnProbes, trivialFunctions, patchSites), patchSites);
+}
+
+/** The SHA-256 (hex) a file's key is taken from: its identity, the options and its source. */
+export function fileHash(prefix: string, source: string, returnProbes: boolean, trivialFunctions = false, patchSites = true): string {
+  return createHash('sha256')
     .update(`${TRANSFORM_VERSION}:${returnProbes ? 1 : 0}:${trivialFunctions ? 1 : 0}:${patchSites ? 1 : 0}\u0000${prefix}\u0000`)
     .update(source)
     .digest('hex');
+}
+
+/** A file's key from its `fileHash`. */
+export function keyOfHash(hex: string, patchSites: boolean): string {
   // 52 bits, exact in a double, folded into ten base-36 characters (about 51.7 bits). The leading `_` says
   // the file's probes are patch sites, which call the runtime's `p` with no fallback: a runtime from before
   // them only accepts keys of base-36 characters, so it leaves such a file dormant rather than give its
@@ -393,7 +402,7 @@ const FINGERPRINT = new RegExp(`^[0-9a-f]{${FINGERPRINT_LENGTH}}$`);
 export function checkPlan(
   plan: unknown,
   source: string,
-  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean; patchSites?: boolean },
+  expected: { prefix: string; returnProbes: boolean; trivialFunctions?: boolean; patchSites?: boolean; hash?: string },
 ): string | null {
   if (!plan || typeof plan !== 'object') return 'not a plan';
   const p = plan as ProbePlan;
@@ -404,7 +413,11 @@ export function checkPlan(
   if (expected.trivialFunctions !== undefined && p.trivialFunctions !== expected.trivialFunctions) return 'trivial functions differ';
   if (typeof p.patchSites !== 'boolean') return 'patch sites flag missing';
   if (p.patchSites !== (expected.patchSites ?? true)) return 'patch sites differ';
-  if (p.key !== fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions, p.patchSites) || !KEY.test(p.key)) return 'key differs';
+  // `hash`, the file's `fileHash` for the options above, where the caller has it already.
+  const key = expected.hash !== undefined && expected.trivialFunctions !== undefined
+    ? keyOfHash(expected.hash, p.patchSites)
+    : fileKey(p.prefix, source, p.returnProbes, p.trivialFunctions, p.patchSites);
+  if (p.key !== key || !KEY.test(p.key)) return 'key differs';
   if (typeof p.esm !== 'boolean') return 'esm flag missing';
   const inRange = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0 && (n as number) <= source.length;
   if (!inRange(p.preludeAt)) return 'prelude position out of range';
