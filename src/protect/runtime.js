@@ -4022,12 +4022,14 @@ const SELF_TEST_NOTES = {
  * Next.js build, and not off Node.
  */
 function runProbeSelfTest() {
-  if (typeof process === 'undefined' || typeof process.versions?.node !== 'string') return;
-  if (process.env?.NEXT_PHASE === 'phase-production-build' || recordedSelfTest() !== null) return;
+  // Through `globalThis`: Next.js reports a bare `process.versions` in code its Edge bundle includes.
+  const proc = globalThis.process;
+  if (typeof proc?.versions?.node !== 'string') return;
+  if (proc.env?.NEXT_PHASE === 'phase-production-build' || recordedSelfTest() !== null) return;
   const result = probeSelfTest();
   if (!recordSelfTest(result)) return;
   console.info(`[patchstack] probe self-test: ${result} (${SELF_TEST_NOTES[result]})`);
-  startStalenessCheck(typeof process.cwd === 'function' ? process.cwd() : undefined).then((found) => {
+  startStalenessCheck(typeof proc.cwd === 'function' ? proc.cwd() : undefined).then((found) => {
     const count = found === null ? 0 : found.stale + found.missing;
     if (count === 0) return;
     console.warn(
