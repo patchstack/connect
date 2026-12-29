@@ -4,6 +4,10 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { repoRoot, scratchDir } from './helpers.js';
 import { defaultInclude, instrumentStepInclude } from '../../src/probes/guard.js';
+import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
+import { loadTimeCacheDir } from '../../src/probes/plan-cache.js';
+
+const STEP = '(patchstack-connect probes instrument --include "*,profile:advisories,profile:express" --best-effort || true)';
 
 // The load-time hooks a generated Node guard installs as it loads (`startGuardProbeRules` requires
 // `probes-guard.cjs` beside the protect build): a server started with plain `node server.js` gets its
@@ -12,6 +16,23 @@ import { defaultInclude, instrumentStepInclude } from '../../src/probes/guard.js
 //
 // Needs `npm run build` first (the package's `dist`), as the packed-package tests do.
 const built = existsSync(join(repoRoot, 'dist', 'probes-guard.cjs')) && existsSync(join(repoRoot, 'dist', 'probe-canary.cjs'));
+
+describe('the plan cache of the load-time hooks', () => {
+  it('goes to the system\'s temporary folder where node_modules/.cache cannot be written', () => {
+    const { dir, remove } = scratchDir('guard-cache');
+    try {
+      mkdirSync(join(dir, 'node_modules'));
+      expect(loadTimeCacheDir(dir)).toBe(join(dir, 'node_modules', '.cache', 'patchstack-probes'));
+      const other = join(dir, 'ro');
+      mkdirSync(other);
+      writeFileSync(join(other, 'node_modules'), 'a file, not a folder');
+      expect(loadTimeCacheDir(other)).toMatch(/patchstack-probes-[^/]+$/);
+      expect(loadTimeCacheDir(other).startsWith(join(other, 'node_modules'))).toBe(false);
+    } finally {
+      remove();
+    }
+  });
+});
 
 describe('what the guard\'s hooks instrument', () => {
   it('the --include of the step protect wrote, else what protect would write for a Node server', () => {
@@ -57,8 +78,8 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     mkdirSync(join(dir, 'node_modules', 'esm-lib'));
     writeFileSync(join(dir, 'node_modules', 'esm-lib', 'package.json'), JSON.stringify({ name: 'esm-lib', version: '1.0.0', type: 'module', exports: './index.js' }));
     writeFileSync(join(dir, 'node_modules', 'esm-lib', 'index.js'), 'export function shout(s) { return String(s).toUpperCase(); }\n');
-    // A package.json whose scripts do not matter: nothing in them ran, and there is no `probes instrument` step.
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: { express: '5', 'esm-lib': '1', '@patchstack/connect': '*' }, scripts: { start: 'node server.cjs' } }));
+    // The step `protect` writes, which never ran (`npm ci --ignore-scripts`).
+    manifest({ start: 'node server.cjs', postinstall: STEP });
     mkdirSync(join(dir, 'patchstack'));
     copyFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.cjs'), join(dir, 'patchstack', 'guard.cjs'));
     copyFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.js'), join(dir, 'patchstack', 'guard.mjs'));
@@ -66,6 +87,11 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     writeFileSync(join(dir, 'server.mjs'), ['import "./patchstack/guard.mjs";', 'import express from "express";', 'import { shout } from "esm-lib";', 'express(); shout("x");', REPORT].join('\n'));
   });
   afterAll(() => scratch.remove());
+
+  function manifest(scripts: Record<string, string>): void {
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: { express: '5', 'esm-lib': '1', '@patchstack/connect': '*' }, scripts }));
+  }
+  const NOTHING = { packages: [], files: 0, preloaded: null };
 
   const start = (file: string, env: Record<string, string | undefined> = {}) => {
     const run = spawnSync(process.execPath, [join(dir, file)], { cwd: dir, env: { ...process.env, NODE_OPTIONS: '', PATCHSTACK_PROBES: undefined, ...env }, encoding: 'utf8', timeout: 120_000 });
@@ -91,13 +117,51 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     expect(out).toMatch(/\[patchstack\] probes: 1 package loaded before the guard \(esm-lib\) has no probes; run `npx @patchstack\/connect probes instrument` after install, or start with `node --import @patchstack\/connect\/probes\/register`/);
   }, 120_000);
 
+  it('nothing where the app set no probes up (no step, no record), and again with `"enabled": true`', () => {
+    manifest({ start: 'node server.cjs' });
+    try {
+      expect(start('server.cjs').report).toEqual(NOTHING);
+      writeFileSync(join(dir, '.patchstackrc.json'), JSON.stringify({ probes: { enabled: true } }));
+      expect(start('server.cjs').report.packages).toContain('express');
+    } finally {
+      rmSync(join(dir, '.patchstackrc.json'), { force: true });
+      manifest({ start: 'node server.cjs', postinstall: STEP });
+    }
+  }, 120_000);
+
+  it('nothing where the step ran: the installed dependencies carry probes already', () => {
+    const canary = join(dir, 'node_modules', '@patchstack', 'connect', 'dist', 'probe-canary.cjs');
+    const original = readFileSync(canary, 'utf8');
+    instrumentOnDisk(dir, { include: ['no-such-package'] });
+    try {
+      expect(readFileSync(canary, 'utf8')).toContain('__patchstack_probes');
+      const { out, report } = start('server.cjs');
+      expect(report.packages).not.toContain('express');
+      expect(out).toMatch(/probe self-test: working/);
+    } finally {
+      restoreOnDisk(dir);
+    }
+    expect(readFileSync(canary, 'utf8')).toBe(original);
+  }, 120_000);
+
+  it('nothing where the probe state the guard holds switches probes off', () => {
+    writeFileSync(join(dir, 'patchstack', 'rules.json'), JSON.stringify({ firewall: [], probes_off: true }));
+    try {
+      expect(start('server.cjs').report).toEqual(NOTHING);
+    } finally {
+      rmSync(join(dir, 'patchstack', 'rules.json'));
+    }
+  }, 120_000);
+
   it('nothing after `protect --remove-probes` recorded the opt-out, and again once it is cleared', () => {
     const cli = spawnSync(process.execPath, [join(repoRoot, 'dist', 'cli.js'), 'protect', '--remove-probes'], { cwd: dir, env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8', timeout: 120_000 });
     expect(cli.status).toBe(0);
     expect(JSON.parse(readFileSync(join(dir, '.patchstackrc.json'), 'utf8'))).toEqual({ probes: { enabled: false } });
     try {
+      // The record alone stops them, with the step back in place.
+      manifest({ start: 'node server.cjs', postinstall: STEP });
       const { out, report } = start('server.cjs');
-      expect(report).toEqual({ packages: [], files: 0, preloaded: null });
+      expect(report).toEqual(NOTHING);
       expect(out).not.toMatch(/probe self-test: working/);
     } finally {
       rmSync(join(dir, '.patchstackrc.json'));
@@ -107,6 +171,6 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
 
   it('nothing where PATCHSTACK_PROBES switches probes off', () => {
     const { report } = start('server.cjs', { PATCHSTACK_PROBES: '0' });
-    expect(report).toEqual({ packages: [], files: 0, preloaded: null });
+    expect(report).toEqual(NOTHING);
   }, 120_000);
 });

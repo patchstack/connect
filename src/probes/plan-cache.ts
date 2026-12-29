@@ -5,15 +5,37 @@
 // workers) never write over each other's plans. It holds positions and names, never code: the
 // inserted text is rebuilt from fixed templates, and a cached plan is used only after checking that it
 // fits the file it is applied to.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { packageInfo, probeIdPrefix } from './package-info.js';
 import { checkPlan, compiler, fileHash, planProbes, TRANSFORM_VERSION, type ProbePlan } from './transform.js';
 
 /** Where the cache goes unless the options say otherwise. */
-export function defaultCacheDir(): string {
-  return join(process.cwd(), 'node_modules', '.cache', 'patchstack-probes');
+export function defaultCacheDir(cwd: string = process.cwd()): string {
+  return join(cwd, 'node_modules', '.cache', 'patchstack-probes');
+}
+
+/** Where the load-time hooks keep plans: the default, else a folder of this user's in the system's temporary folder. */
+export function loadTimeCacheDir(cwd: string = process.cwd()): string {
+  const dir = defaultCacheDir(cwd);
+  if (writable(dir)) return dir;
+  // A read-only node_modules (a container image, a serverless bundle): the system's temporary folder, in
+  // a folder of this user's, so only the first start after a deploy plans every file.
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+  return join(tmpdir(), `patchstack-probes-${uid}`);
+}
+
+/** Whether `dir` exists, or can be made, and takes new files. */
+function writable(dir: string): boolean {
+  try {
+    mkdirSync(dir, { recursive: true });
+    accessSync(dir, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The folder of plans for this transform version, inside the cache directory. */

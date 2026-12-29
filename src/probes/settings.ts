@@ -25,6 +25,8 @@ export interface ProbeSettings {
   patchSites?: boolean | string[];
   /** False where `protect --no-probes` or `--remove-probes` recorded the opt-out (`"probes": { "enabled": false }`). */
   enabled: boolean;
+  /** True where `.patchstackrc.json` turns probes on (`"probes": { "enabled": true }`). */
+  optedIn: boolean;
   /** Entries that were left out, and why. */
   problems: string[];
 }
@@ -86,7 +88,7 @@ export function probeSettings(env: Record<string, string | undefined> = process.
   const exclude = entries(entriesFromEnvironment(env.PATCHSTACK_PROBES_EXCLUDE) ?? file.exclude, 'exclude', problems);
   const returnProbes = switchSetting('PATCHSTACK_PROBES_RETURN', env.PATCHSTACK_PROBES_RETURN, file.returnProbes === true);
   const patchSites = patchSitesSetting(env.PATCHSTACK_PROBES_PATCH_SITES?.trim() || file.patchSites, problems);
-  return { ...(include ? { include } : {}), ...(exclude ? { exclude } : {}), returnProbes, ...(patchSites !== undefined ? { patchSites } : {}), enabled: file.enabled !== false, problems };
+  return { ...(include ? { include } : {}), ...(exclude ? { exclude } : {}), returnProbes, ...(patchSites !== undefined ? { patchSites } : {}), enabled: file.enabled !== false, optedIn: file.enabled === true, problems };
 }
 
 

@@ -26,7 +26,6 @@ import { nodeBuiltin } from './store.js';
  * @param {object} [options] the guard's `createProtection` options
  */
 export function startGuardProbeRules(options = {}) {
-  installLoadTimeHooks();
   try {
     if (probesSwitchedOff()) return false;
     const opts = options && typeof options === 'object' ? options : {};
@@ -35,6 +34,8 @@ export function startGuardProbeRules(options = {}) {
     const mode = opts.mode === 'block' ? 'block' : 'dry-run';
     const start = (bundle) => ({ bundles: bundle, options: { mode, site: siteOf(opts, bundle) } });
     const held = heldProbeRules(opts);
+    // Not where the probe state held says probes are off: the switch stops the transform too.
+    if (held?.probes_off !== true) installLoadTimeHooks();
     if (held) {
       const now = start(held);
       return startProbeRules(now.bundles, now.options);

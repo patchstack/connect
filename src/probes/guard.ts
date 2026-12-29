@@ -2,32 +2,36 @@
 // the `probes-guard.cjs` build of this file from beside the protect build), for the dependencies the server
 // loads after the guard.
 //
-// A server started with plain `node server.js` gets its dependencies' probes here even where no install or
-// build script ran (`npm ci --ignore-scripts`, a platform's own build or install command, a Docker stage
-// that copies node_modules). What it instruments is what `protect` wrote into the app's scripts (the
-// `probes instrument` step's `--include`, read from the package.json in the working directory), else what
-// `protect` would write for a Node server: every production dependency, the packages with advisories and
-// the profiles of the frameworks among the dependencies. `PATCHSTACK_PROBES=0` switches it off, as does
-// the opt-out `protect --no-probes` and `--remove-probes` record in `.patchstackrc.json`, and
-// `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override the rest.
+// They are for a server whose install or build script did not run (`npm ci --ignore-scripts`, `--omit=dev`
+// in a Docker stage, a platform's own build or install command): they go in only where the app set probes
+// up (the `probes instrument` step `protect` writes, `"probes": { "enabled": true }` in .patchstackrc.json,
+// or `PATCHSTACK_PROBES=1`) and the installed dependencies carry none (the canary `probes instrument`
+// always instruments carries none). Not where the app opted out (`PATCHSTACK_PROBES=0`, or the
+// `"enabled": false` that `protect --no-probes` and `--remove-probes` record), and not where the probe state
+// the guard holds switches probes off. What they instrument is the step's `--include`, else what `protect`
+// writes for a Node server: every production dependency, the packages with advisories and the profiles of
+// the frameworks among the dependencies; `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json`
+// override it. Plans are cached in node_modules/.cache, or in the system's temporary folder where that is
+// read-only, so only the first start plans every file.
 //
 // Only what loads after the guard gets probes this way: in a CommonJS entry that is every later `require`;
 // in an ES module entry, the packages its sibling imports load lazily or require from CommonJS (Node links
 // an entry's static imports before the guard runs). Once the entry has run, the packages that loaded
 // before the hooks and carry no probes are counted (`preloaded=N` in the probe coverage) and named in one
-// line of the log. Files `probes instrument` already changed on disk are left as they are. Never throws: a
-// server starts whatever happens here.
+// line of the log. Never throws: a server starts whatever happens here.
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installProbeHooks, seenByProbeHooks, wantedName, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
 import { probeSettings } from './settings.js';
+import { switchSetting } from '../protect/probes/switch.js';
 import { isInstrumented } from './transform.js';
 import { NAMES_INSTRUMENT, STEP_SCRIPTS } from './workspace.js';
 
 const CANARY = Symbol.for('@patchstack/connect.probeCanary');
 const PRELOADED = Symbol.for('@patchstack/connect.probesPreloaded');
+const HOOKED = Symbol.for('@patchstack/connect.probeHooksInstalled');
 
 function readManifest(dir: string): Record<string, unknown> | null {
   try {
@@ -80,18 +84,38 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
   const settings = probeSettings(process.env, dir);
   // `protect --no-probes` or `--remove-probes` recorded the opt-out.
   if (!settings.enabled) return null;
+  // Only where the app set probes up: the step `protect` writes, `"probes": { "enabled": true }` in
+  // .patchstackrc.json, or `PATCHSTACK_PROBES=1`.
+  const step = instrumentStepInclude(dir);
+  if (step === null && !settings.optedIn && !switchSetting('PATCHSTACK_PROBES', process.env.PATCHSTACK_PROBES, false)) return null;
+  // And only where the step did not run: dependencies it instrumented on disk carry their probes already.
+  if (installedInstrumented()) return null;
   const options: ProbeHookOptions = {
-    include: settings.include ?? instrumentStepInclude(dir) ?? defaultInclude(dir),
+    include: settings.include ?? step ?? defaultInclude(dir),
     exclude: settings.exclude,
     returnProbes: settings.returnProbes,
     patchSites: settings.patchSites,
   };
   const result = installProbeHooks(options);
   if (!result.installed) return result;
+  // Dependencies are instrumented as they load: nothing on disk goes stale for the staleness check.
+  Object.defineProperty(globalThis, HOOKED, { value: true, configurable: true });
   freshCanary();
   const later = setImmediate(() => reportPreloaded(options));
   later.unref?.();
   return result;
+}
+
+/** The canary beside this build (`dist/probe-canary.cjs`). */
+const canaryFile = () => fileURLToPath(new URL('./probe-canary.cjs', import.meta.url));
+
+/** Whether `probes instrument` ran on the installed dependencies: the canary it always instruments carries probes. */
+function installedInstrumented(): boolean {
+  try {
+    return isInstrumented(readFileSync(canaryFile(), 'utf8'));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -100,7 +124,7 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
  */
 function freshCanary(): void {
   try {
-    const file = fileURLToPath(new URL('./probe-canary.cjs', import.meta.url));
+    const file = canaryFile();
     if (!existsSync(file) || isInstrumented(readFileSync(file, 'utf8'))) return;
     const load = createRequire(file);
     delete load.cache[file];

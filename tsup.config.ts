@@ -121,6 +121,7 @@ export default defineConfig([
     // which requires this file from beside the protect build (`src/protect/rules/startup.js`).
     entry: { 'probes-guard': 'src/probes/guard-entry.ts' },
     format: ['cjs'],
+    define,
     clean: false,
     shims: true,
     sourcemap: true,

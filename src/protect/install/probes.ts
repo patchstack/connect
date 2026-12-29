@@ -1189,7 +1189,10 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   // hooks in the start script do.
   const pnp = yarnPnp(cwd);
   const hooks = startsWithHooks(scripts);
-  const guardHooks = nodeGuardWithHooks(cwd) !== undefined;
+  const guardFile = nodeGuardWithHooks(cwd);
+  const guardHooks = guardFile !== undefined;
+  // In an ES module entry, the hooks come after the static imports: a deploy that skips the step still misses those.
+  const guardCovers = guardFile !== undefined && !esmGuard(cwd, guardFile);
   // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
   if (!step && !plugin && !hooks && !guardHooks && !instrumented) {
     return [{ group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true,
@@ -1248,7 +1251,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         const label = `the deploy runs the \`${stepIn}\` step (${found.file}: \`${found.command}\`)`;
         if (found.problem === null) return { group: 'probes', label, ok: true };
         // A Connect build plugin or the load-time hooks (the start script's, or the guard's) add the probes without the script: skipping it is a note.
-        if (plugin || hooks || guardHooks) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` };
+        if (plugin || hooks || guardCovers) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` };
         return { group: 'probes', label, ok: false, deploy: true, hint: found.problem, said: `${found.file} skips them on deploy: ${found.problem}.` };
       })
       : []),
@@ -1263,7 +1266,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         const include = /--include\s+["']?([^"'\s]+)/.exec(String(scripts[stepIn] ?? ''))?.[1] ?? '*,profile:advisories';
         if (needs === 'manual') return [{ group: 'probes', label, ok: false, optional: true, hint: manualDockerHint(file, include) }];
         const fix = `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`;
-        if (plugin || hooks || guardHooks) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` }];
+        if (plugin || hooks || guardCovers) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` }];
         return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${file} starts the app with dependencies nothing instrumented: ${fix}.` }];
       })
       : []),
@@ -1281,10 +1284,25 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
 /** Where a generated Node guard is kept: one that calls `startGuardProbeRules` installs the load-time hooks as it loads. */
 const NODE_GUARDS = ['src/patchstack', 'server/patchstack', 'patchstack'].flatMap((dir) => ['guard.ts', 'guard.js', 'guard.mjs', 'guard.cjs'].map((file) => `${dir}/${file}`));
 const GUARD_HOOKS = 'startGuardProbeRules(';
-/** The generated Node guard that installs the load-time hooks, where the app has not opted out of probes. */
-const nodeGuardWithHooks = (cwd: string) => (probeSettings({}, cwd).enabled
-  ? NODE_GUARDS.find((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(GUARD_HOOKS))
-  : undefined);
+/**
+ * The generated Node guard that installs the load-time hooks, where the app set probes up (the step, or
+ * `"probes": { "enabled": true }`) and has not opted out. The hooks then add the probes where the step did
+ * not run.
+ */
+function nodeGuardWithHooks(cwd: string): string | undefined {
+  const settings = probeSettings({}, cwd);
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  if (!settings.enabled || (instrumentStepScript(scripts) === undefined && !settings.optedIn)) return undefined;
+  return NODE_GUARDS.find((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(GUARD_HOOKS));
+}
+
+/**
+ * Whether the guard loads as an ES module: the entry's static imports then load before it, and its hooks
+ * miss them, so the step is still needed for them.
+ */
+function esmGuard(cwd: string, guard: string): boolean {
+  return guard.endsWith('.mjs') || (!guard.endsWith('.cjs') && readPackageJson(cwd)?.data.type === 'module');
+}
 
 /** What skips a step in each script, for the line that names it. */
 const INSTALL_SKIPS = '`--ignore-scripts`, Yarn 1 installs that change nothing, Docker stages that copy node_modules, and platform install commands of their own';
@@ -1310,7 +1328,8 @@ function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: s
   if (config('nuxt.config')) how = 'added by the Nuxt module in nuxt.config, to the server output and the dependencies it copies';
   else if (next) how = `added by the Next.js config wrapper in ${next} to the server bundle${script ? `; Next.js's own server and its external packages by ${skipped(script)}` : ''}`;
   else if (vite) how = `added by the Vite build plugin in ${vite} to the server bundle${script ? `; the dependencies it leaves external by ${skipped(script)}` : ''}`;
-  else if (guard) how = `added at load time by the guard import (${guard}) to the dependencies loaded after it, whatever ran at install or build${script ? `; on disk by the \`${script}\` script where it runs` : ''}`;
+  else if (guard && esmGuard(cwd, guard)) how = `added at load time by the guard import (${guard}) where the step did not run, to the dependencies loaded after it; the ES module entry's static imports load before it, and get them only from ${script ? skipped(script) : '`probes instrument`'}`;
+  else if (guard) how = `added at load time by the guard import (${guard}) to the dependencies loaded after it, where the step did not run${script ? `; on disk by the \`${script}\` script where it runs` : ''}`;
   else if (pnpHooks) how = 'added at load time by `node --import @patchstack/connect/probes/register` in the start script (a platform start command of its own skips it)';
   else if (stepIn === 'deno.json start') how = 'added by the deno.json start task (a start command of its own skips it)';
   else if (script) how = `added only by ${skipped(script)}`;

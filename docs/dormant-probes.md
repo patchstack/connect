@@ -528,14 +528,15 @@ still works.
 Deploys often skip package.json lifecycle scripts: `npm ci --ignore-scripts`, a platform's own build or
 install command (Vercel, Netlify, Railway, Render), Yarn 1 installs that change nothing, Docker stages that
 copy `node_modules`, nixpacks and Replit build plans. So `protect` puts probes in through what every build
-or start runs where it can: the build config for bundled apps, and the guard import for Node servers
-without a bundler. The `probes instrument` step it also writes is a fallback and a speed-up. `protect
+or start runs where it can: the build config for bundled apps, and, for Node servers without a bundler,
+the `probes instrument` step with the guard import as the fallback where the step did not run. `protect
 --check` names the mechanism in a `probes:` line, and says which scripts the probes still depend on and
 what skips them.
 
 | App shape | Mechanism | Needs a script for |
 |---|---|---|
-| Express, Fastify, NestJS, Hono on Node, and other Node servers with one of them or h3 among their dependencies (CommonJS or ES modules, JS or `tsc` output) | The guard import: the generated guard's `startGuardProbeRules()` installs the load-time hooks as it loads, so `node server.js` is enough | Nothing. The step makes starts cheaper: a file it instrumented is not planned again |
+| Express, Fastify, NestJS, Hono on Node, and other Node servers with one of them or h3 among their dependencies, CommonJS entry (JS or `tsc` output) | The `probes instrument` step; where it did not run, the guard import: the generated guard's `startGuardProbeRules()` installs the load-time hooks as it loads, so `node server.js` is enough | Nothing |
+| The same with an ES module entry (`"type": "module"`, `.mjs`) | As above, but the entry's static imports load before the guard | The packages the entry imports statically: the step (a deploy that skips it is a ✗, and fails `--check --strict`) |
 | Koa and other Node servers it does not recognise | None: `protect` prints how to add `probes instrument` or the `--import` preload | — |
 | Express with a Vite client | As Express. `patchstackProbeOriginals()` keeps the Vite dev server on the originals | Nothing |
 | Next.js (webpack, or Turbopack from Next.js 15 with nested rules) | `withPatchstackProbes` in next.config | Next.js's own server and its external packages: the build script |
@@ -549,23 +550,27 @@ what skips them.
 | Bun | The build or install script (Bun has no Node module hooks) | Everything |
 | Yarn Plug'n'Play | `node --import @patchstack/connect/probes/register` in the `start` script | Everything (a platform start command of its own skips it) |
 
-The guard's hooks instrument what `protect` wrote into the step (its `--include`, read from package.json
-in the working directory), else what it would write for a Node server: `*`, `profile:advisories` and the
-profiles of the frameworks among the production dependencies. They need no step, no script and no
-NODE_OPTIONS. Two things stop them at runtime: `PATCHSTACK_PROBES=0`, and the opt-out `protect --no-probes`
-and `--remove-probes` record in `.patchstackrc.json` (`"probes": { "enabled": false }`; a later `protect`
-with probes, or `protect --remove`, takes it out). `PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override what
-they instrument. They cover the dependencies loaded after the guard: in a CommonJS entry, every later
-`require`; in an ES module entry, Node links the entry's static imports before the guard runs, so a
-package's own entry file loaded by a static import is missed while the files it loads lazily or with
-`require` get probes (88 of 89 Express 5 files), and a pure ES module package imported statically gets
-none. Once the entry has run, the guard counts the packages that loaded before its hooks and carry no
-probes: `preloaded=N` in the probe coverage, a line in the log (`[patchstack] probes: N packages loaded
-before the guard (…) have no probes; …`), and a line in `protect --check --runtime`. The self-test calls
-a canary loaded through the hooks, so it says `working` without any script. Where the step did not run,
-the first start plans each file (about 0.3 s and 85 MB for Express alone, about 1.9 s and 135 MB for a
-50-dependency app); the plan cache in `node_modules/.cache/patchstack-probes/` makes later starts cost
-about 0.15 s and 15 MB where it can be written.
+The guard's hooks go in only where the app set probes up (the step in package.json, `"probes": {
+"enabled": true }` in `.patchstackrc.json`, or `PATCHSTACK_PROBES=1`) and the step did not run on the
+installed dependencies (the canary `probes instrument` always instruments carries no probe): a deploy that
+ran the step pays nothing for them. Three things keep them out: `PATCHSTACK_PROBES=0`, the opt-out
+`protect --no-probes` and `--remove-probes` record in `.patchstackrc.json` (`"probes": { "enabled": false
+}`; a later `protect` with probes, or `protect --remove`, takes it out), and a probe state held by the
+guard that switches probes off (`probes_off`). They instrument the step's `--include` (read from
+package.json in the working directory), else what `protect` writes for a Node server: `*`,
+`profile:advisories` and the profiles of the frameworks among the production dependencies;
+`PATCHSTACK_PROBES_INCLUDE` / `_EXCLUDE` or `.patchstackrc.json` override it. They cover the dependencies
+loaded after the guard: in a CommonJS entry, every later `require`; in an ES module entry, Node links the
+entry's static imports before the guard runs, so a package's own entry file loaded by a static import is
+missed while the files it loads lazily or with `require` get probes (88 of 89 Express 5 files), and a pure
+ES module package imported statically gets none. Once the entry has run, the guard counts the packages
+that loaded before its hooks and carry no probes: `preloaded=N` in the probe coverage, a line in the log
+(`[patchstack] probes: N packages loaded before the guard (…) have no probes; …`), and a line in `protect
+--check --runtime`. The self-test calls a canary loaded through the hooks, so it says `working` without
+the step; the stale-package count is skipped, since the hooks instrument what is installed as it loads.
+The first start with the hooks plans each file (about 0.7 s and 100 MB for a few packages, more for a large
+app); the plan cache in `node_modules/.cache/patchstack-probes/`, or in the system's temporary folder where
+that cannot be written, makes later starts cost about 0.15 s and 15 MB.
 
 ### Instrumentation
 

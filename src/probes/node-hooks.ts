@@ -12,7 +12,7 @@ import { installProbeRuntime } from '../protect/probes/runtime.js';
 import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { packageFileOf } from './build.js';
 import { fileFilter, patchSiteFilter } from './include.js';
-import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
+import { cachedPlan, loadTimeCacheDir, openPlanCache } from './plan-cache.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { NO_COMPILER, isInstrumented, registrationFlags, renderPlan } from './transform.js';
 
@@ -93,7 +93,7 @@ type Registry = NonNullable<ReturnType<typeof installProbeRuntime>>;
  * the registry stub and its names.
  */
 function createTransform(options: ProbeHookOptions, ps: Registry | null): Transform {
-  const cacheDir = options.cacheDir === false ? null : (options.cacheDir ?? defaultCacheDir());
+  const cacheDir = options.cacheDir === false ? null : (options.cacheDir ?? loadTimeCacheDir());
   const cache = openPlanCache(cacheDir);
   const returnFor = (name: string) => returnProbesFor(name, options.returnProbes);
   // Load-time hooks serve a Node process and never a bundle: every instrumented file gets patch sites

@@ -456,20 +456,33 @@ describe('protect --probes', () => {
     // An Express server whose guard installs the load-time hooks: no script needs to run.
     const express = app({ 'patchstack/guard.cjs': 'const { startGuardProbeRules } = require("@patchstack/connect/protect");\nstartGuardProbeRules(psOptions());\n' }, { express: '4' }, { start: 'node server.js' });
     wireProbes(express, 'express');
-    expect(mechanism(express)).toEqual([[expect.stringMatching(/^probes: added at load time by the guard import \(patchstack\/guard\.cjs\) to the dependencies loaded after it, whatever ran at install or build; on disk by the `postinstall` script where it runs$/), true]]);
-    // The guard alone, with no step: set up, and nothing to run.
-    const guardOnly = app({ 'patchstack/guard.cjs': 'startGuardProbeRules(psOptions());\n' }, { express: '4' }, { start: 'node server.js' });
-    expect(mechanism(guardOnly)).toEqual([['probes: added at load time by the guard import (patchstack/guard.cjs) to the dependencies loaded after it, whatever ran at install or build', true]]);
+    expect(mechanism(express)).toEqual([[expect.stringMatching(/^probes: added at load time by the guard import \(patchstack\/guard\.cjs\) to the dependencies loaded after it, where the step did not run; on disk by the `postinstall` script where it runs$/), true]]);
+    // The guard alone, with no step and no record: probes are not set up, and the hooks stay out.
+    const GUARD = { 'patchstack/guard.cjs': 'startGuardProbeRules(psOptions());\n' };
+    const guardOnly = app(GUARD, { express: '4' }, { start: 'node server.js' });
+    expect(mechanism(guardOnly)).toEqual([]);
+    // `"probes": { "enabled": true }` sets them up without the step.
+    writeFileSync(path.join(guardOnly, '.patchstackrc.json'), JSON.stringify({ siteUuid: 'x', probes: { include: ['a'], enabled: true } }));
+    expect(mechanism(guardOnly)).toEqual([['probes: added at load time by the guard import (patchstack/guard.cjs) to the dependencies loaded after it, where the step did not run', true]]);
     expect(probeChecks(guardOnly, false).filter((c) => !c.ok && !c.optional)).toEqual([]);
     // `--no-probes` or `--remove-probes` recorded the opt-out: the guard's hooks are no mechanism, and other settings stay.
-    writeFileSync(path.join(guardOnly, '.patchstackrc.json'), JSON.stringify({ siteUuid: 'x', probes: { include: ['a'] } }));
     expect(recordProbesOptOut(guardOnly, true)).toBe(true);
     expect(recordProbesOptOut(guardOnly, true)).toBe(false);
     expect(JSON.parse(text(guardOnly, '.patchstackrc.json'))).toEqual({ siteUuid: 'x', probes: { include: ['a'], enabled: false } });
     expect(mechanism(guardOnly)).toEqual([]);
     expect(recordProbesOptOut(guardOnly, false)).toBe(true);
     expect(JSON.parse(text(guardOnly, '.patchstackrc.json'))).toEqual({ siteUuid: 'x', probes: { include: ['a'] } });
-    expect(mechanism(guardOnly)).toHaveLength(1);
+    // An ES module entry: its static imports load before the guard, so a deploy that skips the step stays a ✗.
+    const POSTINSTALL = { start: 'node server.js', postinstall: 'patchstack-connect probes instrument --best-effort' };
+    const vercel = { 'vercel.json': '{"installCommand":"npm ci --ignore-scripts"}' };
+    const esm = app({ 'patchstack/guard.js': GUARD['patchstack/guard.cjs'], ...vercel }, { express: '4' }, POSTINSTALL);
+    const pkg = JSON.parse(text(esm, 'package.json'));
+    writeFileSync(path.join(esm, 'package.json'), JSON.stringify({ ...pkg, type: 'module' }));
+    expect(mechanism(esm)[0][0]).toMatch(/^probes: added at load time by the guard import \(patchstack\/guard\.js\) where the step did not run, to the dependencies loaded after it; the ES module entry's static imports load before it, and get them only from the `postinstall` script/);
+    expect(probeChecks(esm, false).find((c) => c.label.startsWith('the deploy runs'))).toMatchObject({ ok: false, deploy: true });
+    // The same app with a CommonJS guard: the hooks cover it, and the skipped step is a note.
+    const cjs = app({ ...GUARD, ...vercel }, { express: '4' }, POSTINSTALL);
+    expect(probeChecks(cjs, false).find((c) => c.label.startsWith('the deploy runs'))).toMatchObject({ ok: false, optional: true });
     // A guard written by hand, without the call: the script alone, with what skips it.
     const older = app({ 'patchstack/guard.cjs': 'require("@patchstack/connect/protect");\n' }, { express: '4' }, { start: 'node server.js' });
     wireProbes(older, 'express');

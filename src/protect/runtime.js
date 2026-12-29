@@ -4029,6 +4029,8 @@ function runProbeSelfTest() {
   const result = probeSelfTest();
   if (!recordSelfTest(result)) return;
   console.info(`[patchstack] probe self-test: ${result} (${SELF_TEST_NOTES[result]})`);
+  // The guard's load-time hooks instrument dependencies as they load: nothing on disk is stale for them.
+  if (globalThis[Symbol.for('@patchstack/connect.probeHooksInstalled')] === true) return;
   startStalenessCheck(typeof proc.cwd === 'function' ? proc.cwd() : undefined).then((found) => {
     const count = found === null ? 0 : found.stale + found.missing;
     if (count === 0) return;
