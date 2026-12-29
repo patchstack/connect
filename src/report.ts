@@ -371,7 +371,8 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   if (counted && (findings.vulnerable > 0 || outdated > 0 || rules !== null)) {
     const levels = findingLevels(findings).filter(({ count }) => count > 0);
     const toolsNote = buildToolsNote(findings);
-    const none = findings.vulnerable > 0 ? 'Vulnerabilities only in build tools' : 'No known vulnerabilities';
+    const onlyInBuildTools = (findings.priority?.buildToolsOnly ?? 0) > 0;
+    const none = findings.vulnerable === 0 ? 'No known vulnerabilities' : onlyInBuildTools ? 'Vulnerabilities only in build tools' : countedVulnerabilities(findings).count;
     const parts = [
       ...(levels.length > 0
         ? levels.map(({ key, label, count }) => `${LEVEL_MARKS[key]} ${label} **${count}**`)

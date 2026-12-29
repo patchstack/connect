@@ -49,6 +49,11 @@ describe('renderFindings', () => {
     ]);
   });
 
+  it('counts the vulnerable packages when no vulnerability counts came with them', () => {
+    const uncounted = summary({ vulnerable: 1, outdated: 0, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
+    expect(renderFindings(uncounted, { useColor: false })).toEqual([' ⚠ 1 vulnerable package']);
+  });
+
   it('shows unrated vulnerabilities only when there are some, and an empty bar for a zero count', () => {
     const lines = renderFindings(
       summary({ vulnerable: 1, outdated: 0, severity: { high: 0, medium: 0, low: 0, unknown: 2 } }),

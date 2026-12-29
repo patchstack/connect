@@ -239,6 +239,14 @@ describe('renderSummary', () => {
     ]);
   });
 
+  it('says a package is vulnerable when no vulnerability counts came with it', () => {
+    const uncounted = summary({ vulnerable: 1, outdated: 2, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
+    const lines = renderSummary(report({ checked: 89, findings: uncounted, rules: 0 }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });
+
+    expect(lines).toContain('### 🛡️ Checked 89 packages: 1 vulnerable package');
+    expect(lines).toContain('1 vulnerable package · 2 packages outdated');
+  });
+
   it('never reports no known vulnerabilities when the check did not finish', () => {
     const unchecked = summary({ vulnerable: 0, outdated: 2, total: 68, checkComplete: false, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
     const lines = renderSummary(report({ checked: 68, findings: unchecked }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });

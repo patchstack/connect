@@ -100,6 +100,14 @@ describe.skipIf(!existsSync(bin))('vulns on a connected project', () => {
     expect(output).not.toMatch(/no known vulnerabilities|0 vulnerabilities/i);
   });
 
+  it('says a package is vulnerable when it is counted but cannot be listed yet', async () => {
+    const { output } = await vulns({
+      findings: { body: { ...FINDINGS, package_summary: { ...FINDINGS.package_summary, priority_totals: null }, packages: [], packages_total: 0 } },
+    });
+    expect(output).toContain('⚠ 1 vulnerable package');
+    expect(output).not.toMatch(/no known vulnerabilities|0 vulnerabilities/i);
+  });
+
   it('leaves out a package whose name carries terminal control characters, and counts it', async () => {
     const [entry] = FINDINGS.packages;
     const { output } = await vulns({ findings: { body: { ...FINDINGS, packages: [entry, { ...entry, name: 'evil\u001B[2J' }], packages_total: 2 } } });

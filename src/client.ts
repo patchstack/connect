@@ -687,6 +687,8 @@ export interface SiteFindings {
   /** Vulnerable package versions Patchstack knows of, which can be more than it lists. */
   packagesTotal: number;
   packages: VulnerablePackage[];
+  /** Packages Patchstack counts as vulnerable, which can be known before the packages can be listed. */
+  vulnerable: number;
   total: number;
   outdated: number;
   priority: PriorityTotals | null;
@@ -738,6 +740,7 @@ function readSiteFindings(value: unknown): SiteFindings | null {
   return {
     packagesTotal,
     packages: body.packages.map(readVulnerablePackage).filter((entry): entry is VulnerablePackage => entry !== null),
+    vulnerable: count(summary.vulnerable) ?? packagesTotal,
     total,
     outdated,
     priority: readPriorityTotals(summary.priority_totals),

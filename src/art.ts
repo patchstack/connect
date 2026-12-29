@@ -76,11 +76,16 @@ export function findingLevels(summary: Pick<PackageSummary, 'severity' | 'priori
   ];
 }
 
-/** "5 vulnerabilities in 3 packages". The package count covers build tools too, so it is left out when some are only there. */
+/**
+ * "5 vulnerabilities in 3 packages". The package count covers build tools too, so it is left out when some are
+ * only there. When Patchstack knows a package is vulnerable but sent no vulnerability counts for it, only the
+ * packages are counted: a zero would read as nothing found.
+ */
 export function countedVulnerabilities(summary: PackageSummary): { count: string; where: string } {
   const total = findingLevels(summary).reduce((sum, level) => sum + level.count, 0);
   const inBuildTools = summary.priority?.buildToolsOnly ?? 0;
   if (total === 0 && inBuildTools > 0) return { count: plural(inBuildTools, 'vulnerability', 'vulnerabilities'), where: ', only in build tools' };
+  if (total === 0) return { count: plural(summary.vulnerable, 'vulnerable package', 'vulnerable packages'), where: '' };
   return {
     count: plural(total, 'vulnerability', 'vulnerabilities'),
     where: inBuildTools > 0 ? '' : ` in ${plural(summary.vulnerable, 'package', 'packages')}`,
