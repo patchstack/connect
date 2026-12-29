@@ -229,6 +229,7 @@ patchstack-connect go-live [--host <name>]         Show how to deploy on your ho
                                                    Cloudflare, Render, Railway, Fly.io, Heroku,
                                                    Amplify, Replit, Bolt, Lovable). A hosted builder
                                                    needs no key; elsewhere adding it is optional.
+                                                   Says when PATCHSTACK_ENVIRONMENT is needed too.
                                                    On Vercel it adds .patchstackrc.local.json to
                                                    .vercelignore
 patchstack-connect widget [--remove]               Add the Patchstack widget to your page, or
@@ -928,7 +929,7 @@ Every `scan` sends an environment label with its dependency manifest. When nothi
 
 The environment is re-evaluated on every scan and `mark-build` run; setup does not persist an inferred tier. Hosting signals take precedence over CI branch guesses and hosted-builder dependencies. A Vercel or Netlify marker without its tier stays `local`; `scan --verbose` explains the missing signal. Vercel's target variable also works without the separate `VERCEL` marker, and custom targets report `sandbox`. Netlify's `NETLIFY_PREVIEW_SERVER=true` reports `sandbox` even if `CONTEXT` says production. Outside a hosted Preview Server, `NETLIFY_DEV=true` reports `local` even when Netlify Dev loads production settings. See the [Vercel system variables](https://vercel.com/docs/environment-variables/system-environment-variables) and [Netlify build variables](https://docs.netlify.com/build/configure-builds/environment-variables/), and [Netlify Dev implementation](https://github.com/netlify/cli/blob/main/src/commands/dev/dev.ts).
 
-For DigitalOcean App Platform or Droplets, set the tier explicitly in the environment of the process that builds the app:
+For Heroku, Fly.io, DigitalOcean App Platform or Droplets, set the tier explicitly in the environment of the process that builds the app:
 
 | Deployment | Build setting |
 |---|---|
