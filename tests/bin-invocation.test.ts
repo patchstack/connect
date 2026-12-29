@@ -1265,6 +1265,26 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
         });
       });
 
+      it.each([
+        ['pnpm', 'sandbox', 'patchstack-connect dev -- vite'],
+        ['pnpm', 'local', 'vite'],
+        ['npm', 'sandbox', 'vite'],
+      ])('setup on a %s project in a %s environment leaves the dev script as "%s"', async (manager, environment, expected) => {
+        const server = await acceptingServer();
+        const dir = freshProject();
+        try {
+          const file = path.join(dir, 'package.json');
+          const pkg = JSON.parse(readFileSync(file, 'utf8')) as { scripts?: Record<string, string> };
+          writeFileSync(file, JSON.stringify({ ...pkg, packageManager: `${manager}@10.0.0`, scripts: { ...pkg.scripts, dev: 'vite' } }));
+          await run(dir, server.endpoint, ['setup'], { PATCHSTACK_ENVIRONMENT: environment });
+
+          expect((JSON.parse(readFileSync(file, 'utf8')) as typeof pkg).scripts?.dev).toBe(expected);
+        } finally {
+          await server.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+
       it('brings the detail back with --verbose', async () => {
         const server = await acceptingServer();
         const dir = freshProject();
