@@ -39,6 +39,7 @@ import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths } from './deploy-paths.js';
+import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 const MODULE = '@patchstack/connect/probes';
@@ -458,6 +459,8 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
     // A Docker final stage installs (or copies) node_modules where no package.json step runs on them.
     ...(include !== null && !pnp ? [wireDockerfiles(cwd, include)] : []),
+    // wrangler bundles node_modules on every deploy: its own build command instruments them first.
+    ...(worker && include !== null && deploysWorker(cwd) ? [{ changed: wireWranglerBuild(cwd, include), hint: null }] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
     ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
   ];
@@ -1255,6 +1258,13 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         return { group: 'probes', label, ok: false, deploy: true, hint: found.problem, said: `${found.file} skips them on deploy: ${found.problem}.` };
       })
       : []),
+    // A Worker: whether `wrangler deploy` bundles instrumented dependencies.
+    ...((): ProbeCheck[] => {
+      const found = workerCheck(cwd, instrumented, /--include\s+["']?([^"'\s]+)/.exec(String(stepIn !== undefined ? scripts[stepIn] ?? '' : ''))?.[1] ?? '*,profile:advisories');
+      if (found === null) return [];
+      return [found.ok ? { group: 'probes', label: found.label, ok: true }
+        : { group: 'probes', label: found.label, ok: false, deploy: true, hint: found.hint, said: `A Worker deploy ships no probes: ${found.hint}.` }];
+    })(),
     // Each Dockerfile whose final stage installs or copies node_modules: whether it instruments them after.
     ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
       ? dockerfilesIn(cwd).flatMap((file): ProbeCheck[] => {
@@ -1624,7 +1634,7 @@ function unwireSibling(dir: string, rel: string): ProbeWiring {
 }
 
 function unwireOne(cwd: string): ProbeWiring {
-  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
+  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwireWranglerBuild(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
   // Whatever is still there after that is in a shape this did not write: say where, never "nothing found".
   const configs = ['vite.config', 'nuxt.config', 'next.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
   const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json'].filter((name) => {

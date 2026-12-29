@@ -22,7 +22,7 @@ In the folder that has the app's `package.json`:
 - `protect --check` ends with `guard is wired ✓` and exits 0, and the project's build passes.
 - Optional, and the only step that starts the app: `npx @patchstack/connect protect --check --runtime` starts it once on a loopback port and ends with `runtime traversal reached the scaffolded guard seam ✓`. For Next.js, start the app yourself and use `--runtime-url <URL>` instead.
 - No probes reach the browser: `grep -rl __patchstack_probes <browser output>` (`dist/`, `.next/static/`, `build/`) prints nothing.
-- After the build, `npx @patchstack/connect probes verify` exits 0: the server output (`.next`, `.vercel/output`, `.netlify/functions`, `dist`, `node_modules`) carries instrumented dependencies, and each guard's fallback rules load. Make it the last step of the build. In a Dockerfile, add `RUN npx --offline @patchstack/connect probes verify` after the final install.
+- After the build, `npx @patchstack/connect probes verify` exits 0: the server output (`.next`, `.vercel/output`, `.netlify/functions`, `dist`, `node_modules`) carries instrumented dependencies, and each guard's fallback rules load. Make it the last step of the build. In a Dockerfile, add `RUN npx --offline @patchstack/connect probes verify` in the final stage, after its install and the `probes instrument` line `protect` adds there; not in the build script, which runs in the builder stage of a multi-stage image and checks a `node_modules` the final stage does not ship.
 - `protect` and `protect --check` say `Supabase functions in supabase/functions/* are not covered` for a project with Supabase edge functions: nothing Connect adds reaches them. Tell the person.
 - You end with setup's summary (see "The message you end on").
 

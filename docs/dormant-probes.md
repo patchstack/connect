@@ -400,13 +400,16 @@ RUN npx --offline @patchstack/connect probes instrument --include "*,profile:adv
 RUN npx --offline @patchstack/connect probes verify
 ```
 
+`probes verify` checks the folder it runs in. In a multi-stage image, put it in the final stage, after
+that stage's install and the `probes instrument` line: in the build script (`npm run build`) it runs in
+the builder stage, and passes on a `node_modules` the final stage does not ship.
+
 `--runtime` also starts the app as `protect --check --runtime` does, and then the self-test line decides
 the probes: it exits 1 unless that says `working` (`partial`, `not_instrumented`, `hooks_missing` or no
 line all fail), and a `working` app whose files carry no probes on disk gets a `!` line, not a failure.
 Rules that cannot load fail either way. Zip archives under `dir` (zipped functions, such as
 `.netlify/functions/*.zip`) are read in memory, their JavaScript checked like files, and a rules file
-zipped beside a guard counts as beside it. `probes verify` checks the folder it runs in: in a multi-stage
-image, run it in the final stage, not in the builder's `npm run build`.
+zipped beside a guard counts as beside it.
 
 Supabase functions (`supabase/functions/*`) are deployed by the Supabase CLI from their own source and
 imports and run on the Supabase Edge Runtime: no probe path reaches them and Connect has no guard for that
@@ -1462,6 +1465,13 @@ function from mock versions of a vulnerable and a fixed function.
   with the `--include` it wrote in package.json. A second run adds nothing, `--remove-probes` takes both
   lines out, and `protect --check` names a final stage without the line, with the line to add. That
   stage needs `@patchstack/connect` among the dependencies it installs (not only a devDependency).
+- `wrangler deploy` bundles `node_modules` as they are, and a Worker has no load-time hooks: a deploy
+  from a folder whose `node_modules` were never instrumented ships no probes. For a Worker (a wrangler
+  config with `main`), `protect` puts `npx --offline @patchstack/connect probes instrument --include '…'
+  --best-effort` in front of wrangler's build command (`[build] command` in wrangler.toml, `build.command`
+  in wrangler.json/jsonc), or makes it the command where there is none: wrangler runs it before every
+  deploy. A second run adds nothing, and `--remove-probes` takes it out. `protect --check --strict` fails
+  a Worker whose build command has no such step while `node_modules` carries no probes.
 - `protect --check` exits 0 once the guard is wired, whatever the probe lines say. `protect --check
   --strict` also exits 1 where a hosting config or a Docker final stage starts the app without probes
   (the `✗` lines of the probes section): use it in CI, or after `protect` in an agent's loop.

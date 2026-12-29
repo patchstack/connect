@@ -1,0 +1,88 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { probeChecks, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
+import { wranglerBuildCommand, wranglerInstrumentStep } from '../../src/protect/install/wrangler-build.js';
+
+// `wrangler deploy` bundles node_modules as they are, and a Worker has no load-time hooks. `protect` puts
+// `probes instrument` in front of wrangler's own build command, which runs on every deploy; removal takes
+// it out; and `protect --check --strict` fails a Worker whose deploy would bundle no probes.
+
+const cli = resolve(__dirname, '../../dist/cli.js');
+const STEP = wranglerInstrumentStep('profile:advisories,profile:hono');
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function worker(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-wrangler-'));
+  dirs.push(dir);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { hono: '4' }, scripts: { deploy: 'wrangler deploy' } }, null, 2));
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  return dir;
+}
+const text = (dir: string, file: string) => readFileSync(join(dir, file), 'utf8');
+
+describe("wrangler's build command", () => {
+  it.each([
+    ['a wrangler.toml with a build command', 'wrangler.toml', 'name = "app"\nmain = "src/index.ts"\n\n[build]\ncommand = "npm run codegen"\n', `${STEP} && npm run codegen`],
+    ['a wrangler.toml with a literal-string build command', 'wrangler.toml', "name = \"app\"\nmain = \"src/index.ts\"\n[build]\ncommand = 'node gen.js \"x\"'\n[vars]\nA = \"1\"\n", `${STEP} && node gen.js "x"`],
+    ['a wrangler.toml without one', 'wrangler.toml', 'name = "app"\nmain = "src/index.ts"\n\n[vars]\nA = "1"\n', STEP],
+    ['a wrangler.jsonc with a build command', 'wrangler.jsonc', '{\n  // the Worker\n  "name": "app",\n  "main": "src/index.ts",\n  "build": { "command": "npm run codegen" }\n}\n', `${STEP} && npm run codegen`],
+    ['a wrangler.jsonc without one', 'wrangler.jsonc', '{\n  // the Worker\n  "name": "app",\n  "main": "src/index.ts"\n}\n', STEP],
+  ])('runs probes instrument first in %s, once, and loses it on removal', (_name, file, original, command) => {
+    const dir = worker({ [file]: original });
+    expect(wireProbes(dir, 'generic').changed).toContain(file);
+    expect(wranglerBuildCommand(dir)).toBe(command);
+    // The rest of the config is untouched.
+    if (file.endsWith('.toml')) expect(text(dir, file)).toContain('main = "src/index.ts"');
+    else expect(text(dir, file)).toContain('// the Worker');
+    const wired = text(dir, file);
+    expect(wireProbes(dir, 'generic').changed).not.toContain(file);
+    expect(text(dir, file)).toBe(wired);
+    expect(probeChecks(dir, false)).toContainEqual(expect.objectContaining({ label: `\`wrangler deploy\` bundles instrumented dependencies (${file})`, ok: true }));
+
+    expect(unwireProbes(dir).changed).toContain(file);
+    expect(wranglerBuildCommand(dir)).toBe(command === STEP ? null : command.slice(STEP.length + 4));
+    if (command !== STEP && file === 'wrangler.toml' && original.includes("'node gen.js")) expect(text(dir, file)).toContain('command = "node gen.js \\"x\\""');
+    else expect(text(dir, file)).toBe(original);
+  });
+
+  it('leaves a wrangler config with no Worker (no main) alone', () => {
+    const dir = worker({ 'wrangler.toml': 'name = "app"\npages_build_output_dir = "dist"\n' });
+    expect(wireProbes(dir, 'generic').changed).not.toContain('wrangler.toml');
+    expect(probeChecks(dir, false).some((c) => c.label.startsWith('`wrangler deploy`'))).toBe(false);
+  });
+
+  it('is a deploy gap under --check where neither the build command nor node_modules carries probes', () => {
+    const dir = worker({ 'wrangler.toml': 'name = "app"\nmain = "src/index.ts"\n' });
+    wireProbes(dir, 'generic');
+    writeFileSync(join(dir, 'wrangler.toml'), 'name = "app"\nmain = "src/index.ts"\n');
+    const gap = probeChecks(dir, false).find((c) => c.label === '`wrangler deploy` bundles instrumented dependencies (wrangler.toml)');
+    expect(gap).toMatchObject({ ok: false, deploy: true, hint: expect.stringContaining("put `npx --offline @patchstack/connect probes instrument --include '") });
+    // node_modules instrumented now is enough for a deploy from here.
+    expect(probeChecks(dir, true)).toContainEqual(expect.objectContaining({ label: '`wrangler deploy` bundles instrumented dependencies (wrangler.toml)', ok: true }));
+  });
+
+  it.skipIf(!existsSync(cli))('fails protect --check --strict for a Worker without the step, and passes once protect adds it', () => {
+    const dir = worker({ 'wrangler.toml': 'name = "app"\nmain = "src/index.ts"\ncompatibility_date = "2026-01-01"\n', 'src/index.ts': "import { Hono } from 'hono';\nconst app = new Hono();\napp.get('/', (c) => c.text('ok'));\nexport default app;\n" });
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+    });
+    expect(run().status).toBe(0);
+    expect(wranglerBuildCommand(dir)).toContain('probes instrument');
+    const wired = run('--check', '--strict');
+    expect(wired.stdout).toContain('✓ `wrangler deploy` bundles instrumented dependencies (wrangler.toml)');
+    writeFileSync(join(dir, 'wrangler.toml'), 'name = "app"\nmain = "src/index.ts"\ncompatibility_date = "2026-01-01"\n');
+    const strict = run('--check', '--strict');
+    expect(strict.stdout).toContain('✗ `wrangler deploy` bundles instrumented dependencies (wrangler.toml)');
+    expect(strict.status).toBe(1);
+    expect(run('--check').stdout).toContain('✗ `wrangler deploy` bundles');
+  }, 60_000);
+});

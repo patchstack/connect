@@ -34,6 +34,8 @@ const IGNORE_SCRIPTS = /--ignore-scripts\b|\bNPM_CONFIG_IGNORE_SCRIPTS\s*=\s*["'
 
 /** What a command does to a step that runs from `stepIn`: null where it runs it. */
 function judge(command: string, stepIn: string, kind: 'build' | 'install' | 'both'): string | null {
+  // A command that instruments itself (the step `protect` puts in wrangler's build command) needs no script.
+  if (/probes\s+instrument\b/.test(command)) return null;
   if (INSTALL_STEPS.has(stepIn) && kind !== 'build' && INSTALL.test(command) && IGNORE_SCRIPTS.test(command)) {
     return `the install runs with --ignore-scripts, so \`${stepIn}\` (which runs \`probes instrument\`) never runs: drop --ignore-scripts, or run \`npx @patchstack/connect probes instrument\` after the install`;
   }
