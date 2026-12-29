@@ -241,6 +241,48 @@ const STATE_LEAF_TYPES = new Set(['calls', 'total', 'bytes', 'remember', 'mark',
  * it has a state leaf anywhere in it (one nested past what is read counts as one). Two rules with the same
  * check that keeps no state can share one evaluation per call.
  */
+/** Whether a check holds an `inherited` leaf, which reads the prototypes rather than its argument. */
+function holdsInherited(node, depth = 0) {
+  if (node === null || typeof node !== 'object' || depth > 32) return false;
+  if (node.type === 'inherited') return true;
+  return Object.values(node).some((value) => holdsInherited(value, depth + 1));
+}
+
+/**
+ * The parts of a check that read the prototypes: the entries of its top-level `any` that hold an `inherited`
+ * leaf. Null where it has none. A check memoised on its argument (`checkReadsOneArg`) runs these on every
+ * call: what they read can change while the argument does not.
+ */
+export function checkInheritedParts(check) {
+  if (!check || typeof check !== 'object' || !Array.isArray(check.any)) return null;
+  const parts = check.any.filter((entry) => holdsInherited(entry));
+  return parts.length > 0 ? parts : null;
+}
+
+/**
+ * The one argument a check reads, where its verdict depends on that argument's value alone (no `ref`, no
+ * other argument, `this` or return value, no state kept): a value it passed once passes again while it is
+ * unchanged. An `inherited` leaf reads the prototypes, so it is allowed only in an entry of a top-level
+ * `any` (`checkInheritedParts`), which runs again on every call. Null for any other check.
+ */
+export function checkReadsOneArg(check) {
+  let index = null;
+  const reads = (node, depth) => {
+    if (node === null || typeof node !== 'object') return true;
+    if (depth > 32 || Object.hasOwn(node, 'ref') || node.type === 'inherited') return false;
+    if (Object.hasOwn(node, 'on')) {
+      const arg = typeof node.on === 'string' ? /^arg:(\d+)(?:[.[]|$)/.exec(node.on) : null;
+      if (arg === null || (index !== null && index !== Number(arg[1]))) return false;
+      index = Number(arg[1]);
+    }
+    return Object.values(node).every((value) => reads(value, depth + 1));
+  };
+  const parts = checkInheritedParts(check);
+  const rest = parts === null ? check : { ...check, any: check.any.filter((entry) => !parts.includes(entry)) };
+  if (parts !== null && rest.any.length === 0) return null;
+  return reads(rest, 0) && index !== null && !checkKeepsState(check) ? index : null;
+}
+
 export function checkKeepsState(check, depth = 0) {
   if (!check || typeof check !== 'object') return false;
   if (depth > 32) return true;

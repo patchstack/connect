@@ -63,4 +63,19 @@ describe('checks read what the function will read, or say they cannot', () => {
     expect(test({ on: 'arg:0', type: 'maxLength', value: 2 }, new ArrayBuffer(3))).toBe(true);
     expect(test({ on: 'arg:0', type: 'maxLength', value: 2 }, new ArrayBuffer(2))).toBe(false);
   });
+
+  it('reads no key of a proxy for ownKeyOf or count, and a walk shared by several leaves still finds a key beside one', () => {
+    const asked: string[] = [];
+    const hiding = proxyOver({ polluted: 1 }, {}, asked, []);
+    const run = (check: object, args: unknown[]) => compileCheck(check as any).test(args, undefined, undefined, { left: 100_000 });
+    expect(run({ on: 'arg:0', type: 'ownKeyOf', ref: 'arg:1' }, ['polluted', hiding])).toBeUndefined();
+    expect(run({ on: 'arg:0', type: 'count', value: 0, where: { on: 'item', type: 'present' } }, [hiding])).toBeUndefined();
+    expect(run({ on: 'arg:0', type: 'count', value: 0 }, [hiding])).toBeUndefined();
+    // Two leaves on one target share one walk of it.
+    const shared = { any: [{ on: 'arg:0', type: 'deniedKeys', value: ['polluted'] }, { on: 'arg:0', type: 'deniedKeys', value: ['other'] }] };
+    expect(run(shared, [{ a: hiding, b: { polluted: 1 } }])).toBe(true);
+    expect(run(shared, [{ a: hiding, b: { c: 1 } }])).toBeUndefined();
+    expect(run(shared, [{ a: { b: 1 } }])).toBe(false);
+    expect(asked).toEqual([]);
+  });
 });
