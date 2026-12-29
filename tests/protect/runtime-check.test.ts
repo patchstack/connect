@@ -142,3 +142,18 @@ describe('what the command prints', SLOW, () => {
     expect(out).not.toContain('    line 20');
   });
 });
+
+describe('a Next.js app', () => {
+  it('is not started: the check says how to verify the running app instead, and exits 0', async () => {
+    const dir = project({
+      'package.json': JSON.stringify({ name: 'web', scripts: { build: 'next build', start: 'next start' }, dependencies: { next: '16.0.0' } }),
+    });
+    const report = await runRuntimeCheck(dir);
+    expect(report.listeners).toEqual([]);
+    expect(runtimeExitCode(report)).toBe(0);
+    expect(formatRuntimeCheck(report)).toEqual([
+      'runtime traversal (--runtime):',
+      expect.stringMatching(/^  not available for Next\.js, .*`npx @patchstack\/connect protect --check --runtime-url http:\/\/localhost:3000`\.$/),
+    ]);
+  });
+});

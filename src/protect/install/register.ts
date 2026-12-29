@@ -7,7 +7,7 @@ import { join, dirname, resolve } from 'node:path';
 import { read, log } from './util.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { nodeLoadsRules } from './json-imports.js';
-import { scaffoldGeneric } from './generic.js';
+import { genericDir, scaffoldGeneric } from './generic.js';
 import { findAppInstance, importSpecifier } from './find-app.js';
 import {
   isTopLevelLine,
@@ -501,7 +501,7 @@ function serverIsGuarded(
 }
 
 export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
-  const dir = existsSync(join(cwd, 'src')) ? 'src/patchstack' : 'patchstack';
+  const dir = genericDir(cwd);
   const entry = findAppInstance(cwd, spec.appRe);
   const target = entry ? guardTarget(cwd, entry.relPath, spec) : null;
   const scaffolded = target ? existsSync(join(cwd, dir, target.file)) : false;

@@ -1,5 +1,5 @@
 {
-  "_comment": "Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset. The guard blocks by default, so these are deliberately HIGH-PRECISION signatures (structural markers legitimate traffic doesn't carry) to avoid false positives before a token is configured. Once a token is set the guard fetches the per-site, version-scoped corpus from the Patchstack API (api.patchstack.com/api/get-rules/3, cached to disk) and this file is no longer used. For a broad, many-class DEMONSTRATION (SQLi/XSS/XXE/SSRF/PII/…), seed this file from examples/protect/demo-rules.json — see that folder's README.",
+  "_comment": "Bundled fallback rules. The guard uses them until it fetches this site's rules from Patchstack (after `npx @patchstack/connect setup` connects the site), and whenever a fetch fails. They are high-precision signatures, so they block only requests that carry structural markers ordinary traffic does not. Server-side only: never import this file into browser code.",
   "firewall": [
     {
       "id": "ps-fallback-proto-pollution",

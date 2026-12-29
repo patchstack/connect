@@ -873,6 +873,7 @@ Environment variables:
 
 - `PATCHSTACK_SITE_UUID` — the site UUID from your Patchstack dashboard
 - `PATCHSTACK_ENDPOINT` — override the API endpoint (default `https://api.patchstack.com/monitor/pulse/manifest`). The widget tag Connect writes then names that endpoint's origin in `data-api-base`
+- `PATCHSTACK_PULSE_RULES_URL` — override where the running guard fetches its rules: the **base** of the rules service (default `https://api.patchstack.com/monitor/pulse`), not a full rules URL. The guard appends `/rules/<site UUID>`, so a local test server set as `http://127.0.0.1:9911/monitor/pulse` is asked for `/monitor/pulse/rules/<site UUID>`. HTTPS, or HTTP on a loopback address, with no query or fragment
 - `PATCHSTACK_TIMEOUT_MS` — request timeout in milliseconds (default `30000`)
 - `PATCHSTACK_ENVIRONMENT` — manifest label: `production`, `sandbox` or `local`. Unset, the label comes from the build platform's own variables. Where the platform names the tier (Vercel, Netlify, Render, Railway, Spacefast, GitLab CI), production reports `production` and a preview `sandbox`. Vercel reads `VERCEL_TARGET_ENV` before `VERCEL_ENV`; custom targets report `sandbox`. Netlify Preview Servers report `sandbox`; Netlify Dev reports `local`, even with production settings. Vercel or Netlify with a platform marker but no tier reports `local`, without falling back to a CI branch or hosted builder. Where it names only the branch (Cloudflare Pages and Workers Builds, Coolify, AWS Amplify, GitHub Actions, GitLab CI without a tier), a branch named `main`, `master`, `production`, `prod`, `release` or `live` reports `production` and any other branch or a pull request `sandbox`. A Replit Deployment reports `production`, the Replit workspace `sandbox`. Failing all of that, a project a hosted builder generated and builds for itself (Lovable, Replit) reports `production`, because on those platforms the edit preview is a dev server and a build only happens when the owner publishes. Anything else — a developer machine, a CI runner this does not know (`CI=true` alone), a platform this does not know — reports `local`
 - `PATCHSTACK_CLAIM_TOKEN` — connect the site straight to your account (see *Connecting straight to your account*)
@@ -1358,7 +1359,7 @@ private-registry packages), and give those packages the full probe tier on top o
 the release. The
 answer is cached in `node_modules/.cache/patchstack/`; any failure keeps the bundled list and never fails
 the build. `advisoryLookup: false`, `--no-advisory-lookup` or `PATCHSTACK_PROBES_ADVISORY_LOOKUP=0` keep to
-the bundled list and send nothing (see [docs/dormant-probes.md](docs/dormant-probes.md)).
+the bundled list and send nothing (see [docs/dormant-probes.md](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md)).
 
 `PATCHSTACK_PROBES=off` switches everything off; `--remove-probes` on `protect` undoes the wiring and
 restores the files. A block throws only inside a request, where the guard answers it with 403; outside one
@@ -1385,7 +1386,7 @@ within about 3% of the uninstrumented build on Node 22 and 24; a probe that is o
 its own function. A Node server bundle grows about 8% gzip (Express, yaml, ws, semver, qs) and 7% (React SSR).
 <!-- als:end -->
 
-How it works, the rule format, the limits and the full benchmarks: [docs/dormant-probes.md](docs/dormant-probes.md).
+How it works, the rule format, the limits and the full benchmarks: [docs/dormant-probes.md](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md).
 
 ## Programmatic API
 

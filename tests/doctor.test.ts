@@ -95,7 +95,14 @@ describe('doctor', () => {
     const cwd = project();
     rmSync(join(cwd, '.patchstackrc.json'));
     expect(await doctor(cwd, { config: { siteUuid: null } as never })).toEqual([
-      { status: 'problem', text: 'This project is not on Patchstack yet', fix: ['Run: npx @patchstack/connect setup'] },
+      {
+        status: 'problem',
+        text: 'This project is not on Patchstack yet',
+        fix: [
+          'Run: npx @patchstack/connect setup (it needs Patchstack to be reachable)',
+          'Without that, runtime protection still works on the rules it ships with: npx @patchstack/connect protect installs it and npx @patchstack/connect protect --check verifies it',
+        ],
+      },
     ]);
   });
 

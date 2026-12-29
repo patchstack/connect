@@ -139,6 +139,7 @@ import { isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } fr
 import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
+import { nodeSupported, unsupportedNodeMessage } from './node-version.js';
 import {
   buildWidgetTag,
   ensureSourceWidget,
@@ -1869,14 +1870,24 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   if (addedSelf) recordChange(report, 'package.json', 'added @patchstack/connect');
   let reported: Partial<Progress> = {};
   let dashboardUrl: string | null = null;
-  const scanCode = await runScan(args, {
-    report,
-    checkWidgetCsp: true,
-    onReported: (outcome, url) => {
-      reported = outcome;
-      dashboardUrl = url;
-    },
-  });
+  // Patchstack out of reach, or refusing this run, stops the site from being created but not the local
+  // wiring, which needs no network: the guard runs on the rules it ships with until setup connects the site.
+  let unreachable: PatchstackError | null = null;
+  let scanCode: number;
+  try {
+    scanCode = await runScan(args, {
+      report,
+      checkWidgetCsp: true,
+      onReported: (outcome, url) => {
+        reported = outcome;
+        dashboardUrl = url;
+      },
+    });
+  } catch (err) {
+    if (!(err instanceof PatchstackError) || !SITE_NOT_CREATED.has(err.code)) throw err;
+    unreachable = err;
+    scanCode = 0;
+  }
   if (scanCode !== 0) {
     return scanCode;
   }
@@ -1889,6 +1900,11 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     recordChange(report, 'package.json', wired.strategy === 'postinstall-only' ? INSTALL_SCRIPT_CHANGE : BUILD_SCRIPTS_CHANGE);
   }
   detail(`Build hooks: ${wired.detail}`);
+
+  if (unreachable !== null) {
+    for (const line of siteNotCreatedLines(unreachable, report, noServer)) console.error(line);
+    return 1;
+  }
 
   // A hosted builder publishes without the key, so its publish cannot upload the map. The workspace has
   // the key: syncing there uploads each map the publish will carry, under the same identity.
@@ -2650,6 +2666,34 @@ function packageVersion(): string {
   }
 }
 
+/** Whether a bundler config in `dir` uses a Connect build plugin, which gives the browser the original files. */
+function hasConnectBuildPlugin(dir: string): boolean {
+  const bases = ['next.config', 'vite.config', 'nuxt.config', 'astro.config', 'svelte.config', 'webpack.config', 'rollup.config'];
+  return bases.some((base) => ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].some((ext) => {
+    const file = path.join(dir, `${base}.${ext}`);
+    return existsSync(file) && /\b(withPatchstackProbes|patchstackProbes|patchstackProbeOriginals|patchstackProbesNuxt)\b/.test(readFileSync(file, 'utf8'));
+  }));
+}
+
+/** Errors that leave setup without a site but with everything it can do locally. */
+const SITE_NOT_CREATED: ReadonlySet<string> = new Set(['NETWORK_ERROR', 'NETWORK_TIMEOUT', 'SERVER_ERROR', 'UNAUTHORIZED']);
+
+/** What setup says when it installed protection but could not create the site. */
+function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean): string[] {
+  const changed = [...new Set((report.changed ?? []).map((change) => change.file))];
+  return [
+    `Patchstack did not create a site for this project: ${plainErrorMessage(err) ?? err.message} (${err.code})`,
+    ...(verbose && plainErrorMessage(err) !== null ? [`Detail: ${err.message}`] : []),
+    ...(noServer
+      ? ['This project has no server, so there is no runtime protection to install.']
+      : ['Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.']),
+    ...(changed.length > 0 ? [`Setup changed: ${changed.join(', ')}`] : []),
+    'Next:',
+    ...(noServer ? [] : ['  npx @patchstack/connect protect --check   (reads the source only)', '  then run the project\'s build and tests']),
+    '  npx @patchstack/connect setup   (again, once Patchstack is reachable, to create and connect the site)',
+  ];
+}
+
 /**
  * What went wrong and what to do, for the errors whose own message is about the machinery (an address, a
  * file format) rather than the fix. Null keeps the error's own message, which already names the fix.
@@ -2657,11 +2701,11 @@ function packageVersion(): string {
 function plainErrorMessage(err: PatchstackError): string | null {
   switch (err.code) {
     case 'NETWORK_ERROR':
-      return 'Could not reach Patchstack. Check your internet connection and try again.';
+      return 'Could not reach Patchstack: no network connection, a firewall, or PATCHSTACK_ENDPOINT naming a server that is not running. Run the command again once it is reachable.';
     case 'NETWORK_TIMEOUT':
-      return 'Patchstack took too long to answer. Try again in a minute.';
+      return 'Patchstack took too long to answer. Run the command again later.';
     case 'SERVER_ERROR':
-      return 'Patchstack could not handle the request right now. Try again in a few minutes.';
+      return 'Patchstack answered with an error, so nothing was saved there. Run the command again later.';
     case 'LOCKFILE_NOT_FOUND':
       return 'Could not find the list of installed packages. Install your packages first (for example npm install), then try again.';
     case 'LOCKFILE_PARSE_ERROR':
@@ -2681,6 +2725,12 @@ async function main(): Promise<number> {
   }
   const args = parseArgs(process.argv);
   verbose = args.flags.get('verbose') === true;
+
+  if (!nodeSupported() && !args.flags.has('version') && args.command !== 'version' && !args.flags.has('help') && args.command !== 'help') {
+    console.error(unsupportedNodeMessage());
+    // An install or build hook leaves the install or build to finish: failing it would stop a deploy.
+    return isInstallOrBuildHook() ? 0 : 1;
+  }
 
   // Before help, and before any command: `--version` is what a bug report is asked for, so it must work
   // even when the rest of the arguments are wrong.
@@ -2903,9 +2953,11 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       }
       if (result.failed.length > 0) code = Math.max(code, failed(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`));
     }
-    // Said where it matters: something was instrumented, and the project has a build a bundler may run.
-    if (totalInstrumented > 0 && existsSync(path.join(dir, 'package.json')) && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8'))) {
-      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build, and `probes restore` before it.');
+    // Said where it matters: something was instrumented by hand (a package script is one `protect` placed
+    // around the build), the project has a build a bundler may run, and no Connect build plugin is in it.
+    if (totalInstrumented > 0 && !process.env.npm_lifecycle_event && existsSync(path.join(dir, 'package.json'))
+      && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8')) && !hasConnectBuildPlugin(dir)) {
+      console.log('A bundler that reads node_modules for the browser picks up these probes, and this project\'s bundler config has no Connect build plugin: add one, or run `probes instrument` after the browser build and `probes restore` before it.');
     }
     return code;
   }
