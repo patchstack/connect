@@ -1,6 +1,32 @@
 # Patchstack Connect — setup reference
 
-This versioned reference ships inside `@patchstack/connect` and documents each setup command and its project changes.
+This versioned reference ships inside `@patchstack/connect` and documents each setup command and its project changes. The quick start below covers the usual JS/Node app; everything after it is reference.
+
+## Quick start
+
+**Requires Node.js 22.12 or later.** On an older Node.js, npm installs the package with only an `EBADENGINE` warning, and the CLI then stops with a message naming both versions. Upgrade Node.js first.
+
+In the folder that has the app's `package.json`:
+
+1. `npx @patchstack/connect guide` shows what is already done (read-only). If the project already has a site, reuse it.
+2. Install `@patchstack/connect` with the project's package manager, for example `npm install @patchstack/connect`.
+3. `npx @patchstack/connect setup` creates the site on Patchstack, adds the runtime guard to the server (`protect`), adds dormant probes and the build steps, and ends with a `──── Summary ────` written for the person.
+4. `npx @patchstack/connect protect --check` reads the source and checks that the guard is in the request path.
+5. Run the project's build, typecheck and tests (for example `npm run build`). `protect --check` reads source only, so it passes even when the build fails.
+6. `npx @patchstack/connect doctor` lists anything left, each with its fix.
+
+**Offline, behind a firewall, or with no Patchstack account yet:** `setup` cannot create the site. It still installs the guard, lists what it changed, and exits 1 with `Patchstack did not create a site for this project`. You can also skip `setup` (and `scan`) entirely: install the package, run `npx @patchstack/connect protect`, then `protect --check`, then build and test. Until `setup` connects a site, the guard blocks with the fallback rules it ships with only: no rule updates and no reports. `doctor` says `This project is not on Patchstack yet` until then, which is expected.
+
+**What done looks like:**
+
+- `protect --check` ends with `guard is wired ✓` and exits 0, and the project's build passes.
+- Optional, and the only step that starts the app: `npx @patchstack/connect protect --check --runtime` starts it once on a loopback port and ends with `runtime traversal reached the scaffolded guard seam ✓`. For Next.js, start the app yourself and use `--runtime-url <URL>` instead.
+- No probes reach the browser: `grep -rl __patchstack_probes <browser output>` (`dist/`, `.next/static/`, `build/`) prints nothing.
+- You end with setup's summary (see "The message you end on").
+
+**To undo it:** `npx @patchstack/connect protect --remove`, then remove the dependency with the project's package manager (`npm uninstall @patchstack/connect`). See "Uninstalling".
+
+Plain HTML sites, hosted builders, platforms that block the CLI, workspaces and manual wiring are covered below.
 
 What to install is decided by the person whose project it is; this file describes what the commands do and why. For most projects the two parts that matter are "JS/Node applications — the usual path" and, for a site with no `package.json`, "Plain HTML sites". The rest is reference to look things up in.
 
