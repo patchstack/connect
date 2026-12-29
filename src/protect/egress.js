@@ -301,7 +301,7 @@ const REQUEST_BODY_HEADERS = [
   'content-length',
 ];
 
-function credentialHeaderNames(names = []) {
+export function credentialHeaderNames(names = []) {
   if (!Array.isArray(names)) throw new TypeError('redirectSensitiveHeaders must be a list of HTTP header names');
   const headers = new Set();
   for (const name of names) {

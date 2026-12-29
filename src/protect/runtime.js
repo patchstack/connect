@@ -27,7 +27,8 @@ import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
 import { drainAfterResponse, evaluateNodeRequest, fromNodeRequest, readRequestBody, shapeNodeRequest, unsupportedCharset } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
-import { installEgressGuard } from './egress.js';
+import { credentialHeaderNames, installEgressGuard } from './egress.js';
+import { parseCredentialOrigins } from './credential-origins.js';
 import { serviceFetch } from './unscreened-fetch.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
 import { renderBlockPage } from './block-page.js';
@@ -2620,7 +2621,10 @@ export async function createProtection(options = {}) {
     // Nothing is installed.
   } else if (options.egress) {
     // The outbound guard failing to install leaves the request screen in place: a protection that failed
-    // here would leave the guard templates passing every request through unscreened.
+    // here would leave the guard templates passing every request through unscreened. A configuration it
+    // refuses still fails the protection, before anything is installed.
+    credentialHeaderNames(options.redirectSensitiveHeaders);
+    parseCredentialOrigins(options.egressCredentialOrigins);
     try {
       protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
     } catch (err) {
