@@ -56,7 +56,7 @@ const SHAPES: Record<string, { file: string; source: string; probed: boolean }> 
   // Declared with an escape in its name: the same binding, also left as it is.
   'cjs-escaped-globalthis': {
     file: 'index.js',
-    source: "'use strict';\nconst globalThi\\u0073 = { Object: Object };\nexports.keys = function keys(o) { return globalThis.Object.keys(o).join(','); };\n",
+    source: "'use strict';\nconst globalThi\\u0073 = { Object: Object };\nexports.keys = function keys(o) { return globalThi\\u0073.Object.keys(o).join(','); };\n",
     probed: false,
   },
   // Destructured from an import: also left as it is.
@@ -161,6 +161,30 @@ describe('the probe prologue in files that declare its names', () => {
     }
   });
 
+  it('repairs no journaled file outside node_modules', () => {
+    const { dir, remove } = scratchDir('prologue-outside');
+    try {
+      writePackage(dir, 'esm-object', SHAPES['esm-object']!);
+      instrumentOnDisk(dir, { include: '*' });
+      const root = join(dir, 'node_modules');
+      // A journal line pointing out of node_modules, with a kept original under its hash.
+      const original = Buffer.from('exports.x = 1;\n');
+      const hash = createHash('sha256').update(original).digest('hex');
+      mkdirSync(join(root, DISK_JOURNAL_DIR, 'originals'), { recursive: true });
+      writeFileSync(join(root, DISK_JOURNAL_DIR, 'originals', `${hash}.gz`), gzipSync(original));
+      writeFileSync(join(root, DISK_JOURNAL_DIR, 'journal.ndjson'), `${JSON.stringify({ file: '../outside/x.js', hash, patchSites: true, returnProbes: false })}\n`, { flag: 'a' });
+      mkdirSync(join(dir, 'outside'), { recursive: true });
+      const outside = join(dir, 'outside', 'x.js');
+      const text = `${INSTRUMENTED_HEADER};${EARLIER_STUB};exports.x = 1;\n`;
+      writeFileSync(outside, text);
+
+      instrumentOnDisk(dir, { include: '*' });
+      expect(readFileSync(outside, 'utf8')).toBe(text);
+    } finally {
+      remove();
+    }
+  });
+
   it('updates an earlier stub in place where the kept original is gone', () => {
     const { dir, remove } = scratchDir('prologue-swap');
     try {
@@ -212,6 +236,17 @@ describe('the probe prologue in files that declare its names', () => {
         expect(readFileSync(outfile, 'utf8')).toContain(STUB_SOURCE);
         expect(JSON.parse(runNode([outfile], { cwd: dir }).trim())).toEqual(['mine', 2, 'a,b']);
       }
+    } finally {
+      remove();
+    }
+  });
+
+  it('a stub in a chunk that imports a binding named globalThis leaves that object alone', () => {
+    const { dir, remove } = scratchDir('prologue-import');
+    try {
+      writeFileSync(join(dir, 'other.mjs'), 'export const globalThis = {};\n');
+      writeFileSync(join(dir, 'chunk.mjs'), `import { globalThis } from './other.mjs';\n${STUB_SOURCE}\nconsole.log(Object.keys(Object.getOwnPropertyDescriptors(globalThis)).join(','));\n`);
+      expect(runNode([join(dir, 'chunk.mjs')]).trim()).toBe('');
     } finally {
       remove();
     }

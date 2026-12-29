@@ -35,7 +35,7 @@ export const PROVIDED_RUNTIME = Symbol.for(`@patchstack/connect.probeRuntime:${P
 // object, the stub does nothing and the file's probes stay dormant. The transform also leaves a file that
 // declares `globalThis` without probes.
 export const STUB_SOURCE =
-  '(function(){var g;try{g=globalThis}catch(e){return}if(!g||typeof g!="object")return;var O={}.constructor,o=O.prototype.hasOwnProperty,d=O.defineProperty,' +
+  '(function(){var g;try{g=globalThis}catch(e){return}if(!g||typeof g!="object"||g.globalThis!==g)return;var O={}.constructor,o=O.prototype.hasOwnProperty,d=O.defineProperty,' +
   'p=o.call(g,"__patchstack_probes")?g.__patchstack_probes:null;if(p&&typeof p=="object"&&p.v===2)return;' +
   'p={v:2,m:[],k:{},l:[],' +
   'r:function(k,c,x,f,n,h){k=""+k;var s=x+" "+c;if(o.call(this.k,k)){if(this.k[k]!==s)this.m.push([k,c,x,-1]);return}this.k[k]=s;' +
