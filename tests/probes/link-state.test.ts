@@ -3,7 +3,8 @@ import { runInThisContext } from 'node:vm';
 import { transformProbes } from '../../src/probes/transform.js';
 import { deactivateProbeRules } from '../../src/protect/probes/runtime.js';
 import { createProtection } from '../../src/protect/runtime.js';
-import { endStartupProbes, linkProbes, startProbeRules, stateHeader } from '../../src/protect/probes/link.js';
+import { endStartupProbes, linkProbes, startProbeRules } from '../../src/protect/probes/link.js';
+import { stateHeader } from '../../src/protect/probes/state.js';
 import { resetProbeGlobals } from './helpers.js';
 
 /** Instrument a CommonJS file of a package and evaluate it in this realm. */

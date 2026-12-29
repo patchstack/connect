@@ -219,5 +219,38 @@ export const PROBE_CONTRACT = /* @__PURE__ */ freeze({
     "maxTextLength": 65536,
     "maxStateKeys": 64,
     "minFromRequestLength": 8
+  },
+  "patch_ops": [
+    "delete",
+    "set",
+    "rename",
+    "rewrite",
+    "clamp",
+    "coerce",
+    "return",
+    "callback_error"
+  ],
+  "rewrite_steps": [
+    "lower",
+    "upper",
+    "trim",
+    "percent_decode",
+    "percent_encode",
+    "strip",
+    "collapse",
+    "cut_at",
+    "truncate",
+    "replace"
+  ],
+  "patch_limits": {
+    "maxOps": 4,
+    "maxSteps": 8,
+    "maxDeleteKeys": 64,
+    "maxValueLength": 1024,
+    "maxTextLength": 65536,
+    "maxReplaceMatches": 1000,
+    "maxCopyKeys": 1024,
+    "maxCopyLength": 65536,
+    "maxSummary": 256
   }
 });

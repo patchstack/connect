@@ -2,8 +2,7 @@
 import { probesSwitchedOff } from './core.js';
 import {
   configureLinks,
-  configureShared,
-  describeProbeEvent,
+  describeEvent,
   fault,
   linkTable,
   STARTUP_OWNER,
@@ -104,7 +103,7 @@ function applyStartupRules(ps, rules, mode) {
         const key = `${event.ruleId}\u0000${event.probe}`;
         if (event.unsafeConfiguration && !said.has(key) && said.size < 1000) {
           said.add(key);
-          console.warn(describeProbeEvent(event));
+          console.warn(describeEvent(event));
         }
       },
       error: () => {},

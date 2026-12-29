@@ -23,6 +23,7 @@ import { PROBE_CONTRACT } from './probe-contract.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
 import { instrumentedCodePresent, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
 import { PROVIDED_RUNTIME } from './stub.js';
+import { activationHeader, describeProbeEvent } from './state.js';
 
 export { instrumentedCodePresent, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff };
 
@@ -538,6 +539,16 @@ function siteArguments(site, args) {
   return out;
 }
 
+/**
+ * Whether a compiled rule may stop a call: a block rule, or a patch rule (a patch that stops at one of
+ * its limits, or a check that stops at a bound, blocks the call rather than let it run unchanged), in
+ * block mode and not held to reporting. `held` is the hold on every rule (`forceMonitor` in `configure`),
+ * for a caller that does not apply it itself. Every choice that depends on whether a rule may block (a
+ * request context, pausing a costly check, throwing) asks this, so a patch rule is never counted out.
+ */
+const canBlock = (compiled, held = false) =>
+  !held && compiled.mode === 'block' && !compiled.forceMonitor && (compiled.action === 'block' || compiled.action === 'patch');
+
 // Why an active rule runs on some loaded copies of its package only, and why one stays without a probe.
 const PARTIAL_REASON = 'a loaded copy of the package in range has no probe the rule matches';
 const SKIPPED_REASON = 'the build left the function it names without a probe (the probe map says why): target its caller, or build with trivialFunctions';
@@ -969,7 +980,9 @@ export function installProbeRuntime() {
     state.exit.clear();
     state.rules = [];
     for (const { rules } of state.owners.values()) state.rules.push(...rules);
-    state.enforcing = state.rules.filter((c) => c.action === 'block' && c.mode === 'block' && !c.forceMonitor).length;
+    // Rules that may block need a request around the calls they check (the hold on every rule is applied
+    // where a request starts, as it can change without a rebuild).
+    state.enforcing = state.rules.filter((c) => canBlock(c)).length;
     state.requestState = state.rules.filter((c) => c.usesRequest).length;
     // Before Node 24, AsyncLocalStorage tracks every promise once it has run, which slows each await about
     // threefold: with no rule that needs to know the request, it is switched off again (`run` switches it
@@ -1263,7 +1276,7 @@ export function installProbeRuntime() {
    */
   const patchCall = (compiled, q, args, self, ret, site, free, inconclusive, limit, frame) => {
     const request = frame?.request ?? null;
-    const enforcing = compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
+    const enforcing = canBlock(compiled, state.forceMonitor);
     let result = null;
     let error = null;
     let failedAtLimit = false;
@@ -1388,7 +1401,7 @@ export function installProbeRuntime() {
   const evaluate = (compiled, q, args, self, ret, site = null, free = true, shared = null) => {
     // A rule that enforces (a block or a patch, in block mode) is never paused or capped: that would let
     // costly input switch it off.
-    const enforces = compiled.mode === 'block' && (compiled.action === 'block' || compiled.action === 'patch') && !compiled.forceMonitor && !state.forceMonitor;
+    const enforces = canBlock(compiled, state.forceMonitor);
     // Only what can be capped is measured: the clock costs more than a cheap check.
     const timed = !enforces && compiled.costVaries;
     const started = timed ? clock() : 0;
@@ -1441,7 +1454,7 @@ export function installProbeRuntime() {
     else state.stats.violations++;
     if (compiled.patch !== null) return patchCall(compiled, q, args, self, ret, site, free, inconclusive, limit, frame);
     const decides = !inconclusive || compiled.blockInconclusive || (limit && compiled.blockLimited);
-    const enforcing = decides && compiled.action === 'block' && compiled.mode === 'block' && !compiled.forceMonitor && !state.forceMonitor;
+    const enforcing = decides && canBlock(compiled, state.forceMonitor);
     const outsideRequest = enforcing && blockStaysOutside(compiled, frame);
     const blocked = enforcing && !outsideRequest;
     if (outsideRequest) state.stats.notBlockedOutsideRequest++;
@@ -1744,8 +1757,7 @@ export function installProbeRuntime() {
       c.forceMonitor = options.forceMonitor === true;
       // Its first application is keyed by its id, and by whether it may change calls: a patch rule held to
       // reporting so far (a guard's shipped rules as it loads) is applied anew once it patches.
-      const changesCalls = (c.action === 'block' || c.action === 'patch') && c.mode === 'block' && !c.forceMonitor;
-      c.applied = changesCalls ? `${c.id}\u0000block` : c.id;
+      c.applied = canBlock(c) ? `${c.id}\u0000block` : c.id;
       // `heldAtStart`: the process started with these rules held (a guard applying the rules in its store
       // as it loads), so they count as applied from the start, before any package loaded.
       if (options.heldAtStart === true) state.firstApplied.set(c.applied, 0);
@@ -1763,9 +1775,9 @@ export function installProbeRuntime() {
     for (const { rules: list } of state.owners.values()) for (const c of list) inUse.add(c.test);
     for (const [signature, checked] of state.compiledChecks) if (!inUse.has(checked.test)) state.compiledChecks.delete(signature);
     rebuild();
-    if (!state.context && !state.blockOutsideRequests && !state.warnedNoContext && compiled.some((c) => c.action === 'block' && c.mode === 'block')) {
+    if (!state.context && !state.blockOutsideRequests && !state.warnedNoContext && compiled.some((c) => canBlock(c))) {
       state.warnedNoContext = true;
-      safeError(new Error('This runtime has no AsyncLocalStorage, so blocking probe rules only report.'));
+      safeError(new Error('This runtime has no AsyncLocalStorage, so probe rules only report where they would block.'));
     }
     return summary(owner, rejected);
   });
@@ -1774,6 +1786,10 @@ export function installProbeRuntime() {
     syncModules();
     return summary(owner, state.owners.get(owner)?.rejected ?? []);
   });
+  // The rule-state header a guard's rule fetch carries, and the line a probe event is logged as: written
+  // here, so a guard whose probes never load carries neither (see `state.js`).
+  define('activationHeader', activationHeader);
+  define('describeEvent', describeProbeEvent);
   // The instrumented packages loaded in this process, as `name@version`, sorted.
   define('coverage', function coverage() {
     syncModules();

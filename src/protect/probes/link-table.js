@@ -12,25 +12,12 @@ import { currentRegistry } from './stub.js';
 export const PROBE_CAPABILITY = PROBE_CONTRACT_VERSION;
 
 /** The activation state header stays well under common header size limits. */
-export const MAX_STATE_CHARS = 2048;
+const MAX_STATE_CHARS = 2048;
 
-/** One line for a probe event: what the rule did, to which call, and in which request. */
-export function describeProbeEvent(event) {
-  let verb = event.blocked ? 'blocked' : event.action === 'block' ? 'would block' : 'flagged';
-  if (event.inconclusive) verb = event.blocked ? 'blocked, as its check could not finish,' : 'could not finish checking, so let through,';
-  else if (event.action === 'patch') verb = event.patched ? 'patched' : event.patchError ? 'could not patch' : 'would patch (monitor mode)';
-  else if (event.unsafeConfiguration) verb = 'found an unsafe configuration passed to';
-  else if (event.outsideRequest) verb = 'flagged';
-  else if (event.action === 'block' && event.mode !== 'block') verb = 'would block (monitor mode)';
-  const where = event.request ? ` in ${event.request.method ?? '?'} ${event.request.path ?? '?'}` : '';
-  let why = event.outsideRequest ? ', outside a request it could answer, so not blocked' : '';
-  if (event.action === 'patch') {
-    if (event.patchError) why = `: ${event.patchError}; the call ran unchanged`;
-    else if (Array.isArray(event.changes) && event.changes.length > 0) {
-      why = `: ${event.changes.slice(0, 4).map((c) => `${c.op} ${c.at} ${c.before} -> ${c.after}`).join('; ')}`;
-    }
-  }
-  return `[patchstack] probe rule ${event.ruleId} ${verb} ${event.probe}${where}${why}`;
+/** One line for a probe event (see `state.js`): an event comes from the runtime, so it is installed. */
+export function describeEvent(event) {
+  const ps = probeRuntime({ load: false });
+  return typeof ps?.describeEvent === 'function' ? ps.describeEvent(event) : `[patchstack] probe rule ${event.ruleId} ${event.probe}`;
 }
 
 /**
