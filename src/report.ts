@@ -296,6 +296,8 @@ export function summaryClosingLine(connected: boolean, link: string | null): str
 export interface SummaryOptions {
   /** The widget tag is on the page, so the summary says where to see it. */
   widgetOnPage: boolean;
+  /** This run left the widget out of a new project that has a page for it, so the summary offers it. */
+  offerWidget?: boolean;
   /** Where the person sees this site in their dashboard, once it is connected. */
   dashboardUrl: string | null;
   /** The host of the endpoint this run used, when it is not Patchstack's own. */
@@ -385,6 +387,7 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   }
 
   if (options.widgetOnPage) lines.push("**Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page.", '');
+  else if (options.offerWidget === true) lines.push(WIDGET_OFFER, '');
   // A fact about the app, not a step: the ones that matter here are what protection does not cover.
   for (const item of report.missing.filter((entry) => entry.note === true && entry.key !== 'runtime-protection')) {
     lines.push(item.plain?.text ?? item.text, '');
@@ -415,6 +418,10 @@ function worstFound(summary: PackageSummary): string {
   if (worst.key === 'no_impact') return found.length === 1 ? ' (none exploitable)' : '';
   return ` (${worst.count} ${worst.label.toLowerCase()})`;
 }
+
+/** Says who sees it, because the person decides for their visitors too. AGENT-INSTALL.md gives the same line. */
+export const WIDGET_OFFER =
+  '**Optional:** say **add the widget** to show the Patchstack widget on your page. On your live site, visitors can use it to report a security issue.';
 
 /** What connecting turns on, in the summary's next step: the guard's hardening, secret-exposure and live vulnerability rules. */
 const PROTECTS = 'protect your live app from common attacks, secret leaks and future vulnerabilities';

@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { readBuildStamp } from '../src/build-id.js';
 import { activationResponse } from '../src/protect/activation.js';
-import { BUILDER_SAVED_CHECK, SUMMARY_INTRO } from '../src/report.js';
+import { BUILDER_SAVED_CHECK, SUMMARY_INTRO, WIDGET_OFFER } from '../src/report.js';
 
 /**
  * The published `bin` has to actually run, invoked the way npm invokes it.
@@ -1088,6 +1088,10 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             expect(setup).toContain(' ✔ Patchstack installed');
             expect(setup).toContain(`/monitor/claim?site=${SITE}`);
             expect(setup).toContain('npx @patchstack/connect widget');
+            expect(setup.slice(setup.indexOf('──── Summary ────'))).toContain(WIDGET_OFFER);
+            expect(readFileSync(path.join(dir, 'index.html'), 'utf8')).not.toContain('patchstack-widget');
+            // Offered once: a later run finds a project that has already been asked.
+            expect(await run(dir, server.endpoint, ['setup'], CONCISE)).not.toContain(WIDGET_OFFER);
             expect(setup).not.toMatch(/attack-surface|rule lookup/i);
             // Run outside a terminal, as an assistant runs it: the message to pass on comes last.
             expect(setup).toContain(SUMMARY_INTRO + '\n──── Summary ────\n```\n████████  P A T C H S T A C K\n▄▄▄▄▀▀▀▀\n```\n\n### 🛡️ Checked ');
@@ -1234,6 +1238,21 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           }
         });
 
+        it('does not offer the widget to a project with no page to put it on', async () => {
+          const server = await acceptingServer();
+          const dir = freshProject();
+          try {
+            rmSync(path.join(dir, 'index.html'));
+            const setup = await run(dir, server.endpoint, ['setup'], CONCISE);
+
+            expect(setup).toContain('──── Summary ────');
+            expect(setup).not.toContain(WIDGET_OFFER);
+          } finally {
+            await server.close();
+            rmSync(dir, { recursive: true, force: true });
+          }
+        });
+
         it('adds the widget when setup is asked for it', async () => {
           const server = await acceptingServer();
           const dir = freshProject();
@@ -1243,6 +1262,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
             expect(readFileSync(path.join(dir, 'index.html'), 'utf8')).toContain('patchstack-widget');
             expect(readConfig(dir).widget).toBe(true);
             expect(setup).not.toContain('npx @patchstack/connect widget');
+            expect(setup).not.toContain(WIDGET_OFFER);
           } finally {
             await server.close();
             rmSync(dir, { recursive: true, force: true });
