@@ -21,7 +21,7 @@
 // an entry's static imports before the guard runs). Once the entry has run, the packages that loaded
 // before the hooks and carry no probes are counted (`preloaded=N` in the probe coverage) and named in one
 // line of the log, and the probe self-test says `partial`. Never throws: a server starts whatever happens here.
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -285,16 +285,17 @@ function noteRulePackages(names: unknown, dir: string): number {
     if (fresh.length > 0) {
       for (const name of fresh) rulePackages.add(name);
       addProbePackages(fresh);
-      // Written only when the set grew, through a temporary file and a rename, so a reader never sees
-      // half of it. Nothing is ever taken out: a package no rule targets any more stays instrumented.
+      // Written only when the set grew, merged with what is on disk (other processes, other apps sharing
+      // the temporary folder), through a temporary file and a rename, so a reader never sees half of it.
+      // Nothing is ever taken out: a package no rule targets any more stays instrumented.
+      const file = rulePackagesFile(dir);
+      const temporary = `${file}.${process.pid}.tmp`;
       try {
         mkdirSync(loadTimeCacheDir(dir), { recursive: true });
-        const file = rulePackagesFile(dir);
-        const temporary = `${file}.${process.pid}.tmp`;
-        writeFileSync(temporary, JSON.stringify([...rulePackages].sort()));
+        writeFileSync(temporary, JSON.stringify([...new Set([...readRulePackages(dir), ...rulePackages])].sort()));
         renameSync(temporary, file);
       } catch {
-        // Kept for this process only.
+        rmSync(temporary, { force: true }); // kept for this process only
       }
     }
     const targeted = new Set(list);
