@@ -466,7 +466,8 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
         && (!param.type || param.type.getText(sf) === 'Request')) {
       last.push({ start: param.getStart(sf), end: param.end, text: '' });
     }
-    if (restore.async === false) {
+    // An `await` added to the handler's own body since keeps it async.
+    if (restore.async === false && !awaits(ts, fn)) {
       const keyword = fn.modifiers?.find((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
       if (keyword) last.push({ start: keyword.getStart(sf), end: keyword.end + 1, text: '' });
     }
@@ -493,6 +494,16 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
   source = apply(source, last);
   if (/\b(?:psRequest|psProtection|psBlocked|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse|forwardPatchstackScreened)\b/.test(source)) return null;
   return parse(ts, file, source) ? source : null;
+}
+
+/** Whether `fn`'s own body awaits: an `await`, or a `for await`, outside the functions nested in it. */
+function awaits(ts: typeof tsType, fn: tsType.FunctionLikeDeclaration): boolean {
+  const visit = (node: tsType.Node): boolean => {
+    if (ts.isAwaitExpression(node) || (ts.isForOfStatement(node) && node.awaitModifier !== undefined)) return true;
+    if (ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+    return ts.forEachChild(node, visit) ?? false;
+  };
+  return fn.body !== undefined && (ts.forEachChild(fn.body, visit) ?? false);
 }
 
 /** The middleware `protect` writes where a Next.js 16 app has none, before it is wired. */

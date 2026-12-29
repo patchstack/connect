@@ -147,6 +147,37 @@ describe('protect --remove', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  it.each([
+    ['an await of its own keeps it async', '  await Promise.resolve();', 'export async function middleware(request: Request) {'],
+    ['an await in a function nested in it does not', '  const later = async () => { await Promise.resolve(); };', 'export function middleware(request: Request) {'],
+  ])('restores a sync middleware handler protect made async: %s', (_name, added, signature) => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '15.3.0', react: '19.0.0' } }, null, 2)}\n`,
+      'middleware.ts': [
+        "import { NextResponse } from 'next/server';",
+        '',
+        'export function middleware(request: Request) {',
+        '  return NextResponse.next();',
+        '}',
+        '',
+        "export const config = { matcher: ['/api/:path*'] };",
+        '',
+      ].join('\n'),
+    });
+    runProtect(dir, { probes: false });
+    const file = join(dir, 'middleware.ts');
+    const wired = readFileSync(file, 'utf8');
+    expect(wired).toContain('export async function middleware(');
+    // Added since, in the handler's own body.
+    writeFileSync(file, wired.replace('  return forwardPatchstackScreened(await (NextResponse.next())', `${added}\n$&`));
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    const restored = readFileSync(file, 'utf8');
+    expect(restored).toContain(`${signature}\n${added}\n  return NextResponse.next();`);
+    expect(restored).not.toContain('patchstack');
+  });
+
   it('gives a Hono TypeScript app back as it was: tsconfig, the guard, and its compiled copy in dist', () => {
     quiet();
     const tsconfig = '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "NodeNext",\n    "strict": true,\n    "outDir": "dist",\n    "rootDir": "src"\n  }\n}\n';
