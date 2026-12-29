@@ -15,8 +15,8 @@ import type { Config, PatchstackError } from './types.js';
  *
  * npm, pnpm, Yarn and `bun run` name the running script in `npm_lifecycle_event`; a direct invocation
  * carries a different name (`npx`, or the bin's own name under Bun) or none at all. Bun does not set it
- * for install-time scripts, so a `postinstall` hook under `bun install` is not recognised and fails
- * closed. The variable is inherited by child processes, so a direct run from inside a build's process
+ * for install-time scripts; those are recognised by Bun's user agent instead (see reportTrigger). The
+ * variable is inherited by child processes, so a direct run from inside a build's process
  * tree counts as a hook too — the error is still printed, so what that costs is an exit code, not silence.
  */
 export function isInstallOrBuildHook(env: NodeJS.ProcessEnv = process.env): boolean {

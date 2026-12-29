@@ -389,9 +389,8 @@ choices and wait for theirs:
   a hosted workspace; on their own machine a scan reports `local` by itself. They then bring the changes
   back the same way. `.patchstackrc.local.json` stays behind: it holds the API key and is git-ignored. If
   the builder's own install or build cannot reach Patchstack, the scan steps `setup` added print the error
-  and let it continue, so the app still builds and only that build's report is missing. The exception is a
-  builder that installs with `bun install`: there the `postinstall` scan fails the install, so remove that
-  one script before bringing the changes back.
+  and let it continue, so the app still builds and only that build's report is missing; that includes the
+  `postinstall` scan under `bun install`.
 - **Add only the Patchstack Connector.** The person creates an "AI-built" site in the Patchstack
   dashboard and gives you its site ID or widget snippet, and you add the tag as in steps 2 and 3 of
   "Plain HTML sites", in the app's root HTML shell or layout. Add the tag only, with no production marker

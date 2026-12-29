@@ -22,6 +22,14 @@ describe('reportTrigger', () => {
     expect(reportTrigger({ npm_lifecycle_event: event })).toBe('build');
   });
 
+  it('reads a script `bun install` runs, which names no event, as an install', () => {
+    const bun = { npm_config_user_agent: 'bun/1.3.14 npm/? node/v24.3.0 darwin arm64', npm_package_json: '/app/package.json' };
+    expect(reportTrigger(bun)).toBe('install');
+    // `bunx` and `bun run` name their event; a run outside a package names no package.json.
+    expect(reportTrigger({ ...bun, npm_lifecycle_event: 'bunx' })).toBe('other');
+    expect(reportTrigger({ npm_config_user_agent: bun.npm_config_user_agent })).toBe('other');
+  });
+
   it('reads a direct run or any other script as other', () => {
     expect(reportTrigger({})).toBe('other');
     expect(reportTrigger({ npm_lifecycle_event: 'npx' })).toBe('other');
