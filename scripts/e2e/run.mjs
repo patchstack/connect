@@ -103,7 +103,9 @@ try {
   );
 
   // protect, and the lines it prints to add by hand where it does not wire the guard itself.
-  const protect = run('npx', ['--no-install', 'patchstack-connect', 'protect']);
+  // Where it does not wire the guard itself, protect lists the steps and exits 1; they are done below.
+  const protect = run('npx', ['--no-install', 'patchstack-connect', 'protect'], { allowFail: Boolean(app.guard) });
+  if (protect.status !== 0 && !(app.guard && protect.status === 1)) throw Object.assign(new Error('protect failed'), { output: protect.text.slice(-4000) });
   results.protect = 'ok';
   if (app.guard) {
     const guard = ['patchstack/guard.js', 'src/patchstack/guard.js', 'patchstack/guard.ts', 'src/patchstack/guard.ts'].find((file) => existsSync(join(dir, file)));
