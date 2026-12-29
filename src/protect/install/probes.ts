@@ -465,8 +465,38 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     // wrangler bundles node_modules on every deploy: its own build command instruments them first.
     ...(worker && include !== null && deploysWorker(cwd) ? [wireWranglerBuild(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
+    // Their documented deploy copies the build and makes a production install beside it, where no build runs
+    // and their guards install no load-time hooks: the install instruments too.
+    ...(include !== null && !pnp && INSTALL_TOO.has(stack) ? [wireInstallStep(cwd, include)] : []),
   ];
   return mergeWirings(parts);
+}
+
+/** Stacks whose deploy can be a fresh production install beside the copied build (`npm ci --omit dev`). */
+const INSTALL_TOO = new Set(['sveltekit', 'react-router', 'astro']);
+
+/**
+ * `probes instrument` in the postinstall script as well as the build: a production install made where the
+ * build output is deployed (`npm ci --omit dev`) runs no build. Never fails the install. Kept where a
+ * postinstall step is there already.
+ */
+function wireInstallStep(cwd: string, include: string): ProbeWiring {
+  const pkg = readPackageJson(cwd);
+  const scripts = (pkg?.data.scripts ?? {}) as Record<string, unknown>;
+  if (!pkg || (scripts.postinstall !== undefined && typeof scripts.postinstall !== 'string')) return { changed: [], hint: null };
+  const postinstall = scripts.postinstall as string | undefined;
+  if (postinstall !== undefined && NAMES_INSTRUMENT.test(postinstall)) return { changed: [], hint: null };
+  const base = instrumentCommand(include);
+  if (postinstall === undefined || postinstall.trim() === '') scripts.postinstall = `${base}${MISSING_COMMAND}`;
+  else {
+    const after = stepAfter(postinstall, `(${base}${MISSING_COMMAND})`, base);
+    if (after === null) return { changed: [], hint: null };
+    scripts.postinstall = `${postinstall} && ${after}`;
+  }
+  pkg.data.scripts = scripts;
+  writePackageJson(cwd, pkg);
+  log(`added \`${base}\` to package.json postinstall script, for a production install where no build runs`);
+  return { changed: ['package.json'], hint: null };
 }
 
 /**
