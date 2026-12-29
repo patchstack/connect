@@ -805,10 +805,20 @@ export async function installEgressGuard({
   // Node refreshes only when told to. So after patching, and again after restoring, the builtin ESM
   // exports are synced — which updates those bindings wherever they were imported, including before
   // this ran.
+  // A polyfilled `node:module` (some Workers presets) may throw from it ("not implemented"): there is then
+  // nothing to sync, and the patch stands for `require` and default imports.
   let syncBuiltins = () => {};
   try {
     const { syncBuiltinESMExports } = await import('node:module');
-    if (typeof syncBuiltinESMExports === 'function') syncBuiltins = syncBuiltinESMExports;
+    if (typeof syncBuiltinESMExports === 'function') {
+      syncBuiltins = () => {
+        try {
+          syncBuiltinESMExports();
+        } catch {
+          /* not implemented on this runtime */
+        }
+      };
+    }
   } catch {
     /* no node:module on this runtime — nothing to sync */
   }

@@ -1268,12 +1268,22 @@ export async function createProtection(options = {}) {
   const screenFetchRequest = async (request, hostArgs = []) => {
     let result;
     let shaped;
+    // What runs before the screen (the activation answer, a due rule refresh) failing is reported, and the
+    // request is screened all the same.
     try {
       const activated = await answerActivation(request);
       if (activated) return {blocked:activated, client:undefined};
+    } catch (err) {
+      notify(onError, err, 'onError');
+    }
+    try {
       const refresh = requestRefresher?.check(Boolean(request?.headers?.get?.(SYNC_HEADER)));
       if (refresh?.wait) await refresh.promise;
       else if (refresh) hostWaitUntil(request, hostArgs)?.(refresh.promise);
+    } catch (err) {
+      notify(onError, err, 'onError');
+    }
+    try {
       await noteLive(request);
       shaped = await fromFetchRequest(request, {
         peer: peerOf(request, hostArgs),
@@ -2478,8 +2488,9 @@ export async function createProtection(options = {}) {
         // content-encoded body is decoded first, the cap counting decoded bytes.
         readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
+            // The body could not be read: the rest of the request is screened without it.
             notify(onError, err, 'onError');
-            probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
+            screenNodeRequest(req, res, next, '', undefined, true);
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
@@ -2595,7 +2606,13 @@ export async function createProtection(options = {}) {
   if (egressOff) {
     // Nothing is installed.
   } else if (options.egress) {
-    protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
+    // The outbound guard failing to install leaves the request screen in place: a protection that failed
+    // here would leave the guard templates passing every request through unscreened.
+    try {
+      protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
+    } catch (err) {
+      notify(onError, new Error(`Patchstack: outbound calls are not screened, the outbound guard could not be installed (${err?.message ?? err})`), 'onError');
+    }
   } else if (options.egress === undefined) {
     let installing = null;
     let uninstall = null;
