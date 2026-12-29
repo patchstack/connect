@@ -241,6 +241,9 @@ describe('what counts as the generic guard being wired', () => {
       'src/server.ts': ['import http from "node:http";', 'import { getProtection } from "./patchstack/guard";', 'getProtection();', 'http.createServer((req, res) => res.end("ok")).listen(3000);', ''].join('\n'),
     });
     expect(genericVerify(startupOnly).wired).toBe(false);
+    // The printed import paths are relative paths, which an import resolves; a bare one names a package.
+    expect(plan).toMatch(/import from "\.\/src\/patchstack\/guard/);
+    expect(genericVerify(startupOnly).checks.find((check) => check.label === 'guard imported and called in a server entry')?.hint).toContain('from "./src/patchstack/guard');
   });
 
   it('gives a Deno project the ES module guard, and is satisfied by the Deno.serve snippet the plan prints', () => {

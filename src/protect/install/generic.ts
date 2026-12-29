@@ -198,7 +198,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     'Finish by wiring it into your server (pick the one that fits):',
     // The specifier is the one this project's loader resolves — a bare path is right for a compiler and
     // wrong for `require()`, which never guesses `.cjs`.
-    `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "${dir}/${target.specifier}"`,
+    `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "./${dir}/${target.specifier}"`,
     ...(denoProject(cwd)
       ? [
         `  • Deno.serve:       Deno.serve(protectFetch(yourHandler))                  // import from "./${dir}/${target.specifier}"`,
@@ -442,7 +442,7 @@ export function genericVerify(cwd: string): VerifyResult {
       {
         label: 'guard imported and called in a server entry',
         ok: imported,
-        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
+        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
       },
       ...(workerEnv.length > 0
         ? [{ label: "the Worker's process.env carries the guard's settings", ok: false, optional: true, hint: workerEnv.map((line) => line.trim()).join(' ').replace(/^Warning: /, '') }]
