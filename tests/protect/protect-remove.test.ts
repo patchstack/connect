@@ -291,6 +291,42 @@ describe('protect --remove', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  describe('TanStack Start deployed as a Cloudflare Worker', () => {
+    const VITE = 'import { defineConfig } from "vite";\nimport { cloudflare } from "@cloudflare/vite-plugin";\nimport { tanstackStart } from "@tanstack/react-start/plugin/vite";\nexport default defineConfig({ plugins: [cloudflare({ viteEnvironment: { name: "ssr" } }), tanstackStart()] });\n';
+    const WRANGLER = (main: string) => `{\n\t"name": "app",\n\t"main": "${main}",\n\t"compatibility_flags": ["nodejs_compat"]\n}\n`;
+    const workerApp = (files: Record<string, string> = {}) => project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' } }, null, 2)}\n`,
+      'node_modules/@tanstack/react-start/package.json': JSON.stringify({ name: '@tanstack/react-start', exports: { './package.json': './package.json', './server-entry': { import: './server.js' } } }),
+      'vite.config.ts': VITE,
+      'wrangler.jsonc': WRANGLER('@tanstack/react-start/server-entry'),
+      ...files,
+    }, { typescript: true });
+
+    it('gives wrangler.jsonc back with the entry protect created', () => {
+      quiet();
+      const dir = workerApp();
+      const before = tree(dir);
+      expect(runProtect(dir, { probes: false }).status).toBe('wired');
+      expect(readFileSync(join(dir, 'wrangler.jsonc'), 'utf8')).toBe(WRANGLER('./src/server.ts'));
+      const removal = removeProtection(dir);
+      expect(removal.manual).toEqual([]);
+      expect(removal.changed).toContain('wrangler.jsonc');
+      expect(tree(dir)).toEqual(before);
+    });
+
+    it('lists the `main` change where the server entry is the app\'s own', () => {
+      quiet();
+      const entry = "import handler, { createServerEntry } from '@tanstack/react-start/server-entry';\nimport { withErrors } from './errors';\n\nexport default createServerEntry({ fetch: withErrors(handler.fetch.bind(handler)) });\n";
+      const dir = workerApp({ 'src/server.ts': entry });
+      expect(runProtect(dir, { probes: false }).status).toBe('wired');
+      expect(readFileSync(join(dir, 'wrangler.jsonc'), 'utf8')).toBe(WRANGLER('./src/server.ts'));
+      const removal = removeProtection(dir);
+      expect(readFileSync(join(dir, 'src/server.ts'), 'utf8')).toBe(entry);
+      expect(readFileSync(join(dir, 'wrangler.jsonc'), 'utf8')).toBe(WRANGLER('./src/server.ts'));
+      expect(removal.manual).toEqual(['wrangler.jsonc: `main` runs src/server.ts; protect set it there in place of `@tanstack/react-start/server-entry`: set it back if that was the Worker\'s entry before']);
+    });
+  });
+
   it('gives a Hono TypeScript app back as it was: tsconfig, the guard, and its compiled copy in dist', () => {
     quiet();
     const tsconfig = '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "NodeNext",\n    "strict": true,\n    "outDir": "dist",\n    "rootDir": "src"\n  }\n}\n';

@@ -17,7 +17,7 @@ import { EDITS_FILE, readEdits, readRulesRecord, RULES_RECORD, rulesDigest, upda
 import { stripComments } from './source-scope.js';
 import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from '../../own-scripts.js';
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
-import { unwireTanstackEntry } from './adapters/tanstack.js';
+import { unwireTanstackEntry, unwireWorkerMain } from './adapters/tanstack.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
 import { nextRouteFiles } from './adapters/next.js';
@@ -299,6 +299,7 @@ export function removeProtection(cwd: string): RemovalResult {
   // The app's own files: the wiring comes out first, so the files it pointed at can go after.
   // The guards a file still imports after its wiring came out, and the files that do.
   const referenced = new Map<string, string[]>();
+  let ownTanstackEntry = false;
   for (const file of files) {
     if (!SOURCE.test(file) || [...guardFiles].includes(file) || /(^|\/)patchstack\.next\.[jt]s$/.test(file)) continue;
     const full = join(cwd, file);
@@ -329,7 +330,10 @@ export function removeProtection(cwd: string): RemovalResult {
         result.removed.push(file);
         continue;
       }
-      if (entry) next = entry.source;
+      if (entry) {
+        next = entry.source;
+        ownTanstackEntry = true;
+      }
     }
     const seam = SEAMS.find((s) => s.files.includes(file) && source.includes(s.marker));
     if (seam) {
@@ -486,6 +490,10 @@ export function removeProtection(cwd: string): RemovalResult {
       result.removed.push(`${out}/${dir}`);
     }
   }
+  // A Worker's wrangler `main`, which protect pointed at TanStack Start's server entry.
+  const worker = unwireWorkerMain(cwd, ownTanstackEntry);
+  if (worker.changed) result.changed.push(worker.changed);
+  if (worker.manual) result.manual.push(worker.manual);
   const cache = join(cwd, 'node_modules', '.cache', 'patchstack-probes');
   if (lstatSafe(cache)) {
     rmSync(cache, { recursive: true, force: true });

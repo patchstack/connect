@@ -231,6 +231,23 @@ export function unwireTanstackEntry(ts: Compiler, source: string): { source: str
   return { source: plain, created: plain === DEFAULT };
 }
 
+/**
+ * On removal: a Cloudflare Worker whose wrangler `main` runs the managed entry, which `protect` set there in
+ * place of the package entry. Where the entry is gone (protect created it, and removal deleted it), `main`
+ * goes back to the package entry; where it is the app's own (`ownEntry`, unwrapped by this removal), the
+ * change is a manual step, since `main` may have named it before.
+ */
+export function unwireWorkerMain(cwd: string, ownEntry: boolean): { changed?: string; manual?: string } {
+  const worker = workerEntry(cwd, viteConfigs(cwd));
+  if (!worker?.main || !runsManagedEntry(worker.main.value)) return {};
+  if (!existsSync(join(cwd, ENTRY))) {
+    const config = read(join(cwd, worker.file));
+    writeProjectFileSync(cwd, join(cwd, worker.file), config.slice(0, worker.main.start) + JSON.stringify(PACKAGE_ENTRY) + config.slice(worker.main.end));
+    return { changed: worker.file };
+  }
+  return ownEntry ? { manual: `${worker.file}: \`main\` runs ${ENTRY}; protect set it there in place of \`${PACKAGE_ENTRY}\`: set it back if that was the Worker's entry before` } : {};
+}
+
 /** Whether the entry builds its own Patchstack protection rather than importing the managed guard. */
 function ownProtection(source: string): boolean {
   return /['"]@patchstack\/connect(?:\/protect)?['"]/.test(source);
