@@ -10,7 +10,8 @@ import { scriptChain, scriptCommand } from '../../../architecture.js';
 import type { Adapter } from '../types.js';
 
 const SPEC: RegisterSpec = {
-  appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:fastify|Fastify)\(/,
+  // `fastify(…)`, or `require('fastify')(…)` (with the string's contents blanked where the source is read masked).
+  appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:fastify|Fastify|require\(\s*(['"])(?:fastify|\u0001{7})\2\s*\))\s*\(/,
   guardTemplate: 'fastify-plugin.ts',
   guardTemplateEsm: 'fastify-plugin.js',
   guardTemplateCjs: 'fastify-plugin.cjs',

@@ -466,6 +466,22 @@ describe('Fastify adapter', () => {
     return dir;
   }
 
+  it('recognises an app made by calling the required module: require(\'fastify\')()', () => {
+    const dir = tmp('ps-fastify-require-');
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', dependencies: { fastify: '^5.0.0' } }));
+      writeFileSync(path.join(dir, 'server.js'), "const fastify = require('fastify')({ logger: true });\nfastify.get('/', async () => 'ok');\nfastify.listen({ port: 3000 });\n");
+      const res: any = runProtect(dir);
+      expect(res).toMatchObject({ status: 'wired', adapter: 'fastify' });
+      const server = read(dir, 'server.js');
+      expect(server).toContain('fastify.register(patchstackFastify);');
+      expect(server.indexOf("require('fastify')")).toBeLessThan(server.indexOf('fastify.register(patchstackFastify)'));
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('scaffolds the plugin and registers app.register(patchstackFastify) after the fastify() app', () => {
     const dir = fastifyApp();
     try {
