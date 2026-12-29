@@ -448,7 +448,8 @@ function guardIsImported(cwd: string, guardPath: string): boolean {
   const guardDir = dirname(guardPath);
   const packageIsModule = packageIsEsm(cwd);
   const nodeTs = nodeRunsTypeScript(cwd);
-  const root = existsSync(join(cwd, 'src')) ? join(cwd, 'src') : cwd;
+  // From the project root: a server outside src/ (server/, api/) is the app's too.
+  const root = cwd;
   let found = false;
   const walk = (d: string, depth: number): void => {
     if (found || depth > 8) return;

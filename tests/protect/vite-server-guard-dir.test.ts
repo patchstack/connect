@@ -58,4 +58,16 @@ describe('a Vite app with an Express server in one package', () => {
     expect(existsSync(join(dir, 'patchstack/guard.js'))).toBe(true);
     expect(existsSync(join(dir, 'server/patchstack'))).toBe(false);
   });
+
+  it('finds a guard wired by hand into a Hono server beside src/', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const server = "import { serve } from '@hono/node-server';\nimport { Hono } from 'hono';\n\nconst app = new Hono();\napp.get('/api/items', (c) => c.json([]));\n\nserve({ fetch: app.fetch, port: 3000 });\n";
+    const dir = app({ ...files, 'package.json': JSON.stringify({ name: 'shop', type: 'module', scripts: { build: 'vite build', start: 'node server/index.js' }, dependencies: { hono: '^4.0.0', '@hono/node-server': '^1.0.0', react: '^18.3.0' }, devDependencies: { vite: '^5.4.0' } }, null, 2), 'server/index.js': server });
+    runProtect(dir, { probes: false });
+    expect(existsSync(join(dir, 'server/patchstack/guard.js'))).toBe(true);
+    expect(runVerify(dir).wired).toBe(false);
+    // Wired as the plan protect printed says.
+    writeFileSync(join(dir, 'server/index.js'), `import { protectFetch } from './patchstack/guard.js';\n${server.replace('fetch: app.fetch,', 'fetch: protectFetch(app.fetch.bind(app)),')}`);
+    expect(runVerify(dir).wired).toBe(true);
+  });
 });
