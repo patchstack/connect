@@ -49,6 +49,13 @@ describe.skipIf(!existsSync(cli))('protect, where it wires nothing', () => {
     const run = protect(dir);
     expect(run.status, run.stdout).toBe(1);
     expect(run.stdout).toContain('the guard is not wired into the server yet ✗');
+    // Wired by hand as the plan says: `--check` passes, and so does every later run.
+    writeFileSync(join(dir, 'server.js'), "const { patchstackKoa } = require('./patchstack/guard.cjs');\nconst Koa = require('koa');\nconst app = new Koa();\napp.use(patchstackKoa);\napp.listen(3000);\n");
+    const check = spawnSync(process.execPath, [cli, 'protect', '--check'], { cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' } });
+    expect(check.status, check.stdout).toBe(0);
+    const again = protect(dir);
+    expect(again.status, again.stdout).toBe(0);
+    expect(again.stdout).not.toContain('the guard is not wired into the server yet');
   });
 
   it('exits 0 where it wired the guard', () => {

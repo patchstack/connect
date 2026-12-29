@@ -1566,8 +1566,10 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       for (const line of probeSetupLines(process.cwd(), instrumentedOnDisk(process.cwd()))) console.log(line);
     }
     // Nothing wired into the server: the steps printed above are still to do, so this is not a success.
-    // An app with no server found at all is not that: it only gets the files, for when it has one.
-    if (result.status === 'scaffolded' && !(result.plan.includes('Could not locate a server entry') && !serverFound(process.cwd()))) {
+    // An app with no server found at all is not that: it only gets the files, for when it has one. Nor is
+    // a guard wired by hand, which `--check` passes: the scaffold is reported again on every run.
+    if (result.status === 'scaffolded' && !(result.plan.includes('Could not locate a server entry') && !serverFound(process.cwd()))
+      && !runVerify(process.cwd()).wired) {
       if (result.adapter !== 'generic' && result.plan.trim() !== '') console.log(`patchstack protect: to finish by hand:\n${result.plan}`);
       console.log('patchstack protect: the guard is not wired into the server yet ✗ — finish the steps above, then run `npx @patchstack/connect protect --check`');
       return 1;
