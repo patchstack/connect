@@ -276,10 +276,16 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
       : fn.getStart(sf);
     edits.push({ start, end: start, text: 'async ' });
   }
+  // What the composition changed that its removal cannot read back from the code: recorded on the marker line.
+  const restore = {
+    ...(isAsync ? {} : { async: false }),
+    ...(scope.edits.length ? { matcher: source.slice(scope.edits[0]!.start, scope.edits[0]!.end) } : {}),
+  };
+  const marker = Object.keys(restore).length ? `${NEXT_MARKER} restore=${JSON.stringify(restore)}` : NEXT_MARKER;
   const scopeCheck = scope.tests.length
     ? `  if (!${JSON.stringify(scope.tests)}.some(pattern => new RegExp(pattern).test(new URL(${request}.url).pathname))) return${marked ? ` ${forward('undefined', request)}` : ''};\n`
     : '';
-  edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, NEXT_MARKER, false) + scopeCheck + PROBE_OPEN });
+  edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, marker, false) + scopeCheck + PROBE_OPEN });
   // Every way out of the middleware passes on the screened marker, so the route handler does not screen again.
   const visit = (node: tsType.Node) => {
     if (ts.isFunctionLike(node)) return;
@@ -380,3 +386,113 @@ export function nextSourceWired(ts: Compiler, file: string, source: string, guar
   }
   return true;
 }
+
+const WIRED_NAMES = new Set(['forwardPatchstackScreened', 'getPatchstackProtection', 'screenPatchstackRequest', 'screenPatchstackResponse']);
+const PRELUDE_RE = /^\n {2}\/\/ #region patchstack-next-(?:composed|route)([^\n]*)\n {2}const psProtection = await getPatchstackProtection\(\);\n {2}const psBlocked = psProtection && await [^\n]*;\n {2}if \(psBlocked\) return psBlocked;\n {2}\/\/ #endregion\n/;
+const SCOPE_RE = /^ {2}if \(!\[[^\n]*\]\.some\(pattern => [^\n]*\n/;
+const OPEN_RE = /^ {2}const psHandle = async \(\) => \{\n/;
+const CLOSE_RE = / {2}\};\n {2}return psProtection \? psProtection\.probeRequest\(\w+, psHandle\) : psHandle\(\);\n$/;
+const FALL_RE = / {2}return forwardPatchstackScreened\(undefined, \w+, psProtection\);\n$/;
+
+/**
+ * The source as it was before `composeNextMiddleware` or `composeNextRoute` wired it; null when the file holds
+ * wiring in a shape this cannot take back exactly (edited since, or a matcher an older version replaced).
+ */
+export function unwireNextSource(ts: Compiler, file: string, source: string, route: boolean): string | null {
+  let sf = parse(ts, file, source);
+  if (!sf) return null;
+  const names = route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']);
+  // The managed prelude, the probe-request wrapper and the fall-through return, per handler.
+  const edits: Edit[] = [];
+  const restores: Array<{ fn: number; async?: boolean; matcher?: string }> = [];
+  for (const fn of handlers(ts, sf, names)) {
+    const body = fn.body;
+    if (!body || !ts.isBlock(body)) continue;
+    const start = body.getStart(sf) + 1;
+    let inner = source.slice(start, body.end - 1);
+    const head = PRELUDE_RE.exec(inner);
+    if (!head) continue;
+    const info = /^ restore=(.*)$/.exec(head[1]!);
+    if (head[1] && !info) return null;
+    let restore: { async?: boolean; matcher?: string } = {};
+    try { if (info) restore = JSON.parse(info[1]!); } catch { return null; }
+    restores.push({ fn: fn.getStart(sf), ...restore });
+    inner = inner.slice(head[0].length);
+    for (let i = 0; i < 2; i++) {
+      const found = SCOPE_RE.exec(inner) ?? OPEN_RE.exec(inner);
+      if (found) inner = inner.slice(found[0].length);
+    }
+    inner = inner.replace(CLOSE_RE, '').replace(FALL_RE, '');
+    edits.push({ start, end: body.end - 1, text: inner });
+  }
+  if (!edits.length) return null;
+  source = apply(source, edits);
+  // Each wrapped `return` back to the expression it wrapped.
+  for (let pass = 0; pass < 50; pass++) {
+    const tree = parse(ts, file, source);
+    if (!tree) return null;
+    let unwrap: Edit | null = null;
+    const visit = (node: tsType.Node): void => {
+      if (unwrap) return;
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.arguments.length === 3
+          && node.arguments[2]!.getText(tree) === 'psProtection') {
+        const callee = node.expression.text;
+        const first = node.arguments[0]!;
+        if (callee === 'screenPatchstackResponse' && ts.isParenthesizedExpression(first)) {
+          unwrap = { start: node.getStart(tree), end: node.end, text: source.slice(first.getStart(tree) + 1, first.end - 1) };
+        } else if (callee === 'forwardPatchstackScreened' && ts.isAwaitExpression(first) && ts.isParenthesizedExpression(first.expression)) {
+          unwrap = { start: node.getStart(tree), end: node.end, text: source.slice(first.expression.getStart(tree) + 1, first.expression.end - 1) };
+        } else if (callee === 'forwardPatchstackScreened' && first.getText(tree) === 'undefined' && ts.isReturnStatement(node.parent)
+            && source[node.getStart(tree) - 1] === ' ') {
+          unwrap = { start: node.getStart(tree) - 1, end: node.end, text: '' };
+        }
+        if (unwrap) return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(tree);
+    if (!unwrap) break;
+    source = apply(source, [unwrap]);
+  }
+  sf = parse(ts, file, source);
+  if (!sf) return null;
+  const last: Edit[] = [];
+  for (const fn of handlers(ts, sf, names)) {
+    const restore = restores.find((r) => r.fn === fn.getStart(sf));
+    if (!restore) continue;
+    const param = fn.parameters[0];
+    if (fn.parameters.length === 1 && param && ts.isIdentifier(param.name) && param.name.text === 'psRequest'
+        && (!param.type || param.type.getText(sf) === 'Request')) {
+      last.push({ start: param.getStart(sf), end: param.end, text: '' });
+    }
+    if (restore.async === false) {
+      const keyword = fn.modifiers?.find((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+      if (keyword) last.push({ start: keyword.getStart(sf), end: keyword.end + 1, text: '' });
+    }
+    if (typeof restore.matcher === 'string') {
+      const config = sf.statements.filter((s) => ts.isVariableStatement(s) && exported(ts, s))
+        .flatMap((s) => [...(s as tsType.VariableStatement).declarationList.declarations])
+        .find((d) => ts.isIdentifier(d.name) && d.name.text === 'config')?.initializer;
+      const matcher = config && ts.isObjectLiteralExpression(config)
+        ? config.properties.find((p) => ts.isPropertyAssignment(p) && p.name.getText(sf) === 'matcher') as tsType.PropertyAssignment | undefined
+        : undefined;
+      if (!matcher || matcher.initializer.getText(sf) !== '"/:path*"') return null;
+      last.push({ start: matcher.initializer.getStart(sf), end: matcher.initializer.end, text: restore.matcher });
+    }
+  }
+  // The import the wiring added, with the line break before and after it.
+  for (const s of sf.statements) {
+    if (!ts.isImportDeclaration(s) || !s.importClause?.namedBindings || !ts.isNamedImports(s.importClause.namedBindings)) continue;
+    const elements = s.importClause.namedBindings.elements;
+    if (s.importClause.name || !elements.length || !elements.every((e) => !e.propertyName && WIRED_NAMES.has(e.name.text))) continue;
+    const at = s.getStart(sf);
+    if (source[at - 1] === '\n' && source[s.end] === '\n') last.push({ start: at - 1, end: s.end + 1, text: '' });
+    else last.push({ start: at, end: s.end, text: '' });
+  }
+  source = apply(source, last);
+  if (/\b(?:psProtection|psBlocked|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse|forwardPatchstackScreened)\b/.test(source)) return null;
+  return parse(ts, file, source) ? source : null;
+}
+
+/** The middleware `protect` writes where a Next.js 16 app has none, before it is wired. */
+export const NEXT_PROXY_STUB = 'export function proxy(request: Request) {}\nexport const config = { matcher: "/:path*" };\n';

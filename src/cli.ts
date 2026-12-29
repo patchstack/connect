@@ -327,6 +327,11 @@ Usage:
                                                      build or postinstall script; for Next.js also
                                                      instrumentation.ts. --no-probes leaves them
                                                      out; --remove-probes undoes them.
+                                                     --remove takes out everything protect added:
+                                                     the guard files, its imports and #region
+                                                     blocks, route-handler wiring, the probes, and
+                                                     the tsconfig option it turned on. A file
+                                                     edited since is named, not deleted (exit 1).
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -1494,26 +1499,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
 
     return runtimeExitCode(runtimeReport);
   }
+  if (args.flags.get('remove') === true) return removeProtect();
   if (args.flags.get('remove-probes') === true) {
-    const { probeWiringDirs, unwireProbes } = await import('./protect/install/probes.js');
-    const result = unwireProbes(process.cwd());
-    if (result.changed.length === 0 && !result.hint) console.log('No dormant probe wiring found.');
-    // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
-    // the files until the next install. Wherever it works for every directory unwired here: the app's,
-    // each workspace package's own, and, in a workspace, the root's, where hoisted dependencies live, each
-    // once. Where other workspace packages still run the step there, what they need is instrumented again.
-    const { reconcileAfterRemoval } = await import('./probes/workspace.js');
-    const restored = reconcileAfterRemoval(probeWiringDirs(process.cwd()));
-    if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
-    if (restored.reinstrumented > 0) console.log(`Instrumented again ${restored.reinstrumented} file${restored.reinstrumented === 1 ? '' : 's'} the workspace packages that still run \`probes instrument\` need (${restored.apps.map((app) => path.relative(process.cwd(), app) || '.').join(', ')}).`);
-    if (restored.reinstrumentFailed.length > 0) console.warn(`patchstack protect --remove-probes: ${restored.reinstrumentFailed.length} file(s) could not be instrumented again; the next build of the packages that still run \`probes instrument\` does it.`);
-    if (restored.errors.length > 0 || restored.failed.length > 0) {
-      // The wiring is gone; the files are not all back yet.
-      const what = [...restored.errors, ...(restored.failed.length > 0 ? [`${restored.failed.length} file(s) could not be put back, first: ${restored.failed[0]}`] : [])];
-      console.error(`patchstack protect --remove-probes: node_modules not put back: ${what.join('; ')}. Run \`npx @patchstack/connect probes restore\` once that is resolved, or reinstall.`);
-      return 1;
-    }
-    return 0;
+    const probes = await removeProbeWiring('--remove-probes');
+    if (probes.nothing) console.log('No dormant probe wiring found.');
+    return probes.ok ? 0 : 1;
   }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;
@@ -1783,6 +1773,47 @@ function buildStepsLine(wired: ReturnType<typeof wireBuildScripts>): string {
       : 'The package check after each install is already in package.json';
   }
   return wired.changed ? 'Added the build steps to package.json' : 'The build steps are already in package.json';
+}
+
+/** Take out the dormant-probe wiring and put back what `probes instrument` changed in node_modules. */
+async function removeProbeWiring(flag: string): Promise<{ ok: boolean; nothing: boolean }> {
+  const { probeWiringDirs, unwireProbes } = await import('./protect/install/probes.js');
+  const result = unwireProbes(process.cwd());
+  // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
+  // the files until the next install. Wherever it works for every directory unwired here: the app's,
+  // each workspace package's own, and, in a workspace, the root's, where hoisted dependencies live, each
+  // once. Where other workspace packages still run the step there, what they need is instrumented again.
+  const { reconcileAfterRemoval } = await import('./probes/workspace.js');
+  const restored = reconcileAfterRemoval(probeWiringDirs(process.cwd()));
+  if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
+  if (restored.reinstrumented > 0) console.log(`Instrumented again ${restored.reinstrumented} file${restored.reinstrumented === 1 ? '' : 's'} the workspace packages that still run \`probes instrument\` need (${restored.apps.map((app) => path.relative(process.cwd(), app) || '.').join(', ')}).`);
+  if (restored.reinstrumentFailed.length > 0) console.warn(`patchstack protect ${flag}: ${restored.reinstrumentFailed.length} file(s) could not be instrumented again; the next build of the packages that still run \`probes instrument\` does it.`);
+  if (restored.errors.length > 0 || restored.failed.length > 0) {
+    // The wiring is gone; the files are not all back yet.
+    const what = [...restored.errors, ...(restored.failed.length > 0 ? [`${restored.failed.length} file(s) could not be put back, first: ${restored.failed[0]}`] : [])];
+    console.error(`patchstack protect ${flag}: node_modules not put back: ${what.join('; ')}. Run \`npx @patchstack/connect probes restore\` once that is resolved, or reinstall.`);
+    return { ok: false, nothing: false };
+  }
+  return { ok: true, nothing: result.changed.length === 0 && !result.hint && restored.restored === 0 };
+}
+
+/** `protect --remove`: what `protect` put in the project comes out, and the next steps are named. */
+async function removeProtect(): Promise<number> {
+  const cwd = process.cwd();
+  const probes = await removeProbeWiring('--remove');
+  const { removeProtection } = await import('./protect/install/remove.js');
+  const removal = removeProtection(cwd);
+  for (const file of removal.changed) console.log(`restored ${file}`);
+  for (const file of removal.removed) console.log(`removed ${file}`);
+  if (probes.nothing && removal.changed.length === 0 && removal.removed.length === 0 && removal.manual.length === 0) {
+    console.log('No Patchstack protection found in this project.');
+  }
+  for (const step of removal.manual) console.log(`to do by hand: ${step}`);
+  const manager = detectPackageManager(cwd);
+  const uninstall = manager === 'npm' ? 'npm uninstall' : `${manager} remove`;
+  console.log(`Runtime protection is removed${removal.manual.length > 0 ? ' apart from the steps above' : ''}. Run the project's build and typecheck to confirm.`);
+  console.log(`To remove the package too: \`npx @patchstack/connect uninstall\` (if setup connected this project to Patchstack), then \`${uninstall} @patchstack/connect\`.`);
+  return probes.ok && removal.manual.length === 0 ? 0 : 1;
 }
 
 async function runSetup(args: ParsedArgs): Promise<number> {

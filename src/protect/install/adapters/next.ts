@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
-import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, ROUTE_MARKER } from './next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 
 function middlewareInfo(cwd: string) {
@@ -133,7 +133,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const existing = mw.exists ? read(join(cwd, mw.relFile)) : '';
   if (!mw.exists) {
     if (/proxy\.[jt]s$/.test(mw.relFile)) {
-      const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, 'export function proxy(request: Request) {}\nexport const config = { matcher: "/:path*" };\n', importFrom(mw.relFile, mw.guard), marked);
+      const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, NEXT_PROXY_STUB, importFrom(mw.relFile, mw.guard), marked);
       if (!composed) return {ok:false,changed};
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, mw.relFile), composed);

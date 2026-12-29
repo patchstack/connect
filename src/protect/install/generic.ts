@@ -13,6 +13,7 @@ import { matchesGuardTemplate } from './template-match.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
+import { recordTsconfigEdit } from './remove.js';
 import {
   stripComments,
   maskStringContents,
@@ -141,8 +142,14 @@ export function scaffoldGeneric(
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), rulesDst);
     changed.push(`${dir}/rules.json`);
   }
-  if (guardFile.endsWith('.ts')) changed.push(...allowJsonImports(cwd, project));
-  if (guardFile.endsWith('.ts') && nodeRunsTypeScript(cwd, entryRel)) changed.push(...allowTsImports(cwd, project));
+  if (guardFile.endsWith('.ts')) {
+    const tsconfig = join(cwd, 'tsconfig.json');
+    const before = existsSync(tsconfig) ? read(tsconfig) : null;
+    const edited = [...allowJsonImports(cwd, project)];
+    if (nodeRunsTypeScript(cwd, entryRel)) edited.push(...allowTsImports(cwd, project));
+    if (edited.length > 0 && before !== null) recordTsconfigEdit(cwd, dir, before, read(tsconfig));
+    changed.push(...edited);
+  }
   return { changed, dir };
 }
 

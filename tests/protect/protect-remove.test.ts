@@ -1,0 +1,206 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { runProtect } from '../../src/protect/install/index.js';
+import { unwireProbes } from '../../src/protect/install/probes.js';
+import { removeProtection } from '../../src/protect/install/remove.js';
+
+// `protect --remove` takes out what `protect` put in: the tree afterwards is the tree before, byte for byte.
+
+const dirs: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const typescriptDir = dirname(createRequire(import.meta.url).resolve('typescript/package.json'));
+
+function project(files: Record<string, string>, { typescript = false } = {}): string {
+  const dir = mkdtempSync(join(tmpdir(), 'ps-protect-remove-'));
+  dirs.push(dir);
+  for (const [name, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  }
+  if (typescript) {
+    mkdirSync(join(dir, 'node_modules'), { recursive: true });
+    symlinkSync(typescriptDir, join(dir, 'node_modules', 'typescript'), 'dir');
+  }
+  return dir;
+}
+
+/** Every file outside node_modules, with its content: what `git status` would compare. */
+function tree(dir: string, rel = ''): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
+    const child = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.name === 'node_modules') continue;
+    if (entry.isDirectory()) Object.assign(out, tree(dir, child));
+    else out[child] = readFileSync(join(dir, child), 'utf8');
+  }
+  return out;
+}
+
+function quiet(): void {
+  vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+}
+
+function remove(dir: string) {
+  unwireProbes(dir);
+  return removeProtection(dir);
+}
+
+describe('protect --remove', () => {
+  it('gives an Express app back as it was, the line after the guard included', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' }, scripts: { start: 'node server.js' } }, null, 2)}\n`,
+      'server.js': [
+        "const express = require('express');",
+        '',
+        'const app = express();',
+        'app.use(express.json());',
+        '',
+        "app.get('/todos', (req, res) => res.json([]));",
+        "app.post('/todos', (req, res) => res.status(201).json(req.body));",
+        '',
+        'app.listen(3000);',
+        '',
+      ].join('\n'),
+    });
+    const before = tree(dir);
+    const result = runProtect(dir, { probes: true });
+    expect(result.status).toBe('wired');
+    expect(readFileSync(join(dir, 'server.js'), 'utf8')).toContain('#region patchstack');
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('gives a Next.js App Router app back as it was, route handlers and the proxy it added included', () => {
+    quiet();
+    const route = [
+      "import { NextResponse } from 'next/server';",
+      "import { z } from 'zod';",
+      '',
+      'const Note = z.object({ title: z.string() });',
+      '',
+      'export async function GET() {',
+      "  return NextResponse.json([{ title: 'first' }]);",
+      '}',
+      '',
+      'export async function POST(request: Request) {',
+      '  const body = await request.json();',
+      '  const parsed = Note.safeParse(body);',
+      '  if (!parsed.success) {',
+      "    return NextResponse.json({ error: 'invalid' }, { status: 400 });",
+      '  }',
+      '  return NextResponse.json(parsed.data, { status: 201 });',
+      '}',
+      '',
+    ].join('\n');
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '16.0.0', react: '19.0.0', zod: '^3.0.0' }, scripts: { build: 'next build', start: 'next start' } }, null, 2)}\n`,
+      'next.config.ts': 'const nextConfig = {};\n\nexport default nextConfig;\n',
+      'tsconfig.json': '{\n  "compilerOptions": {\n    "strict": true\n  }\n}\n',
+      'src/app/page.tsx': 'export default function Page() {\n  return <main>Notes</main>;\n}\n',
+      'src/app/api/notes/route.ts': route,
+    });
+    const before = tree(dir);
+    runProtect(dir, { probes: true });
+    const wired = readFileSync(join(dir, 'src/app/api/notes/route.ts'), 'utf8');
+    expect(wired).toContain('screenPatchstackResponse(');
+    expect(existsSync(join(dir, 'src/proxy.ts'))).toBe(true);
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('takes the guard out of middleware the app already had, its matcher and its sync handler as they were', () => {
+    quiet();
+    const middleware = [
+      "import { NextResponse } from 'next/server';",
+      '',
+      'export function middleware(request: Request) {',
+      "  if (new URL(request.url).pathname === '/old') return NextResponse.redirect(new URL('/new', request.url));",
+      '  return NextResponse.next();',
+      '}',
+      '',
+      "export const config = { matcher: ['/old', '/api/:path*'] };",
+      '',
+    ].join('\n');
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'web', dependencies: { next: '15.3.0', react: '19.0.0' } }, null, 2)}\n`,
+      'middleware.ts': middleware,
+      'app/page.tsx': 'export default function Page() {\n  return <main />;\n}\n',
+    });
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'middleware.ts'), 'utf8')).toContain('#region patchstack-next-composed');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('gives a Hono TypeScript app back as it was: tsconfig, the guard, and its compiled copy in dist', () => {
+    quiet();
+    const tsconfig = '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "NodeNext",\n    "strict": true,\n    "outDir": "dist",\n    "rootDir": "src"\n  }\n}\n';
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'links', type: 'module', dependencies: { hono: '^4.0.0', '@hono/node-server': '^1.0.0' }, devDependencies: { typescript: '^5.0.0' }, scripts: { build: 'tsc', start: 'node dist/index.js' } }, null, 2)}\n`,
+      'tsconfig.json': tsconfig,
+      'src/index.ts': "import { serve } from '@hono/node-server';\nimport { Hono } from 'hono';\n\nconst app = new Hono();\napp.get('/health', (c) => c.text('ok'));\n\nserve({ fetch: app.fetch, port: 3000 });\n",
+      'dist/index.js': "// built\n",
+    }, { typescript: true });
+    const before = tree(dir);
+    runProtect(dir, { probes: true });
+    expect(readFileSync(join(dir, 'tsconfig.json'), 'utf8')).toContain('"resolveJsonModule": true');
+    expect(existsSync(join(dir, 'src/patchstack/guard.ts'))).toBe(true);
+    // What a build leaves: tsc copies the guard and its rules into dist and never deletes them.
+    mkdirSync(join(dir, 'dist/patchstack'), { recursive: true });
+    writeFileSync(join(dir, 'dist/patchstack/guard.js'), '// compiled guard\n');
+    writeFileSync(join(dir, 'dist/patchstack/rules.json'), '{}\n');
+    mkdirSync(join(dir, 'node_modules/.cache/patchstack-probes'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules/.cache/patchstack-probes/turbopack-stub-1.mjs'), 'export {};\n');
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+    expect(existsSync(join(dir, 'node_modules/.cache/patchstack-probes'))).toBe(false);
+  });
+
+  it('leaves a resolveJsonModule the project set itself, and names wiring a person added', () => {
+    quiet();
+    const tsconfig = '{\n  "compilerOptions": {\n    "module": "NodeNext",\n    "resolveJsonModule": true\n  }\n}\n';
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'links', type: 'module', dependencies: { hono: '^4.0.0' } }, null, 2)}\n`,
+      'tsconfig.json': tsconfig,
+      'src/index.ts': "import { Hono } from 'hono';\n\nconst app = new Hono();\nexport default app;\n",
+    }, { typescript: true });
+    runProtect(dir, { probes: false });
+    // Wired by hand, as the printed plan says.
+    const index = readFileSync(join(dir, 'src/index.ts'), 'utf8');
+    writeFileSync(join(dir, 'src/index.ts'), `import { protectFetch } from "./patchstack/guard.js";\n${index.replace('export default app;', 'export default { fetch: protectFetch(app.fetch) };')}`);
+    const removal = removeProtection(dir);
+    expect(readFileSync(join(dir, 'tsconfig.json'), 'utf8')).toBe(tsconfig);
+    expect(removal.manual.join('\n')).toContain('src/index.ts: still uses the guard');
+    expect(readFileSync(join(dir, 'src/index.ts'), 'utf8')).toContain('protectFetch');
+  });
+
+  it('keeps a guard someone edited and says so', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' } }, null, 2)}\n`,
+      'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
+    });
+    runProtect(dir, { probes: false });
+    const guard = join(dir, 'patchstack/guard.cjs');
+    writeFileSync(guard, `${readFileSync(guard, 'utf8')}\nmodule.exports.extra = () => 1;\n`);
+    const removal = removeProtection(dir);
+    expect(existsSync(guard)).toBe(true);
+    expect(existsSync(join(dir, 'patchstack/rules.json'))).toBe(true);
+    expect(removal.manual.join('\n')).toContain('patchstack/guard.cjs: edited since protect wrote it');
+    expect(readFileSync(join(dir, 'server.js'), 'utf8')).not.toContain('patchstack');
+  });
+});
