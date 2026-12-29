@@ -221,6 +221,12 @@ function unprobedPackages(wanted: (file: string) => string | null): string[] {
   }
   const missed = new Map<string, string>();
   const cache = createRequire(join(process.cwd(), 'noop.js')).cache;
+  // A CommonJS module an ES module entry imports is in the cache before it runs, and gets probes when it
+  // does: its package is not counted until then.
+  for (const [file, module] of Object.entries(cache)) {
+    const found = module?.loaded === true ? null : packageRoot(file);
+    if (found) covered.add(found.root);
+  }
   // The CommonJS cache, and every file the load hook saw (ES modules among them).
   for (const file of new Set([...Object.keys(cache), ...loadedFiles()])) {
     if (!/[\\/]node_modules[\\/]/.test(file) || !/\.(?:c|m)?js$/.test(file) || seenByProbeHooks(file)) continue;

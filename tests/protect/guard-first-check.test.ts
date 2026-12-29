@@ -34,7 +34,7 @@ const run = (dir: string, args: string[], env: Record<string, string> = {}) => s
 /** The entry with its first line (the guard's require, as `protect` put it) moved below the next one. */
 function guardSecond(dir: string): void {
   const lines = readFileSync(join(dir, 'server.js'), 'utf8').split('\n');
-  expect(lines[0]).toMatch(/require\(["']\.\/patchstack\/guard/);
+  expect(lines[0]).toMatch(/["']\.\/patchstack\/guard/);
   writeFileSync(join(dir, 'server.js'), [lines[1], lines[0], ...lines.slice(2)].join('\n'));
 }
 
@@ -79,7 +79,7 @@ describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
     expect(run(dir, ['--check', '--strict']).status).toBe(0);
   }, 120_000);
 
-  it('names nothing where the step already ran on disk, or in an ES module entry', () => {
+  it('names nothing where the step already ran on disk', () => {
     const dir = app();
     expect(run(dir, []).status).toBe(0);
     guardSecond(dir);
@@ -90,11 +90,25 @@ describe.skipIf(!existsSync(cli))('the guard first in the entry', () => {
     expect(onDisk.status, onDisk.stdout).toBe(0);
     rmSync(join(dir, 'node_modules'), { recursive: true });
     expect(run(dir, ['--check', '--strict']).status).toBe(1);
-    // The same entry as an ES module: its static imports load before the guard wherever it is written.
+  }, 120_000);
+
+  it('in an ES module entry too: a CommonJS package imported above the guard runs before its hooks', () => {
+    const dir = app();
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, type: 'module' }, null, 2));
-    const esm = run(dir, ['--check']);
-    expect(esm.stdout).not.toContain('the guard is the first import');
+    writeFileSync(join(dir, 'server.js'), "import express from 'express';\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+    expect(run(dir, []).status).toBe(0);
+    expect(readFileSync(join(dir, 'server.js'), 'utf8').split('\n')[0]).toMatch(/^import .*["']\.\/patchstack\/guard/);
+    const first = run(dir, ['--check', '--strict']);
+    expect(first.stdout).not.toContain('the guard is the first import');
+    expect(first.status, first.stdout).toBe(0);
+    guardSecond(dir);
+    expect(readFileSync(join(dir, 'server.js'), 'utf8').split('\n')[0]).toBe("import express from 'express';");
+    const second = run(dir, ['--check', '--strict']);
+    expect(second.stdout).toMatch(/✗ the guard is the first import in server\.js/);
+    expect(second.status).toBe(1);
+    expect(run(dir, []).status).toBe(0);
+    expect(run(dir, ['--check', '--strict']).status).toBe(0);
   }, 120_000);
 
   it('--check --runtime --strict fails where the started app\'s self-test says partial', () => {

@@ -583,8 +583,8 @@ the next start instruments those packages from the beginning. A rule whose packa
 probes is named once in the log (`[patchstack] probes: probe rules target N packages loaded without probes
 (…)`), counted as `unprobed_rule_pkgs=N` in the probe coverage, and turns the self-test to `partial`; on
 Node before 24 that count covers CommonJS packages only, since ES modules load in the off-thread loader. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes
-set up, nothing instrumented on disk), `protect --check` names a CommonJS entry that loads a module above
-the guard: a ✗ that `--strict` fails on. Type-only imports, declarations and statements that load nothing
+set up, nothing instrumented on disk), `protect --check` names an entry, CommonJS or ES module, that loads
+a module above the guard: a ✗ that `--strict` fails on. Type-only imports, declarations and statements that load nothing
 do not count, nor do the environment loaders that stay above the guard. They cover the dependencies
 loaded after the guard: in a CommonJS entry, every later `require`; in an ES module entry, Node links the
 entry's static imports before the guard runs, but compiles a CommonJS package it imports after the guard,

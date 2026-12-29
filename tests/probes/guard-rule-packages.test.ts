@@ -91,6 +91,8 @@ describe.skipIf(!built)('the packages the guard\'s probe rules target, and packa
       '  console.log(JSON.stringify({ ids, blocked: null, preloaded: null, unprobed: null }));',
       '}, 500);',
     ].join('\n'));
+    // The guard first, then a static import of the package the held rule targets: it runs after the guard.
+    writeFileSync(join(dir, 'static.mjs'), ['import "./patchstack/guard.mjs";', 'import plain from "plain-lib";', 'plain.split("a,b");', ESM_REPORT].join('\n'));
     writeFileSync(join(dir, 'excluded.cjs'), ['require("./patchstack/guard.cjs");', 'require("typescript");', 'require("plain-lib");', REPORT].join('\n'));
     writeFileSync(join(dir, 'dup.mjs'), ['import "./patchstack/guard.mjs";', 'import dup from "dup-lib";', 'import other from "other";', 'dup.f(1); other.g(1);', ESM_REPORT].join('\n'));
     writeFileSync(join(dir, 'dup-late.cjs'), ['require("dup-lib");', 'require("./patchstack/guard.cjs");', 'require("other").g(1);', REPORT].join('\n'));
@@ -162,6 +164,21 @@ describe.skipIf(!built)('the packages the guard\'s probe rules target, and packa
     try {
       rules([{ ...RULE, id: 'esm', probe: { package: 'esm-rule', function: 'parse' } }]);
       expect(start('esm.mjs').report.ids).toContain('esm-rule@1.0.0');
+    } finally {
+      clean();
+    }
+  }, 120_000);
+
+  it('an ES module entry\'s static import of a CommonJS package a held rule targets: probed, and never named as loaded without', () => {
+    clean();
+    try {
+      rules([RULE]);
+      const { out, report } = start('static.mjs');
+      expect(report.ids).toContain('plain-lib@1.0.0');
+      expect(report.blocked).toBe(true);
+      expect(report.unprobed).toBe(0);
+      expect(out).not.toMatch(/loaded without probes/);
+      expect(out).toMatch(/probe self-test: working/);
     } finally {
       clean();
     }

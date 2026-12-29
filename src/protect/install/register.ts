@@ -508,17 +508,6 @@ function serverIsGuarded(
   return routesBefore(source, server.appVar, state.callIndex, spec.callAfter(server.appVar), passThrough).length === 0;
 }
 
-/** Whether Node loads the entry as an ES module: `.mjs` / `.mts`, or not `.cjs` / `.cts` in a `"type": "module"` package. */
-function esModuleEntry(cwd: string, relPath: string): boolean {
-  if (/\.m[jt]s$/.test(relPath)) return true;
-  if (/\.c[jt]s$/.test(relPath)) return false;
-  try {
-    return (JSON.parse(read(join(cwd, 'package.json'))) as { type?: unknown }).type === 'module';
-  } catch {
-    return false;
-  }
-}
-
 export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
   const dir = genericDir(cwd);
   const entry = findAppInstance(cwd, spec.appRe);
@@ -546,11 +535,11 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     .filter((other) => !serverIsGuarded(cwd, spec, other, dir))
     .map((other) => other.relPath);
 
-  // The guard's load-time hooks add probes only to what loads after them: a package a CommonJS entry
-  // requires above the guard runs without any where no install or build step added them. Only where the
-  // hooks run (probes set up, nothing instrumented on disk); in an ES module entry the static imports load
-  // before the guard wherever it is written.
-  const compiler = entry && state.importAtTopLevel && !esModuleEntry(cwd, entry.relPath) && guardInstallsHooks(cwd) && !instrumentedOnDisk(cwd)
+  // The guard's load-time hooks add probes only to what runs after them: a package the entry requires or
+  // imports above the guard runs without any where no install or build step added them (in an ES module
+  // entry, a CommonJS package imported below the guard is compiled after it). Only where the hooks run
+  // (probes set up, nothing instrumented on disk).
+  const compiler = entry && state.importAtTopLevel && guardInstallsHooks(cwd) && !instrumentedOnDisk(cwd)
     ? sourceCompiler(cwd)
     : null;
   const notFirst = compiler !== null && entry !== null
