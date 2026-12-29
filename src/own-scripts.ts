@@ -7,3 +7,10 @@
  * cmd.
  */
 export const PACKAGE_CHANGE_SCRIPT = '(patchstack-connect scan || exit 0)';
+
+/** The steps `setup` adds to the project's lifecycle and build scripts, each as it writes it. */
+export const SCAN_COMMAND = 'patchstack-connect scan';
+export const MAP_COMMAND = 'patchstack-connect map --upload';
+export const MARK_BUILD_COMMAND = 'patchstack-connect mark-build';
+/** What `setup --dev` puts before the project's own dev command. */
+export const DEV_WRAPPER = 'patchstack-connect dev -- ';

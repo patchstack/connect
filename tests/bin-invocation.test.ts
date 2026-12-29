@@ -674,10 +674,10 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
-  it('protect --remove names the setup scripts to take out before uninstalling, and exits 1 for an edited rules file', () => {
+  it('protect --remove takes out the setup scripts, and for an edited rules file exits 1 and says to run it again', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
     try {
-      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', dependencies: { express: '^5.0.0' } }, null, 2));
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', dependencies: { express: '^5.0.0' }, scripts: { postinstall: 'patchstack-connect scan', prebuild: 'patchstack-connect scan && patchstack-connect map --upload' } }, null, 2));
       writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
       const run = (...flags: string[]) => spawnSync(process.execPath, [bin, 'protect', ...flags], { cwd: project, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_TELEMETRY: 'off' } });
       expect(run('--no-probes').status).toBe(0);
@@ -686,9 +686,31 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       const edited = run('--remove');
       expect(edited.status).toBe(1);
       expect(edited.stdout).toContain('to do by hand: patchstack/rules.json: edited since protect or setup wrote it');
-      expect(edited.stdout).toContain('if you ran `setup`, also remove its `patchstack-connect` scripts from package.json');
+      expect(edited.stdout).toContain('Do them, then run `npx @patchstack/connect protect --remove` again before uninstalling the package');
+      expect(JSON.parse(readFileSync(path.join(project, 'package.json'), 'utf8')).scripts).toBeUndefined();
       rmSync(rules);
-      expect(run('--remove').status).toBe(0);
+      const second = run('--remove');
+      expect(second.status).toBe(0);
+      expect(second.stdout).toContain('To remove the package too: `npx @patchstack/connect uninstall`');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('mark-build tells an app whose build has no pages that an API needs nothing', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-markbuild-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'api', version: '1.0.0', dependencies: { hono: '^4.0.0' } }));
+      mkdirSync(path.join(project, 'dist'));
+      writeFileSync(path.join(project, 'dist', 'index.js'), 'export {};\n');
+      const result = spawnSync(process.execPath, [bin, 'mark-build'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('mark-build: an API with no pages needs nothing here.');
+      expect(result.stderr).not.toContain('main layout');
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

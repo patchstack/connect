@@ -1,4 +1,5 @@
-// `protect --remove`: takes out what `protect` put in the project, and only that.
+// `protect --remove`: takes out what `protect` put in the project, and the steps `setup` added to
+// package.json's scripts, and only that.
 //
 // Files `protect` wrote are deleted where they still match what it wrote (a helper someone edited is named,
 // not deleted). Its edits to the app's own files are taken back exactly: the managed `#region patchstack`
@@ -14,6 +15,7 @@ import { read, templatesDir } from './util.js';
 import { sourceCompiler } from './syntax.js';
 import { EDITS_FILE, readEdits, readRulesRecord, RULES_RECORD, rulesDigest, updateEdits, writeRulesRecord } from './rules-record.js';
 import { stripComments } from './source-scope.js';
+import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from '../../own-scripts.js';
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
@@ -187,9 +189,55 @@ function removeEmptyDir(path: string): boolean {
   }
 }
 
-/** Take out of the project at `cwd` what `protect` put in. The dormant-probe wiring is `unwireProbes`'s. */
+const SETUP_STEPS = new Set([SCAN_COMMAND, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT]);
+const SETUP_SCRIPTS = ['postinstall', 'dependencies', 'prebuild', 'build', 'postbuild', 'dev'];
+
+/**
+ * Take the steps `setup` added out of package.json's scripts: each `&&` step that is exactly as `setup`
+ * writes it, and the wrapper before the dev command. A script left empty goes. A step that runs
+ * `patchstack-connect` in any other form is listed: it is not as `setup` wrote it.
+ */
+function unwireSetupScripts(cwd: string, result: RemovalResult): void {
+  const file = join(cwd, 'package.json');
+  let raw: string;
+  let pkg: { scripts?: Record<string, unknown> };
+  try {
+    raw = read(file);
+    pkg = JSON.parse(raw) as typeof pkg;
+  } catch {
+    return;
+  }
+  const scripts = pkg.scripts;
+  if (!scripts || typeof scripts !== 'object') return;
+  let changed = false;
+  for (const name of SETUP_SCRIPTS) {
+    const value = scripts[name];
+    if (typeof value !== 'string') continue;
+    let next = value;
+    if (name === 'dev' && next.startsWith(DEV_WRAPPER)) next = next.slice(DEV_WRAPPER.length);
+    const parts = next.split(' && ');
+    const kept = parts.filter((part) => !SETUP_STEPS.has(part.trim()));
+    next = kept.join(' && ');
+    if (next !== value) {
+      if (kept.length === 0) delete scripts[name];
+      else scripts[name] = next;
+      changed = true;
+    }
+    if (/\bpatchstack-connect\b/.test(next)) {
+      result.manual.push(`package.json: the "${name}" script still runs patchstack-connect, not as setup wrote it: take it out of "${next}"`);
+    }
+  }
+  if (!changed) return;
+  if (Object.keys(scripts).length === 0) delete pkg.scripts;
+  const indent = raw.match(/^[\t ]+(?=")/m)?.[0] ?? '  ';
+  writeProjectFileSync(cwd, file, `${JSON.stringify(pkg, null, indent)}${raw.endsWith('\n') ? '\n' : ''}`, { encoding: 'utf8' });
+  result.changed.push('package.json');
+}
+
+/** Take out of the project at `cwd` what `protect` put in, and setup's script steps. The dormant-probe wiring is `unwireProbes`'s. */
 export function removeProtection(cwd: string): RemovalResult {
   const result: RemovalResult = { changed: [], removed: [], manual: [] };
+  unwireSetupScripts(cwd, result);
   const ts = sourceCompiler(cwd);
   const { dirs, files } = walk(cwd);
   const guardFiles = new Set<string>();

@@ -27,7 +27,7 @@ Have the assistant work in the application's package directory, reuse any existi
 
 | Package manager | Install if absent | Set up | Check source wiring |
 |---|---|---|---|
-| npm | `npm install --save @patchstack/connect` | `npx --no-install patchstack-connect setup` | `npx --no-install patchstack-connect protect --check` |
+| npm | `npm install --save @patchstack/connect` | `npx @patchstack/connect setup` | `npx @patchstack/connect protect --check` |
 | pnpm | `pnpm add @patchstack/connect` | `pnpm exec patchstack-connect setup` | `pnpm exec patchstack-connect protect --check` |
 | Yarn | `yarn add @patchstack/connect` | `yarn exec patchstack-connect setup` | `yarn exec patchstack-connect protect --check` |
 | Bun | `bun add @patchstack/connect` | `bun run patchstack-connect setup` | `bun run patchstack-connect protect --check` |

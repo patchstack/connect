@@ -8,6 +8,7 @@ import { unwireProbes } from '../../src/protect/install/probes.js';
 import { removeProtection } from '../../src/protect/install/remove.js';
 import { writeBundledRules } from '../../src/bundled-rules.js';
 import { applyBuildStamp, applyManifestChecksum } from '../../src/build-stamp.js';
+import { wireBuildScripts, wireDevelopmentScript } from '../../src/setup.js';
 
 // `protect --remove` takes out what `protect` put in: the tree afterwards is the tree before, byte for byte.
 
@@ -201,6 +202,58 @@ describe('protect --remove', () => {
     expect(removal.manual).toEqual([]);
     expect(tree(dir)).toEqual(before);
     expect(existsSync(join(dir, 'node_modules/.cache/patchstack-probes'))).toBe(false);
+  });
+
+  it('finishes on a second run once the wiring a person added is taken out', () => {
+    quiet();
+    const index = "import { serve } from '@hono/node-server';\nimport { Hono } from 'hono';\n\nconst app = new Hono();\napp.get('/health', (c) => c.text('ok'));\n\nserve({ fetch: app.fetch, port: 3000 });\n";
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'links', type: 'module', dependencies: { hono: '^4.0.0', '@hono/node-server': '^1.0.0' }, scripts: { build: 'tsc' } }, null, 2)}\n`,
+      'tsconfig.json': '{\n  "compilerOptions": {\n    "module": "NodeNext",\n    "strict": true\n  }\n}\n',
+      'src/index.ts': index,
+    }, { typescript: true });
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    // Wired by hand, as the plan protect printed says.
+    writeFileSync(join(dir, 'src/index.ts'), `import { protectFetch } from "./patchstack/guard.js";\n${index.replace('fetch: app.fetch,', 'fetch: protectFetch(app.fetch.bind(app)),')}`);
+    const first = removeProtection(dir);
+    expect(first.manual).toEqual([
+      expect.stringContaining('src/index.ts: still uses the guard'),
+      expect.stringContaining('src/patchstack/guard.ts: left in place while src/index.ts still imports it'),
+    ]);
+    expect(existsSync(join(dir, 'src/patchstack/rules.json'))).toBe(true);
+    // The person takes the wiring out, and runs it again.
+    writeFileSync(join(dir, 'src/index.ts'), index);
+    const second = removeProtection(dir);
+    expect(second.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('takes out the script steps setup added, as setup wrote them', () => {
+    quiet();
+    const scripts = { dev: 'vite', build: 'tsc && vite build', start: 'node server.js' };
+    const dir = express();
+    writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' }, scripts }, null, 2)}\n`);
+    const before = tree(dir);
+    wireBuildScripts(dir, 'npm');
+    expect(wireDevelopmentScript(dir).changed).toBe(true);
+    const wired = (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts;
+    expect(Object.keys(wired).sort()).toEqual(['build', 'dependencies', 'dev', 'postbuild', 'postinstall', 'start']);
+    runProtect(dir, { probes: false });
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('lists a setup script step that is not as setup wrote it', () => {
+    quiet();
+    const dir = express();
+    writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' }, scripts: { build: 'vite build', prebuild: 'patchstack-connect scan --verbose && patchstack-connect map --upload', postbuild: 'patchstack-connect mark-build' } }, null, 2)}\n`);
+    const removal = removeProtection(dir);
+    const scripts = (JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts;
+    expect(scripts).toEqual({ build: 'vite build', prebuild: 'patchstack-connect scan --verbose' });
+    // A line to do by hand: `protect --remove` exits 1.
+    expect(removal.manual).toEqual(['package.json: the "prebuild" script still runs patchstack-connect, not as setup wrote it: take it out of "patchstack-connect scan --verbose"']);
   });
 
   it('leaves a resolveJsonModule the project set itself, and names wiring a person added', () => {

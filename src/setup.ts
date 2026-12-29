@@ -2,15 +2,12 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import type { PackageManager } from './guide.js';
-import { PACKAGE_CHANGE_SCRIPT } from './own-scripts.js';
+import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from './own-scripts.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { collectProtectLog } from './protect/install/util.js';
 import type { ProtectResult, VerifyReport } from './protect/install/types.js';
 import { writeProjectFileSync } from './safe-file.js';
 
-const SCAN_COMMAND = 'patchstack-connect scan';
-const MAP_COMMAND = 'patchstack-connect map --upload';
-const MARK_BUILD_COMMAND = 'patchstack-connect mark-build';
 
 interface PackageJson {
   scripts?: Record<string, string>;
@@ -24,13 +21,13 @@ export function wireDevelopmentScript(cwd: string): { wired: boolean; changed: b
   const pkg = JSON.parse(raw) as PackageJson;
   const dev = pkg.scripts?.dev;
   if (typeof dev !== 'string') return { wired: false, changed: false };
-  if (dev.startsWith('patchstack-connect dev -- ')) return { wired: true, changed: false };
+  if (dev.startsWith(DEV_WRAPPER)) return { wired: true, changed: false };
   // Windows package-manager shims need a shell. Preserve them rather than changing quoting or
   // enabling shell execution; a caller may pass an explicit Node entry to the wrapper instead.
   if (process.platform === 'win32' && !dev.startsWith('node ')) return { wired: false, changed: false };
   if (!/^(?:vite(?:\s|$)|next\s+dev(?:\s|$)|nuxt\s+dev(?:\s|$)|astro\s+dev(?:\s|$)|tsx\s+watch(?:\s|$)|node\s+--watch(?:\s|$)|nodemon(?:\s|$))/.test(dev)
     || /[^a-zA-Z0-9_./:= @,+\-]/.test(dev) || dev.includes('\n')) return { wired: false, changed: false };
-  pkg.scripts!.dev = `patchstack-connect dev -- ${dev}`;
+  pkg.scripts!.dev = `${DEV_WRAPPER}${dev}`;
   const indent = raw.match(/^[\t ]+(?=")/m)?.[0] ?? '  ';
   writeProjectFileSync(cwd, target, `${JSON.stringify(pkg, null, indent)}${raw.endsWith('\n') ? '\n' : ''}`, { encoding: 'utf8' });
   return { wired: true, changed: true };

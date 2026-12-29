@@ -1811,8 +1811,12 @@ async function removeProtect(): Promise<number> {
   for (const step of removal.manual) console.log(`to do by hand: ${step}`);
   const manager = detectPackageManager(cwd);
   const uninstall = manager === 'npm' ? 'npm uninstall' : `${manager} remove`;
-  console.log(`Runtime protection is removed${removal.manual.length > 0 ? ' apart from the steps above' : ''}. Run the project's build and typecheck to confirm.`);
-  console.log(`To remove the package too: if you ran \`setup\`, also remove its \`patchstack-connect\` scripts from package.json, then run \`npx @patchstack/connect uninstall\` (if setup connected this project to Patchstack) and \`${uninstall} @patchstack/connect\`. See "Uninstalling" in AGENT-INSTALL.md for the full steps.`);
+  if (removal.manual.length > 0) {
+    console.log('Runtime protection is removed apart from the steps above. Do them, then run `npx @patchstack/connect protect --remove` again before uninstalling the package: it finishes the files it kept.');
+    return 1;
+  }
+  console.log('Runtime protection is removed. Run the project\'s build and typecheck to confirm.');
+  console.log(`To remove the package too: \`npx @patchstack/connect uninstall\` (if setup connected this project to Patchstack), then \`${uninstall} @patchstack/connect\`. See "Uninstalling" in AGENT-INSTALL.md for the full steps.`);
   return probes.ok && removal.manual.length === 0 ? 0 : 1;
 }
 
@@ -2591,7 +2595,7 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // the marker only reaches production if it ships in the source shell. Silence
     // here reads as success, and the widget then treats the live site as a build.
     console.warn(`mark-build: found ${dir} but no HTML files in it.`);
-    console.warn('mark-build: this looks like a server-rendered app. Run `npx @patchstack/connect guide` to see what your main layout needs.');
+    console.warn('mark-build: an API with no pages needs nothing here. If the app renders its pages per request, run `npx @patchstack/connect guide` to see what its layout needs.');
     await reportBuildStamp(reported, wirePayload, 'no-pages');
     return 0;
   }
