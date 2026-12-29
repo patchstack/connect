@@ -42,7 +42,7 @@ import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
 import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
-import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
+import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, scriptExpander, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 /** Whether a build-script step in `cwd` bundles the server for Node: esbuild and ncc by their flags, webpack and rollup by their config. */
 function serverBundle(cwd: string): (step: string) => boolean {
@@ -1446,15 +1446,19 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     // Each Dockerfile whose final stage installs or copies node_modules: whether it instruments them after.
     ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
       ? dockerfilesIn(cwd).flatMap((file): ProbeCheck[] => {
-        const stage = finalStage(read(join(cwd, file)));
+        const stage = finalStage(read(join(cwd, file)), scriptExpander(cwd));
         if (stage === null) return [];
         const label = `the final stage of ${file} instruments the dependencies it installs`;
         const needs = stageNeeds(stage, ['postinstall', 'install', 'prepare'].includes(stepIn));
         if (needs === 'ok') return [{ group: 'probes', label, ok: true }];
         const include = /--include\s+["']?([^"'\s]+)/.exec(String(scripts[stepIn] ?? ''))?.[1] ?? '*,profile:advisories';
-        if (needs === 'manual') return [{ group: 'probes', label, ok: false, optional: true, hint: manualDockerHint(file, include) }];
-        const fix = `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`;
+        const fix = needs === 'line'
+          ? `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`
+          : manualDockerHint(file, include, stage);
+        // The build plugin or load-time hooks that reach this app's code add the probes without the line: a note.
         if (plugin || hooks || guardCovers) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` }];
+        // Where the file does not say what the stage runs with, it is neither a pass nor a known gap.
+        if (needs === 'unknown') return [{ group: 'probes', label, ok: false, deploy: true, unverifiable: true, hint: fix }];
         return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${file} starts the app with dependencies nothing instrumented: ${fix}.` }];
       })
       : []),

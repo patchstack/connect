@@ -82,15 +82,16 @@ describe('a Docker final stage', () => {
   it.each([
     ['distroless', 'FROM node:22 AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci --ignore-scripts\n\nFROM gcr.io/distroless/nodejs22-debian12\nWORKDIR /app\nCOPY --from=build /app/node_modules ./node_modules\nCOPY --from=build /app/server.js ./\nCMD ["server.js"]\n'],
     ['Bun', 'FROM oven/bun:1\nWORKDIR /app\nCOPY package.json bun.lock ./\nRUN bun install --production\nCOPY . .\nCMD ["bun", "server.js"]\n'],
-  ])('gets no line in a %s final stage, which has no npx to run it: a hint, and a note under --check', (_name, text) => {
+  ])('gets no line in a %s final stage, which has no npx to run it: a hint, and a deploy gap under --check', (_name, text) => {
     const dir = app({ Dockerfile: text });
     const wired = wireProbes(dir, 'express');
     expect(wired.changed).not.toContain('Dockerfile');
     expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(text);
     expect(wired.hint).toContain('Dockerfile: the final stage has no shell or npx');
     const check = probeChecks(dir, false).find((c) => c.label === 'the final stage of Dockerfile instruments the dependencies it installs');
-    expect(check).toMatchObject({ ok: false, optional: true, hint: expect.stringContaining('in the build stage before node_modules is copied') });
-    expect(check?.deploy).toBeUndefined();
+    // No guard that installs the load-time hooks here, so nothing else adds the probes.
+    expect(check).toMatchObject({ ok: false, deploy: true, hint: expect.stringContaining('in the build stage before node_modules is copied') });
+    expect(check?.optional).toBeUndefined();
   });
 
   it('leaves alone the Dockerfile of another app below the one it wires', () => {
@@ -142,7 +143,10 @@ describe('a Docker final stage', () => {
       'FROM node:24-alpine', 'COPY ./package.json package-lock.json /app/', 'COPY --from=production-dependencies-env /app/node_modules /app/node_modules',
       'COPY --from=build-env /app/build /app/build', 'WORKDIR /app', 'CMD ["npm", "run", "start"]', '',
     ].join('\n');
+    // The step in the build script, as for a React Router app: the production install runs no step.
     const dir = app({ Dockerfile: template });
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...pkg, scripts: { ...pkg.scripts, build: 'react-router build' } }, null, 2));
     wireProbes(dir, 'express');
     const wired = readFileSync(join(dir, 'Dockerfile'), 'utf8');
     const lines = wired.split('\n');
@@ -211,4 +215,92 @@ describe('a Docker final stage', () => {
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
     expect(readFileSync(join(modules, 'lib-a', 'index.js'), 'utf8')).toContain('__patchstack_probes');
   }, 60_000);
+});
+
+describe('a Docker final stage protect does not fully read', () => {
+  const LABEL = 'the final stage of Dockerfile instruments the dependencies it installs';
+  const check = (dir: string) => probeChecks(dir, false).find((c) => c.label === LABEL);
+
+  it.each([
+    // Bun's documented layout: the release stage builds on `base`, which is oven/bun, with no npx.
+    ['Bun\'s multi-stage layout', [
+      'FROM oven/bun:1 AS base', 'WORKDIR /usr/src/app', '',
+      'FROM base AS install', 'RUN mkdir -p /temp/prod', 'COPY package.json bun.lock /temp/prod/', 'RUN cd /temp/prod && bun install --frozen-lockfile --production', '',
+      'FROM base AS prerelease', 'COPY . .', 'RUN bun run build', '',
+      'FROM base AS release', 'COPY --from=install /temp/prod/node_modules node_modules', 'COPY --from=prerelease /usr/src/app/index.ts .',
+      'COPY --from=prerelease /usr/src/app/package.json .', 'USER bun', 'ENTRYPOINT [ "bun", "run", "index.ts" ]', '',
+    ].join('\n'), 'manual'],
+    // A static site served by a global install: no app dependencies in the stage.
+    ['a static stage with a global serve', 'FROM node:22-alpine AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci && npm run build\n\nFROM node:22-alpine\nRUN npm install -g serve\nCOPY --from=build /app/dist ./dist\nCMD ["serve", "-s", "dist"]\n', null],
+    // Next.js standalone: the `.prisma` copy is not the app's node_modules.
+    ['Next.js standalone with a .prisma copy', 'FROM node:22-alpine AS builder\nWORKDIR /app\nCOPY . .\nRUN npm ci && npm run build\n\nFROM node:22-alpine AS runner\nWORKDIR /app\nCOPY --from=builder /app/.next/standalone ./\nCOPY --from=builder /app/.next/static ./.next/static\nCOPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma\nCMD ["node", "server.js"]\n', null],
+  ])('%s is left unedited', (_name, text, hinted) => {
+    const dir = app({ Dockerfile: text });
+    const wired = wireProbes(dir, 'express');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(text);
+    expect(wired.changed).not.toContain('Dockerfile');
+    if (hinted) expect(wired.hint).toContain('Dockerfile: the final stage has no shell or npx');
+    else expect(check(dir)).toBeUndefined();
+  });
+
+  it('puts the line after a later build in the stage, so a browser build reads the original files, and moves one placed before it', () => {
+    const text = 'FROM node:22\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --ignore-scripts\nCOPY . .\nRUN npx esbuild client/main.js --bundle --outdir=public\nCMD ["node", "server.js"]\n';
+    const dir = app({ Dockerfile: text });
+    wireProbes(dir, 'express');
+    const wired = readFileSync(join(dir, 'Dockerfile'), 'utf8');
+    expect(lineAfter(wired, 'RUN npx esbuild client/main.js --bundle --outdir=public')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+    expect(check(dir)).toMatchObject({ ok: true });
+    // Before the build, it is a ✗, and the next protect moves it.
+    const early = text.replace('COPY . .\n', `COPY . .\n${DOCKER_MARK}\n${dockerInstrumentLine(INCLUDE)}\n`);
+    writeFileSync(join(dir, 'Dockerfile'), early);
+    expect(check(dir)).toMatchObject({ ok: false, deploy: true });
+    wireProbes(dir, 'express');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(wired);
+  });
+
+  it.each([
+    ['a whole-app copy from a stage', 'FROM node:22 AS deps\nWORKDIR /app\nCOPY . .\nRUN npm ci --omit=dev --ignore-scripts\n\nFROM node:22-slim\nCOPY --from=deps /app /srv\nWORKDIR /srv\nCMD ["node", "server.js"]\n', 'WORKDIR /srv'],
+    ['a heredoc install', 'FROM node:22-slim\nWORKDIR /app\nCOPY . .\nRUN <<EOF\nnpm ci --omit=dev --ignore-scripts\nnpm cache clean --force\nEOF\nCMD ["node", "server.js"]\n', 'EOF'],
+  ])('%s is a gap under --check, and gets the line', (_name, text, after) => {
+    const dir = app({ Dockerfile: text, 'package.json': JSON.stringify({ name: 'app', scripts: { build: 'tsc', start: 'node server.js' }, dependencies: { express: '5' } }) });
+    wireProbes(dir, 'express');
+    expect(lineAfter(readFileSync(join(dir, 'Dockerfile'), 'utf8'), after)).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+    writeFileSync(join(dir, 'Dockerfile'), text);
+    expect(check(dir)).toMatchObject({ ok: false, deploy: true });
+  });
+
+  it('follows a node_modules copy to the stage it comes from: a postinstall that instruments there passes', () => {
+    const text = 'FROM node:22 AS deps\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --omit=dev\n\nFROM gcr.io/distroless/nodejs22-debian12\nWORKDIR /app\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY . .\nCMD ["server.js"]\n';
+    const dir = app({ Dockerfile: text });
+    wireProbes(dir, 'express');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(text);
+    expect(check(dir)).toMatchObject({ ok: true });
+  });
+
+  it('cannot tell where a stage with no shell copies node_modules from an image built elsewhere: a ? that --strict exits 2 on', () => {
+    const text = 'FROM gcr.io/distroless/nodejs22-debian12\nWORKDIR /app\nCOPY --from=registry.example.com/app-deps:1 /app/node_modules ./node_modules\nCOPY . .\nCMD ["server.js"]\n';
+    const dir = app({ Dockerfile: text, 'package.json': JSON.stringify({ name: 'app', type: 'module', scripts: { build: 'tsc', start: 'node server.js' }, dependencies: { express: '5' } }),
+      'server.js': "import express from 'express';\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n" });
+    const wired = wireProbes(dir, 'express');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(text);
+    expect(wired.hint).toContain('registry.example.com/app-deps:1');
+    expect(check(dir)).toMatchObject({ ok: false, deploy: true, unverifiable: true });
+    if (!existsSync(cli)) return;
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+    });
+    expect(run().status).toBe(0);
+    const strict = run('--check', '--strict');
+    expect(strict.stdout).toMatch(/\? the final stage of Dockerfile instruments the dependencies it installs/);
+    expect(strict.status, strict.stdout).toBe(2);
+    expect(run('--check').status).toBe(0);
+  }, 60_000);
+
+  it('passes a single stage whose build script runs the step', () => {
+    const text = 'FROM node:22\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --ignore-scripts\nCOPY . .\nRUN npm run build\nCMD ["node", "server.js"]\n';
+    const dir = app({ Dockerfile: text, 'package.json': JSON.stringify({ name: 'app', scripts: { build: 'tsc', start: 'node server.js' }, dependencies: { express: '5' } }) });
+    wireProbes(dir, 'express');
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toBe(text);
+    expect(check(dir)).toMatchObject({ ok: true });
+  });
 });

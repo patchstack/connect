@@ -1457,6 +1457,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     const report = runVerify(process.cwd());
     const strict = args.flags.get('strict') === true;
     let deployGap = false;
+    let deployUnknown = false;
     let probeFailed = false;
     console.log(`patchstack protect --check (${report.stack}):`);
     const line = (c: (typeof report.checks)[number]) => {
@@ -1493,7 +1494,10 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       console.log(strict ? 'dormant probes (with --strict, a deploy that skips them fails the check):' : 'dormant probes (does not affect the verdict above):');
       for (const c of probes) line(c);
       for (const c of separate) line(c);
-      deployGap = [...probes, ...separate].some((c) => c.deploy === true && !c.ok);
+      deployGap = [...probes, ...separate].some((c) => c.deploy === true && !c.ok && !c.unverifiable);
+      // A deploy this cannot read: whether it ships probes is not established either way.
+      deployUnknown = [...probes, ...separate].some((c) => c.deploy === true && c.unverifiable === true);
+      if (deployUnknown && !report.checks.some((c) => c.unverifiable)) console.log('One or more checks could not be answered from here — see the `?` lines above.');
       probeFailed = [...probes, ...separate].some((c) => !c.ok && !c.optional && !c.info && !c.unverifiable);
     }
     if (report.checks.some((c) => c.unverifiable)) {
@@ -1514,6 +1518,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     if (strict && probeFailed) {
       console.log('dormant probes are not fully set up ✗ (see the ✗ lines above)');
       return 1;
+    }
+    // `--strict`: and a deploy it cannot read is not a pass.
+    if (strict && deployUnknown) {
+      console.log('whether a deploy ships dormant probes could not be established ? (see the ? lines above)');
+      return 2;
     }
     if (runtimeUrl) {
       const activation = await checkActivation(runtimeUrl, await resolveCliConfig(args), process.cwd());

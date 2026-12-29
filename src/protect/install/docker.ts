@@ -9,6 +9,7 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { log, read } from './util.js';
+import { expandScripts } from './deploy-paths.js';
 
 /** The comment above the RUN line `protect` adds: removal finds the line by it. */
 export const DOCKER_MARK = '# Added by @patchstack/connect: instruments the installed dependencies for dormant probes.';
@@ -69,6 +70,17 @@ function instructions(lines: string[]): Instruction[] {
       i++;
       text = `${text.replace(/\\\s*$/, ' ')}${/^\s*#/.test(lines[i]!) ? '' : lines[i]}`;
     }
+    // A heredoc (`RUN <<EOF` ... `EOF`): its lines are the instruction's, joined as one command list.
+    const heredoc = /<<(-?)\s*["']?([A-Za-z_][\w]*)["']?/.exec(text);
+    if (heredoc) {
+      const body: string[] = [];
+      while (i + 1 < lines.length) {
+        i++;
+        if ((heredoc[1] ? lines[i]!.replace(/^\t+/, '') : lines[i]!).trimEnd() === heredoc[2]) break;
+        body.push(lines[i]!);
+      }
+      text = `${text.replace(heredoc[0], '')} ${body.join(' ; ')}`;
+    }
     const m = /^\s*([A-Za-z]+)\s*(.*)$/.exec(text);
     if (!m) continue;
     const body = m[2]!.trim().replace(/\s+/g, ' ');
@@ -84,49 +96,155 @@ function instructions(lines: string[]): Instruction[] {
 }
 
 export interface FinalStage {
-  /** The last physical line of the stage's last install or node_modules copy (0-based). */
+  /** The last physical line of the instruction the instrument line goes after (0-based). */
   after: number;
-  /** The instruction the instrument line goes after: that install or copy, or a later COPY of package.json. */
+  /** That instruction: the install or copy, a later COPY of package.json or WORKDIR, or the last build. */
   installs: string;
-  /** Whether a RUN after it instruments the dependencies. */
+  /** Whether a RUN after it instruments the dependencies, after any build in the stage (or the stage it copies them from did). */
   instrumented: boolean;
   /** Whether the stage has no shell or no npx to run the instrument line (distroless, scratch, Bun). */
   noShell: boolean;
   /** Whether its node_modules come from an install that runs lifecycle scripts (and so the app's postinstall). */
   runsScripts: boolean;
+  /** Why what the stage runs with cannot be told from this file: it copies node_modules from an image built elsewhere. */
+  unknown?: string;
+}
+
+/** An install of the app's dependencies, by any package manager: not a global one (`npm install -g serve`). */
+function installsApp(command: string): boolean {
+  return command.split(/&&|\|\||;/).some((part) => INSTALLS.test(part) && !/\s(?:-g|--global)(?=\s|$)/.test(part));
+}
+
+// A build in the stage: the package's build script, a framework's build, or a bundler.
+const BUILDS = /(?:^|[\s;&|(])(?:(?:(?:npm|bun)\s+run(?:-script)?|pnpm(?:\s+run)?|yarn(?:\s+run)?)\s+[\w:.-]*build\b|(?:next|nuxt|nuxi|astro|remix|react-router|svelte-kit|vinxi|ng|gatsby|vite)\s+build\b|(?:vite|esbuild|webpack|rollup|parcel|tsup|ncc)(?=\s|$))/;
+
+interface Stage {
+  name: string | null;
+  /** The FROM line's image (or the stage it builds on). */
+  image: string;
+  body: Instruction[];
+}
+
+function stagesOf(all: Instruction[]): Stage[] {
+  const stages: Stage[] = [];
+  for (const ins of all) {
+    if (ins.keyword === 'FROM') {
+      const words = ins.text.split(' ').filter((word) => !word.startsWith('--'));
+      stages.push({ image: words[0] ?? '', name: /^as$/i.test(words[1] ?? '') ? (words[2] ?? '').toLowerCase() : null, body: [] });
+    } else stages.at(-1)?.body.push(ins);
+  }
+  return stages;
+}
+
+/** The image a stage runs on, following `FROM <earlier stage>` to the image behind it. */
+function baseImage(stages: Stage[], index: number): string {
+  let image = stages[index]?.image ?? '';
+  for (let hops = 0; hops < 10; hops++) {
+    const earlier = stages.findIndex((stage, i) => i < index && stage.name === image.toLowerCase());
+    if (earlier < 0) break;
+    image = stages[earlier]!.image;
+    index = earlier;
+  }
+  return image;
+}
+
+const lastWorkdir = (body: Instruction[], before = body.length) =>
+  body.slice(0, before).filter((ins) => ins.keyword === 'WORKDIR').at(-1)?.text.replace(/\/+$/, '') ?? null;
+
+/**
+ * Where a COPY or ADD brings node_modules: the stage it copies from (null for the build context), and
+ * whether it is node_modules at all. A copy of a folder ending in node_modules counts, and so does a
+ * whole-app copy from a stage (`COPY --from=deps /app /app`, where /app is that stage's WORKDIR).
+ */
+function copiesModules(ins: Instruction, stages: Stage[], before: number): { from: string | null } | null {
+  if (ins.keyword !== 'COPY' && ins.keyword !== 'ADD') return null;
+  const words = ins.text.split(' ');
+  const from = /^--from=(\S+)$/.exec(words.find((word) => word.startsWith('--from=')) ?? '')?.[1]?.toLowerCase() ?? null;
+  const sources = words.filter((word) => word !== '' && !word.startsWith('--')).slice(0, -1);
+  if (sources.some((source) => /(?:^|\/)node_modules\/?$/.test(source))) return { from };
+  if (from === null) return null;
+  const at = stages.findIndex((stage, i) => i < before && stage.name === from);
+  if (at < 0) return null;
+  const workdir = lastWorkdir(stages[at]!.body);
+  return sources.some((source) => source === '.' || source === './' || source === '/' || (workdir !== null && source.replace(/\/+$/, '') === workdir)) ? { from } : null;
+}
+
+interface Judged {
+  anchor: number;
+  instrumented: boolean;
+  runsScripts: boolean;
+  unknown?: string;
+}
+
+/** A stage's node_modules: where it gets them, and whether they are instrumented by the end of it. */
+function judgeStage(stages: Stage[], index: number, expand: (command: string) => string, depth = 0): Judged | null {
+  const body = stages[index]!.body;
+  let anchor = -1;
+  let copied: { from: string | null } | null = null;
+  body.forEach((ins, i) => {
+    if (ins.keyword === 'RUN' && installsApp(ins.text)) {
+      anchor = i;
+      copied = null;
+    } else {
+      const copy = copiesModules(ins, stages, index);
+      if (copy) {
+        anchor = i;
+        copied = copy;
+      }
+    }
+  });
+  if (anchor < 0) return null;
+  const workdir = body.map((ins) => ins.keyword).lastIndexOf('WORKDIR');
+  const builds = body.reduce((last, ins, i) => (i > anchor && ins.keyword === 'RUN' && BUILDS.test(expand(ins.text)) ? i : last), -1);
+  const instrumentedHere = body.some((ins, i) => i > Math.max(anchor, workdir) && i >= builds && ins.keyword === 'RUN' && INSTRUMENTS.test(expand(ins.text)));
+  const install = body[anchor]!;
+  const from = (copied as { from: string | null } | null)?.from;
+  if (from !== undefined && from !== null) {
+    const source = stages.findIndex((stage, i) => i < index && stage.name === from);
+    if (source < 0) return { anchor, instrumented: instrumentedHere, runsScripts: false, unknown: `it copies node_modules from \`${from}\`, an image built elsewhere` };
+    const upstream = depth < 5 ? judgeStage(stages, source, expand, depth + 1) : null;
+    return { anchor, instrumented: instrumentedHere || (upstream?.instrumented ?? false), runsScripts: upstream?.runsScripts ?? false, unknown: upstream?.unknown };
+  }
+  const bun = install.keyword === 'RUN' && /\bbun\s+(?:install|i)\b/.test(install.text);
+  return {
+    anchor,
+    instrumented: instrumentedHere,
+    runsScripts: install.keyword === 'RUN' && !bun && !IGNORE_SCRIPTS.test(install.text)
+      && !body.slice(0, anchor).some((ins) => ins.keyword === 'ENV' && IGNORE_SCRIPTS.test(ins.text))
+      ,
+  };
 }
 
 /**
- * The final stage's node_modules: where it gets them (its last install, or COPY of node_modules), and
- * whether it instruments them after. Null where the final stage does neither (one that serves static
- * files, say).
+ * The final stage's node_modules: where it gets them (its last install of the app's dependencies, or copy
+ * of node_modules), and whether they are instrumented. Null where the final stage does neither (one that
+ * serves static files, say). `expand` writes out the package scripts a RUN line runs.
  */
-export function finalStage(text: string): FinalStage | null {
-  const all = instructions(text.split('\n'));
-  const from = all.map((ins) => ins.keyword).lastIndexOf('FROM');
-  const stage = all.slice(from + 1);
-  let anchor = -1;
-  stage.forEach((ins, i) => {
-    if ((ins.keyword === 'RUN' && INSTALLS.test(ins.text)) || ((ins.keyword === 'COPY' || ins.keyword === 'ADD') && /node_modules/.test(ins.text))) anchor = i;
-  });
-  if (anchor < 0) return null;
+export function finalStage(text: string, expand: (command: string) => string = (command) => command): FinalStage | null {
+  const stages = stagesOf(instructions(text.split('\n')));
+  if (stages.length === 0) return null;
+  const index = stages.length - 1;
+  const judged = judgeStage(stages, index, expand);
+  if (judged === null) return null;
+  const stage = stages[index]!.body;
+  const { anchor } = judged;
   const installs = stage[anchor]!;
   const bun = installs.keyword === 'RUN' && /\bbun\s+(?:install|i)\b/.test(installs.text);
   // The step records the app's direct dependencies from its package.json: where the stage copies that in
   // only after node_modules, the line goes after that copy.
   const manifest = stage.slice(0, anchor).some(bringsManifest) ? undefined : stage.slice(anchor + 1).find(bringsManifest);
   // A RUN runs in the stage's working directory: before a later WORKDIR it runs where there is no app (`/`).
+  // And it goes after the stage's last build, so a browser build reads the original files.
   const workdir = stage.map((ins) => ins.keyword).lastIndexOf('WORKDIR');
-  const placed = manifest ?? installs;
-  const place = workdir > stage.indexOf(placed) ? stage[workdir]! : placed;
-  const runsFrom = Math.max(anchor, workdir);
+  const build = stage.reduce((last, ins, i) => (i > anchor && ins.keyword === 'RUN' && BUILDS.test(expand(ins.text)) ? i : last), -1);
+  const place = stage[Math.max(stage.indexOf(manifest ?? installs), workdir, build)]!;
   return {
     after: place.last,
     installs: place.text,
-    instrumented: stage.slice(runsFrom + 1).some((ins) => ins.keyword === 'RUN' && INSTRUMENTS.test(ins.text)),
-    noShell: bun || NO_SHELL.test(all[from]?.text ?? ''),
-    runsScripts: installs.keyword === 'RUN' && !bun && !IGNORE_SCRIPTS.test(installs.text)
-      && !stage.slice(0, anchor).some((ins) => ins.keyword === 'ENV' && IGNORE_SCRIPTS.test(ins.text)),
+    instrumented: judged.instrumented,
+    noShell: bun || NO_SHELL.test(baseImage(stages, index)),
+    runsScripts: judged.runsScripts,
+    ...(judged.unknown ? { unknown: judged.unknown } : {}),
   };
 }
 
@@ -136,6 +254,17 @@ function bringsManifest(ins: Instruction): boolean {
   const sources = ins.text.split(/\s+/).filter((word) => word !== '' && !word.startsWith('--')).slice(0, -1);
   // Any folder before it: `COPY --from=build /app/package.json ./`.
   return sources.some((source) => source === '.' || source === './' || /^package(?:\*)?\.json\*?$/.test(source.split('/').pop() ?? ''));
+}
+
+/** Writes out the app's package.json scripts that a RUN line runs (`npm run build`). */
+export function scriptExpander(cwd: string): (command: string) => string {
+  let scripts: Record<string, unknown> = {};
+  try {
+    scripts = (JSON.parse(read(join(cwd, 'package.json'))) as { scripts?: Record<string, unknown> }).scripts ?? {};
+  } catch {
+    // No scripts to write out.
+  }
+  return (command) => expandScripts(command, scripts);
 }
 
 /** Whether the app's package.json runs `probes instrument` from an install script. */
@@ -150,17 +279,23 @@ export function instrumentsOnInstall(cwd: string): boolean {
 
 /**
  * What a final stage needs: nothing (`ok`: it instruments after its install, or its install runs the
- * app's install script that does), the instrument line (`line`), or a change by hand where the stage has
- * no shell or npx for that line (`manual`).
+ * app's install script that does), the instrument line (`line`), a change by hand where the stage has no
+ * shell or npx for that line (`manual`), or a look by hand where this file does not say what the stage's
+ * node_modules hold (`unknown`).
  */
-export function stageNeeds(stage: FinalStage, onInstall: boolean): 'ok' | 'line' | 'manual' {
+export function stageNeeds(stage: FinalStage, onInstall: boolean): 'ok' | 'line' | 'manual' | 'unknown' {
   if (stage.instrumented || (onInstall && stage.runsScripts)) return 'ok';
-  return stage.noShell ? 'manual' : 'line';
+  // A stage with a shell gets the line whatever its node_modules came from.
+  if (!stage.noShell) return 'line';
+  return stage.unknown ? 'unknown' : 'manual';
 }
 
-/** The change by hand for a final stage with no shell or npx. */
-export function manualDockerHint(file: string, include: string): string {
-  return `${file}: the final stage has no shell or npx to instrument its dependencies; run \`npx @patchstack/connect probes instrument --include "${include}"\` in the build stage before node_modules is copied, or start the app with the load-time hooks (\`node --import @patchstack/connect/probes/register\`)`;
+/** The change by hand for a final stage with no shell or npx, or one whose node_modules this cannot read. */
+export function manualDockerHint(file: string, include: string, stage?: FinalStage): string {
+  const how = `run \`npx @patchstack/connect probes instrument --include "${include}"\` in the build stage before node_modules is copied, or start the app with the load-time hooks (\`node --import @patchstack/connect/probes/register\`)`;
+  return stage?.unknown
+    ? `${file}: the final stage ${stage.unknown.replace(/^it /, '')}, so whether they carry probes cannot be told from here; ${how}`
+    : `${file}: the final stage has no shell or npx to instrument its dependencies; ${how}`;
 }
 
 /**
@@ -171,15 +306,16 @@ export function wireDockerfiles(cwd: string, include: string): { changed: string
   const changed: string[] = [];
   const hints: string[] = [];
   const onInstall = instrumentsOnInstall(cwd);
+  const expand = scriptExpander(cwd);
   for (const file of dockerfilesIn(cwd)) {
     const read0 = read(join(cwd, file));
-    // A line an earlier run put where it does not run (before the stage's WORKDIR) is put in its place.
-    const text = finalStage(read0)?.instrumented === false ? withoutAdded(read0) : read0;
-    const stage = finalStage(text);
+    // A line an earlier run put where it does not run (before the stage's WORKDIR, or before a build) is put in its place.
+    const text = finalStage(read0, expand)?.instrumented === false ? withoutAdded(read0) : read0;
+    const stage = finalStage(text, expand);
     const needs = stage === null ? 'ok' : stageNeeds(stage, onInstall);
-    if (needs === 'manual') {
-      hints.push(manualDockerHint(file, include));
-      log(manualDockerHint(file, include));
+    if (needs === 'manual' || needs === 'unknown') {
+      hints.push(manualDockerHint(file, include, stage!));
+      log(manualDockerHint(file, include, stage!));
     }
     if (stage === null || needs !== 'line') {
       if (text !== read0) {

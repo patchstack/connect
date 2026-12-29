@@ -1536,7 +1536,11 @@ function from mock versions of a vulnerable and a fixed function.
   a Worker whose build command has no such step while `node_modules` carries no probes.
 - `protect --check` exits 0 once the guard is wired, whatever the probe lines say. `protect --check
   --strict` also exits 1 where a hosting config or a Docker final stage starts the app without probes
-  (the `✗` lines of the probes section): use it in CI, or after `protect` in an agent's loop.
+  (the `✗` lines of the probes section), and 2 where whether a deploy ships them cannot be told from the
+  repository (its `?` lines): use it in CI, or after `protect` in an agent's loop. A Docker final stage
+  is judged by where its `node_modules` come from, following a copy to the stage that installed them;
+  `protect` puts its line after the stage's last build, so a browser build there reads the original
+  files, and leaves a stage with no shell or npx (distroless, Bun, scratch) to a step by hand.
 - Without the Node server seam, Express 4 answers a block in a sync route and only reports one after an
   `await`: serverless adapters such as `serverless-http`, which never go through Node's HTTP server, are
   in this case. A process manager or APM agent that adds its own `unhandledRejection` listener (PM2
