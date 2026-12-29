@@ -210,6 +210,21 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         const returnProbes = returnProbesFor(name, options.returnProbes, options.advisoryList?.returnProbes);
         const sites = patches(found.name, found.rel);
         if (bytes.includes(MARKER)) {
+          // Carrying an earlier stub still, its original gone (`repairStubs` did the rest): the stub alone
+          // is swapped, the probes and their registration do not depend on its text.
+          const swapped = swapEarlierStub(bytes);
+          if (swapped !== null) {
+            result.repaired++;
+            if (!options.dryRun) {
+              try {
+                replaceFile(file, swapped);
+              } catch {
+                result.repaired--;
+                result.failed.push(file);
+              }
+            }
+            continue;
+          }
           const rel = relative(root, file).split(sep).join('/');
           const had = sameSettings && (sites || returnProbes) ? (journal ??= readJournal(root)).get(rel) : undefined;
           if (had === undefined || ((!sites || had.patchSites) && (!returnProbes || had.returnProbes))) {
@@ -782,10 +797,36 @@ function readOriginal(root: string, hash: string): Buffer {
 }
 
 /**
+ * The registry stub versions 0.6.1 and 0.6.2 wrote, which looked up `Object`, `String` and `globalThis` in
+ * the file's own scope.
+ */
+const EARLIER_STUBS = [
+  '(function(g){var o=Object.prototype.hasOwnProperty,d=Object.defineProperty,' +
+    'p=o.call(g,"__patchstack_probes")?g.__patchstack_probes:null;if(p&&typeof p=="object"&&p.v===2)return;' +
+    'p={v:2,m:[],k:{},l:[],' +
+    'r:function(k,c,x,f,n,h){k=String(k);var s=x+" "+c;if(o.call(this.k,k)){if(this.k[k]!==s)this.m.push([k,c,x,-1]);return}this.k[k]=s;' +
+    'try{for(var i=0;i<c;i++){var q="$ps"+k+i.toString(36);if(!o.call(g,q))d(g,q,{value:0,writable:true,configurable:true})}}catch(e){return}' +
+    'this.m.push([k,c,x,f|0,n,h])},' +
+    'u:function(u){this.l.push(String(u))}};' +
+    'try{d(g,"__patchstack_probes",{value:p,writable:true,configurable:true})}catch(e){}})(globalThis);',
+];
+
+/** The file with an earlier stub at its prelude swapped for this version's, or null where it has none. */
+function swapEarlierStub(bytes: Buffer): string | null {
+  if (bytes.includes(STUB_SOURCE)) return null;
+  const text = bytes.toString('utf8');
+  for (const earlier of EARLIER_STUBS) {
+    const at = text.indexOf(`;${earlier};`);
+    if (at !== -1) return `${text.slice(0, at + 1)}${STUB_SOURCE}${text.slice(at + 1 + earlier.length)}`;
+  }
+  return null;
+}
+
+/**
  * Plan again, from its kept original, every journaled file that carries probes with a registry stub other
  * than this version's: an earlier stub may not run in that file (one that looked up `Object` failed in a
  * module declaring its own). A file now left out, or that no longer gets probes, gets its original back.
- * A file whose original is not there keeps what it has. Returns how many files changed.
+ * A file whose original is not there is left to `swapEarlierStub`. Returns how many files changed.
  */
 function repairStubs(
   root: string,
@@ -793,8 +834,10 @@ function repairStubs(
   tierOf: (name: string, rel: string) => { patchSites: boolean; returnProbes: boolean } | null,
 ): number {
   let repaired = 0;
+  const inside = resolve(root) + sep;
   for (const [rel, had] of readJournal(root)) {
-    const file = join(root, ...rel.split('/'));
+    const file = resolve(root, ...rel.split('/'));
+    if (!file.startsWith(inside)) continue;
     let bytes: Buffer;
     try {
       bytes = readFileSync(file);

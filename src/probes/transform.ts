@@ -380,8 +380,8 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
   const diagnostics = (sf as TS.SourceFile & { parseDiagnostics?: unknown[] }).parseDiagnostics;
   if (!Array.isArray(diagnostics) || diagnostics.length > 0) return null;
   // The stub looks up `globalThis` at the top of the file (see `STUB_SOURCE`): a file that declares that
-  // name anywhere is left as it is.
-  if (/(?<![\w$])globalThis(?![\w$])/.test(source) && declaresName(ts, sf, 'globalThis')) return null;
+  // name anywhere, written out or with escapes (`globalThi\u0073`), is left as it is.
+  if ((source.includes('globalThis') || source.includes('\\u')) && declaresName(ts, sf, 'globalThis')) return null;
 
   const pkg = options.package ?? packageInfo(options.file);
   const prefix = probeIdPrefix(pkg, options.file);

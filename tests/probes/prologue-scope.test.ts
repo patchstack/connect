@@ -1,9 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { instrumentOnDisk, DISK_JOURNAL_DIR } from '../../src/probes/disk.js';
+import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { INSTRUMENTED_HEADER, planProbes, renderPlan } from '../../src/probes/transform.js';
 import { STUB_SOURCE } from '../../src/protect/probes/stub.js';
 import { runNode, scratchDir } from './helpers.js';
@@ -50,6 +51,12 @@ const SHAPES: Record<string, { file: string; source: string; probed: boolean }> 
   'cjs-globalthis': {
     file: 'index.js',
     source: "'use strict';\nconst globalThis = { Object: Object };\nexports.keys = function keys(o) { return globalThis.Object.keys(o).join(','); };\n",
+    probed: false,
+  },
+  // Declared with an escape in its name: the same binding, also left as it is.
+  'cjs-escaped-globalthis': {
+    file: 'index.js',
+    source: "'use strict';\nconst globalThi\\u0073 = { Object: Object };\nexports.keys = function keys(o) { return globalThis.Object.keys(o).join(','); };\n",
     probed: false,
   },
   // Destructured from an import: also left as it is.
@@ -149,6 +156,62 @@ describe('the probe prologue in files that declare its names', () => {
         if (!SHAPES[name]!.probed) expect(text).toBe(SHAPES[name]!.source);
       }
       expect(instrumentOnDisk(dir, { include: '*' })).toMatchObject({ repaired: 0, instrumented: 0 });
+    } finally {
+      remove();
+    }
+  });
+
+  it('updates an earlier stub in place where the kept original is gone', () => {
+    const { dir, remove } = scratchDir('prologue-swap');
+    try {
+      const names = Object.keys(SHAPES);
+      const files = Object.fromEntries(names.map((name) => [name, writePackage(dir, name, SHAPES[name]!)]));
+      instrumentOnDisk(dir, { include: '*' });
+      for (const name of names) {
+        const file = files[name]!;
+        const shape = SHAPES[name]!;
+        if (shape.probed) {
+          writeFileSync(file, readFileSync(file, 'utf8').replace(STUB_SOURCE, EARLIER_STUB));
+        } else {
+          const directive = shape.source.startsWith("'use strict';") ? "'use strict';" : '';
+          writeFileSync(file, `${directive}${INSTRUMENTED_HEADER};${EARLIER_STUB};${shape.source.slice(directive.length)}`);
+        }
+      }
+      // No originals, and no journal to find them by.
+      rmSync(join(dir, 'node_modules', DISK_JOURNAL_DIR), { recursive: true, force: true });
+      expect(Object.values(loadAll(dir, names).results).some((r) => !r.startsWith('a,b'))).toBe(true);
+
+      expect(instrumentOnDisk(dir, { include: '*' })).toMatchObject({ repaired: names.length, failed: [] });
+      const after = loadAll(dir, names);
+      expect(Object.values(after.results).every((r) => r.startsWith('a,b'))).toBe(true);
+      expect(after.registered).toBe(names.filter((n) => SHAPES[n]!.probed).length);
+      for (const name of names) expect(readFileSync(files[name]!, 'utf8')).toContain(STUB_SOURCE);
+    } finally {
+      remove();
+    }
+  });
+
+  it('a bundle whose modules declare globalThis at its top level loads with the banner', async () => {
+    const { dir, remove } = scratchDir('prologue-bundle');
+    try {
+      // A probed module that does not read the global `globalThis`: one that did would have esbuild rename
+      // the declared one.
+      writePackage(dir, 'lib', { file: 'index.mjs', source: 'export function keys(o) { return Object.keys(o).join(","); }\n' });
+      const own = join(dir, 'node_modules', 'own-global');
+      mkdirSync(own, { recursive: true });
+      writeFileSync(join(own, 'package.json'), JSON.stringify({ name: 'own-global', version: '1.0.0', exports: './index.mjs' }));
+      writeFileSync(join(own, 'index.mjs'), "export var globalThis = { tag: 'mine' };\nexport function bump(x) { return x + 1; }\n");
+      writeFileSync(join(dir, 'entry.mjs'), "import { globalThis as G, bump } from 'own-global';\nimport { keys } from 'lib';\nconsole.log(JSON.stringify([G.tag, bump(1), keys({ a: 1, b: 2 })]));\n");
+      const esbuild = await import('esbuild');
+      for (const format of ['esm', 'cjs'] as const) {
+        const outfile = join(dir, 'out', `entry.${format === 'esm' ? 'mjs' : 'cjs'}`);
+        await esbuild.build({
+          entryPoints: [join(dir, 'entry.mjs')], bundle: true, platform: 'node', format, outfile,
+          logLevel: 'silent', absWorkingDir: dir, plugins: [patchstackProbesEsbuild()],
+        });
+        expect(readFileSync(outfile, 'utf8')).toContain(STUB_SOURCE);
+        expect(JSON.parse(runNode([outfile], { cwd: dir }).trim())).toEqual(['mine', 2, 'a,b']);
+      }
     } finally {
       remove();
     }

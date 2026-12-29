@@ -179,7 +179,7 @@ describe('esbuild plugin', () => {
       sourcemap: true, logLevel: 'silent', absWorkingDir: dir, plugins: [patchstackProbesEsbuild()],
     });
     const code = readFileSync(join(dir, 'out', 'entry.js'), 'utf8');
-    expect(code.startsWith(';(function(g){var O={}.constructor,o=O.prototype.hasOwnProperty')).toBe(true);
+    expect(code.startsWith(';(function(){var g;try{g=globalThis}catch(e){return}')).toBe(true);
     expect(code).not.toContain('/*__patchstack_probes__*/');
     const map = JSON.parse(readFileSync(join(dir, 'out', 'patchstack-probes.json'), 'utf8'));
     expect(Object.values(map.modules).map((m: any) => m.prefix)).toContain('edgecases@1.0.0:index.js:');
@@ -220,7 +220,7 @@ describe('esbuild plugin', () => {
     const lines = probes.code.split('\n');
     expect(lines[0]).toBe('#!/usr/bin/env node');
     expect(lines[1]).toBe('');
-    expect(lines[2]!.startsWith('"use strict";;(function(g){')).toBe(true);
+    expect(lines[2]!.startsWith('"use strict";;(function(){var g;')).toBe(true);
   });
 
   it('leaves browser builds alone unless asked', async () => {
@@ -322,7 +322,7 @@ describe('Vite plugin', () => {
     const serverCode = server.filter((f) => /\.m?js$/.test(f)).map((f) => readFileSync(join(dir, 'server', f), 'utf8')).join('');
     // Rolldown reprints the code, so look for the stub's first statement rather than its exact text, and
     // check it comes before the first probe.
-    const stub = serverCode.search(/\(function\s*\(g\)\s*\{\s*var O = \{\}\.constructor, o = O\.prototype\.hasOwnProperty/);
+    const stub = serverCode.search(/\(function\s*\(\)\s*\{\s*var g;\s*try\s*\{\s*g = globalThis;/);
     const probe = serverCode.search(/typeof \$ps_?[0-9a-z]{9,} == "function"/);
     expect(stub).toBeGreaterThanOrEqual(0);
     expect(probe).toBeGreaterThan(stub);
@@ -592,7 +592,7 @@ describe('webpack and Next.js', () => {
     const file = join(fixture, 'node_modules', 'edgecases', 'index.js');
     let out = '';
     load.call({ resourcePath: file, query: { target: 'node', standalone: true }, callback: (_e: unknown, code?: string) => { out = code!; } } as never, readFileSync(file, 'utf8'));
-    expect(out.startsWith(';(function(g){') || out.includes(STUB_SOURCE)).toBe(true);
+    expect(out.startsWith(';(function(){var g;') || out.includes(STUB_SOURCE)).toBe(true);
     expect(out).toContain('"edgecases@1.0.0:index.js:"');
   });
 });

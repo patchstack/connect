@@ -72,12 +72,14 @@ declaration in its body) has no way to see the value passed. It is left without 
 `skipped` with `reason: "own-arguments"`, so a rule aimed at it is reported `unsupported`, naming the
 function, instead of running blind.
 
-Each instrumented file starts with the registry stub, which looks up one name in the file's own scope,
-`globalThis` (it takes `Object` from an object literal, so a module that declares its own `Object` or
-`String`, as TypeBox and core-js do, keeps working). A file that declares `globalThis` itself (core-js's
-modules, global-agent) gets no probes. `probes instrument` plans again, from the kept originals, the files
-an earlier version wrote with another stub, so upgrading and installing again repairs them without a
-clean `node_modules`.
+Each instrumented file, and each bundle the build plugins write, starts with the registry stub, which
+looks up one name in the scope it runs in, `globalThis`, and reads it inside a `try` (it takes `Object`
+from an object literal, so a module that declares its own `Object` or `String`, as TypeBox and core-js
+do, keeps working). Where `globalThis` there is a declaration not yet initialised or not an object, the
+stub does nothing and those probes stay dormant. A file that declares `globalThis` itself (core-js's
+modules, global-agent) gets no probes. `probes instrument` plans again, from the kept originals, the
+files an earlier version wrote with another stub, and swaps in the new stub where an original is gone,
+so upgrading and installing again repairs them without a clean `node_modules`.
 
 A React Server Function (a function whose body opens with `'use server'` or `'use cache'`, or a
 top-level function of a file that does) gets a probe that passes no `this`: the framework's compiler
