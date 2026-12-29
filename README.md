@@ -1348,9 +1348,25 @@ monitor mode.
 ```bash
 npx @patchstack/connect probes instrument        # instrument node_modules on disk
 npx @patchstack/connect probes restore           # put the original files back
+npx @patchstack/connect probes verify [dir]      # check the built output: exits 1 where probes or the fallback rules are missing
 npx @patchstack/connect probes lint rules.json   # check probe rules before delivering them
 npx @patchstack/connect protect --check          # includes a section on the probes
 ```
+
+`probes verify` reads what ships (`.next`, `.vercel/output`, `.netlify/functions`, `dist`, `node_modules`,
+or a container image's application folder) and changes nothing. It lists the instrumented packages, checks
+that the probe self-test's canary carries a probe, and checks that each guard it finds can load its
+fallback rules (a rules file beside it, or rules inlined in the bundle). It exits 1 where no dependency is
+instrumented, the canary is there without a probe, or a guard's rules cannot load. Run it as the last
+build step; `--runtime` also starts the app and reads its `probe self-test` line. In a Dockerfile, after
+the final install and the instrument step:
+
+```dockerfile
+RUN npx --offline @patchstack/connect probes verify
+```
+
+Supabase functions (`supabase/functions/*`) run on the Supabase Edge Runtime from their own imports:
+neither dormant probes nor the request guard reach them, and `protect` and `protect --check` name each one.
 
 With a site credential, the build plugins and `probes instrument` ask the Patchstack API which of the
 app's locked package versions have advisories, sending only the names and exact versions of packages the

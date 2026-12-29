@@ -6,6 +6,7 @@
 // app is a gap in auto-wiring coverage to be closed by a new adapter or an agent-assisted install,
 // not a reason to leave the app unprotected quietly.
 
+import { supabaseFunctionChecks } from './supabase.js';
 import { relative, resolve } from 'node:path';
 import { classifyArchitecture } from '../../architecture.js';
 import { findSiteUuidUp, log, unbakedGuards } from './util.js';
@@ -347,6 +348,12 @@ function verifyAt(cwd: string): VerifyReport | null {
  * over it would teach people to ignore the command.
  */
 export function runVerify(cwd: string): VerifyReport {
+  const report = verifyProject(cwd);
+  const supabase = supabaseFunctionChecks(cwd);
+  return supabase.length > 0 ? { ...report, checks: [...report.checks, ...supabase] } : report;
+}
+
+function verifyProject(cwd: string): VerifyReport {
   try {
     // Same order as `runProtect`: the static verdict is decisive, and reporting is still checked — a
     // static site posts manifests like any other.

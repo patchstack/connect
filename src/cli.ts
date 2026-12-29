@@ -123,7 +123,7 @@ import {
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
-import { formatRuntimeCheck, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
+import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
 import { getStringFlag } from './flags.js';
@@ -244,6 +244,13 @@ Usage:
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
                                                      --best-effort: warn and exit 0 where it cannot
                                                      (what the installer writes before a build)
+  patchstack-connect probes verify [dir]             Read a built artefact (.next, .vercel/output,
+                                                     .netlify/functions, dist, node_modules, an image's
+                                                     app folder) for instrumented dependencies, the
+                                                     self-test canary and loadable fallback rules;
+                                                     exits 1 where any is missing. Run it as the last
+                                                     build step. --runtime also starts the app and
+                                                     reads its probe self-test line
   patchstack-connect probes start-line <bin> [-- a] For a server that is itself an installed package:
                                                      print the start line that runs its bin with the
                                                      preload (node --import), no wrapper process
@@ -1454,7 +1461,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       console.log(`  ${mark} ${c.label}${note ? ` — ${note}` : ''}`);
     };
 
-    for (const c of report.checks.filter((c) => c.group !== 'reporting')) line(c);
+    for (const c of report.checks.filter((c) => c.group !== 'reporting' && c.group !== 'probes')) line(c);
     console.log(
       !report.applicable
         ? 'no guard to wire — this project has no request path'
@@ -1471,11 +1478,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       for (const c of reporting) line(c);
     }
     // Dormant probes: what makes probe rules able to apply. Printed apart; none decides the verdict.
-    if (report.applicable) {
+    const separate = report.checks.filter((c) => c.group === 'probes');
+    if (report.applicable || separate.length > 0) {
       const { probeChecks } = await import('./protect/install/probes.js');
       const { instrumentedOnDisk } = await import('./probes/disk.js');
       console.log('dormant probes (does not affect the verdict above):');
-      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
+      if (report.applicable) for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
+      for (const c of separate) line(c);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1511,6 +1520,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   const probes = args.flags.get('no-probes') !== true;
   try {
     const result = runProtect(process.cwd(), { demo, probes });
+    const { supabaseFunctionLines } = await import('./protect/install/supabase.js');
+    for (const line of supabaseFunctionLines(process.cwd())) console.log(line);
     if (probes && (result.status === 'wired' || result.status === 'scaffolded')) {
       for (const step of result.manual ?? []) console.log(`dormant probes, to do by hand: ${step.replace(/^dormant probes: /, '')}`);
     }
@@ -3049,6 +3060,21 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.error('Put this in the start script, with PATCHSTACK_SITE_UUID, PATCHSTACK_API_KEY and PATCHSTACK_PROBES=1 in the environment.');
     return 0;
   }
+  if (action === 'verify') {
+    const { formatProbeVerify, probeVerifyPassed, verifyProbes } = await import('./probes/verify.js');
+    const report = verifyProbes(dir);
+    for (const line of formatProbeVerify(report)) console.log(line);
+    let passed = probeVerifyPassed(report);
+    if (args.flags.get('runtime') === true) {
+      console.log('');
+      const runtimeReport = await runRuntimeCheck(dir);
+      for (const line of formatRuntimeCheck(runtimeReport)) console.log(line);
+      const { selfTest } = probeProof(runtimeReport.output);
+      if (selfTest === null) console.log('probe self-test: no line in the app\'s output ✗');
+      if (selfTest !== 'working') passed = false;
+    }
+    return passed ? 0 : 1;
+  }
   if (action === 'lint') {
     // A probe rule file: a list of rules, a rule bundle carrying them in `probes`, or one rule.
     const { readFileSync } = await import('node:fs');
@@ -3087,7 +3113,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
     return rejected.length > 0 || errors > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] [--best-effort] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] [--best-effort] | verify [dir] [--runtime] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
   return 1;
 }
 

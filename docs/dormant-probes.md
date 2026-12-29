@@ -381,6 +381,29 @@ as dependencies since (where the run covered every dependency), logs
 `protect --check --runtime` prints both lines from the started app's log, and the rule fetch's
 `X-Patchstack-Probe-Coverage` header carries them as `selftest=` and `stale=` (below).
 
+`npx @patchstack/connect probes verify [dir]` checks the built artefact before it ships, without starting
+it: it reads every JavaScript file under `dir` (`.next`, `.vercel/output`, `.netlify/functions`, `dist`,
+`node_modules`, or a container image's application folder), lists the packages whose files carry a probe
+registration, says whether the canary carries a probe, and checks each guard's fallback rules: a
+`./rules.json` or `./patchstack.rules.json` beside the file that reads it, or rules a bundler inlined. A
+guard bundled to CommonJS that reads its rules through `import.meta.url` is reported, since the bundle
+leaves that URL empty. It exits 1 where no dependency carries probes, the canary is in the output
+without one, or a guard's rules cannot load. Run it as the last build step, and in a Dockerfile after
+the final install and `probes instrument`:
+
+```dockerfile
+RUN npx --offline @patchstack/connect probes instrument --include "*,profile:advisories,profile:express"
+RUN npx --offline @patchstack/connect probes verify
+```
+
+`--runtime` also starts the app as `protect --check --runtime` does and exits 1 unless its self-test line
+says `working`.
+
+Supabase functions (`supabase/functions/*`) are deployed by the Supabase CLI from their own source and
+imports and run on the Supabase Edge Runtime: no probe path reaches them and Connect has no guard for that
+runtime. `protect` prints `Supabase functions in supabase/functions/* are not covered by dormant probes or
+the request guard`, and `protect --check` shows a `!` line for each function folder.
+
 A run of `probes instrument` under another Connect version than the one that instrumented the files
 plans every instrumented file again from its kept original, so an upgrade of Connect re-instruments on
 the next install or build (`reinstrumented` in the result lists the packages).
