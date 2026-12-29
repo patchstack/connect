@@ -3976,15 +3976,27 @@ const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
 const PROBES_ANNOUNCED = Symbol.for('@patchstack/connect.probesAnnounced');
 
 /**
+ * Whether this process is a framework's production build, which renders pages before the build's
+ * `probes instrument` step has run: a Next.js build, or `astro build` (its prerendering runs the
+ * middleware).
+ */
+function inFrameworkBuild() {
+  const proc = globalThis.process;
+  if (proc?.env?.NEXT_PHASE === 'phase-production-build') return true;
+  const argv = Array.isArray(proc?.argv) ? proc.argv : [];
+  return /[\\/]astro(?:\.m?js)?$/.test(String(argv[1] ?? '')) && argv.slice(2).includes('build');
+}
+
+/**
  * One line in the app's log, once per process, the first time probe rules are active on instrumented code
  * that has loaded, or where instrumented code has loaded with probe rules switched off: either is
  * otherwise visible nowhere in the app. Nothing where no instrumented code has loaded, and nothing during a
- * Next.js build.
+ * Next.js or Astro build.
  */
 function announceProbes() {
   const g = globalThis;
   if (g[PROBES_ANNOUNCED]) return;
-  if (typeof process !== 'undefined' && process.env?.NEXT_PHASE === 'phase-production-build') return;
+  if (inFrameworkBuild()) return;
   let status;
   try {
     status = probeRuntime({ load: false })?.status() ?? null;
@@ -4020,13 +4032,13 @@ const SELF_TEST_NOTES = {
 /**
  * The probe self-test, once per Node process, with one line in the app's log, then the check for
  * dependency code installed since `probes instrument` ran, with a line where it found any. Not during a
- * Next.js build, and not off Node.
+ * Next.js or Astro build, and not off Node.
  */
 function runProbeSelfTest() {
   // Through `globalThis`: Next.js reports a bare `process.versions` in code its Edge bundle includes.
   const proc = globalThis.process;
   if (typeof proc?.versions?.node !== 'string') return;
-  if (proc.env?.NEXT_PHASE === 'phase-production-build' || recordedSelfTest() !== null) return;
+  if (inFrameworkBuild() || recordedSelfTest() !== null) return;
   let result = probeSelfTest();
   // The guard's load-time hooks count the packages that loaded before them, with no probes.
   const countPreloaded = globalThis[Symbol.for('@patchstack/connect.countProbesPreloaded')];
