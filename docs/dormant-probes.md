@@ -426,7 +426,8 @@ start script runs a bundle outside node_modules (`node dist/server.cjs`) whose b
 dependencies inside it (esbuild's `// node_modules/…` comments, webpack's module ids; minified output has
 none), that bundle must carry probes too, since the server runs it and not node_modules: otherwise
 `probes verify` exits 1, with or without `--runtime`. So must a bundle that inlines the guard or the
-canary. A bundle with no notes to read (minified or webpack production output) and no probes is a `?`
+canary. A bundle with no notes to read (minified or webpack production output, or a compiled executable
+the start script runs, as `bun build --compile` makes) and no probes is a `?`
 line: the result cannot be established, exit 2. The start script's file is read behind environment
 assignments and `cross-env` too (`NODE_ENV=production node dist/server.cjs`). A folder that does not
 exist, or holds no JavaScript, exits 1; an archive that inflates past 256 MB is a `?` line, unread. Zip archives under `dir` (zipped functions, such as

@@ -249,12 +249,33 @@ function startFile(dir: string): string | null {
 }
 
 /**
+ * The file the start script runs as a program of its own (`./server`), where that is a file in `dir` with no
+ * JavaScript or TypeScript extension: an executable a bundler compiled (`bun build --compile`). Null otherwise.
+ */
+function compiledStart(dir: string): string | null {
+  const scripts = packageScripts(dir);
+  const start = [scripts.start, scripts.serve].find((s): s is string => typeof s === 'string' && s.trim() !== '');
+  const command = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(\S+)/.exec(start ?? '')?.[1];
+  if (command === undefined || !command.includes('/') || /\.(?:[cm]?[jt]sx?|json|sh)$/.test(command)) return null;
+  try {
+    const rel = relative(dir, join(dir, command)).split('\\').join('/');
+    return !rel.startsWith('..') && statSync(join(dir, command)).isFile() ? rel : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The start script's entry, where it is a bundle outside node_modules: one whose bundler's notes name the
  * dependencies in it, one that inlines the guard or the canary, or one with no notes to read
  * (`unreadable`, as minified or webpack production output is). Null for any other entry.
  */
 export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
   try {
+    const executable = compiledStart(dir);
+    // A compiled executable (`bun build --compile`) carries the app and its dependencies inside: nothing
+    // here can read whether they have probes.
+    if (executable !== null) return { file: executable, packages: [], instrumented: false, unreadable: true };
     const file = startFile(dir);
     if (file === null) return null;
     const rel = relative(dir, file).split('\\').join('/');
@@ -536,7 +557,7 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
   if (bundle !== undefined) {
     const shown = `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}`;
     lines.push(bundle.unreadable === true
-      ? `  ? the start script's entry ${bundle.file} is a bundle with no notes of what it holds (minified or webpack production output) and no probes: the server runs that file, not node_modules; run \`probes verify --runtime\`, or build it with a Connect build plugin`
+      ? `  ? the start script's entry ${bundle.file} is a bundle with no notes of what it holds (minified or webpack production output, or a compiled executable) and no probes: the server runs that file, not node_modules; run \`probes verify --runtime\`, or build it with a Connect build plugin`
       : bundle.instrumented
         ? `  ✓ the start script's entry ${bundle.file} is a bundle, and carries probes${shown === '' ? '' : ` (${shown})`}`
         : `  ✗ the start script's entry ${bundle.file} bundles ${shown === '' ? 'the guard and its dependencies' : shown} without probes: the server runs that file, not node_modules — add a Connect build plugin to the bundler config`);

@@ -1413,7 +1413,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
       const what = bundle.packages.length > 0 ? `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}` : 'the guard and its dependencies';
       const fix = bundle.unreadable === true
-        ? 'it is a bundle with no notes of what it holds (minified or webpack production output) and no probes, and the server runs that file, not node_modules: build it with a Connect build plugin, or run `npx @patchstack/connect probes verify --runtime`'
+        ? 'it is a bundle with no notes of what it holds (minified or webpack production output, or a compiled executable) and no probes, and the server runs that file, not node_modules: build it with a Connect build plugin, or run `npx @patchstack/connect probes verify --runtime`'
         : `it bundles ${what} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
       // What ships until the next build: a bundle older than package.json (built before the wiring) fails
       // too, with a note to rebuild.

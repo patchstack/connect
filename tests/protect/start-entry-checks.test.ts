@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { probeChecks } from '../../src/protect/install/probes.js';
+import { entryBundle } from '../../src/probes/verify.js';
 
 // `protect --check` on what the start command runs: a bundled server entry whose dependencies carry no
 // probes, and a start command under Bun or Deno, where the guard's load-time hooks do not run. Both are
@@ -64,6 +65,17 @@ describe('a bundled entry and when it was built', () => {
     const line = ENTRY_LINE(dir);
     expect(line).toMatchObject({ ok: false, deploy: true });
     expect(line?.hint).toContain('rebuild and check again');
+  });
+
+  it('cannot pass a compiled executable the start script runs, which carries the app inside', () => {
+    const dir = project({ build: 'bun build --compile --outfile server src/index.ts', start: './server' });
+    writeFileSync(join(dir, 'server'), Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]));
+    expect(ENTRY_LINE(dir)).toMatchObject({ label: "the start script's entry server carries probes for what it bundles", ok: false, deploy: true, unverifiable: true });
+    expect(entryBundle(dir)).toEqual({ file: 'server', packages: [], instrumented: false, unreadable: true });
+    // A start script that names a command, or a script file, is not one.
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', scripts: { start: './run.sh' } }));
+    writeFileSync(join(dir, 'run.sh'), 'node server.js\n');
+    expect(entryBundle(dir)).toBeNull();
   });
 
   it('cannot pass a bundle with no notes to read and no probes, and reads the file behind an environment prefix', () => {
