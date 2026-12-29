@@ -44,8 +44,10 @@
 //     already carries probes;
 //   - a function whose source text the file itself reads (`fn.toString()`, `String(fn)`, `"(" + fn + ")"`,
 //     `` `${fn}` ``, where `fn` resolves through the file's scopes to a binding that only ever holds that
-//     function), and every function inside it, is left without a probe: a package that serialises its own
-//     code, as seroval does for the helpers it sends to the client, must get back the text it wrote;
+//     function, or is the function written in place, `(() => {…}).toString()`), and every function inside
+//     it, is left without a probe: a package that serialises its own code, as seroval does for the helpers
+//     it sends to the client and React Router's ScrollRestoration does for the script it inlines in the
+//     page, must get back the text it wrote;
 //   - probes never evaluate rule-supplied code. A rule can only switch a probe on and attach one of the
 //     declarative checks implemented by the runtime.
 import { createHash } from 'node:crypto';
@@ -807,7 +809,8 @@ export class SourceReadBound extends Error {
 /**
  * The functions and classes whose source text the file reads. A read is `String(x)`,
  * `Function.prototype.toString.call(x)` (or `.apply`), `x.toString()`, an untagged template (`${x}`) or a
- * string concatenation (`"(" + x + ")"`), where `x` is a name or a path of up to three members on a name
+ * string concatenation (`"(" + x + ")"`), where `x` is a function or class expression itself
+ * (`(() => {…}).toString()`, which inlines it into a page), or a name or a path of up to three members on a name
  * (`a.b`, `a.b.c`, `a["b"].c.d`). The root name is resolved through the file's scopes to the binding it
  * refers to there. A name read counts every function or class that binding is ever written with: a function
  * or class declaration, a variable initialiser, an assignment, or a named function or class expression's
@@ -889,6 +892,12 @@ export function sourceReadFunctions(ts: typeof TS, sf: TS.SourceFile, work: Sour
     else defined.set(name, [def]);
   };
   const read = (n: TS.Node | undefined) => {
+    // A function or class read where it is written (`(() => {…}).toString()`, `${function () {…}}`).
+    const literal = definition(n);
+    if (literal) {
+      out.add(literal);
+      return;
+    }
     const t = target(n);
     if (t) reads.push([t, scope]);
   };
