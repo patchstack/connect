@@ -390,7 +390,9 @@ registration, says whether the canary carries a probe, and checks each guard's f
 `./rules.json` or `./patchstack.rules.json` beside the file that reads it, or rules a bundler inlined. A
 guard bundled to CommonJS that reads its rules through `import.meta.url` is reported, since the bundle
 leaves that URL empty. It exits 1 where no dependency carries probes, the canary is in the output
-without one, or a guard's rules cannot load. Run it as the last build step, and in a Dockerfile after
+without one, or a guard's rules cannot load. Where an unbundled guard imports the installed package (which
+ships the load-time hooks) and the project has not turned probes off, files without probes on disk are
+expected: it prints a `!` line saying the guard adds them at load time, and `--runtime` is the proof. Run it as the last build step, and in a Dockerfile after
 the final install and `probes instrument`:
 
 ```dockerfile

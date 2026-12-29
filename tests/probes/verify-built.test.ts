@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
@@ -139,6 +139,54 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
       expect(report.rules).toEqual([expect.objectContaining({ file: 'functions/api/api.js', ok: false })]);
       expect(report.rules[0]!.how).toMatch(/CommonJS bundle leaves empty/);
       expect(probeVerifyPassed(report)).toBe(false);
+    } finally {
+      remove();
+    }
+  });
+
+  it('passes a CommonJS bundle of the generated guard, whose rules the require fallback inlined', async () => {
+    const { dir, remove } = scratchDir('verify-cjs-template');
+    try {
+      app(dir, readFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.js'), 'utf8'));
+      writeFileSync(join(dir, 'server.mjs'), "import { patchstackMiddleware } from './patchstack/guard.mjs';\nimport { shout } from 'tiny-dep';\nconsole.log(shout('ok'), typeof patchstackMiddleware);\n");
+      const esbuild = await import('esbuild');
+      const out = join(dir, '.netlify', 'functions', 'api');
+      await esbuild.build({
+        entryPoints: [join(dir, 'server.mjs')], bundle: true, platform: 'node', format: 'cjs', target: 'node22',
+        outfile: join(out, 'api.js'), absWorkingDir: dir, logLevel: 'silent', external: ['typescript'],
+        plugins: [patchstackProbesEsbuild({ include: ['*'] })],
+      });
+      // The bundle still holds the `import.meta.url` read; the inlined rules are what the guard loads.
+      expect(readFileSync(join(out, 'api.js'), 'utf8')).toMatch(/new URL\("\.\/rules\.json", import_meta\d*\.url\)/);
+      const report = verifyProbes(join(dir, '.netlify'));
+      expect(report.rules).toEqual([{ file: 'functions/api/api.js', ok: true, how: 'inlined in the file' }]);
+      expect(probeVerifyPassed(report)).toBe(true);
+    } finally {
+      remove();
+    }
+  });
+
+  it('passes an unbundled app whose guard adds the probes at load time, says so, and still checks its rules', () => {
+    const { dir, remove } = scratchDir('verify-hooks');
+    try {
+      app(dir, readFileSync(join(repoRoot, 'src', 'protect', 'templates', 'express-guard.js'), 'utf8'));
+      const report = verifyProbes(dir);
+      expect(report.packages.size).toBe(0);
+      expect(report.loadTimeHooks).toBe(true);
+      expect(probeVerifyPassed(report)).toBe(true);
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.status).toBe(0);
+      expect(run.stdout).toContain('! probes are added at load time by the guard');
+      expect(run.stdout).toContain('probes verify --runtime');
+
+      rmSync(join(dir, 'patchstack', 'rules.json'));
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      cpSync(join(repoRoot, 'src', 'protect', 'templates', 'rules.json'), join(dir, 'patchstack', 'rules.json'));
+
+      // Probes turned off for the project: the hooks add nothing, and the missing probes fail again.
+      writeFileSync(join(dir, '.patchstackrc.json'), JSON.stringify({ probes: { enabled: false } }));
+      expect(verifyProbes(dir).loadTimeHooks).toBe(false);
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
     } finally {
       remove();
     }

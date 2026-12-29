@@ -1358,7 +1358,9 @@ npx @patchstack/connect protect --check --strict # and fails where a deploy star
 or a container image's application folder) and changes nothing. It lists the instrumented packages, checks
 that the probe self-test's canary carries a probe, and checks that each guard it finds can load its
 fallback rules (a rules file beside it, or rules inlined in the bundle). It exits 1 where no dependency is
-instrumented, the canary is there without a probe, or a guard's rules cannot load. Run it as the last
+instrumented, the canary is there without a probe, or a guard's rules cannot load. An unbundled guard that
+adds the probes at load time is named instead of failing, since its files carry none on disk; `--runtime`
+confirms it. Run it as the last
 build step; `--runtime` also starts the app and reads its `probe self-test` line. In a Dockerfile, after
 the final install and the instrument step:
 
