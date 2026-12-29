@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
-import { probeVerifyPassed, verifyProbes } from '../../src/probes/verify.js';
+import { probeVerifyPassed, readZip, verifyProbes } from '../../src/probes/verify.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
 // `probes verify` on built artefacts, the way an app ships: Connect installed from its package (`dist`), a
@@ -252,6 +252,50 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     const run = cli(['probes', 'verify', functions]);
     expect(run.stdout).toContain('inside 2 zip archives too');
     expect(run.status).toBe(0);
+  });
+});
+
+describe('zip archives in probes verify', () => {
+  const rules = readFileSync(join(repoRoot, 'src', 'protect', 'templates', 'rules.json'), 'utf8');
+
+  it('reads entry names written with backslashes as folders', () => {
+    const { dir, remove } = scratchDir('verify-zip-backslash');
+    try {
+      writeFileSync(join(dir, 'fn.zip'), zip({ 'lib\\guard.mjs': GUARD_BESIDE, 'lib\\rules.json': rules }, true));
+      expect(verifyProbes(dir).rules).toEqual([{ file: 'fn.zip!/lib/guard.mjs', ok: true, how: './rules.json beside it' }]);
+    } finally {
+      remove();
+    }
+  });
+
+  it('says it could not read a truncated archive, and goes on', () => {
+    const { dir, remove } = scratchDir('verify-zip-broken');
+    try {
+      const whole = zip({ 'lib/guard.mjs': GUARD_BESIDE, 'lib/rules.json': rules });
+      writeFileSync(join(dir, 'broken.zip'), whole.subarray(0, whole.length - 30));
+      writeFileSync(join(dir, 'garbage.zip'), Buffer.from('not a zip at all'));
+      const report = verifyProbes(dir);
+      expect(report.zips).toEqual([{ file: 'broken.zip', read: false }, { file: 'garbage.zip', read: false }]);
+      expect(report.files).toBe(0);
+      if (built) {
+        const run = cli(['probes', 'verify', dir]);
+        expect(run.stdout).toContain('? broken.zip: a zip archive this cannot read');
+        expect(run.status).toBe(1);
+      }
+    } finally {
+      remove();
+    }
+  });
+
+  it('inflates no more JavaScript entries than it is asked for', () => {
+    const { dir, remove } = scratchDir('verify-zip-limit');
+    try {
+      writeFileSync(join(dir, 'many.zip'), zip({ 'a.js': '1', 'b.js': '2', 'c.js': '3' }, true));
+      expect([...readZip(join(dir, 'many.zip'), 2)!.keys()]).toEqual(['a.js', 'b.js']);
+      expect(readZip(join(dir, 'many.zip'))!.size).toBe(3);
+    } finally {
+      remove();
+    }
   });
 });
 

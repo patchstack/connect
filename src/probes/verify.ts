@@ -98,9 +98,10 @@ function rulesTextLoads(text: string): boolean {
 
 /**
  * The entries of a zip archive, by path, as text: stored and deflated entries, read from the central
- * directory. Null where the file is not a zip this reads (Zip64, encrypted, damaged) or is too large.
+ * directory, names with `/` between folders. Stops after `maxScripts` JavaScript entries. Null where the
+ * file is not a zip this reads (Zip64, encrypted, damaged) or is too large.
  */
-export function readZip(path: string): Map<string, string> | null {
+export function readZip(path: string, maxScripts = Infinity): Map<string, string> | null {
   let buf: Buffer;
   try {
     if (statSync(path).size > MAX_ZIP_BYTES) return null;
@@ -120,6 +121,7 @@ export function readZip(path: string): Map<string, string> | null {
   const count = buf.readUInt16LE(eocd + 10);
   let at = buf.readUInt32LE(eocd + 16);
   const out = new Map<string, string>();
+  let scripts = 0;
   try {
     for (let i = 0; i < count; i++) {
       if (buf.readUInt32LE(at) !== 0x02014b50) return null;
@@ -131,7 +133,8 @@ export function readZip(path: string): Map<string, string> | null {
       const extraLength = buf.readUInt16LE(at + 30);
       const commentLength = buf.readUInt16LE(at + 32);
       const local = buf.readUInt32LE(at + 42);
-      const name = buf.toString('utf8', at + 46, at + 46 + nameLength);
+      // Zips made on Windows can separate folders with `\\`.
+      const name = buf.toString('utf8', at + 46, at + 46 + nameLength).replace(/\\/g, '/');
       at += 46 + nameLength + extraLength + commentLength;
       if (compressed === 0xffffffff || local === 0xffffffff) return null;
       if (name.endsWith('/') || (flags & 1) !== 0 || size > MAX_BYTES) continue;
@@ -140,7 +143,10 @@ export function readZip(path: string): Map<string, string> | null {
       const data = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
       const raw = buf.subarray(data, data + compressed);
       const bytes = method === 0 ? raw : method === 8 ? inflateRawSync(raw, { maxOutputLength: MAX_BYTES }) : null;
-      if (bytes !== null) out.set(name, bytes.toString('utf8'));
+      if (bytes === null) continue;
+      out.set(name, bytes.toString('utf8'));
+      // No more is inflated than the walk would read: it stops at its file limit.
+      if (JS_FILE.test(name) && ++scripts >= maxScripts) break;
     }
   } catch {
     return null;
@@ -221,7 +227,7 @@ export function verifyProbes(dir: string): ProbeVerifyReport {
 
   /** A zipped function (Netlify, Lambda): its JavaScript entries, read in memory. */
   const examineZip = (full: string, rel: string): void => {
-    const entries = readZip(full);
+    const entries = readZip(full, MAX_FILES - report.files);
     if (entries === null) {
       report.zips.push({ file: rel, read: false });
       return;
