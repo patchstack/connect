@@ -397,7 +397,8 @@ Handle it in this order:
 Some hosted builders refuse any third-party CLI that contacts an outside service, and offer the person
 neither a terminal nor a way to approve it. Then none of the options above exists in that workspace, and
 running the command again, under any spelling, gets the same answer. Step 1 still applies: do not route
-around the block, and leave `package.json` and the source tree as they were.
+around the block, and leave `package.json` and the source tree as they were unless the person picks the
+file-edit choice below, which changes `package.json` in the open.
 
 That includes rebuilding by hand what `setup` would have done. Do not write a build plugin or script that
 imitates a Patchstack step, do not set `window.__PATCHSTACK_PROD__` or `window.__PATCHSTACK_ENV__`
@@ -423,12 +424,50 @@ choices and wait for theirs:
   and no build step: the widget then works out from the page's address whether it is on a preview or the
   live site. This adds the widget and nothing else: no check of the app's packages, no build steps, no
   runtime protection. Say that when you offer it.
+- **Let the builder's own build add runtime protection (file edits only).** Offer this only for a TanStack
+  Start app or a Next.js app, and only when the builder installs the project's dependencies and runs its
+  `build` script itself. See "File edits only: runtime protection from the build" below; say what it adds
+  before the person chooses.
 - **Stop here.** Nothing else changes.
 
 If you installed `@patchstack/connect` for this attempt, it stays in `dependencies` with nothing wired to
 run it. Keep it for the first choice; for the other two, offer to remove it with the project's package
 manager. Report the result as **Patchstack setup did not run on this platform**, with the choice the person
 made, not as an installation.
+
+### File edits only: runtime protection from the build
+
+For an agent that can edit files and run no command, where the person has chosen this. It covers runtime
+protection only: no package check, no widget, no site in the dashboard. Two entries in `package.json`, and
+nothing else by hand:
+
+1. In `dependencies`, add `"@patchstack/connect": "^0.6.1"`.
+2. Put `(patchstack-connect protect || exit 0) && ` in front of the `build` script, keeping the rest:
+   - TanStack Start: `"build": "(patchstack-connect protect || exit 0) && vite build"`
+   - Next.js: `"build": "(patchstack-connect protect || exit 0) && next build"`
+
+Do not write the guard, its rules, the proxy or the config changes yourself: `protect` writes them in the
+build, before the bundler runs, the same way each time. It makes no network request. What it writes:
+
+- **TanStack Start:** `src/patchstack/guard.ts` and `src/patchstack/rules.json`; the server entry
+  (`src/server.ts`) wrapped so each request is screened; `patchstackProbes()` in `vite.config.ts`; and a
+  `patchstack-connect probes instrument --best-effort` step at the start of the `build` script.
+- **Next.js:** `patchstack.next.ts` and `patchstack.rules.json`; `proxy.ts` (or `middleware.ts`) created
+  with the guard, or the guard composed into the one there; each App Router route handler wrapped;
+  `withPatchstackProbes` around the config in `next.config.*`; `instrumentation.ts`; and the same
+  `probes instrument` step in the `build` script.
+
+The `|| exit 0` keeps a `protect` failure from failing the build: the app then builds without the guard,
+and the build log says why. Read the log of the first build after the change: a line `patchstack protect:
+left proxy.ts untouched` (or `middleware.ts`) means the existing file has a shape `protect` does not compose
+into, so the guard is not in the request path; offer the copy route above instead.
+
+The builder must install the new dependency. A builder that installs from a frozen lockfile (`npm ci`,
+`pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`) fails the install until the lockfile
+lists it, and you cannot update the lockfile without running a command: then this choice does not work
+there. Whether the files `protect` writes come back into the workspace depends on where the builder builds;
+if they do, keep them, and running the build again changes nothing. Report the result as **runtime
+protection added through the build**, not as a Patchstack installation: `setup` has still not run.
 
 ## Manual setup
 
@@ -738,7 +777,7 @@ cancellation. See the [SSE writer example](README.md#serialize-server-sent-event
 - The CLI never opens the dashboard link and never asks for Patchstack credentials.
 - Label hosted workspace scans with `PATCHSTACK_ENVIRONMENT=sandbox` in that process only. Leave production builds unset (a platform's own tier or production branch name, or the hosted builder the project belongs to, makes the build report `production`; a developer machine or a CI runner this does not know reports `local`) and never commit a sandbox label into files shared with production.
 - If a step fails, stop and report it. Don't proceed with placeholders.
-- If your tool refuses to execute the CLI, stop and hand the command to the person — see "When your tool will not run this CLI", and "When the platform blocks the CLI outright" when nobody can approve it there. Never work around a permission refusal, and never stand in for the CLI with a build step, a production marker or API calls of your own.
+- If your tool refuses to execute the CLI, stop and hand the command to the person — see "When your tool will not run this CLI", and "When the platform blocks the CLI outright" when nobody can approve it there. Never work around a permission refusal, and never stand in for the CLI with a build step, a production marker or API calls of your own. The one build step you may add is the documented `patchstack-connect protect` in "File edits only: runtime protection from the build", when the person chooses it.
 - CI never has the credential in a file: `.patchstackrc.local.json` is git-ignored by design, so set `PATCHSTACK_API_KEY` as an env var there (and `PATCHSTACK_SITE_UUID` too where `.patchstackrc.json` is also absent). Precedence for the site UUID and settings: CLI flag → env var → `.patchstackrc.json`. For the API key: env var → `.patchstackrc.local.json` → `.patchstackrc.json` (where installs made before the split still hold it). `login` is interactive and refuses to run in CI, so CI always takes its credential from the environment.
 
 ## Which build a rule belongs to

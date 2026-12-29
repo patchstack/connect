@@ -415,3 +415,31 @@ export default createServerEntry({ fetch: protectFetch(handler.fetch.bind(handle
     vi.unstubAllEnvs();
   });
 });
+
+// AGENT-INSTALL.md's file-only route: two package.json entries, and the build runs `protect`. Followed here
+// as written, on the two shapes it names, with `protect` run as that build step runs it.
+describe('the documented file-only route', () => {
+  const doc = readFileSync(join(__dirname, '../../AGENT-INSTALL.md'), 'utf8').split('### File edits only: runtime protection from the build')[1]!.split('\n## ')[0]!;
+  const build = (name: string) => new RegExp(`- ${name}: \`"build": "([^\`]+)"\``).exec(doc)![1]!;
+
+  it('names the dependency at this version', () => {
+    const version = (JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8')) as { version: string }).version;
+    expect(doc).toContain(`\`"@patchstack/connect": "^${version}"\``);
+  });
+
+  it.each([
+    ['TanStack Start', 'vite build', () => tanstack()],
+    ['Next.js', 'next build', () => { const cwd = fixture({ next: '^16.0.0' }); put(cwd, 'app/page.tsx', 'export default function Page() { return null; }\n'); return cwd; }],
+  ])('wires %s from the build step it documents', (name, bundler, make) => {
+    const script = build(name);
+    expect(script).toBe(`(patchstack-connect protect || exit 0) && ${bundler}`);
+    const cwd = make();
+    const pkg = JSON.parse(read(cwd, 'package.json'));
+    put(cwd, 'package.json', JSON.stringify({ ...pkg, scripts: { build: script } }));
+    expect(runVerify(cwd).wired).toBe(false);
+    runProtect(cwd);
+    expect(runVerify(cwd).wired).toBe(true);
+    // The step stays as written, so every build runs it again.
+    expect(JSON.parse(read(cwd, 'package.json')).scripts.build).toContain(script);
+  });
+});
