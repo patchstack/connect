@@ -647,6 +647,33 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('says runtime protection is not active yet when Patchstack cannot be reached and the guard needs wiring by hand', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'links', version: '1.0.0', type: 'module', dependencies: { '@patchstack/connect': '^0.6.0', hono: '^4.0.0' } }, null, 2));
+      copyFileSync(path.join(root, 'tests', 'fixtures', 'package-lock-v3.json'), path.join(project, 'package-lock.json'));
+      mkdirSync(path.join(project, 'node_modules', '@patchstack', 'connect'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '@patchstack', 'connect', 'package.json'), JSON.stringify({ name: '@patchstack/connect', version: '0.6.1' }));
+      mkdirSync(path.join(project, 'src'));
+      writeFileSync(path.join(project, 'src', 'index.js'), "import { Hono } from 'hono';\nconst app = new Hono();\napp.get('/', (c) => c.text('ok'));\nexport default app;\n");
+      const result = spawnSync(process.execPath, [bin, 'setup', '--no-probes'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('The guard files are installed, but runtime protection is not active yet. Complete the wiring below, then run `npx @patchstack/connect protect --check`.');
+      expect(result.stderr).not.toContain('Runtime protection is installed anyway');
+      // The steps `protect` gives for wiring the guard in by hand.
+      expect(result.stderr).toContain('Finish by wiring it into your server');
+      expect(result.stderr).toContain('Likely server entry: src/index.js.');
+      expect(existsSync(path.join(project, 'src', 'patchstack', 'guard.js'))).toBe(true);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('says the existing site could not be updated when Patchstack cannot be reached on a rerun', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
     try {
