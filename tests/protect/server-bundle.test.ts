@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { probeChecks, wireProbes } from '../../src/protect/install/probes.js';
+import { probeChecks, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
 
 // A build script that bundles the server for Node (esbuild --bundle --platform=node) puts the dependency
 // files into the bundle as they are when it runs: `probes instrument` goes before it, and `protect
@@ -46,6 +46,25 @@ describe('a build script that bundles the server for Node', () => {
     const wired = buildScript(dir);
     wireProbes(dir, 'express');
     expect(buildScript(dir)).toBe(wired);
+  });
+
+  it('puts the originals back straight after the bundle where a browser build follows it, once, and removal takes both steps out', () => {
+    const original = `${BUNDLE} && vite build`;
+    const dir = app(original);
+    wireProbes(dir, 'express');
+    const parts = buildScript(dir).split(' && ');
+    expect(parts[0]).toBe('patchstack-connect probes restore --best-effort');
+    expect(parts[1]).toMatch(/^patchstack-connect probes instrument /);
+    expect(parts.slice(2)).toEqual([BUNDLE, 'patchstack-connect probes restore --best-effort', 'vite build']);
+    const wired = buildScript(dir);
+    wireProbes(dir, 'express');
+    expect(buildScript(dir)).toBe(wired);
+    // A script wired before this, with no restore after the bundle, gets one.
+    writeFileSync(join(dir, 'package.json'), readFileSync(join(dir, 'package.json'), 'utf8').replace(`${BUNDLE} && patchstack-connect probes restore --best-effort && vite build`, `${BUNDLE} && vite build`));
+    wireProbes(dir, 'express');
+    expect(buildScript(dir)).toBe(wired);
+    expect(unwireProbes(dir).changed).toContain('package.json');
+    expect(buildScript(dir)).toBe(original);
   });
 
   it('moves a step written after the bundle to before it', () => {

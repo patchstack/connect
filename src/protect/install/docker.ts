@@ -126,11 +126,12 @@ export function finalStage(text: string): FinalStage | null {
   };
 }
 
-/** A COPY or ADD that brings the app's package.json: `COPY . .`, `COPY package*.json ./`, `COPY package.json ./`. */
+/** A COPY or ADD that brings the app's package.json: `COPY . .`, `COPY package*.json ./`, `COPY --from=build /app/package.json ./`. */
 function bringsManifest(ins: Instruction): boolean {
   if (ins.keyword !== 'COPY' && ins.keyword !== 'ADD') return false;
   const sources = ins.text.split(/\s+/).filter((word) => word !== '' && !word.startsWith('--')).slice(0, -1);
-  return sources.some((source) => /^(?:\.\/?|package(?:\*|-lock)?\.json|package\.json\*?)$/.test(source.replace(/^\.\//, '')) || source === './');
+  // Any folder before it: `COPY --from=build /app/package.json ./`.
+  return sources.some((source) => source === '.' || source === './' || /^package(?:\*)?\.json\*?$/.test(source.split('/').pop() ?? ''));
 }
 
 /** Whether the app's package.json runs `probes instrument` from an install script. */

@@ -870,6 +870,14 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       edited = true;
       log('moved the `probes instrument` step before the server bundle in package.json build script, so the bundle carries probes');
     }
+    // Steps after the bundle (a browser build) read the originals: they are put back straight after it.
+    const bundled = parts.findIndex(NODE_BUNDLE);
+    if (existingName === 'build' && bundled >= 0 && bundled > parts.findIndex((part) => NAMES_INSTRUMENT.test(part))
+      && bundled < parts.length - 1 && !RESTORE_STEP.test(parts[bundled + 1]!.trim())) {
+      parts.splice(bundled + 1, 0, RESTORE);
+      edited = true;
+      log(`added \`${RESTORE}\` after the server bundle in package.json build script, so the steps after it read the original files`);
+    }
     const after = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     // A step after the build, however it was written, gets the originals put back before the build.
     if (existingName === 'build' && after > 0 && !parts.slice(0, after).some((part) => RESTORE_STEP.test(part.trim()))) {
@@ -899,8 +907,10 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       const before = bundle >= 0 ? parts.slice(0, bundle).join(' && ') : build;
       const after = before === '' ? command : stepAfter(before, command, base);
       if (after === null) return folderLost(before, command);
+      // Steps after the bundle (a browser build) read the originals, put back straight after it.
+      const following = parts.slice(bundle + 1);
       scripts.build = bundle >= 0
-        ? [RESTORE, ...parts.slice(0, bundle), after, ...parts.slice(bundle)].join(' && ')
+        ? [RESTORE, ...parts.slice(0, bundle), after, parts[bundle]!, ...(following.length > 0 ? [RESTORE, ...following] : [])].join(' && ')
         : `${RESTORE} && ${build} && ${after}`;
     }
   } else if (build === undefined) {

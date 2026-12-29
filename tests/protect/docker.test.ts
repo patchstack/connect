@@ -122,6 +122,17 @@ describe('a Docker final stage', () => {
     expect(lineAfter(readFileSync(join(other, 'Dockerfile'), 'utf8'), 'COPY --from=deps /app/node_modules ./node_modules')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
   });
 
+  it('finds package.json copied from another stage, and does not take package-lock.json for it', () => {
+    const fromBuild = 'FROM node:22 AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci --ignore-scripts && npm run build\n\nFROM node:22-slim\nWORKDIR /app\nCOPY --from=build /app/node_modules ./node_modules\nCOPY --from=build /app/package.json ./\nCOPY --from=build /app/dist ./dist\nCMD ["node", "dist/server.js"]\n';
+    const dir = app({ Dockerfile: fromBuild });
+    wireProbes(dir, 'express');
+    expect(lineAfter(readFileSync(join(dir, 'Dockerfile'), 'utf8'), 'COPY --from=build /app/package.json ./')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+    const lockOnly = 'FROM node:22-slim\nWORKDIR /app\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY package-lock.json ./\nCOPY src ./src\nCMD ["node", "src/server.js"]\n';
+    const other = app({ Dockerfile: lockOnly });
+    wireProbes(other, 'express');
+    expect(lineAfter(readFileSync(join(other, 'Dockerfile'), 'utf8'), 'COPY --from=deps /app/node_modules ./node_modules')).toEqual([DOCKER_MARK, dockerInstrumentLine(INCLUDE)]);
+  });
+
   it('without the line is a ✗ that names the file and the fix, marked as a deploy gap', () => {
     const dir = app({ Dockerfile: IGNORING });
     wireProbes(dir, 'express');
