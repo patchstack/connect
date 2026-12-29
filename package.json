@@ -167,10 +167,10 @@
     "tsup": "^8.0.0",
     "undici-6": "npm:undici@6.29.2",
     "undici-7": "npm:undici@7.30.5",
-    "vite": "8.3.8",
+    "vite": "8.4.5",
     "vitest": "^4.1.11",
     "webpack": "^5.114.1",
-    "ws": "8.23.2",
+    "ws": "8.23.4",
     "yaml": "^2.9.0"
   },
   "overrides": {
