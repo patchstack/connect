@@ -13,6 +13,7 @@ import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
+import { charsetParameters, declaredCharsets } from './charset.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
 // (fail-open) rather than buffered into memory — matches the node adapter's maxBodyBytes.
@@ -210,7 +211,10 @@ function concatChunks(chunks, total) {
 //
 // The format is chosen by the media type alone — the part before the first `;` — since a parameter
 // value can hold any text, `multipart/form-data` included.
-export function parseBody(rawBody, contentType) {
+//
+// With `partCharsets`, `rawBody` is the body read as latin1, one character per byte, and each multipart
+// field is read in the charset its part's Content-Type declares, as the multipart parsers read it.
+export function parseBody(rawBody, contentType, { partCharsets = false } = {}) {
   const mediaType = String(contentType || '').split(';', 1)[0].trim().toLowerCase();
   const isJson = mediaType === 'application/json' || /\+json\b/.test(mediaType);
   const isForm = mediaType === 'application/x-www-form-urlencoded';
@@ -223,7 +227,7 @@ export function parseBody(rawBody, contentType) {
     let parsed = { body: {}, files: undefined };
     if (isMultipart) {
       const boundaries = multipartBoundaries(contentType);
-      if (boundaries.length > 0) parsed = { ...parseMultipartReadings(rawBody, boundaries), parts: partHeadersRecord(rawBody, boundaries) };
+      if (boundaries.length > 0) parsed = { ...parseMultipartReadings(rawBody, boundaries, partCharsets), parts: partHeadersRecord(rawBody, boundaries) };
     } else {
       for (const [k, v] of new URLSearchParams(rawBody)) appendOwn(parsed.body, k, v);
     }
@@ -256,9 +260,9 @@ function parseJsonObject(rawBody) {
  * body every parser reads alike is filed once. Each value is checked against a set, so the merge stays
  * linear however often a name repeats.
  */
-function parseMultipartReadings(rawBody, boundaries) {
+function parseMultipartReadings(rawBody, boundaries, partCharsets = false) {
   const collector = partCollector();
-  boundaries.forEach((boundary, index) => collectParts(rawBody, boundary, collector, index > 0));
+  boundaries.forEach((boundary, index) => collectParts(rawBody, boundary, collector, index > 0, partCharsets));
   return collector.result();
 }
 
@@ -300,7 +304,7 @@ function partCollector() {
 // Request.formData() the last), so every one is read.
 const CONTENT_DISPOSITION = /(?:^|\n)content-disposition[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gi;
 
-function collectParts(rawBody, boundary, collector, onlyNew) {
+function collectParts(rawBody, boundary, collector, onlyNew, partCharsets = false) {
   const chunks = rawBody.split('--' + boundary);
   // The text before the first delimiter is the preamble, not a part: under a boundary the body does not
   // use, it is the whole body.
@@ -338,9 +342,10 @@ function collectParts(rawBody, boundary, collector, onlyNew) {
     // A part is recorded under every name its headers could be read as: parsers disagree on a repeated
     // `name` (some keep the first, some the last), and a rule addressed to either must see the value. A
     // part whose Content-Disposition headers disagree on a filename is filed both as a file and a field.
+    const values = !file || asField ? (partCharsets ? fieldValuesInCharset(content, rawHeaders) : [content]) : [];
     for (const name of names) {
       if (file) collector.add(true, name, file, fileIdentity, onlyNew);
-      if (!file || asField) collector.add(false, name, content, content, onlyNew);
+      for (const value of values) collector.add(false, name, value, value, onlyNew);
     }
   }
 }
@@ -516,7 +521,7 @@ export function multipartBoundaries(contentType) {
     if (typeof value === 'string' && !found.includes(value)) found.push(value);
   };
   add(contentTypeParameters(text).get('boundary'));
-  add(legacyBoundary(text));
+  add(legacyParameter(text, 'boundary'));
   const formidable = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(text);
   if (formidable) add(formidable[1] || formidable[2]);
   return found;
@@ -527,13 +532,57 @@ const LEGACY_VALUE = 1;
 const LEGACY_CHARSET = 2;
 const LEGACY_LANG = 3;
 
+const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gi;
+
+/**
+ * A multipart field's value, given as latin1, as the multipart parsers read it in the charset its part's
+ * Content-Type declares: busboy reads a charset outside its own list with TextDecoder, and leaves out a
+ * value it cannot read; @fastify/busboy reads one outside its list as UTF-8. Every distinct reading, of
+ * the first and last charset of the part's first and last Content-Type header (busboy reads the first),
+ * and the charset @fastify/busboy's parameter reading takes from each.
+ * With none, the value is read as UTF-8.
+ */
+function fieldValuesInCharset(text, rawHeaders) {
+  const headers = [...rawHeaders.matchAll(PART_CONTENT_TYPE)];
+  // The dicer-based parsers file a header with a space before its colon under another name, so their first
+  // Content-Type can be a later one than the first matched here: the first and last of those are read too.
+  // Only the header name is tested, and the line must start after a CRLF, as dicer splits header lines.
+  const strict = headers.filter((match) => /^\n?content-type:/i.test(match[0]) && (match.index === 0 || rawHeaders[match.index - 1] === '\r'));
+  const chosen = new Set([headers[0], headers[headers.length - 1], strict[0], strict[strict.length - 1]]);
+  const charsets = new Set();
+  for (const match of chosen) {
+    if (match === undefined) continue;
+    const value = match[1].replace(/\r?\n/g, '');
+    for (const charset of declaredCharsets(value)) charsets.add(charset.toLowerCase());
+    // @fastify/busboy's own parameter reading: an RFC 2231 `charset*=`, and quotes dropped inside a value.
+    const legacy = legacyParameter(value, 'charset');
+    if (legacy) charsets.add(legacy.toLowerCase());
+  }
+  if (charsets.size === 0) return [decodeLegacyCharset(text, 'utf-8')];
+  const values = new Set();
+  for (const charset of charsets) {
+    values.add(decodeLegacyCharset(text, charset));
+    const busboy = decodeLegacyCharset(text, charset, (bytes) => {
+      try {
+        return new TextDecoder(charset.toLowerCase()).decode(bytes);
+      } catch {
+        return undefined;
+      }
+    });
+    if (busboy !== undefined) values.add(busboy);
+  }
+  return [...values];
+}
+
 /**
  * A latin1 string read in `charset` the way @fastify/busboy's `decodeText` reads it: the latin1 family
- * unchanged, UTF-16LE and base64 as such, and every other charset, unknown ones included, as UTF-8.
+ * unchanged, UTF-16LE and base64 as such, and every other charset, unknown ones included, as UTF-8. busboy
+ * reads the same list alike, and gives `other` the bytes of a charset outside it.
  */
-function decodeLegacyCharset(text, charset) {
+function decodeLegacyCharset(text, charset, other) {
   const bytes = () => Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff);
-  switch (String(charset).toLowerCase()) {
+  const name = String(charset).toLowerCase();
+  switch (name) {
     case 'latin1':
     case 'ascii':
     case 'us-ascii':
@@ -554,7 +603,11 @@ function decodeLegacyCharset(text, charset) {
       return new TextDecoder('utf-16le').decode(bytes().subarray(0, text.length - (text.length % 2)));
     case 'base64':
       return btoa(text);
+    case 'utf-8':
+    case 'utf8':
+      return /[^\x00-\x7f]/.test(text) ? new TextDecoder('utf-8').decode(bytes()) : text;
     default:
+      if (other) return other(bytes());
       return /[^\x00-\x7f]/.test(text) ? new TextDecoder('utf-8').decode(bytes()) : text;
   }
 }
@@ -563,7 +616,7 @@ function decodeLegacyCharset(text, charset) {
  * The boundary as the dicer-based parsers read it: a port of @fastify/busboy's `parseParams`, kept to the
  * steps that decide the value. The first parameter named `boundary`, in any case, wins.
  */
-function legacyBoundary(text) {
+function legacyParameter(text, name) {
   if (text.indexOf(';') === -1) return undefined;
   const res = [];
   let state = LEGACY_KEY;
@@ -628,7 +681,7 @@ function legacyBoundary(text) {
   if (res[p] === undefined) {
     if (tmp) res[p] = tmp;
   } else res[p][1] = tmp;
-  for (const entry of res) if (Array.isArray(entry) && /^boundary$/i.test(entry[0])) return entry[1];
+  for (const entry of res) if (Array.isArray(entry) && entry[0].toLowerCase() === name) return entry[1];
   return undefined;
 }
 

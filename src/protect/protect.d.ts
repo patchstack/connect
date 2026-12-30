@@ -83,7 +83,9 @@ export interface Protection {
    * a `body-cap` skip in `coverage()` / `onSkip`, and is not exposed as `req.body`. A body sent under
    * `Content-Encoding` is decoded before rules match, `maxBodyBytes` counting decoded bytes; one that does
    * not decode in full is screened as far as it decoded, counted as a `body-cap`, `decode-ratio`,
-   * `encoded-body` or `decode-failed` skip, and is not exposed as `req.body`.
+   * `encoded-body` or `decode-failed` skip, and is not exposed as `req.body`. The body is screened in the
+   * charset its Content-Type declares, and as UTF-8; one in a charset the guard does not read is counted as
+   * a `body-charset` skip and, in block mode, answered with 415.
    */
   node(options?: {
     maxBodyBytes?: number;

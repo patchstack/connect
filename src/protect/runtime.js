@@ -24,7 +24,7 @@ import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
+import { drainAfterResponse, evaluateNodeRequest, fromNodeRequest, readRequestBody, shapeNodeRequest, unsupportedCharset } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
@@ -2450,7 +2450,8 @@ export async function createProtection(options = {}) {
 
     // Node / Connect middleware — buffers the body itself (request phase). Register it BEFORE any body
     // parser: it reads the request stream, and exposes what it read as `req.body` so a parser is not
-    // also needed. (`.express()` is the other way round — it reads a body somebody else parsed.)
+    // also needed; a parser after it reads the same bytes. (`.express()` is the other way round — it
+    // reads a body somebody else parsed.)
     // Pass { screenResponses: true } to also screen the outgoing response (buffers it).
     node(nodeOptions = {}) {
       const inspectBody = nodeOptions.inspectBody !== false;
@@ -2479,21 +2480,27 @@ export async function createProtection(options = {}) {
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
-          screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
+          if (read.unreadCharset !== null) recordSkip('request', 'body-charset', { charset: read.unreadCharset });
+          if (read.handedBack) drainAfterResponse(req, res);
+          screenNodeRequest(req, res, next, read, undefined, read.skip !== null || read.unreadCharset !== null);
         });
       });
 
       // `parsedBody`, when given, is a body somebody else already parsed: it replaces the shaped body
       // rather than being re-serialized, because re-encoding it would have to guess a format and a form
-      // body handed back as JSON resolves no `post.<field>` at all. `truncated` says `rawBody` is only the
-      // beginning of a longer body.
-      function screenNodeRequest(req, res, next, rawBody, parsedBody, truncated = false) {
+      // body handed back as JSON resolves no `post.<field>` at all. `body` is the body text, or the
+      // `readRequestBody` result this guard read it into. `truncated` says the body is not to be handed on
+      // as `req.body`: only its beginning was read, or it is in a charset this guard does not read.
+      function screenNodeRequest(req, res, next, body, parsedBody, truncated = false) {
         let shaped;
         let result;
+        const read = typeof body === 'object' && body !== null ? body : null;
         try {
-          shaped = fromNodeRequest(req, rawBody, { trustedProxy: options.trustedProxy });
+          shaped = read
+            ? shapeNodeRequest(req, read, { trustedProxy: options.trustedProxy })
+            : fromNodeRequest(req, body, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
-          result = engine.evaluate(shaped, { inspectBody, passOver: alreadyReportedFor(req) });
+          result = evaluateNodeRequest(engine, shaped, { inspectBody, passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
           notify(onError, err, 'onError');
@@ -2503,6 +2510,9 @@ export async function createProtection(options = {}) {
           'request',
           result,
           () => {
+            // The body was handed back to the request; it is read off and dropped, so the connection is
+            // not held by a request nobody will read.
+            if (typeof req.resume === 'function') req.resume();
             res.statusCode = 403;
             if (isDocumentNavigation((n) => req.headers?.[n])) {
               res.setHeader('content-type', 'text/html; charset=utf-8');
@@ -2513,6 +2523,12 @@ export async function createProtection(options = {}) {
             }
           },
           () => {
+            // A body in a charset this guard does not read is refused when blocking, rather than passed on
+            // unscreened.
+            if (read?.unreadCharset && mode === 'block') {
+              if (typeof req.resume === 'function') req.resume();
+              return unsupportedCharset(res);
+            }
             // This guard consumed the request stream to screen it; re-expose the parsed
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
             // the cap is not re-exposed: what was parsed is only its beginning, not the request's body.

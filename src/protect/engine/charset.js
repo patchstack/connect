@@ -1,0 +1,163 @@
+// A request body read in the charset its Content-Type declares, as the body parsers read it. Express's
+// parsers decode through iconv-lite in the declared charset, so a body screened as UTF-8 alone is not
+// the text the application parses. Runs on Node and on the edge: TextDecoder only, no Buffer.
+
+/**
+ * Every `charset` parameter value of a Content-Type value, in order, parsed the way the `content-type`
+ * package parses parameters: a quoted value unescaped, an unquoted one up to the next `;` with the
+ * whitespace around it dropped, names in any case.
+ *
+ * @param {unknown} contentType
+ * @returns {string[]}
+ */
+export function charsetParameters(contentType) {
+  const header = String(contentType ?? '');
+  const len = header.length;
+  const found = [];
+  let index = header.indexOf(';');
+  if (index === -1) return found;
+  parameter: while (index < len) {
+    index = skipSpace(header, index + 1, len);
+    const keyStart = index;
+    while (index < len) {
+      const code = header.charCodeAt(index);
+      if (code === 59 /* ; */) continue parameter;
+      if (code === 61 /* = */) {
+        const key = header.slice(keyStart, trimEnd(header, keyStart, index)).toLowerCase();
+        index = skipSpace(header, index + 1, len);
+        let value;
+        if (index < len && header.charCodeAt(index) === 34 /* " */) {
+          index++;
+          value = '';
+          while (index < len) {
+            const c = header.charCodeAt(index++);
+            if (c === 34) break;
+            if (c === 92 /* \ */ && index < len) {
+              value += header[index++];
+              continue;
+            }
+            value += String.fromCharCode(c);
+          }
+          while (index < len && header.charCodeAt(index) !== 59) index++;
+        } else {
+          const valueStart = index;
+          while (index < len && header.charCodeAt(index) !== 59) index++;
+          value = header.slice(valueStart, trimEnd(header, valueStart, index));
+        }
+        if (key === 'charset') found.push(value);
+        continue parameter;
+      }
+      index++;
+    }
+  }
+  return found;
+}
+
+function skipSpace(text, index, len) {
+  while (index < len && (text.charCodeAt(index) === 32 || text.charCodeAt(index) === 9)) index++;
+  return index;
+}
+
+function trimEnd(text, start, end) {
+  while (end > start && (text.charCodeAt(end - 1) === 32 || text.charCodeAt(end - 1) === 9)) end--;
+  return end;
+}
+
+/**
+ * The charsets a body parser could read the body in, distinct: the first `charset` parameter (Express 5's
+ * parsers keep the first) and the last (Express 4's keep the last). Empty when none is declared.
+ *
+ * @returns {string[]}
+ */
+export function declaredCharsets(contentType) {
+  const all = charsetParameters(contentType);
+  if (all.length === 0) return [];
+  const first = all[0];
+  const last = all[all.length - 1];
+  return first === last ? [first] : [first, last];
+}
+
+/** A charset name as iconv-lite matches it: lower case, letters and digits only, a `:YYYY` suffix dropped. */
+export function canonicalCharset(label) {
+  return String(label).toLowerCase().replace(/:\d{4}$|[^0-9a-z]/g, '');
+}
+
+const UTF8 = new Set(['utf8', 'unicode11utf8']);
+const UTF16LE = new Set(['utf16le', 'ucs2']);
+const UTF32LE = new Set(['utf32le', 'ucs4le']);
+const UTF32BE = new Set(['utf32be', 'ucs4be']);
+const UTF32 = new Set(['utf32', 'ucs4']);
+
+/** Whether `label` names UTF-8 as iconv-lite reads it, so reading in it is reading as UTF-8. */
+export function isUtf8Charset(label) {
+  return UTF8.has(canonicalCharset(label));
+}
+
+/**
+ * `bytes` read in the charset `label` as iconv-lite reads it, or null when no decoder here reads that
+ * charset.
+ *
+ * The Unicode charsets follow iconv-lite: a leading byte-order mark is dropped after decoding in the
+ * declared byte order, and `utf-16` or `utf-32` with no byte order takes it from a byte-order mark. With
+ * none, iconv-lite guesses it from the first bytes it receives, which depend on how the request arrived,
+ * so both byte orders are returned. A single-byte charset is read by TextDecoder, whose tables agree with
+ * iconv-lite's on every byte below 0x80. Any other charset is not read: the multi-byte East Asian ones,
+ * whose tables pair bytes differently in the two, and the ones TextDecoder does not know.
+ *
+ * @param {Uint8Array} bytes
+ * @param {string} label
+ * @returns {string[] | null}
+ */
+export function decodeInCharset(bytes, label) {
+  const name = canonicalCharset(label);
+  if (UTF8.has(name)) return [withoutBom(decode('utf-8', bytes))];
+  if (UTF16LE.has(name)) return [withoutBom(decode('utf-16le', bytes))];
+  if (name === 'utf16be') return [withoutBom(decode('utf-16be', bytes))];
+  if (name === 'utf16') {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return [withoutBom(decode('utf-16le', bytes))];
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return [withoutBom(decode('utf-16be', bytes))];
+    return [decode('utf-16le', bytes), decode('utf-16be', bytes)];
+  }
+  if (UTF32LE.has(name)) return [withoutBom(utf32(bytes, true))];
+  if (UTF32BE.has(name)) return [withoutBom(utf32(bytes, false))];
+  if (UTF32.has(name)) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe && bytes[2] === 0 && bytes[3] === 0) return [withoutBom(utf32(bytes, true))];
+    if (bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0xfe && bytes[3] === 0xff) return [withoutBom(utf32(bytes, false))];
+    return [utf32(bytes, true), utf32(bytes, false)];
+  }
+  let decoder;
+  try {
+    decoder = new TextDecoder(String(label), { ignoreBOM: true });
+  } catch {
+    return null;
+  }
+  return SINGLE_BYTE.test(decoder.encoding) ? [decoder.decode(bytes)] : null;
+}
+
+const SINGLE_BYTE = /^(?:windows-12\d\d|windows-874|iso-8859-\d+(?:-i)?|koi8-[ru]|ibm866|macintosh|x-mac-cyrillic)$/;
+
+// UTF-16 drops a last odd byte, as iconv-lite does.
+function decode(encoding, bytes) {
+  const whole = encoding === 'utf-8' ? bytes : bytes.subarray(0, bytes.length - (bytes.length % 2));
+  try {
+    return new TextDecoder(encoding, { ignoreBOM: true }).decode(whole);
+  } catch {
+    return '';
+  }
+}
+
+const withoutBom = (text) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
+// UTF-32 as iconv-lite reads it: a code point past U+10FFFF is U+FFFD, and so are bytes short of a unit.
+function utf32(bytes, littleEndian) {
+  let out = '';
+  let i = 0;
+  for (; i + 3 < bytes.length; i += 4) {
+    const cp = littleEndian
+      ? (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0
+      : (bytes[i + 3] | (bytes[i + 2] << 8) | (bytes[i + 1] << 16) | (bytes[i] << 24)) >>> 0;
+    out += String.fromCodePoint(cp > 0x10ffff ? 0xfffd : cp);
+  }
+  if (i < bytes.length) out += '\ufffd';
+  return out;
+}
