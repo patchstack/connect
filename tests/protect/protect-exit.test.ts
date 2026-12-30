@@ -87,6 +87,28 @@ describe.skipIf(!existsSync(cli))('protect, where it wires nothing', () => {
     expect(again.status, again.stdout).toBe(0);
   });
 
+  it('prints a Directus hook extension, and passes --check and exits 0 once it is there', () => {
+    const dir = project({
+      'package.json': JSON.stringify({ name: 'app', scripts: { start: 'directus start' }, dependencies: { directus: '^12.0.0' } }),
+    });
+    const run = protect(dir);
+    expect(run.status, run.stdout).toBe(1);
+    expect(run.stdout).toContain('• Directus:');
+    // The files exactly as printed: each path line is followed by its content.
+    const lines = run.stdout.split('\n').map((text) => text.trim());
+    const after = (path: string, count: number) => lines.slice(lines.indexOf(path) + 1, lines.indexOf(path) + 1 + count).join('\n');
+    const manifest = after('extensions/patchstack-guard/package.json', 1);
+    expect(JSON.parse(manifest)['directus:extension'].type).toBe('hook');
+    mkdirSync(join(dir, 'extensions/patchstack-guard'), { recursive: true });
+    writeFileSync(join(dir, 'extensions/patchstack-guard/package.json'), `${manifest}\n`);
+    writeFileSync(join(dir, 'extensions/patchstack-guard/index.js'), `${after('extensions/patchstack-guard/index.js', 2)}\n`);
+    const check = spawnSync(process.execPath, [cli, 'protect', '--check'], { cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' } });
+    expect(check.status, check.stdout).toBe(0);
+    expect(check.stdout).toContain('✓ guard imported and called in a server entry');
+    const again = protect(dir);
+    expect(again.status, again.stdout).toBe(0);
+  });
+
   it('exits 0 where it wired the guard', () => {
     const dir = project({
       'package.json': JSON.stringify({ name: 'app', scripts: { start: 'node server.js' }, dependencies: { express: '^5.0.0' } }),

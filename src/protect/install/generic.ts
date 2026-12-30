@@ -212,6 +212,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
     ...nitroSteps(cwd, dir, target.specifier),
+    ...directusSteps(cwd, dir, target.specifier),
     entries.length
       ? `Likely server ${entries.length === 1 ? 'entry' : 'entries'}: ${entries.join(', ')}${express ? '  (Express detected)' : ''}.`
       : noRequestEntry(cwd)
@@ -247,6 +248,26 @@ function nitroSteps(cwd: string, dir: string, specifier: string): string[] {
     return ['  • Nitro 2 (nitropack): no step here is known to work for it; it is not covered by this guard yet.'];
   }
   return [];
+}
+
+/**
+ * Directus: the server is the installed package, so the app has no entry to wire. A hook extension gets
+ * Directus's Express app. On `middlewares.after` the guard runs after Directus's JSON parser and before its
+ * routes, and screens the body that parser left; an earlier hook would read the stream itself, and the
+ * parser behind it would then refuse every JSON body. The folder is not named `patchstack`, which `--check`
+ * skips as the scaffold's own directory.
+ */
+function directusSteps(cwd: string, dir: string, specifier: string): string[] {
+  if (!hasDependency(cwd, 'directus')) return [];
+  return [
+    '  • Directus:         a hook extension in extensions/ (or your EXTENSIONS_PATH), which runs after Directus parses the body and before its routes:',
+    '                      extensions/patchstack-guard/package.json',
+    '                        { "name": "directus-extension-patchstack-guard", "version": "1.0.0", "type": "module", "directus:extension": { "type": "hook", "path": "index.js", "source": "index.js", "host": "*" } }',
+    '                      extensions/patchstack-guard/index.js',
+    `                        import { patchstackMiddleware } from "../../${dir}/${specifier}";`,
+    '                        export default ({ init }) => init("middlewares.after", ({ app }) => app.use(patchstackMiddleware));',
+    '                    Starting Directus with the `@patchstack/connect/register` preload adds dormant probes, not request screening.',
+  ];
 }
 
 /**
