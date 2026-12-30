@@ -85,7 +85,12 @@ export function readBodyPrefix(req, maxBytes, done) {
     if (whole.length > 0) req.unshift(whole);
     finish(null, { ...result(), handedBack: true });
   };
+  // Received in full with no byte in it. Its end has not been read, so the request is left as it is: a read
+  // here would end it before the application reads it. `complete` is set once the HTTP parser has pushed the
+  // whole body, so a body with bytes has them in the buffer, or already read, by then.
+  const empty = () => size === 0 && req.complete && req.readableLength === 0 && !req.readableDidRead;
   function onReadable() {
+    if (!failed && empty()) return giveBack();
     let chunk;
     while ((chunk = req.read()) !== null) {
       take(chunk);
@@ -105,8 +110,18 @@ export function readBodyPrefix(req, maxBytes, done) {
   }
   // Read in paused mode where the body is put back, so nothing is read past where it stops; otherwise as
   // the data comes.
-  if (handBack) req.on('readable', onReadable);
-  else req.on('data', take);
+  // The readable listener waits a tick: a `Content-Length: 0` request completes just after its handler
+  // starts, and listening for `readable` on a request already complete and empty would read its end.
+  if (handBack) {
+    const listen = () => {
+      if (finished) return;
+      if (req.destroyed) return finish(req.errored ?? new Error('the request closed before its body was read'));
+      if (empty()) return giveBack();
+      req.on('readable', onReadable);
+    };
+    if (typeof process !== 'undefined' && typeof process.nextTick === 'function') process.nextTick(listen);
+    else queueMicrotask(listen);
+  } else req.on('data', take);
   req.on('error', onError);
   req.on('end', onEnd);
 }

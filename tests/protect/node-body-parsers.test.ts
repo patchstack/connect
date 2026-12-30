@@ -291,3 +291,151 @@ describe.each([
     expect(withGuard.read).toBe(without.read);
   });
 });
+
+/** A raw request on its own connection: the status line's code, or HANG when nothing came back in time. */
+function rawStatus(port: number, head: string, body: string, wait = 4000): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.1');
+    let out = '';
+    socket.setTimeout(wait, () => { socket.destroy(); resolve('HANG'); });
+    socket.on('data', (chunk) => { out += chunk; });
+    socket.on('close', () => resolve(out.split('\r\n')[0].slice(9, 12) || 'none'));
+    socket.on('error', () => {});
+    socket.write(`POST /echo HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\nContent-Type: application/json\r\n${head}\r\n\r\n${body}`);
+  });
+}
+
+describe.each([
+  ['Express 4', express4 as any],
+  ['Express 5', express5 as any],
+])('an empty request body behind the guard, on %s', (_name, express) => {
+  const framings = [
+    ['Content-Length: 0', 'Content-Length: 0', ''],
+    ['chunked with no data', 'Transfer-Encoding: chunked', '0\r\n\r\n'],
+  ] as const;
+
+  async function app(delayed: boolean) {
+    const protection = await createProtection({ rules, mode: 'block' });
+    const instance = express();
+    instance.use(protection.node());
+    // A parser that starts late, as one behind an async middleware does.
+    if (delayed) instance.use((_req: any, _res: any, next: any) => setTimeout(next, 20));
+    instance.use(express.json());
+    instance.post('/echo', (req: any, res: any) => res.json({ body: req.body ?? null }));
+    const server = createServer(instance);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return (server.address() as AddressInfo).port;
+  }
+
+  it.each(framings)('reaches the handler with %s, the parser starting at once', async (_label, head, body) => {
+    const port = await app(false);
+    for (let i = 0; i < 3; i++) expect(await rawStatus(port, head, body)).toBe('200');
+  });
+
+  it.each(framings)('reaches the handler with %s, the parser starting late', async (_label, head, body) => {
+    const port = await app(true);
+    for (let i = 0; i < 3; i++) expect(await rawStatus(port, head, body)).toBe('200');
+  });
+
+  it('gives a late data and end listener its end', async () => {
+    const protection = await createProtection({ rules, mode: 'block' });
+    const instance = express();
+    instance.use(protection.node());
+    instance.post('/echo', (req: any, res: any) => {
+      setTimeout(() => {
+        let length = 0;
+        req.on('data', (chunk: Buffer) => { length += chunk.length; });
+        req.on('end', () => res.end(`ended ${length}`));
+      }, 20);
+    });
+    const server = createServer(instance);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    for (const [, head, body] of framings) expect(await rawStatus(port, head, body)).toBe('200');
+  });
+
+  /** Headers first, then each part after a pause: the status code, or HANG. */
+  function slowRequest(port: number, head: string, parts: string[]): Promise<string> {
+    return new Promise((resolve) => {
+      const socket = connect(port, '127.0.0.1');
+      let out = '';
+      socket.setTimeout(4000, () => { socket.destroy(); resolve('HANG'); });
+      socket.on('data', (chunk) => { out += chunk; });
+      socket.on('close', () => resolve(out.split('\r\n')[0].slice(9, 12) || 'none'));
+      socket.on('error', () => {});
+      socket.write(`POST /echo HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\nContent-Type: application/json\r\n${head}\r\n\r\n`);
+      parts.forEach((part, i) => setTimeout(() => socket.write(part), 60 * (i + 1)));
+    });
+  }
+
+  it('does not take a body whose bytes come after its headers for an empty one', async () => {
+    const port = await app(false);
+    const blocked = '{"title":"blockme"}';
+    expect(await slowRequest(port, `Content-Length: ${blocked.length}`, [blocked])).toBe('403');
+    expect(await slowRequest(port, 'Transfer-Encoding: chunked', [`${blocked.length.toString(16)}\r\n${blocked}\r\n`, '0\r\n\r\n'])).toBe('403');
+    // Chunked with no data, its last chunk late: an empty body, read as one.
+    expect(await slowRequest(port, 'Transfer-Encoding: chunked', ['0\r\n\r\n'])).toBe('200');
+    const ok = '{"title":"ok"}';
+    expect(await slowRequest(port, 'Transfer-Encoding: chunked', [`${ok.length.toString(16)}\r\n${ok}\r\n`, '0\r\n\r\n'])).toBe('200');
+  });
+
+  it('keeps serving after a request that closes right after its headers', async () => {
+    const port = await app(false);
+    await new Promise<void>((resolve) => {
+      const socket = connect(port, '127.0.0.1', () => {
+        socket.write('POST /echo HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n');
+        socket.destroy();
+        resolve();
+      });
+      socket.on('error', () => {});
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await rawStatus(port, 'Content-Length: 0', '')).toBe('200');
+  });
+
+  it.each([
+    ['protection.node()', async () => (await createProtection({ rules, mode: 'block' })).node()],
+    ['createNodeMiddleware', async () => createNodeMiddleware(rules)],
+  ])('settles %s for a request destroyed before the guard starts reading', async (_label, make) => {
+    const guard = await make();
+    const settled = new Promise<string>((resolve) => {
+      const server = createServer((req, res) => {
+        guard(req, res, (error?: unknown) => resolve(error ? 'next(error)' : 'next()'));
+        req.destroy();
+      });
+      servers.push(server);
+      server.listen(0, '127.0.0.1', () => {
+        const socket = connect((server.address() as AddressInfo).port, '127.0.0.1', () => {
+          socket.write('POST /echo HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n');
+        });
+        socket.on('error', () => {});
+      });
+    });
+    expect(await Promise.race([settled, new Promise((resolve) => setTimeout(() => resolve('hang'), 2000))])).toMatch(/^next/);
+  });
+
+  it('still screens the query and headers of an empty request', async () => {
+    const protection = await createProtection({
+      rules: { ...rules, firewall: [...rules.firewall, { id: 'q', rule_v2: [{ parameter: 'get.q', match: { type: 'contains', value: 'blockme' } }] }] },
+      mode: 'block',
+    });
+    const instance = express();
+    instance.use(protection.node());
+    instance.use(express.json());
+    instance.post('/echo', (_req: any, res: any) => res.end('ok'));
+    const server = createServer(instance);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const blocked = await new Promise<string>((resolve) => {
+      const socket = connect(port, '127.0.0.1');
+      let out = '';
+      socket.on('data', (chunk) => { out += chunk; });
+      socket.on('close', () => resolve(out.split('\r\n')[0].slice(9, 12)));
+      socket.write('POST /echo?q=blockme HTTP/1.1\r\nHost: app.test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n');
+    });
+    expect(blocked).toBe('403');
+  });
+});
