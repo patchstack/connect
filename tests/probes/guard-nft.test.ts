@@ -60,3 +60,27 @@ describe.skipIf(!built)('the guard\'s load-time hooks in a bundled or traced fun
     expect(leaked(modules)).toEqual([]);
   }, 120_000);
 });
+
+// Next.js with Cache Components wraps every `import()` of the code it bundles (`trackDynamicImport(import(…))`),
+// and OpenNext bundles that output again with esbuild, from another folder: the build Next.js makes (its
+// runtime's name written into `process.env.NEXT_RUNTIME`) must hold no `import()` of a file named beside the
+// protect build.
+describe('the guard hint import in a bundle of a bundle', () => {
+  it('builds where the import() is wrapped and nothing sits beside the code', async () => {
+    const result = await build({
+      entryPoints: [join(repoRoot, 'src', 'protect', 'probes', 'load.js')], bundle: true, platform: 'node', format: 'esm', write: false, logLevel: 'silent',
+      define: { __PATCHSTACK_PROBES_LOAD__: '"node"', 'process.env.NEXT_RUNTIME': '"nodejs"' }, packages: 'external',
+      plugins: [{
+        name: 'track-dynamic-import',
+        setup(on) {
+          on.onLoad({ filter: /[\\/]load\.js$/ }, async (args) => {
+            const { readFile } = await import('node:fs/promises');
+            const source = await readFile(args.path, 'utf8');
+            return { contents: source.replace(/import\(((?:\/\*[^*]*\*\/\s*)*[^()]*?)\)\.catch/g, 'void (0, trackDynamicImport)(import($1)).catch') + '\nfunction trackDynamicImport(p) { return p; }\n', loader: 'js' };
+          });
+        },
+      }],
+    });
+    expect(result.errors).toEqual([]);
+  });
+});

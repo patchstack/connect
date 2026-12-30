@@ -80,6 +80,9 @@ export function loadProbeRuntime() {
  * hooks nor the `typescript` they plan with. The `import()` of `probes-guard-hint.cjs` runs only on a Node
  * without `process.getBuiltinModule`; it is there for file tracers (Vercel's and Netlify's nft), which
  * follow it and the hint's `require.resolve` to the hooks and `typescript`, where a bundler stops at the hint.
+ * Not in a Next.js build, which traces its own output: OpenNext bundles that output again with esbuild,
+ * from another folder, and Next.js with Cache Components wraps each `import()`, so esbuild would fail the
+ * build on a file it cannot find there.
  */
 export function loadGuardHooks() {
   try {
@@ -88,7 +91,8 @@ export function loadGuardHooks() {
     if (!cjs && !esm) return;
     const module = globalThis.process?.getBuiltinModule?.('node:module');
     if (!module) {
-      import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ './probes-guard-hint.cjs').catch(() => {});
+      // Next.js writes its runtime's name here as it builds, and drops the import from its output.
+      if (process.env.NEXT_RUNTIME === undefined) import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ './probes-guard-hint.cjs').catch(() => {});
       return;
     }
     module.createRequire(cjs ? __filename : import.meta.url)('./probes-guard.cjs');
