@@ -5,10 +5,10 @@
 // workers) never write over each other's plans. It holds positions and names, never code: the
 // inserted text is rebuilt from fixed templates, and a cached plan is used only after checking that it
 // fits the file it is applied to.
-import { accessSync, constants, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeWhole, writeWholeAsync } from './write-whole.js';
 import { packageInfo, probeIdPrefix } from './package-info.js';
 import { checkPlan, compiler, fileHash, planProbes, TRANSFORM_VERSION, type ProbePlan } from './transform.js';
 
@@ -17,14 +17,38 @@ export function defaultCacheDir(cwd: string = process.cwd()): string {
   return join(cwd, 'node_modules', '.cache', 'patchstack-probes');
 }
 
-/** Where the load-time hooks keep plans: the default, else a folder of this user's in the system's temporary folder. */
-export function loadTimeCacheDir(cwd: string = process.cwd()): string {
+/**
+ * Where the load-time hooks keep plans: the default, else a folder of this user's in the system's temporary
+ * folder. Null where neither can be used: plans are then made every start.
+ */
+export function loadTimeCacheDir(cwd: string = process.cwd()): string | null {
   const dir = defaultCacheDir(cwd);
   if (writable(dir)) return dir;
   // A read-only node_modules (a container image, a serverless bundle): the system's temporary folder, in
   // a folder of this user's, so only the first start after a deploy plans every file.
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
-  return join(tmpdir(), `patchstack-probes-${uid}`);
+  return userTempCacheDir();
+}
+
+/**
+ * This user's cache folder in the system's temporary folder, which other users can write to: created
+ * private (0700), and used only where it is a real folder (not a link), owned by this user, that no other
+ * user can write to. Null otherwise, and where the platform has no user ids to check (Windows).
+ */
+export function userTempCacheDir(): string | null {
+  if (typeof process.getuid !== 'function') return null;
+  const uid = process.getuid();
+  const dir = join(tmpdir(), `patchstack-probes-${uid}`);
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+  }
+  try {
+    const stat = lstatSync(dir);
+    return stat.isDirectory() && stat.uid === uid && (stat.mode & 0o022) === 0 ? dir : null;
+  } catch {
+    return null;
+  }
 }
 
 /** Whether `dir` exists, or can be made, and takes new files. */
@@ -86,7 +110,7 @@ export function openPlanCache(dir: string | null): PlanCache {
       } catch {
         return failed();
       }
-      writeFile(fileOf(key), JSON.stringify(plan), { mode: 0o600 }).then(done(key, plan), failed);
+      writeWholeAsync(fileOf(key), JSON.stringify(plan), 0o600).then(done(key, plan), failed);
     }
   };
   const schedule = (): void => {
@@ -99,7 +123,7 @@ export function openPlanCache(dir: string | null): PlanCache {
       for (const [key, plan] of pending) {
         try {
           shard(key);
-          writeFileSync(fileOf(key), JSON.stringify(plan), { mode: 0o600 });
+          writeWhole(fileOf(key), JSON.stringify(plan), 0o600);
         } catch {
           return;
         }

@@ -21,13 +21,14 @@
 // an entry's static imports before the guard runs). Once the entry has run, the packages that loaded
 // before the hooks and carry no probes are counted (`preloaded=N` in the probe coverage) and named in one
 // line of the log, and the probe self-test says `partial`. Never throws: a server starts whatever happens here.
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { addProbePackages, includedName, installProbeHooks, loadedFiles, seenByProbeHooks, seenFiles, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
 import { packageFileOf } from './build.js';
 import { loadTimeCacheDir } from './plan-cache.js';
+import { writeWhole } from './write-whole.js';
 import { probeSettings } from './settings.js';
 import { switchSetting } from '../protect/probes/switch.js';
 import { isInstrumented } from './transform.js';
@@ -285,11 +286,16 @@ function reportPreloaded(options: ProbeHookOptions): number {
 }
 
 /** Where the packages the probe rules target are kept between starts, beside the plan cache. */
-const rulePackagesFile = (dir: string) => join(loadTimeCacheDir(dir), 'rule-packages.json');
+const rulePackagesFile = (dir: string): string | null => {
+  const cache = loadTimeCacheDir(dir);
+  return cache === null ? null : join(cache, 'rule-packages.json');
+};
 
 function readRulePackages(dir: string): string[] {
+  const file = rulePackagesFile(dir);
+  if (file === null) return [];
   try {
-    const list = JSON.parse(readFileSync(rulePackagesFile(dir), 'utf8')) as unknown;
+    const list = JSON.parse(readFileSync(file, 'utf8')) as unknown;
     return Array.isArray(list) ? list.filter((name): name is string => typeof name === 'string').slice(0, 1000) : [];
   } catch {
     return [];
@@ -316,13 +322,10 @@ function noteRulePackages(names: unknown, dir: string): number {
       // the temporary folder), through a temporary file and a rename, so a reader never sees half of it.
       // Nothing is ever taken out: a package no rule targets any more stays instrumented.
       const file = rulePackagesFile(dir);
-      const temporary = `${file}.${process.pid}.tmp`;
       try {
-        mkdirSync(loadTimeCacheDir(dir), { recursive: true });
-        writeFileSync(temporary, JSON.stringify([...new Set([...readRulePackages(dir), ...rulePackages])].sort()));
-        renameSync(temporary, file);
+        if (file !== null) writeWhole(file, JSON.stringify([...new Set([...readRulePackages(dir), ...rulePackages])].sort()));
       } catch {
-        rmSync(temporary, { force: true }); // kept for this process only
+        // kept for this process only
       }
     }
     const targeted = new Set(list);

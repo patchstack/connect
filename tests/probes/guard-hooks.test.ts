@@ -27,7 +27,7 @@ describe('the plan cache of the load-time hooks', () => {
       mkdirSync(other);
       writeFileSync(join(other, 'node_modules'), 'a file, not a folder');
       expect(loadTimeCacheDir(other)).toMatch(/patchstack-probes-[^/]+$/);
-      expect(loadTimeCacheDir(other).startsWith(join(other, 'node_modules'))).toBe(false);
+      expect(loadTimeCacheDir(other)?.startsWith(join(other, 'node_modules'))).toBe(false);
     } finally {
       remove();
     }
