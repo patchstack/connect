@@ -107,7 +107,9 @@ describe('the generic guard on a Hono NodeNext server', () => {
     const current = readFileSync(new URL('../../src/protect/templates/generic-guard.ts', import.meta.url), 'utf8');
     const previous = current
       .replace(/^\/\/ `any` for the arguments after the request:[^\n]*\n\/\/[^\n]*\n/m, '')
-      .replace('(request: Request, ...rest: any[]) => unknown>(handler: H): H {', '(request: Request, ...rest: unknown[]) => unknown>(handler: H): H {');
+      .replace('(request: Request, ...rest: any[]) => unknown>(handler: H): H {', '(request: Request, ...rest: unknown[]) => unknown>(handler: H): H {')
+      // The previous release also read the environment by property access.
+      .replace(/process\.env\["(\w+)"\]/g, 'process.env.$1');
     expect(previous).not.toBe(current);
     const dir = mkdtempSync(join(tmpdir(), 'ps-hono-upgrade-'));
     dirs.push(dir);
