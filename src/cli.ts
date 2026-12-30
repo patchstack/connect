@@ -139,6 +139,7 @@ import { isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } fr
 import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
+import { nodeSupported, unsupportedNodeMessage } from './node-version.js';
 import {
   buildWidgetTag,
   ensureSourceWidget,
@@ -326,6 +327,11 @@ Usage:
                                                      build or postinstall script; for Next.js also
                                                      instrumentation.ts. --no-probes leaves them
                                                      out; --remove-probes undoes them.
+                                                     --remove takes out everything protect added:
+                                                     the guard files, its imports and #region
+                                                     blocks, route-handler wiring, the probes, and
+                                                     the tsconfig option it turned on. A file
+                                                     edited since is named, not deleted (exit 1).
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -1493,26 +1499,11 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
 
     return runtimeExitCode(runtimeReport);
   }
+  if (args.flags.get('remove') === true) return removeProtect();
   if (args.flags.get('remove-probes') === true) {
-    const { probeWiringDirs, unwireProbes } = await import('./protect/install/probes.js');
-    const result = unwireProbes(process.cwd());
-    if (result.changed.length === 0 && !result.hint) console.log('No dormant probe wiring found.');
-    // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
-    // the files until the next install. Wherever it works for every directory unwired here: the app's,
-    // each workspace package's own, and, in a workspace, the root's, where hoisted dependencies live, each
-    // once. Where other workspace packages still run the step there, what they need is instrumented again.
-    const { reconcileAfterRemoval } = await import('./probes/workspace.js');
-    const restored = reconcileAfterRemoval(probeWiringDirs(process.cwd()));
-    if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
-    if (restored.reinstrumented > 0) console.log(`Instrumented again ${restored.reinstrumented} file${restored.reinstrumented === 1 ? '' : 's'} the workspace packages that still run \`probes instrument\` need (${restored.apps.map((app) => path.relative(process.cwd(), app) || '.').join(', ')}).`);
-    if (restored.reinstrumentFailed.length > 0) console.warn(`patchstack protect --remove-probes: ${restored.reinstrumentFailed.length} file(s) could not be instrumented again; the next build of the packages that still run \`probes instrument\` does it.`);
-    if (restored.errors.length > 0 || restored.failed.length > 0) {
-      // The wiring is gone; the files are not all back yet.
-      const what = [...restored.errors, ...(restored.failed.length > 0 ? [`${restored.failed.length} file(s) could not be put back, first: ${restored.failed[0]}`] : [])];
-      console.error(`patchstack protect --remove-probes: node_modules not put back: ${what.join('; ')}. Run \`npx @patchstack/connect probes restore\` once that is resolved, or reinstall.`);
-      return 1;
-    }
-    return 0;
+    const probes = await removeProbeWiring('--remove-probes');
+    if (probes.nothing) console.log('No dormant probe wiring found.');
+    return probes.ok ? 0 : 1;
   }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;
@@ -1784,6 +1775,51 @@ function buildStepsLine(wired: ReturnType<typeof wireBuildScripts>): string {
   return wired.changed ? 'Added the build steps to package.json' : 'The build steps are already in package.json';
 }
 
+/** Take out the dormant-probe wiring and put back what `probes instrument` changed in node_modules. */
+async function removeProbeWiring(flag: string): Promise<{ ok: boolean; nothing: boolean }> {
+  const { probeWiringDirs, unwireProbes } = await import('./protect/install/probes.js');
+  const result = unwireProbes(process.cwd());
+  // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
+  // the files until the next install. Wherever it works for every directory unwired here: the app's,
+  // each workspace package's own, and, in a workspace, the root's, where hoisted dependencies live, each
+  // once. Where other workspace packages still run the step there, what they need is instrumented again.
+  const { reconcileAfterRemoval } = await import('./probes/workspace.js');
+  const restored = reconcileAfterRemoval(probeWiringDirs(process.cwd()));
+  if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
+  if (restored.reinstrumented > 0) console.log(`Instrumented again ${restored.reinstrumented} file${restored.reinstrumented === 1 ? '' : 's'} the workspace packages that still run \`probes instrument\` need (${restored.apps.map((app) => path.relative(process.cwd(), app) || '.').join(', ')}).`);
+  if (restored.reinstrumentFailed.length > 0) console.warn(`patchstack protect ${flag}: ${restored.reinstrumentFailed.length} file(s) could not be instrumented again; the next build of the packages that still run \`probes instrument\` does it.`);
+  if (restored.errors.length > 0 || restored.failed.length > 0) {
+    // The wiring is gone; the files are not all back yet.
+    const what = [...restored.errors, ...(restored.failed.length > 0 ? [`${restored.failed.length} file(s) could not be put back, first: ${restored.failed[0]}`] : [])];
+    console.error(`patchstack protect ${flag}: node_modules not put back: ${what.join('; ')}. Run \`npx @patchstack/connect probes restore\` once that is resolved, or reinstall.`);
+    return { ok: false, nothing: false };
+  }
+  return { ok: true, nothing: result.changed.length === 0 && !result.hint && restored.restored === 0 };
+}
+
+/** `protect --remove`: what `protect` put in the project comes out, and the next steps are named. */
+async function removeProtect(): Promise<number> {
+  const cwd = process.cwd();
+  const probes = await removeProbeWiring('--remove');
+  const { removeProtection } = await import('./protect/install/remove.js');
+  const removal = removeProtection(cwd);
+  for (const file of removal.changed) console.log(`restored ${file}`);
+  for (const file of removal.removed) console.log(`removed ${file}`);
+  if (probes.nothing && removal.changed.length === 0 && removal.removed.length === 0 && removal.manual.length === 0) {
+    console.log('No Patchstack protection found in this project.');
+  }
+  for (const step of removal.manual) console.log(`to do by hand: ${step}`);
+  const manager = detectPackageManager(cwd);
+  const uninstall = manager === 'npm' ? 'npm uninstall' : `${manager} remove`;
+  if (removal.manual.length > 0) {
+    console.log('Runtime protection is removed apart from the steps above. Do them, then run `npx @patchstack/connect protect --remove` again before uninstalling the package: it finishes the files it kept.');
+    return 1;
+  }
+  console.log('Runtime protection is removed. Run the project\'s build and typecheck to confirm.');
+  console.log(`To remove the package too: \`npx @patchstack/connect uninstall\` (if setup connected this project to Patchstack), then \`${uninstall} @patchstack/connect\`. See "Uninstalling" in AGENT-INSTALL.md for the full steps.`);
+  return probes.ok && removal.manual.length === 0 ? 0 : 1;
+}
+
 async function runSetup(args: ParsedArgs): Promise<number> {
   if (args.flags.get('dry-run') === true) {
     console.error('Setup cannot run as a preview. To see what would be sent, run: npx @patchstack/connect scan --dry-run');
@@ -1869,19 +1905,30 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   if (addedSelf) recordChange(report, 'package.json', 'added @patchstack/connect');
   let reported: Partial<Progress> = {};
   let dashboardUrl: string | null = null;
-  const scanCode = await runScan(args, {
-    report,
-    checkWidgetCsp: true,
-    onReported: (outcome, url) => {
-      reported = outcome;
-      dashboardUrl = url;
-    },
-  });
+  // Patchstack out of reach, or refusing this run, stops the site from being created but not the local
+  // wiring, which needs no network: the guard runs on the rules it ships with until setup connects the site.
+  let unreachable: PatchstackError | null = null;
+  let scanCode: number;
+  try {
+    scanCode = await runScan(args, {
+      report,
+      checkWidgetCsp: true,
+      onReported: (outcome, url) => {
+        reported = outcome;
+        dashboardUrl = url;
+      },
+    });
+  } catch (err) {
+    if (!(err instanceof PatchstackError) || !SITE_NOT_CREATED.has(err.code)) throw err;
+    unreachable = err;
+    scanCode = 0;
+  }
   if (scanCode !== 0) {
     return scanCode;
   }
 
-  const noServer = reportProtection(setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true }), report);
+  const protection = setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true });
+  const noServer = reportProtection(protection, report);
 
   const wired = wireBuildScripts(process.cwd(), before.packageManager);
   report.done.push(buildStepsLine(wired));
@@ -1889,6 +1936,11 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     recordChange(report, 'package.json', wired.strategy === 'postinstall-only' ? INSTALL_SCRIPT_CHANGE : BUILD_SCRIPTS_CHANGE);
   }
   detail(`Build hooks: ${wired.detail}`);
+
+  if (unreachable !== null) {
+    for (const line of siteNotCreatedLines(unreachable, report, noServer, before.siteUuid !== null, wiringSteps(protection))) console.error(line);
+    return 1;
+  }
 
   // A hosted builder publishes without the key, so its publish cannot upload the map. The workspace has
   // the key: syncing there uploads each map the publish will carry, under the same identity.
@@ -2543,7 +2595,7 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // the marker only reaches production if it ships in the source shell. Silence
     // here reads as success, and the widget then treats the live site as a build.
     console.warn(`mark-build: found ${dir} but no HTML files in it.`);
-    console.warn('mark-build: this looks like a server-rendered app. Run `npx @patchstack/connect guide` to see what your main layout needs.');
+    console.warn('mark-build: an API with no pages needs nothing here. If the app renders its pages per request, run `npx @patchstack/connect guide` to see what its layout needs.');
     await reportBuildStamp(reported, wirePayload, 'no-pages');
     return 0;
   }
@@ -2650,6 +2702,49 @@ function packageVersion(): string {
   }
 }
 
+/** Whether a bundler config in `dir` uses a Connect build plugin, which gives the browser the original files. */
+function hasConnectBuildPlugin(dir: string): boolean {
+  const bases = ['next.config', 'vite.config', 'nuxt.config', 'astro.config', 'svelte.config', 'webpack.config', 'rollup.config'];
+  return bases.some((base) => ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].some((ext) => {
+    const file = path.join(dir, `${base}.${ext}`);
+    return existsSync(file) && /\b(withPatchstackProbes|patchstackProbes|patchstackProbeOriginals|patchstackProbesNuxt)\b/.test(readFileSync(file, 'utf8'));
+  }));
+}
+
+/** Errors that leave setup without a site but with everything it can do locally. */
+const SITE_NOT_CREATED: ReadonlySet<string> = new Set(['NETWORK_ERROR', 'NETWORK_TIMEOUT', 'SERVER_ERROR', 'UNAUTHORIZED']);
+
+/**
+ * The steps left to wire the guard in by hand, as `protect` gives them, or null where `protect --check`
+ * finds it wired (or there is no server to wire it into).
+ */
+function wiringSteps(protection: ReturnType<typeof setupProtection>): string[] | null {
+  if (protection.install.status === 'not-applicable' || protection.verification.wired) return null;
+  if (protection.install.status === 'scaffolded') return protection.install.plan.split('\n');
+  const failed = protection.verification.checks
+    .filter((check) => !check.ok && !check.optional && !check.unverifiable && (check.group ?? 'wiring') === 'wiring')
+    .map((check) => `  ${check.label}${check.hint ? ` — ${check.hint}` : ''}`);
+  return failed.length > 0 ? failed : ['  Run `npx @patchstack/connect protect` for the steps to wire the guard in by hand.'];
+}
+
+/** What setup says when it installed protection but could not create the site. */
+function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean, hasSite: boolean, wiring: string[] | null): string[] {
+  const changed = [...new Set((report.changed ?? []).map((change) => change.file))];
+  return [
+    `${hasSite ? 'Setup could not update this project\'s site on Patchstack' : 'Patchstack did not create a site for this project'}: ${plainErrorMessage(err) ?? err.message} (${err.code})`,
+    ...(verbose && plainErrorMessage(err) !== null ? [`Detail: ${err.message}`] : []),
+    ...(noServer
+      ? ['This project has no server, so there is no runtime protection to install.']
+      : wiring !== null
+        ? ['The guard files are installed, but runtime protection is not active yet. Complete the wiring below, then run `npx @patchstack/connect protect --check`.', ...wiring]
+        : [hasSite ? 'Runtime protection is installed anyway.' : 'Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.']),
+    ...(changed.length > 0 ? [`Setup changed: ${changed.join(', ')}`] : []),
+    'Next:',
+    ...(noServer ? [] : ['  npx @patchstack/connect protect --check   (reads the source only)', '  then run the project\'s build and tests']),
+    `  npx @patchstack/connect setup   (again, once ${err.code === 'UNAUTHORIZED' ? 'the API key is set' : 'Patchstack is reachable'}, to ${hasSite ? 'finish' : 'create and connect the site'})`,
+  ];
+}
+
 /**
  * What went wrong and what to do, for the errors whose own message is about the machinery (an address, a
  * file format) rather than the fix. Null keeps the error's own message, which already names the fix.
@@ -2657,11 +2752,11 @@ function packageVersion(): string {
 function plainErrorMessage(err: PatchstackError): string | null {
   switch (err.code) {
     case 'NETWORK_ERROR':
-      return 'Could not reach Patchstack. Check your internet connection and try again.';
+      return 'Could not reach Patchstack: no network connection, a firewall, or PATCHSTACK_ENDPOINT naming a server that is not running. Run the command again once it is reachable.';
     case 'NETWORK_TIMEOUT':
-      return 'Patchstack took too long to answer. Try again in a minute.';
+      return 'Patchstack took too long to answer. Run the command again later.';
     case 'SERVER_ERROR':
-      return 'Patchstack could not handle the request right now. Try again in a few minutes.';
+      return 'Patchstack answered with an error, so nothing was saved there. Run the command again later.';
     case 'LOCKFILE_NOT_FOUND':
       return 'Could not find the list of installed packages. Install your packages first (for example npm install), then try again.';
     case 'LOCKFILE_PARSE_ERROR':
@@ -2681,6 +2776,12 @@ async function main(): Promise<number> {
   }
   const args = parseArgs(process.argv);
   verbose = args.flags.get('verbose') === true;
+
+  if (!nodeSupported() && !args.flags.has('version') && args.command !== 'version' && !args.flags.has('help') && args.command !== 'help') {
+    console.error(unsupportedNodeMessage());
+    // An install or build hook leaves the install or build to finish: failing it would stop a deploy.
+    return isInstallOrBuildHook() ? 0 : 1;
+  }
 
   // Before help, and before any command: `--version` is what a bug report is asked for, so it must work
   // even when the rest of the arguments are wrong.
@@ -2903,9 +3004,11 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
       }
       if (result.failed.length > 0) code = Math.max(code, failed(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`));
     }
-    // Said where it matters: something was instrumented, and the project has a build a bundler may run.
-    if (totalInstrumented > 0 && existsSync(path.join(dir, 'package.json')) && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8'))) {
-      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build, and `probes restore` before it.');
+    // Said where it matters: something was instrumented by hand (a package script is one `protect` placed
+    // around the build), the project has a build a bundler may run, and no Connect build plugin is in it.
+    if (totalInstrumented > 0 && !process.env.npm_lifecycle_event && existsSync(path.join(dir, 'package.json'))
+      && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8')) && !hasConnectBuildPlugin(dir)) {
+      console.log('A bundler that reads node_modules for the browser picks up these probes, and this project\'s bundler config has no Connect build plugin: add one, or run `probes instrument` after the browser build and `probes restore` before it.');
     }
     return code;
   }

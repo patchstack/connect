@@ -11,7 +11,8 @@
 // cannot probe, an attempted process launch, a worker whose listeners cannot report back, or anything
 // the app opened after discovery closed.
 
-import { relative } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 
 import { resolveEntry } from './entry.js';
 import { probeRuntimeTraversal, type ListenerResult } from './probe.js';
@@ -25,6 +26,8 @@ export interface RuntimeCheckReport {
   listeners: ListenerResult[];
   /** Bounded child output, kept for the failure lines. */
   output: string;
+  /** Set where this check does not apply to the stack, with what to run instead. Exits 0. */
+  notApplicable?: string;
 }
 
 export interface RuntimeCheckOptions {
@@ -33,9 +36,26 @@ export interface RuntimeCheckOptions {
   platform?: string;
 }
 
+/** What `--check --runtime` says in a Next.js app, whose server it cannot start as one process. */
+export const NEXT_RUNTIME_NOTE =
+  'not available for Next.js, whose server this cannot start as one process. Check the running app instead: build and start it (for example `npm run build && npm start`), then run `npx @patchstack/connect protect --check --runtime-url http://localhost:3000`.';
+
+function nextApp(cwd: string): boolean {
+  try {
+    const manifest = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+    return manifest.dependencies?.next !== undefined || manifest.devDependencies?.next !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions = {}): Promise<RuntimeCheckReport> {
   const entry = resolveEntry(cwd);
-  if (entry.kind === 'unavailable') return { outcome: 'unavailable', reason: entry.reason, listeners: [], output: '' };
+  if (entry.kind === 'unavailable') {
+    // `next start` is not an entry this can launch; a custom Next.js server file is, and is checked as one.
+    if (nextApp(cwd)) return { outcome: 'unavailable', reason: NEXT_RUNTIME_NOTE, notApplicable: NEXT_RUNTIME_NOTE, listeners: [], output: '' };
+    return { outcome: 'unavailable', reason: entry.reason, listeners: [], output: '' };
+  }
 
   const result = await probeRuntimeTraversal({
     cwd,
@@ -58,7 +78,7 @@ export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions 
  * failure fails apps whose entry this cannot start — which is most TypeScript projects.
  */
 export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
-  if (report.outcome === 'proven') return 0;
+  if (report.outcome === 'proven' || report.notApplicable !== undefined) return 0;
 
   return report.outcome === 'not-traversed' ? 1 : 2;
 }
@@ -66,6 +86,7 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
 /** The lines the CLI prints. Kept here so what the command says is covered by tests. */
 export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
   const lines = ['runtime traversal (--runtime):'];
+  if (report.notApplicable !== undefined) return [...lines, `  ${report.notApplicable}`];
   if (report.entry) lines.push(`  entry: ${report.entry.file} (from ${report.entry.from})`);
 
   for (const listener of report.listeners) {

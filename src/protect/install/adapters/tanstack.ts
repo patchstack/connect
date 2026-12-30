@@ -5,6 +5,7 @@ import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js
 import { sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
+import { recordRulesFile } from '../rules-record.js';
 import type { Adapter } from '../types.js';
 import { matchesGuardTemplate } from '../template-match.js';
 
@@ -262,6 +263,7 @@ export const tanstackAdapter: Adapter = {
     const rules = 'src/patchstack/rules.json';
     if (opts.demo || !existsSync(join(cwd,rules))) {
       copyProjectFileSync(cwd, join(templatesDir(),opts.demo ? 'demo-rules.json' : 'rules.json'),join(cwd,rules));
+      recordRulesFile(cwd, join(cwd,rules));
       changed.push(rules);
     }
     if (!opts.demo && bakeSiteUuid(cwd, GUARD)) changed.push(GUARD);

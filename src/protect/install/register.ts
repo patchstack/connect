@@ -7,7 +7,7 @@ import { join, dirname, resolve } from 'node:path';
 import { read, log } from './util.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { nodeLoadsRules } from './json-imports.js';
-import { scaffoldGeneric } from './generic.js';
+import { genericDir, scaffoldGeneric } from './generic.js';
 import { findAppInstance, importSpecifier } from './find-app.js';
 import {
   isTopLevelLine,
@@ -101,6 +101,11 @@ export interface RegisterSpec {
   callAfter?: (appVar: string) => RegExp;
   /** Scaffold but leave the app untouched when the preferred anchor is absent. */
   requireCallAfter?: boolean;
+  /**
+   * The source (comments removed) registers nothing the anchor stands for, so there is nothing to wait
+   * for: the registration goes straight after the app instance, and counts as ordered there.
+   */
+  withoutAnchor?: (code: string, cwd: string) => boolean;
   /**
    * Rewrite the source so the anchor stands in a statement of its own, when it shares one with handlers
    * the guard must come before. Returns null when there is nothing it can safely rewrite.
@@ -215,7 +220,7 @@ function wiringState(
   return {
     importAtTopLevel: importIndex !== -1 && isTopLevelLine(code, importIndex),
     callInAppScope: callIndex !== -1 && inSameBlockAfter(code, appIndex, callIndex),
-    ordered: anchor ? anchorIndex !== -1 && callIndex > anchorIndex : callIndex !== -1,
+    ordered: anchor && !(anchorIndex === -1 && spec.withoutAnchor?.(code, guard.cwd)) ? anchorIndex !== -1 && callIndex > anchorIndex : callIndex !== -1,
     callIndex,
     appIndex,
   };
@@ -378,7 +383,8 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   };
   // `source` is what gets patched: the file as written, or with the anchor moved into its own statement.
   let source = s;
-  if (spec.requireCallAfter && !anchored(source)) {
+  const anchorless = !anchored(source) && spec.withoutAnchor?.(stripComments(source), cwd) === true;
+  if (spec.requireCallAfter && !anchored(source) && !anchorless) {
     const isolated = state.callInAppScope ? null : spec.isolateAnchor?.(compiler, entry.relPath, source, entry.appVar);
     if (!isolated || !anchored(isolated) || !parsedSource(compiler, entry.relPath, isolated)) {
       log(`${entry.relPath} body-parser anchor not found — scaffolded guard; ${spec.manualHint}`);
@@ -417,7 +423,7 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
         && inSameBlockAfter(lines.join('\n'), appIdx, index) ? index : last, -1)
       : -1;
     const callIdx = preferredIdx === -1 ? appIdx : preferredIdx;
-    if (spec.requireCallAfter && preferredIdx === -1) return { ok: false, changed };
+    if (spec.requireCallAfter && preferredIdx === -1 && !anchorless) return { ok: false, changed };
     const current = lines.join('\n');
     const statement = statementPosition(compiler, entry.relPath, current, callIdx, preferredIdx === -1 ? spec.appRe : preferred!);
     if (statement === null) return { ok: false, changed };
@@ -501,7 +507,7 @@ function serverIsGuarded(
 }
 
 export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
-  const dir = existsSync(join(cwd, 'src')) ? 'src/patchstack' : 'patchstack';
+  const dir = genericDir(cwd);
   const entry = findAppInstance(cwd, spec.appRe);
   const target = entry ? guardTarget(cwd, entry.relPath, spec) : null;
   const scaffolded = target ? existsSync(join(cwd, dir, target.file)) : false;

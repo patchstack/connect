@@ -27,7 +27,12 @@ const templates = [
 ];
 const source = (name: string) => readFileSync(new URL(`../../src/protect/templates/${name}`, import.meta.url), 'utf8');
 // The template as the release before this one wrote it.
-const dotted = (text: string) => text.replace(/process\.env\["(\w+)"\]/g, 'process.env.$1');
+// generic-guard.ts also as it typed a fetch handler's arguments then.
+const dotted = (text: string) =>
+  text
+    .replace(/process\.env\["(\w+)"\]/g, 'process.env.$1')
+    .replace(/^\/\/ `any` for the arguments after the request:[^\n]*\n\/\/[^\n]*\n/m, '')
+    .replace('(request: Request, ...rest: any[]) => unknown>(handler: H): H {', '(request: Request, ...rest: unknown[]) => unknown>(handler: H): H {');
 
 describe('TypeScript templates and the environment', () => {
   it('type-check under the strict options a scaffold may turn on', () => {

@@ -2,15 +2,12 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import type { PackageManager } from './guide.js';
-import { PACKAGE_CHANGE_SCRIPT } from './own-scripts.js';
+import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from './own-scripts.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { collectProtectLog } from './protect/install/util.js';
 import type { ProtectResult, VerifyReport } from './protect/install/types.js';
 import { writeProjectFileSync } from './safe-file.js';
 
-const SCAN_COMMAND = 'patchstack-connect scan';
-const MAP_COMMAND = 'patchstack-connect map --upload';
-const MARK_BUILD_COMMAND = 'patchstack-connect mark-build';
 
 interface PackageJson {
   scripts?: Record<string, string>;
@@ -24,13 +21,13 @@ export function wireDevelopmentScript(cwd: string): { wired: boolean; changed: b
   const pkg = JSON.parse(raw) as PackageJson;
   const dev = pkg.scripts?.dev;
   if (typeof dev !== 'string') return { wired: false, changed: false };
-  if (dev.startsWith('patchstack-connect dev -- ')) return { wired: true, changed: false };
+  if (dev.startsWith(DEV_WRAPPER)) return { wired: true, changed: false };
   // Windows package-manager shims need a shell. Preserve them rather than changing quoting or
   // enabling shell execution; a caller may pass an explicit Node entry to the wrapper instead.
   if (process.platform === 'win32' && !dev.startsWith('node ')) return { wired: false, changed: false };
   if (!/^(?:vite(?:\s|$)|next\s+dev(?:\s|$)|nuxt\s+dev(?:\s|$)|astro\s+dev(?:\s|$)|tsx\s+watch(?:\s|$)|node\s+--watch(?:\s|$)|nodemon(?:\s|$))/.test(dev)
     || /[^a-zA-Z0-9_./:= @,+\-]/.test(dev) || dev.includes('\n')) return { wired: false, changed: false };
-  pkg.scripts!.dev = `patchstack-connect dev -- ${dev}`;
+  pkg.scripts!.dev = `${DEV_WRAPPER}${dev}`;
   const indent = raw.match(/^[\t ]+(?=")/m)?.[0] ?? '  ';
   writeProjectFileSync(cwd, target, `${JSON.stringify(pkg, null, indent)}${raw.endsWith('\n') ? '\n' : ''}`, { encoding: 'utf8' });
   return { wired: true, changed: true };
@@ -134,6 +131,15 @@ function splitAndChain(source: string): string[] {
   return parts;
 }
 
+/** A prebuild without the scan and map steps, which the build runs itself; undefined when nothing else is left. */
+function withoutScanAndMap(prebuild: string | undefined): string | undefined {
+  if (prebuild === undefined) return undefined;
+  const parts = splitAndChain(prebuild);
+  const kept = parts.filter((part) => part !== SCAN_COMMAND && part !== MAP_COMMAND);
+  if (kept.length === parts.length) return prebuild;
+  return kept.length > 0 ? kept.join(' && ') : undefined;
+}
+
 /** Map after source-generating prebuild commands, including when an older map step came first. */
 function finishWithMap(existing: string): string {
   if (/(?:^|&&|;)\s*patchstack-connect map --upload\s*$/.test(existing)) return existing;
@@ -201,15 +207,17 @@ export function wireBuildScripts(
     Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
   } else {
-    // The scan clears a previous map identity. It has to precede any existing prebuild command because
-    // that command may create and upload the new map which the bundled guard should retain.
-    const prebuild = finishWithMap(prependHook(scripts.prebuild, SCAN_COMMAND));
+    // The scan and map run once a build. Where the build script runs steps of its own before the bundler
+    // (a code generator), they go inline: scan first, map immediately before the bundler. Otherwise they
+    // go in prebuild, the scan ahead of any existing prebuild command, which may create and upload the
+    // map the bundled guard should retain. The probe steps the installer added do not make the build a
+    // chain of its own, and wherever a previous run put them, they stay.
+    const inline = build.includes(SCAN_COMMAND) || (!scripts.prebuild?.includes(SCAN_COMMAND)
+      && splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes (?:instrument|restore)\b/.test(part)).length > 1);
+    const chained = inline ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) : null;
+    const nextBuild = chained ?? build;
+    const prebuild = chained !== null ? withoutScanAndMap(scripts.prebuild) : finishWithMap(prependHook(scripts.prebuild, SCAN_COMMAND));
     const postbuild = appendHook(scripts.postbuild, MARK_BUILD_COMMAND);
-    // npm's prebuild runs before an inline code generator. Re-map immediately before the known
-    // bundler as well; the scan prefix makes this explicit build chain a binding lifecycle.
-    // A `probes instrument` step the installer added does not make the build a chain of its own.
-    const nextBuild = splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes instrument\b/.test(part)).length > 1
-      ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) ?? build : build;
     if (
       prebuild === scripts.prebuild &&
       postbuild === scripts.postbuild &&
@@ -224,7 +232,8 @@ export function wireBuildScripts(
     }
     Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
-    scripts.prebuild = prebuild;
+    if (prebuild === undefined) delete scripts.prebuild;
+    else scripts.prebuild = prebuild;
     scripts.postbuild = postbuild;
   }
 

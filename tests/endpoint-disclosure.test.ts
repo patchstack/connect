@@ -118,8 +118,8 @@ const NOT_AN_ENDPOINT: Record<string, { why: string; files: string[] }> = {
     files: ['src/protect/install/adapters/next.ts', 'src/protect/install/seam.ts'],
   },
   rules: {
-    why: 'a file the scaffolder writes beside the guard in the target app',
-    files: ['src/protect/install/generic.ts'],
+    why: 'a file the scaffolder writes beside the guard in the target app, and `protect --remove` deletes',
+    files: ['src/protect/install/generic.ts', 'src/protect/install/remove.ts'],
   },
   guard: {
     why: 'the guard file the scaffolder writes into the target app',

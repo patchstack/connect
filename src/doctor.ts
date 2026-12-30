@@ -288,6 +288,15 @@ async function liveFindings(url: string, state: GuideState, fetchImpl: typeof fe
 }
 
 /**
+ * Setup creates the site and needs Patchstack to be reachable. The guard does not: `protect` installs it
+ * and `protect --check` verifies it without the network.
+ */
+const NOT_CONNECTED_FIX = [
+  'Run: npx @patchstack/connect setup (it needs Patchstack to be reachable)',
+  'Without that, runtime protection still works on the rules it ships with: npx @patchstack/connect protect installs it and npx @patchstack/connect protect --check verifies it',
+];
+
+/**
  * Every check, in the order a fix is worth making. `state` is `collectGuideState` for the project.
  */
 export async function runDoctorChecks(cwd: string, state: GuideState, config: Config, options: DoctorOptions): Promise<DoctorFinding[]> {
@@ -298,7 +307,7 @@ export async function runDoctorChecks(cwd: string, state: GuideState, config: Co
     return [{ status: 'problem', text: 'Patchstack is not installed in this project', fix: ['Run: npx @patchstack/connect setup'] }];
   }
   if (state.siteUuid === null) {
-    return [{ status: 'problem', text: 'This project is not on Patchstack yet', fix: ['Run: npx @patchstack/connect setup'] }];
+    return [{ status: 'problem', text: 'This project is not on Patchstack yet', fix: NOT_CONNECTED_FIX }];
   }
 
   // Whether the site has an owner. The note in .patchstackrc.json answers it once it is recorded.

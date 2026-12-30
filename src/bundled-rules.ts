@@ -3,6 +3,7 @@ import { join } from 'node:path';
 
 import { findRulesFile, ruleBundleOf } from './build-stamp.js';
 import { writeProjectFileSync } from './safe-file.js';
+import { recordRulesFile } from './protect/install/rules-record.js';
 import { siteFieldProblem } from './protect/probes/site.js';
 
 /** Starter signatures shipped with every guard. They stay in the file whatever the site's rules are. */
@@ -111,6 +112,7 @@ export function writeBundledRules(
     if (`${JSON.stringify(unstamped, null, 2)}\n` === raw) return 'unchanged';
   }
   writeProjectFileSync(cwd, location.path, text, { encoding: 'utf8' });
+  recordRulesFile(cwd, location.path);
 
   return 'written';
 }

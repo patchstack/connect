@@ -205,6 +205,34 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     }
   });
 
+  it('probes instrument names the browser-bundle step only when run by hand with no Connect build plugin', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-bundler-note-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'app', scripts: { build: 'vite build' }, dependencies: { lib: '1.0.0' } }));
+      const lib = 'exports.parse = function parse(s) { return String(s).split("&"); };\n';
+      mkdirSync(path.join(project, 'node_modules', 'lib'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'lib', 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+      const note = 'this project\'s bundler config has no Connect build plugin';
+      const env: NodeJS.ProcessEnv = { ...process.env };
+      delete env.npm_lifecycle_event;
+      const run = (extra: NodeJS.ProcessEnv = {}) => {
+        writeFileSync(path.join(project, 'node_modules', 'lib', 'index.js'), lib);
+        rmSync(path.join(project, 'node_modules', '.patchstack-probes'), { recursive: true, force: true });
+        const result = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--include', 'lib'], { cwd: project, encoding: 'utf8', env: { ...env, ...extra } });
+        expect(result.status, result.stderr).toBe(0);
+        expect(result.stdout).toMatch(/Instrumented [1-9]/);
+        return result.stdout;
+      };
+      expect(run()).toContain(note);
+      // From the build script `protect` wrote around the build.
+      expect(run({ npm_lifecycle_event: 'build' })).not.toContain(note);
+      writeFileSync(path.join(project, 'vite.config.ts'), "import { patchstackProbeOriginals } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbeOriginals()] };\n");
+      expect(run()).not.toContain(note);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('probes instrument does nothing with PATCHSTACK_PROBES off, and leaves out what the project excludes', () => {
     const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-settings-'));
     try {
@@ -588,6 +616,129 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
     } finally {
       rmSync(project, { recursive: true, force: true });
       rmSync(fakeBin, { recursive: true, force: true });
+    }
+  });
+
+  it('installs runtime protection when Patchstack cannot be reached, and says how to connect the site later', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', scripts: { start: 'node server.js' }, dependencies: { '@patchstack/connect': '^0.6.0', express: '^5.0.0' } }, null, 2));
+      copyFileSync(path.join(root, 'tests', 'fixtures', 'package-lock-v3.json'), path.join(project, 'package-lock.json'));
+      mkdirSync(path.join(project, 'node_modules', '@patchstack', 'connect'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '@patchstack', 'connect', 'package.json'), JSON.stringify({ name: '@patchstack/connect', version: '0.6.1' }));
+      const server = "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/todos', (req, res) => res.json([]));\napp.listen(3000);\n";
+      writeFileSync(path.join(project, 'server.js'), server);
+      const result = spawnSync(process.execPath, [bin, 'setup', '--no-probes'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('Patchstack did not create a site for this project: Could not reach Patchstack');
+      expect(result.stderr).toContain('Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.');
+      expect(result.stderr).toContain('npx @patchstack/connect protect --check');
+      expect(result.stderr).toContain('npx @patchstack/connect setup   (again, once Patchstack is reachable');
+      expect(result.stderr).toMatch(/Setup changed: .*server\.js/);
+      expect(readFileSync(path.join(project, 'server.js'), 'utf8')).toContain('patchstackMiddleware');
+      expect(existsSync(path.join(project, 'patchstack', 'guard.cjs'))).toBe(true);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('says runtime protection is not active yet when Patchstack cannot be reached and the guard needs wiring by hand', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'links', version: '1.0.0', type: 'module', dependencies: { '@patchstack/connect': '^0.6.0', hono: '^4.0.0' } }, null, 2));
+      copyFileSync(path.join(root, 'tests', 'fixtures', 'package-lock-v3.json'), path.join(project, 'package-lock.json'));
+      mkdirSync(path.join(project, 'node_modules', '@patchstack', 'connect'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '@patchstack', 'connect', 'package.json'), JSON.stringify({ name: '@patchstack/connect', version: '0.6.1' }));
+      mkdirSync(path.join(project, 'src'));
+      writeFileSync(path.join(project, 'src', 'index.js'), "import { Hono } from 'hono';\nconst app = new Hono();\napp.get('/', (c) => c.text('ok'));\nexport default app;\n");
+      const result = spawnSync(process.execPath, [bin, 'setup', '--no-probes'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('The guard files are installed, but runtime protection is not active yet. Complete the wiring below, then run `npx @patchstack/connect protect --check`.');
+      expect(result.stderr).not.toContain('Runtime protection is installed anyway');
+      // The steps `protect` gives for wiring the guard in by hand.
+      expect(result.stderr).toContain('Finish by wiring it into your server');
+      expect(result.stderr).toContain('Likely server entry: src/index.js.');
+      expect(existsSync(path.join(project, 'src', 'patchstack', 'guard.js'))).toBe(true);
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('protect --remove takes out the setup scripts, and for an edited rules file exits 1 and says to run it again', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-remove-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', dependencies: { express: '^5.0.0' }, scripts: { postinstall: 'patchstack-connect scan', prebuild: 'patchstack-connect scan && patchstack-connect map --upload' } }, null, 2));
+      writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+      const run = (...flags: string[]) => spawnSync(process.execPath, [bin, 'protect', ...flags], { cwd: project, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_TELEMETRY: 'off' } });
+      expect(run('--no-probes').status).toBe(0);
+      const rules = path.join(project, 'patchstack', 'rules.json');
+      writeFileSync(rules, readFileSync(rules, 'utf8').replace('"firewall": [', '"firewall": [{ "id": "own-rule" },'));
+      const edited = run('--remove');
+      expect(edited.status).toBe(1);
+      expect(edited.stdout).toContain('to do by hand: patchstack/rules.json: edited since protect or setup wrote it');
+      expect(edited.stdout).toContain('Do them, then run `npx @patchstack/connect protect --remove` again before uninstalling the package');
+      expect(JSON.parse(readFileSync(path.join(project, 'package.json'), 'utf8')).scripts).toBeUndefined();
+      rmSync(rules);
+      const second = run('--remove');
+      expect(second.status).toBe(0);
+      expect(second.stdout).toContain('To remove the package too: `npx @patchstack/connect uninstall`');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('mark-build tells an app whose build has no pages that an API needs nothing', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-markbuild-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'api', version: '1.0.0', dependencies: { hono: '^4.0.0' } }));
+      mkdirSync(path.join(project, 'dist'));
+      writeFileSync(path.join(project, 'dist', 'index.js'), 'export {};\n');
+      const result = spawnSync(process.execPath, [bin, 'mark-build'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toContain('mark-build: an API with no pages needs nothing here.');
+      expect(result.stderr).not.toContain('main layout');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('says the existing site could not be updated when Patchstack cannot be reached on a rerun', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-offline-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'todo-api', version: '1.0.0', main: 'server.js', scripts: { start: 'node server.js' }, dependencies: { '@patchstack/connect': '^0.6.0', express: '^5.0.0' } }, null, 2));
+      copyFileSync(path.join(root, 'tests', 'fixtures', 'package-lock-v3.json'), path.join(project, 'package-lock.json'));
+      mkdirSync(path.join(project, 'node_modules', '@patchstack', 'connect'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', '@patchstack', 'connect', 'package.json'), JSON.stringify({ name: '@patchstack/connect', version: '0.6.1' }));
+      const server = "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.get('/todos', (req, res) => res.json([]));\napp.listen(3000);\n";
+      writeFileSync(path.join(project, 'server.js'), server);
+      writeFileSync(path.join(project, '.patchstackrc.json'), JSON.stringify({ siteUuid: '00000000-0000-4000-8000-000000000001' }));
+      const result = spawnSync(process.execPath, [bin, 'setup', '--no-probes'], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
+      });
+
+      expect(result.status).toBe(1);
+      // A site on record needs the project's API key, so the run stops there rather than at the network.
+      expect(result.stderr).toContain("Setup could not update this project's site on Patchstack: Patchstack needs this project's API key");
+      expect(result.stderr).not.toContain('did not create a site');
+      expect(result.stderr).toContain('(again, once the API key is set, to finish)');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
     }
   });
 
@@ -1849,7 +2000,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           expect(result.status).toBe(1);
           expect(result.stderr.trim()).toBe(
             "patchstack: this run uses 127.0.0.1:1 (set by PATCHSTACK_ENDPOINT) instead of Patchstack's own api.patchstack.com.\n" +
-              'Could not reach Patchstack. Check your internet connection and try again. (NETWORK_ERROR)',
+              'Could not reach Patchstack: no network connection, a firewall, or PATCHSTACK_ENDPOINT naming a server that is not running. Run the command again once it is reachable. (NETWORK_ERROR)',
           );
         } finally {
           rmSync(dir, { recursive: true, force: true });

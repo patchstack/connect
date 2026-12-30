@@ -240,7 +240,7 @@ const RENDERS_ON_SERVER = /\b(?:renderToString|renderToStaticMarkup|renderToPipe
  * Where the generic guard helper is scaffolded. Its comments show how to wire it into a fetch handler, and
  * a helper nothing calls serves nothing, so only its code is read.
  */
-const GUARD_HELPERS = ['src/patchstack', 'patchstack'].flatMap((dir) => ['guard.ts', 'guard.js', 'guard.cjs'].map((file) => `${dir}/${file}`));
+const GUARD_HELPERS = ['src/patchstack', 'server/patchstack', 'patchstack'].flatMap((dir) => ['guard.ts', 'guard.js', 'guard.cjs'].map((file) => `${dir}/${file}`));
 
 /** `server.ts`, `entry-server.tsx`, `data.server.ts`, a `server/` folder: names server code is kept under. */
 const SERVER_NAME = /(?:^|[._-])server(?:[._-]|$)/i;

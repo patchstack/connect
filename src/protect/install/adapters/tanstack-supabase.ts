@@ -10,11 +10,13 @@ import { join } from 'node:path';
 import { bakeSiteUuid, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
+import { recordRulesFile } from '../rules-record.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
 import { matchesGuardTemplate } from '../template-match.js';
 import { installTemplate } from '../template-upgrade.js';
 
-const CLIENT_TUNNEL = [
+/** What `protect` adds to the Supabase client, after its `apikey` header. */
+export const CLIENT_TUNNEL = [
   '',
   "    // PATCHSTACK: in the browser, tunnel Supabase traffic through the app's own server guard",
   '    // (same-origin) so payloads are inspected before they reach Supabase.',
@@ -128,10 +130,12 @@ function scaffold(cwd: string, opts: WireOptions): string[] {
   // re-run). --demo: (re)seed the broad multi-class sample bundle for a self-contained demonstration.
   if (opts.demo) {
     copyProjectFileSync(cwd, join(templates, 'demo-rules.json'), rulesDst);
+    recordRulesFile(cwd, rulesDst);
     changed.push('src/integrations/patchstack/rules.json');
     log('scaffolded guard.ts + rules.json (demo sample rule set)');
   } else if (!existsSync(rulesDst)) {
     copyProjectFileSync(cwd, join(templates, 'rules.json'), rulesDst);
+    recordRulesFile(cwd, rulesDst);
     changed.push('src/integrations/patchstack/rules.json');
     log('scaffolded guard.ts + rules.json (starter rules)');
   } else {

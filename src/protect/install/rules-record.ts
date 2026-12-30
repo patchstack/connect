@@ -1,0 +1,78 @@
+// What `protect` and `setup` record about the files they change, so `protect --remove` takes back only that.
+//
+// `protect-edits.json`, in the guard's `patchstack` directory, holds the text `protect` inserted into
+// tsconfig.json. `.patchstack-rules.json`, at the project's root, holds a digest of each rules file as
+// `protect` or `setup` last wrote it.
+
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, relative, sep } from 'node:path';
+import { writeProjectFileSync } from '../../safe-file.js';
+
+export const EDITS_FILE = 'protect-edits.json';
+
+export interface Edits {
+  /** The `resolveJsonModule` option protect turned on. */
+  tsconfig?: { inserted: string; at: number };
+  /** The option protect turned on for an entry that imports the guard as guard.ts, by name. */
+  tsconfigTsImports?: { inserted: string; at: number; option: string };
+}
+
+export function readEdits(file: string): Edits {
+  if (!existsSync(file)) return {};
+  return JSON.parse(readFileSync(file, 'utf8')) as Edits;
+}
+
+/** Merge `patch` into the record in `dir` (absolute). */
+export function updateEdits(cwd: string, dir: string, patch: (edits: Edits) => Edits): void {
+  const file = join(dir, EDITS_FILE);
+  let edits: Edits;
+  try {
+    edits = readEdits(file);
+  } catch {
+    edits = {};
+  }
+  writeProjectFileSync(cwd, file, `${JSON.stringify(patch(edits), null, 2)}\n`, { encoding: 'utf8' });
+}
+
+/**
+ * The digest of a rules file's text. The `_patchstack` namespace is left out: `scan` stamps the build
+ * identity there on every build, which is not an edit to the rules. Null for text that is not a JSON object.
+ */
+export function rulesDigest(text: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const { _patchstack: _stamps, ...rules } = parsed as Record<string, unknown>;
+  return createHash('sha256').update(JSON.stringify(rules)).digest('hex');
+}
+
+/** Where `protect` and `setup` record the rules files they write, at the project's root. */
+export const RULES_RECORD = '.patchstack-rules.json';
+
+/** The digest of each rules file as `protect` or `setup` last wrote it, by its path from the project root. */
+export function readRulesRecord(cwd: string): Record<string, string> {
+  const rules = (JSON.parse(readFileSync(join(cwd, RULES_RECORD), 'utf8')) as { rules?: unknown }).rules;
+  return rules !== null && typeof rules === 'object' ? (rules as Record<string, string>) : {};
+}
+
+export function writeRulesRecord(cwd: string, rules: Record<string, string>): void {
+  writeProjectFileSync(cwd, join(cwd, RULES_RECORD), `${JSON.stringify({ rules }, null, 2)}\n`, { encoding: 'utf8' });
+}
+
+/** Record the rules file at `path` (absolute) as just written. */
+export function recordRulesFile(cwd: string, path: string): void {
+  const digest = rulesDigest(readFileSync(path, 'utf8'));
+  if (digest === null) return;
+  let rules: Record<string, string> = {};
+  try {
+    if (existsSync(join(cwd, RULES_RECORD))) rules = readRulesRecord(cwd);
+  } catch {
+    // An unreadable record is written again with this file in it.
+  }
+  writeRulesRecord(cwd, { ...rules, [relative(cwd, path).split(sep).join('/')]: digest });
+}

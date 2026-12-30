@@ -1,11 +1,12 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
-import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, ROUTE_MARKER } from './next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
+import { recordRulesFile } from '../rules-record.js';
 
 function middlewareInfo(cwd: string) {
   const candidates = entryFiles(cwd);
@@ -76,6 +77,11 @@ function routes(cwd: string): { files: string[]; incomplete: boolean } {
   return { files: files.sort(), incomplete };
 }
 
+/** The App Router route handlers `protect` wires, wherever they are, with `/` separators. */
+export function nextRouteFiles(cwd: string): string[] {
+  return routes(cwd).files.map((file) => file.split(sep).join('/'));
+}
+
 // URL-normalization overrides and custom routing need framework-specific review before widening.
 function customRouting(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>): boolean {
   return ['js', 'mjs', 'ts', 'cjs'].some(ext => {
@@ -108,6 +114,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const changed: string[] = [];
   if (opts.demo || !existsSync(join(cwd, mw.rules))) {
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), join(cwd, mw.rules));
+    recordRulesFile(cwd, join(cwd, mw.rules));
     changed.push(mw.rules);
   }
   const ts = nextCompiler(cwd);
@@ -133,7 +140,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const existing = mw.exists ? read(join(cwd, mw.relFile)) : '';
   if (!mw.exists) {
     if (/proxy\.[jt]s$/.test(mw.relFile)) {
-      const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, 'export function proxy(request: Request) {}\nexport const config = { matcher: "/:path*" };\n', importFrom(mw.relFile, mw.guard), marked);
+      const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, NEXT_PROXY_STUB, importFrom(mw.relFile, mw.guard), marked);
       if (!composed) return {ok:false,changed};
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, mw.relFile), composed);

@@ -10,6 +10,7 @@ import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler } from './syntax.js';
 import { installTemplate } from './template-upgrade.js';
+import { recordRulesFile } from './rules-record.js';
 
 export interface SeamSpec {
   templateName: string; // template copied to the seam target when none exists
@@ -36,6 +37,7 @@ export function wireSeam(cwd: string, opts: WireOptions, spec: SeamSpec): WireRe
   const changed: string[] = [];
   if (opts.demo || !existsSync(rulesDst)) {
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), rulesDst);
+    recordRulesFile(cwd, rulesDst);
     changed.push(rulesRel(seamRel));
   }
 

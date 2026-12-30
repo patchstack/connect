@@ -13,6 +13,8 @@ import { matchesGuardTemplate } from './template-match.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
+import { recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
+import { recordRulesFile } from './rules-record.js';
 import {
   stripComments,
   maskStringContents,
@@ -30,7 +32,14 @@ function packageIsEsm(cwd: string): boolean {
   }
 }
 
-function genericDir(cwd: string): string {
+export function genericDir(cwd: string): string {
+  // Where an earlier run put it, it stays.
+  if (existsSync(join(cwd, 'src', 'patchstack'))) return 'src/patchstack';
+  if (existsSync(join(cwd, 'patchstack'))) return 'patchstack';
+  // A Vite app with its server beside it: src/ is the browser's source, so the guard goes with the server.
+  if (existsSync(join(cwd, 'server')) && ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].some((ext) => existsSync(join(cwd, `vite.config.${ext}`)))) {
+    return 'server/patchstack';
+  }
   return existsSync(join(cwd, 'src')) ? 'src/patchstack' : 'patchstack';
 }
 
@@ -133,10 +142,26 @@ export function scaffoldGeneric(
   const rulesDst = join(dst, 'rules.json');
   if (opts.demo || !existsSync(rulesDst)) {
     copyProjectFileSync(cwd, join(templates, opts.demo ? 'demo-rules.json' : 'rules.json'), rulesDst);
+    recordRulesFile(cwd, rulesDst);
     changed.push(`${dir}/rules.json`);
   }
-  if (guardFile.endsWith('.ts')) changed.push(...allowJsonImports(cwd, project));
-  if (guardFile.endsWith('.ts') && nodeRunsTypeScript(cwd, entryRel)) changed.push(...allowTsImports(cwd, project));
+  if (guardFile.endsWith('.ts')) {
+    const tsconfig = join(cwd, 'tsconfig.json');
+    const current = () => (existsSync(tsconfig) ? read(tsconfig) : null);
+    // Each option recorded on its own, so --remove can take out the one an app no longer needs.
+    const beforeJson = current();
+    const json = allowJsonImports(cwd, project);
+    const afterJson = current();
+    if (json.length > 0 && beforeJson !== null && afterJson !== null) recordTsconfigEdit(cwd, dir, beforeJson, afterJson);
+    changed.push(...json);
+    if (nodeRunsTypeScript(cwd, entryRel)) {
+      const tsImports = allowTsImports(cwd, project);
+      const afterTs = current();
+      const option = afterTs?.includes('"rewriteRelativeImportExtensions"') && !afterJson?.includes('"rewriteRelativeImportExtensions"') ? 'rewriteRelativeImportExtensions' : 'allowImportingTsExtensions';
+      if (tsImports.length > 0 && afterJson !== null && afterTs !== null) recordTsImportsEdit(cwd, dir, afterJson, afterTs, option);
+      for (const file of tsImports) if (!changed.includes(file)) changed.push(file);
+    }
+  }
   return { changed, dir };
 }
 
@@ -432,7 +457,8 @@ function guardIsImported(cwd: string, guardPath: string): boolean {
   const guardDir = dirname(guardPath);
   const packageIsModule = packageIsEsm(cwd);
   const nodeTs = nodeRunsTypeScript(cwd);
-  const root = existsSync(join(cwd, 'src')) ? join(cwd, 'src') : cwd;
+  // From the project root: a server outside src/ (server/, api/) is the app's too.
+  const root = cwd;
   let found = false;
   const walk = (d: string, depth: number): void => {
     if (found || depth > 8) return;
