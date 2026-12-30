@@ -23,11 +23,12 @@ import { decodeRequestBody, requestCodings } from './content-encoding.js';
  * prefix — the part that is screened, as on the Fetch path — `bytes` is that prefix as received, and
  * `overflow` says the body was longer than it.
  *
- * A body within the cap is read to its end. A longer one is read up to the cap and no further: what was
- * read is put back at the front of the request, which is left to be read from the start by whatever reads
- * it next (a body parser, an upload handler), with the request's own backpressure, errors and aborts.
- * `size` is then the bytes read so far. A stream that cannot be put back (one switched to text by
- * `setEncoding`, or without `unshift`) is read to its end instead, bytes past the cap counted and dropped.
+ * An HTTP request's body is handed back. It is read up to its end or up to the cap, whichever comes first,
+ * and what was read is put back at the front of the request before the request ends: whatever reads it
+ * next (a body parser, an upload handler, a handler piping it) reads the body from the start, with the
+ * request's own backpressure, errors and aborts. Past the cap, `size` is the bytes read so far. The end of
+ * the body is known from the request's `complete`, before its `end` event. Another stream, or one switched
+ * to text by `setEncoding`, is read to its `end` instead, bytes past the cap counted and dropped.
  *
  * The cap and `size` are in bytes. A stream something upstream switched to text (`setEncoding`) delivers
  * strings, which are measured and retained as the bytes they encode. A prefix that ends partway through a
@@ -47,8 +48,8 @@ export function readBodyPrefix(req, maxBytes, done) {
     finished = true;
     done(error, read);
   };
-  const handBack = !req.readableEncoding && typeof req.unshift === 'function' && typeof req.pause === 'function';
-  // Every chunk read, whole, while the body can still be handed back: the cap is crossed partway through one.
+  const handBack = typeof req.complete === 'boolean' && !req.readableEncoding && typeof req.read === 'function' && typeof req.unshift === 'function';
+  // Every chunk read, whole, to put back: the cap is crossed partway through one.
   const received = [];
   const result = () => {
     const prefix = Buffer.concat(chunks);
@@ -56,28 +57,17 @@ export function readBodyPrefix(req, maxBytes, done) {
     const text = (overflow ? prefix.subarray(0, completeUtf8Length(prefix)) : prefix).toString('utf8');
     return { text, bytes: prefix, overflow, size, failed: false };
   };
-  const onData = (chunk) => {
+  const take = (chunk) => {
     if (failed) return;
     try {
       const bytes = typeof chunk === 'string' ? Buffer.from(chunk, req.readableEncoding || 'utf8') : chunk;
       if (!(bytes instanceof Uint8Array)) throw new TypeError('not a body chunk');
       size += bytes.length;
       if (handBack) received.push(bytes);
-      const take = Math.min(bytes.length, maxBytes - retained);
-      if (take > 0) {
-        chunks.push(take === bytes.length ? bytes : bytes.subarray(0, take));
-        retained += take;
-      }
-      if (handBack && size > maxBytes) {
-        req.pause();
-        req.removeListener('data', onData);
-        req.removeListener('error', onError);
-        req.removeListener('end', onEnd);
-        req.unshift(Buffer.concat(received));
-        received.length = 0;
-        // Paused here, the request would stay paused for a parser that only listens for data.
-        req.readableFlowing = null;
-        finish(null, result());
+      const kept = Math.min(bytes.length, maxBytes - retained);
+      if (kept > 0) {
+        chunks.push(kept === bytes.length ? bytes : bytes.subarray(0, kept));
+        retained += kept;
       }
     } catch {
       failed = true;
@@ -85,82 +75,40 @@ export function readBodyPrefix(req, maxBytes, done) {
       received.length = 0;
     }
   };
-  const onError = (error) => finish(error);
-  const onEnd = () => {
+  const giveBack = () => {
+    req.removeListener('readable', onReadable);
+    req.removeListener('error', onError);
+    req.removeListener('end', onEnd);
+    const whole = Buffer.concat(received);
+    received.length = 0;
+    // Put back before the request's `end`: it ends once this has been read again.
+    if (whole.length > 0) req.unshift(whole);
+    finish(null, result());
+  };
+  function onReadable() {
+    let chunk;
+    while ((chunk = req.read()) !== null) {
+      take(chunk);
+      if (handBack && !failed && size > maxBytes) return giveBack();
+    }
+    if (handBack && !failed && req.complete) giveBack();
+  }
+  function onError(error) {
+    finish(error);
+  }
+  function onEnd() {
     if (failed) {
       finish(null, { text: '', overflow: false, size, failed: true });
       return;
     }
     finish(null, result());
-  };
-  req.on('data', onData);
+  }
+  // Read in paused mode where the body is put back, so nothing is read past where it stops; otherwise as
+  // the data comes.
+  if (handBack) req.on('readable', onReadable);
+  else req.on('data', take);
   req.on('error', onError);
   req.on('end', onEnd);
-}
-
-// The events and methods through which a stream's data is read, as opposed to the request's own events
-// (`close`, `aborted`, `error`), which stay on the request.
-const DATA_EVENTS = new Set(['data', 'end', 'readable', 'pause', 'resume']);
-const LISTENER_METHODS = ['on', 'addListener', 'once', 'prependListener', 'prependOnceListener', 'removeListener', 'off'];
-
-/**
- * Hand a request body this guard read on to whatever reads the request next.
- *
- * The guard reads the request stream to screen it, and a stream is read once: a body parser after it
- * (body-parser, multer, busboy) or a handler that pipes the request found it at its end. body-parser 1.x
- * then refused the request ("stream is not readable"), and 2.x skipped it, leaving the guard's own parse in
- * place of the type the parser gives (a string from `text()`, a Buffer from `raw()`). So the request reads
- * as a stream again, of the same bytes: its data events, `pipe`, `read`, async iteration and `readable`
- * come from a stream holding what was read, and its other events are its own.
- *
- * `bytes` is the whole body as received, before any content decoding. Returns false, changing nothing,
- * where Node's stream module is not available.
- */
-export function replayRequestBody(req, bytes) {
-  const PassThrough = globalThis.process?.getBuiltinModule?.('node:stream')?.PassThrough;
-  if (typeof PassThrough !== 'function') return false;
-  const replay = new PassThrough();
-  replay.end(bytes);
-  const define = (name, value) => Object.defineProperty(req, name, { value, configurable: true, writable: true });
-  for (const name of LISTENER_METHODS) {
-    const own = req[name];
-    define(name, function (event, listener) {
-      if (!DATA_EVENTS.has(event)) return own.call(this, event, listener);
-      replay[name](event, listener);
-      return this;
-    });
-  }
-  const ownRemoveAll = req.removeAllListeners;
-  define('removeAllListeners', function (...event) {
-    if (event.length === 0 || DATA_EVENTS.has(event[0])) replay.removeAllListeners(...event);
-    if (event.length === 0 || !DATA_EVENTS.has(event[0])) ownRemoveAll.apply(this, event);
-    return this;
-  });
-  for (const name of ['listeners', 'rawListeners', 'listenerCount']) {
-    const own = req[name];
-    define(name, function (event, ...rest) {
-      return DATA_EVENTS.has(event) ? replay[name](event, ...rest) : own.call(this, event, ...rest);
-    });
-  }
-  define('pipe', (destination, options) => replay.pipe(destination, options));
-  define('unpipe', function (destination) {
-    replay.unpipe(destination);
-    return this;
-  });
-  define('read', (size) => replay.read(size));
-  define('unshift', (chunk, encoding) => replay.unshift(chunk, encoding));
-  define('isPaused', () => replay.isPaused());
-  for (const name of ['pause', 'resume', 'setEncoding']) {
-    define(name, function (...args) {
-      replay[name](...args);
-      return this;
-    });
-  }
-  define(Symbol.asyncIterator, () => replay[Symbol.asyncIterator]());
-  for (const name of ['readable', 'readableFlowing', 'readableLength', 'readableEncoding']) {
-    Object.defineProperty(req, name, { get: () => replay[name], configurable: true });
-  }
-  return true;
 }
 
 /**
@@ -169,15 +117,14 @@ export function replayRequestBody(req, bytes) {
  * `done` receives `(error)` or `(null, read)`, where `read` is `readBodyPrefix`'s result with the text
  * decoded, and `skip` naming the one limit the read reached, or null: `read-failed`, `body-cap` (counted
  * in decoded bytes), or a decoding outcome from `decodeRequestBody`. `encoding` lists the declared
- * codings, and `raw` is the retained prefix as received, before decoding. A body with no coding takes the
- * same synchronous path as before.
+ * codings. A body with no coding takes the same synchronous path as before.
  */
 export function readRequestBody(req, maxBytes, done) {
   readBodyPrefix(req, maxBytes, (error, read) => {
     if (error) return done(error);
     const codings = read.failed ? [] : requestCodings(req.headers?.['content-encoding']);
     if (codings.length === 0) {
-      done(null, { ...read, raw: read.bytes, skip: read.failed ? 'read-failed' : read.overflow ? 'body-cap' : null, encoding: null });
+      done(null, { ...read, skip: read.failed ? 'read-failed' : read.overflow ? 'body-cap' : null, encoding: null });
       return;
     }
     decodeRequestBody(read.bytes, codings, { maxBytes, truncated: read.overflow }).then(
@@ -185,10 +132,10 @@ export function readRequestBody(req, maxBytes, done) {
         const bytes = Buffer.from(decoded.bytes.buffer, decoded.bytes.byteOffset, decoded.bytes.byteLength);
         const partial = decoded.skip !== null && decoded.skip !== 'encoded-body';
         const text = (partial ? bytes.subarray(0, completeUtf8Length(bytes)) : bytes).toString('utf8');
-        done(null, { ...read, raw: read.bytes, text, bytes, skip: decoded.skip, encoding: codings.join(', ') });
+        done(null, { ...read, text, bytes, skip: decoded.skip, encoding: codings.join(', ') });
       },
       // decodeRequestBody does not reject; this keeps a defect in it from leaving the request hanging.
-      () => done(null, { ...read, raw: read.bytes, text: '', skip: 'decode-failed', encoding: codings.join(', ') }),
+      () => done(null, { ...read, text: '', skip: 'decode-failed', encoding: codings.join(', ') }),
     );
   });
 }
@@ -342,17 +289,15 @@ export function createNodeMiddleware(rulesData, options = {}) {
           message: result.message,
           request: { method: shaped.method, url: shaped.url, ip: shaped.ip }
         }, 'onBlock');
-        // A body over the cap was left unread past it; it is read off and dropped, so the connection
-        // is not held by a request nobody will read.
-        if (read.overflow) req.resume();
+        // The body was handed back to the request; it is read off and dropped, so the connection is not
+        // held by a request nobody will read.
+        if (typeof req.resume === 'function') req.resume();
         return (options.response || defaultBlock)(res, result);
       }
 
       // Expose the parsed body downstream so a body-parser isn't also required — unless the body was
       // longer than the cap, when what was parsed is only its beginning and is not handed on as the body.
       if (read.skip === null) req.body = shaped.body;
-      // A parser or handler after this middleware reads the same bytes from the request.
-      if (!read.overflow && !read.failed) replayRequestBody(req, read.raw);
       next();
     });
   };

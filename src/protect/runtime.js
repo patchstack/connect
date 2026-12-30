@@ -24,7 +24,7 @@ import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { bodyTextOf, fromNodeRequest, readRequestBody, replayRequestBody } from './engine/node.js';
+import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
@@ -2480,9 +2480,6 @@ export async function createProtection(options = {}) {
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
-          // What reads the request after the guard (a body parser, a handler piping it) reads the same
-          // bytes. A body past the cap was not kept whole, and is not handed on.
-          if (!read.overflow && !read.failed) replayRequestBody(req, read.raw);
           screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
         });
       });
@@ -2507,9 +2504,9 @@ export async function createProtection(options = {}) {
           'request',
           result,
           () => {
-            // A body over the cap was left unread past it; it is read off and dropped, so the connection
-            // is not held by a request nobody will read.
-            if (truncated && typeof req.resume === 'function') req.resume();
+            // The body was handed back to the request; it is read off and dropped, so the connection is
+            // not held by a request nobody will read.
+            if (typeof req.resume === 'function') req.resume();
             res.statusCode = 403;
             if (isDocumentNavigation((n) => req.headers?.[n])) {
               res.setHeader('content-type', 'text/html; charset=utf-8');

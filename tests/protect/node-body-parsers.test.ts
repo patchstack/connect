@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { createServer, request, type Server } from 'node:http';
+import { Agent, createServer, request, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Writable } from 'node:stream';
 import { gzipSync } from 'node:zlib';
@@ -58,6 +58,36 @@ describe.each([
     const base = await app(express.json());
     const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: gzipSync('{"title":"ok"}') });
     expect(await response.json()).toEqual({ type: 'object', body: { title: 'ok' } });
+  });
+
+  it('leaves the request itself to the parser, ending as a request does, on a reused connection', async () => {
+    // The body is put back into the request: no stand-in stream, and no methods replaced on the request,
+    // whose behaviour would then depend on how this Node version's IncomingMessage uses them.
+    const protection = await createProtection({ rules, mode: 'block' });
+    const instance = express();
+    instance.use(protection.node());
+    instance.use((req: any, _res: any, next: any) => {
+      req.seen = { ownMethods: ['on', 'read', 'pipe', 'resume'].filter((name) => Object.hasOwn(req, name)), aborted: false };
+      req.on('aborted', () => { req.seen.aborted = true; });
+      next();
+    });
+    instance.use(express.json());
+    instance.post('/', (req: any, res: any) => res.json({ ...req.seen, ended: req.readableEnded, body: req.body }));
+    const base = new URL(await serve(instance));
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const post = (n: number) => new Promise<any>((resolve, reject) => {
+      const client = request({ host: base.hostname, port: base.port, method: 'POST', agent, headers: { 'content-type': 'application/json' } }, (res) => {
+        let text = '';
+        res.on('data', (chunk) => { text += chunk; });
+        res.on('end', () => resolve(JSON.parse(text)));
+      });
+      client.on('error', reject);
+      client.end(JSON.stringify({ n }));
+    });
+    for (const n of [1, 2]) {
+      expect(await post(n)).toEqual({ ownMethods: [], aborted: false, ended: true, body: { n } });
+    }
+    agent.destroy();
   });
 
   it('still blocks a match before the parser', async () => {
