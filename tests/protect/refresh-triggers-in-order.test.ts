@@ -176,4 +176,49 @@ describe('a rule refresh whose fetch is held open', () => {
       await p.stop();
     }
   });
+
+  it('given up on, and settling after a newer one, puts back neither its rules nor its tag', async () => {
+    let releaseSlow!: () => void;
+    const slowReleased = new Promise<void>((resolve) => (releaseSlow = resolve));
+    let heldOnce!: () => void;
+    const holding = new Promise<void>((resolve) => (heldOnce = resolve));
+    const answers: Array<() => Promise<Response>> = [
+      async () => new Response(JSON.stringify(bundle('base')), { status: 200, headers: { etag: '"1"' } }),
+      async () => {
+        heldOnce();
+        await slowReleased;
+        return new Response(JSON.stringify(bundle('base')), { status: 200, headers: { etag: '"2"' } });
+      },
+      async () => new Response(JSON.stringify(bundle('base', 'published-later')), { status: 200, headers: { etag: '"3"' } }),
+    ];
+    let fetches = 0;
+    const tags: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { headers?: Record<string, string> }) => {
+      if (!String(url).includes('/rules/')) return new Response('{}', { status: 200 });
+      tags.push(init?.headers?.['If-None-Match'] ?? null);
+      const answer = answers[Math.min(fetches, answers.length - 1)]!;
+      fetches += 1;
+      return answer(); // the abort is ignored
+    }));
+    const p: any = await createProtection({ siteUuid: SITE, pulseAuth: CREDENTIAL, pulseRulesUrl: URL_OPT, reportManifest: false, mode: 'block', refreshMs: 0, onError: () => {} } as never);
+    const ids = () => p.rules.request.map((r: any) => r.id).sort();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const slow = p.refresh();
+      await holding;
+      await vi.advanceTimersByTimeAsync(61_000);
+      await slow;
+      await p.refresh();
+      expect(ids()).toEqual(['base', 'published-later']);
+      releaseSlow();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ids()).toEqual(['base', 'published-later']);
+      // The next request revalidates against the newer refresh's tag, not the abandoned one's.
+      await p.refresh();
+      expect(tags.at(-1)).toBe('"3"');
+    } finally {
+      vi.useRealTimers();
+      await p.stop();
+    }
+  });
 });

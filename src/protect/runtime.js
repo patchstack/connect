@@ -2731,7 +2731,11 @@ export async function createProtection(options = {}) {
   // only the one due request per interval (single-flight), and a warm host returns well under it.
   const requestBudget = Number.isFinite(options.requestRefreshTimeoutMs) ? Math.max(50, Math.min(options.requestRefreshTimeoutMs, 3000)) : 2500;
   let activeRefresh = null;
-  const performRefresh = async (fromRequest = false) => {
+  // Which refresh is the current one. One the settle bound below gave up on can still finish later; it
+  // must not apply or store what it read, or it would put back rules older than a refresh started since.
+  let refreshGeneration = 0;
+  const performRefresh = async (fromRequest = false, generation = refreshGeneration) => {
+    const superseded = () => generation !== refreshGeneration;
     if (refreshStopped) return {ok:false};
     if (reporter && !fromRequest) {
       try {
@@ -2751,8 +2755,9 @@ export async function createProtection(options = {}) {
       pulseAuth: rulesAuth,
       egress: !egressOff,
       detectionState: declaredState,
+      superseded,
     });
-    if (refreshStopped) return {ok:false};
+    if (refreshStopped || superseded()) return {ok:false};
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
     rulesFetchedAt = typeof next.fetchedAt === 'number' ? next.fetchedAt : null;
@@ -2788,7 +2793,8 @@ export async function createProtection(options = {}) {
   const runRefreshTick = (fromRequest = false) => {
     if (activeRefresh) return fromRequest ? activeRefresh : activeRefresh.catch(() => {}).then(() => runRefreshTick());
     // From outside any render this one started in: Next.js holds a fetch made inside a prerender open.
-    const work = outsideRender(() => performRefresh(fromRequest));
+    const generation = ++refreshGeneration;
+    const work = outsideRender(() => performRefresh(fromRequest, generation));
     let timer;
     const expired = new Promise((resolve) => {
       timer = setTimeout(() => resolve({ ok: false }), refreshSettleMs);
