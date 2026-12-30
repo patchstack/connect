@@ -15,6 +15,7 @@
 // bundled copy and a Node copy, or the ESM and CommonJS builds) installs the runtime once; every copy then
 // works on the same registry and the same rules.
 import { ensureRegistry, FLAG_PREFIX } from './stub.js';
+import { wallClock } from '../clock.js';
 import { CHECK_LIMITS, compileCheck, MAX_STATE_KEYS, MIN_FROM_REQUEST_LENGTH, stoppedAtLimit, UNRESOLVED } from './checks.js';
 import { compilePatch, PatchFailure } from './patch.js';
 import { checkCostVaries, checkInheritedParts, checkKeepsState, checkReadsOneArg, PROBE_RULE_LIMITS, probeFileMatches, probeRuleWarnings, probeTargetKey, validateProbeRules } from './rules.js';
@@ -1355,7 +1356,7 @@ export function installProbeRuntime() {
   // WRAPPER_COUNTED_MS no longer counts as another, so one held open changes nothing for the rest.
   const ownCall = (frame) => {
     if (frame.sync || state.tracking !== null || frame.response !== null) return true;
-    const now = Date.now();
+    const now = wallClock();
     for (const other of state.wrappers) if (other !== frame && now - other.openedAt < WRAPPER_COUNTED_MS) return false;
     return true;
   };
@@ -1994,7 +1995,7 @@ export function installProbeRuntime() {
       if (options.heldAtStart === true) state.firstApplied.set(c.applied, 0);
       else if (!state.firstApplied.has(c.applied) && state.firstApplied.size < 4096) state.firstApplied.set(c.applied, ++state.sequence);
       c.reportEveryMs = Number.isFinite(options.reportEveryMs) && options.reportEveryMs > 0 ? options.reportEveryMs : 0;
-      c.now = typeof options.now === 'function' ? options.now : Date.now;
+      c.now = typeof options.now === 'function' ? options.now : wallClock;
       c.reported = new Map();
       compiled.push(c);
     }
@@ -2113,7 +2114,7 @@ export function installProbeRuntime() {
     // settles, on every path, so the count of those open stays exact.
     const wrapper = frame.awaited && frame.response === null;
     if (wrapper) {
-      frame.openedAt = Date.now();
+      frame.openedAt = wallClock();
       state.wrappers.add(frame);
     }
     const close = () => {
