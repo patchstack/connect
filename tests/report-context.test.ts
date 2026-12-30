@@ -28,6 +28,8 @@ describe('reportTrigger', () => {
     // `bunx` and `bun run` name their event; a run outside a package names no package.json.
     expect(reportTrigger({ ...bun, npm_lifecycle_event: 'bunx' })).toBe('other');
     expect(reportTrigger({ npm_config_user_agent: bun.npm_config_user_agent })).toBe('other');
+    // A bin Bun runs directly (`bun patchstack-connect scan`) names no event but the `run-script` command.
+    expect(reportTrigger({ ...bun, npm_command: 'run-script' })).toBe('other');
   });
 
   it('reads a direct run or any other script as other', () => {

@@ -881,6 +881,8 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
           expect(result.stderr).toContain('continuing the build');
           // Run directly, the same failure still exits 1.
           expect((await runScan(dir, unreachable)).status).toBe(1);
+          // So does a bin Bun runs directly, which names the `run-script` command.
+          expect((await runScan(dir, unreachable, undefined, { ...bun, npm_command: 'run-script' })).status).toBe(1);
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
