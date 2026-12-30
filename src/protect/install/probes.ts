@@ -461,6 +461,10 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     log(RUNTIME_HINT);
     return { changed: [], hint: RUNTIME_HINT };
   }
+  // A Next.js app with no config file gets one that only wraps an empty config, so the build adds probes
+  // to the packages it bundles into the server, as it does where the app has a config. Not where the
+  // wrapper cannot give the browser the originals (below): the step runs after that build either way.
+  const created = kind === 'next' && include !== null && !nextTurbopackWithoutRules(cwd) && !openNextCloudflare(cwd) ? createNextConfig(cwd) : null;
   const config = kind !== undefined ? wireConfig(cwd, kind) : null;
   // Before the build only where a Connect build plugin is in the config, which puts the originals back in
   // browser bundles; anywhere else after it, so no bundler of the app's reads an instrumented file. A
@@ -476,8 +480,9 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
   const pnp = include !== null && !plugin && yarnPnp(cwd);
   if (include !== null && kind === 'next' && openNextCloudflare(cwd)) for (const note of [OPENNEXT_NOTE, OPENNEXT_PAGES]) log(`dormant probes: ${note}`);
   const parts = [
+    ...(created ? [created] : []),
     ...(config ? [config] : []),
-    ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
+    ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && plugin ? { stepBeforeBuild: true } : {}), ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
     ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
     // A Docker final stage installs (or copies) node_modules where no package.json step runs on them.
     ...(include !== null && !pnp ? [wireDockerfiles(cwd, include)] : []),
@@ -498,6 +503,26 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
 }
 
 const ESBUILD_PLUGIN = 'patchstackProbesEsbuild';
+
+/** The Next.js config `protect` writes where an app has none; `--remove` deletes it while it reads the same. */
+export const CREATED_NEXT_CONFIG = 'next.config.mjs';
+/** Its text; before Next.js 15 it turns on `instrumentationHook`, without which the guard's hook does not run. */
+export const createdNextConfigText = (hook: boolean): string => [
+  '// Written by patchstack-connect protect: the Next.js build adds dormant probes to the server bundle.',
+  "import { withPatchstackProbes } from '@patchstack/connect/probes';",
+  '',
+  `export default withPatchstackProbes(${hook ? '{ experimental: { instrumentationHook: true } }' : '{}'});`,
+  '',
+].join('\n');
+
+/** Write `next.config.mjs` (an ES module whatever the package's type, read by Next.js 12 on) where none is. */
+function createNextConfig(cwd: string): ProbeWiring {
+  if (EXTENSIONS.some((ext) => existsSync(join(cwd, `next.config.${ext}`)))) return { changed: [], hint: null };
+  const major = appNextMajor(cwd);
+  writeProjectFileSync(cwd, CREATED_NEXT_CONFIG, createdNextConfigText(major === 13 || major === 14));
+  log(`created ${CREATED_NEXT_CONFIG}, which wraps an empty config, so the Next.js build adds dormant probes to the server bundle`);
+  return { changed: [CREATED_NEXT_CONFIG], hint: null };
+}
 
 /**
  * The app's own files the build script runs with Node (`node ./build.mjs`) that bundle for Node with
@@ -1002,7 +1027,7 @@ function instrumentStepScript(scripts: Record<string, unknown>): string | undefi
   return STEP_SCRIPTS.find((name) => typeof scripts[name] === 'string' && NAMES_INSTRUMENT.test(scripts[name] as string));
 }
 
-export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean; afterInstall?: boolean; exclude?: string } = {}): ProbeWiring {
+export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean; afterInstall?: boolean; exclude?: string; stepBeforeBuild?: boolean } = {}): ProbeWiring {
   const base = instrumentCommand(include, true, options.exclude);
   let command = base;
   const manual = (why: string): ProbeWiring => {
@@ -1077,6 +1102,16 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       parts.push(moved);
       edited = true;
       log('moved the `probes instrument` step after the build in package.json build script, so the build reads the original files');
+    }
+    // A Next.js app whose config now has the wrapper: a step this or an earlier version wrote after the
+    // build, with the restore before it, becomes the one before the build, as for an app wired with it.
+    const last = parts.length - 1;
+    if (options.stepBeforeBuild === true && existingName === 'build' && last >= 2 && at === last && WRITTEN_STEP.test(step)
+      && WRITTEN_RESTORE.test(parts[0]!.trim()) && parts.slice(1, last).every((part) => !NAMES_INSTRUMENT.test(part) && !RESTORE_STEP.test(part.trim()))) {
+      parts.splice(last, 1);
+      parts[0] = command;
+      edited = true;
+      log('moved the `probes instrument` step before the build in package.json build script, as the Next.js config wrapper gives the browser the original files');
     }
     // A step this or an earlier version wrote after a step that bundles the server moves before it: the
     // bundle carries the files as they are when it runs.
@@ -1551,6 +1586,13 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       ? [{ group: 'probes' as const, label: 'the browser build reads the original files', ok: false,
         hint: 'before Next.js 16, `next build --turbopack` reads the files `probes instrument` changed for the browser too; run `npx @patchstack/connect protect` again, which moves the step after the build',
         said: 'before Next.js 16, `next build --turbopack` reads the files `probes instrument` changed for the browser too. Run `npx @patchstack/connect protect` again, which moves the step after the build.' }]
+      : []),
+    ...(hasDependency(cwd, 'next') && step && !openNextCloudflare(cwd) && !EXTENSIONS.some((ext) => existsSync(join(cwd, `next.config.${ext}`)) && /\bwithPatchstackProbes\b/.test(read(join(cwd, `next.config.${ext}`))))
+      ? [{ group: 'probes' as const, label: 'the Next.js build adds probes to the packages it bundles', ok: false, deploy: true as const,
+        hint: nextTurbopackWithoutRules(cwd)
+          ? 'before Next.js 16, `next build --turbopack` takes no probes from the config wrapper, and the step after the build reaches only node_modules, not the packages bundled into .next: build with webpack or Next.js 16, then run `npx @patchstack/connect protect` again'
+          : `no next.config wraps the config with withPatchstackProbes, so the step after the build reaches only node_modules, not the packages bundled into .next; run \`npx @patchstack/connect protect\` again, which adds it (or writes ${CREATED_NEXT_CONFIG} where there is none)`,
+        said: 'the packages the Next.js build bundles into .next carry no probes: only the step after the build adds them, to node_modules. Run `npx @patchstack/connect protect` again.' }]
       : []),
     ...(appNextMajor(cwd) < 15 && plugin && !nextHookEnabled(cwd)
       ? [{ group: 'probes' as const, label: 'Next.js runs instrumentation.ts from the first request', ok: false,
@@ -2047,6 +2089,10 @@ function unwrapNextConfig(cwd: string): string[] {
   if (!file || !ts) return [];
   const source = read(join(cwd, file));
   if (!source.includes('withPatchstackProbes')) return [];
+  if (file === CREATED_NEXT_CONFIG && [false, true].some((hook) => source.replace(/\r\n/g, '\n') === createdNextConfigText(hook))) {
+    rmSync(join(cwd, file));
+    return [file];
+  }
   const tree = parsedSource(ts, file, source);
   const found = tree && exported(ts, tree);
   if (!tree || !found) return [];
