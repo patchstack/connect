@@ -58,6 +58,7 @@ describe('a build script that bundles the server for Node', () => {
     expect(rolled("export default { input: 'server.js', output: { dir: './dist', format: 'es' } };\n")).toBe(true);
     expect(rolled("export default { input: 'server.js', output: { file: 'dist/server.cjs', format: 'cjs' } };\n")).toBe(true);
     // Another output, a browser build, or one beside the server's.
+    expect(rolled("export default { input: 'src/client.js', output: { dir: 'dist', format: 'es' } };\n")).toBe(false);
     expect(rolled("export default { input: 'app.js', output: { dir: 'public', format: 'es' } };\n")).toBe(false);
     expect(rolled("export default { input: 'app.js', output: { file: 'dist/app.js', format: 'iife' } };\n")).toBe(false);
     expect(rolled("export default [{ input: 'server.js', output: { dir: 'dist' } }, { input: 'app.js', output: { dir: 'dist' } }];\n")).toBe(false);

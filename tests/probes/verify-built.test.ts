@@ -673,16 +673,22 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       expect(run.stdout).toContain("? dist/app-1.js, which the start script's entry loads, is a bundle with no notes");
       expect(run.status).toBe(2);
       // A large file with neither is one too, in the build's output.
-      chunk(`export const app = () => {};\n${'export const x = "a line of ordinary code";\n'.repeat(4000).replace(/x =/g, () => `x${Math.random().toString(36).slice(2)} =`)}`);
+      chunk(`export const app = () => {};\n${'// a line of ordinary code, forty long\n'.repeat(4000)}`);
       expect(verifyProbes(dir).entryBundle?.unreadable).toBe(true);
       // esbuild's notes name the packages.
       chunk('// node_modules/tiny-dep/index.js\nexport const app = () => {};\n');
       expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/app-1.js', packages: ['tiny-dep'], instrumented: false, chunk: true });
       expect(cli(['probes', 'verify', dir]).status).toBe(1);
-      // The app's own files are no bundle.
-      chunk("import { shout } from 'tiny-dep';\nexport const app = () => shout('x');\n");
+      // The app's own files are no bundle, however large, nor where they name a path in node_modules.
+      const table = Array.from({ length: 4000 }, (_, i) => `export const x${i} = "a line of ordinary code";\n`).join('');
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, dependencies: { 'tiny-dep': '1.0.0' } }));
+      chunk(`import { shout } from 'tiny-dep';\nexport const app = () => shout('./node_modules/tiny-dep/index.js');\n${table}`);
       expect(verifyProbes(dir).entryBundle).toBeUndefined();
       expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      // Next.js writes a path in a cache folder into its standalone server.
+      writeFileSync(join(dir, 'dist', 'server.js'), 'const config = { alias: "./node_modules/.cache/patchstack-probes/stub.mjs", __webpack_: 1 };\n');
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
     } finally {
       remove();
     }

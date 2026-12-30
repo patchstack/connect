@@ -134,6 +134,8 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
   it('is none where any of its files carries a probe, or it only loads its own code', () => {
     expect(start({ 'server.js': "import './a.js'; import './b.js';\n", 'a.js': big, 'b.js': FLAG })).toBeNull();
     expect(start({ 'server.js': "import './a.js'; import './missing.js'; import 'qs';\n", 'a.js': "import './server.js';\n" })).toBeNull();
+    // A path it serves is no bundler's note.
+    expect(start({ 'server.js': "import './a.js';\n", 'a.js': "app.use(express.static('./node_modules/bootstrap/dist/js/bootstrap.js'));\n" })).toBeNull();
   });
 });
 

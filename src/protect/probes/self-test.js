@@ -83,12 +83,15 @@ export function probeSelfTest(fn = canaryFunction()) {
 
 /** Size from which a start entry outside node_modules is taken for a bundle of dependency code. */
 const BUNDLE_SIZE = 128 * 1024;
+/** esbuild's note on an inlined dependency file. */
+const FILE_NOTES = /\/\/ node_modules\//;
 /**
- * Bundler notes on inlined dependency files: esbuild's `// node_modules/…`, webpack's quoted
- * `./node_modules/….js` module ids. A path into a tool's cache folder is no module id: Next.js writes its
- * config, with Connect's Turbopack stub alias in `node_modules/.cache`, into its standalone `server.js`.
+ * webpack's quoted `./node_modules/….js` module ids, read only in webpack's output: an app names such paths
+ * too. A path into a tool's cache folder is no module id: Next.js writes its config, with Connect's
+ * Turbopack stub alias in `node_modules/.cache`, into its standalone `server.js`.
  */
-const BUNDLE_NOTES = /\/\/ node_modules\/|["'(\s]\.\/node_modules\/(?!\.cache\/)[^"'\s]+\.[cm]?js["']/;
+const MODULE_IDS = /["'(\s]\.\/node_modules\/(?!\.cache\/)[^"'\s]+\.[cm]?js["']/;
+const bundleNotes = (text) => FILE_NOTES.test(text) || (text.includes('__webpack_') && MODULE_IDS.test(text));
 
 /** Whether a dependency's code registered probes in this process: anything but the canary. */
 function dependencyProbes() {
@@ -116,7 +119,7 @@ export function uninstrumentedEntryBundle() {
     let bundle = null;
     for (const part of entryFiles(fs, proc.getBuiltinModule('node:path'), file)) {
       if (ENTRY_FLAG.test(part.text)) return null;
-      if (bundle === null && (BUNDLE_NOTES.test(part.text) || (part.size >= BUNDLE_SIZE && (part.entry || !dependencyProbes())))) bundle = part.file;
+      if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && (part.entry || !dependencyProbes())))) bundle = part.file;
     }
     return bundle;
   } catch {

@@ -243,7 +243,7 @@ export function readZip(path: string, maxScripts = Infinity, maxInflated = MAX_Z
 }
 
 /** A bundler's note of the dependency each part of a bundle came from (esbuild's comments, webpack's module ids). */
-const BUNDLED_FROM = /(?:^\s*\/\/ |["'`]\.\/)node_modules\/((?:@[^/\s"'`]+\/)?[^/\s"'`]+)\//gm;
+const BUNDLED_FROM = /(?:^\s*\/\/ |["'`]\.\/)node_modules\/(?!\.)((?:@[^/\s"'`]+\/)?[^/\s"'`]+)\//gm;
 const BUNDLED_NOTE = new RegExp(BUNDLED_FROM.source, 'm');
 
 /** Signs of a bundle whose bundler left no notes of what is in it: bundler runtimes, minified lines. */
@@ -252,6 +252,7 @@ const LONG_LINE = /^.{2000}/m;
 const UNNOTED_BUNDLE = new RegExp(`${BUNDLER_RUNTIME.source}|${LONG_LINE.source}`, 'm');
 /** Size from which a file the entry loads is taken for a bundle, where it is minified or in a build's output. */
 const CHUNK_SIZE = 128 * 1024;
+const PACKAGE_SPECIFIER = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]([^."'`\n][^"'`\n]*)["'`]/g;
 const BUILD_OUTPUT = /^(?:dist|build|out|output|\.output)\//;
 
 /**
@@ -308,19 +309,28 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     let noted: string | null = null;
     let inlined: string | null = null;
     let unnoted: string | null = null;
+    // A large file the entry loads, which may be the app's own (a data table, a generated client): only
+    // where no file here imports one of the app's dependencies, which a bundle would hold.
+    let large: string | null = null;
+    let external = false;
+    const dependencies = Object.keys((JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { dependencies?: Record<string, string> }).dependencies ?? {})
+      .filter((name) => !ALWAYS_EXCLUDED.includes(name));
     for (const part of entryFiles(fs, path, file)) {
       const at = relative(dir, part.file).split('\\').join('/');
-      const found = [...part.text.matchAll(BUNDLED_FROM)].map((m) => m[1]!)
+      // A quoted `./node_modules/…` is webpack's module id only in webpack's output: an app serves such paths too.
+      const webpack = part.text.includes('__webpack_');
+      const found = [...part.text.matchAll(BUNDLED_FROM)].filter((m) => webpack || !/^["'`]/.test(m[0])).map((m) => m[1]!)
         .filter((name) => !ALWAYS_EXCLUDED.includes(name) && (!FRAMEWORK_PACKAGES.includes(name) || named.has(name)));
       for (const name of found) packages.add(name);
       if (found.length > 0) noted ??= at;
       // A guard or canary inlined in it: the bundle carries its dependencies too.
       if (part.text.includes(CANARY_FUNCTION) || INLINED_RULES.test(part.text)) inlined ??= at;
-      // A file the entry loads can be the app's own: a long line alone does not make it a bundle.
-      if (part.entry ? UNNOTED_BUNDLE.test(part.text) : BUNDLER_RUNTIME.test(part.text) || (part.size >= CHUNK_SIZE && (LONG_LINE.test(part.text) || BUILD_OUTPUT.test(at)))) unnoted ??= at;
+      if ((part.entry ? UNNOTED_BUNDLE : BUNDLER_RUNTIME).test(part.text)) unnoted ??= at;
+      else if (!part.entry && part.size >= CHUNK_SIZE && (LONG_LINE.test(part.text) || BUILD_OUTPUT.test(at))) large ??= at;
+      external ||= [...part.text.matchAll(PACKAGE_SPECIFIER)].some((m) => dependencies.some((name) => m[1] === name || m[1]!.startsWith(`${name}/`)));
       registered ||= [...part.text.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
     }
-    const bundle = noted ?? inlined ?? unnoted;
+    const bundle = noted ?? inlined ?? unnoted ?? (external ? null : large);
     if (bundle === null) return null;
     return {
       file: bundle, packages: [...packages].sort(), instrumented: registered,

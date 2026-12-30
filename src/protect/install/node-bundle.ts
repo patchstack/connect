@@ -6,7 +6,7 @@
 // the files as they are when it runs, so `probes instrument` has to run before it.
 
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 const EXTENSIONS = ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'];
 const WEBPACK = /(?:^|[\s;&|(/])webpack(?:-cli)?(?=\s|$)(?!\s+(?:serve|watch)\b)/;
@@ -48,14 +48,18 @@ function rollupForNode(cwd: string, step: string): boolean {
   return !browser && (node || startsOutput(cwd, text));
 }
 
-/** Whether the config has one input and the start script runs `node` on a file in the output it names. */
+/** Whether the config has one input and the start script runs `node` on the file made from it. */
 function startsOutput(cwd: string, text: string): boolean {
   const output = [...text.matchAll(/\b(?:dir|file)\s*:\s*["'`](?:\.\/)?([^"'`]+?)\/?["'`]/g)].map((match) => match[1]!);
   if ((text.match(/\binput\s*:/g) ?? []).length !== 1 || output.length !== 1) return false;
   try {
     const start = (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { scripts?: { start?: unknown } }).scripts?.start;
     const file = /(?:^|\s)node\s+(?:-\S+\s+)*(?:\.\/)?([^\s&|;]+)/.exec(typeof start === 'string' ? start : '')?.[1];
-    return file !== undefined && (file === output[0] || file.startsWith(`${output[0]}/`));
+    if (file === undefined || file === output[0]) return file !== undefined;
+    // A folder: the start script's file in it is the one made from this input.
+    const input = /\binput\s*:\s*["'`]([^"'`]+)["'`]/.exec(text)?.[1];
+    const stem = (path: string) => basename(path).replace(/\.[^.]+$/, '');
+    return input !== undefined && file.startsWith(`${output[0]}/`) && stem(input) === stem(file);
   } catch {
     return false;
   }
