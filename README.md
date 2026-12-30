@@ -1178,8 +1178,10 @@ node --import @patchstack/connect/register server.js
 
 If the host configures startup through environment variables, add
 `--import=@patchstack/connect/register` to the application's existing
-`NODE_OPTIONS`. Scope it to the running application. The preload requires both
-values, waits for the initial rules lookup using Connect's startup timeout, and
+`NODE_OPTIONS`. Scope it to the running application. The preload needs both
+values: where either is missing it logs one line and the app starts without
+Patchstack protection (the middleware below passes every request). It waits for
+the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable
 outbound screening now (left unset, egress rules delivered live for the site with the service's opt-in turn it

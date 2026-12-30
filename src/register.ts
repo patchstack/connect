@@ -10,8 +10,12 @@ const mode = process.env.PATCHSTACK_MODE;
 const configuredRulesUrl = process.env.PATCHSTACK_PULSE_RULES_URL;
 const pulseRulesUrl = safeRemoteUrl(configuredRulesUrl)?.replace(/\/+$/, '');
 
-if (!isCanonicalUuid(siteUuid)) throw new Error('Patchstack preload requires PATCHSTACK_SITE_UUID.');
-if (!isCredential(apiKey)) throw new Error('Patchstack preload requires a valid PATCHSTACK_API_KEY.');
+// A missing secret is logged and the app starts unguarded: stopping it would take the site down.
+const site = isCanonicalUuid(siteUuid) && isCredential(apiKey) ? { siteUuid: siteUuid.toLowerCase(), apiKey } : null;
+if (site === null) {
+  const missing = [...(isCanonicalUuid(siteUuid) ? [] : ['PATCHSTACK_SITE_UUID']), ...(isCredential(apiKey) ? [] : ['a valid PATCHSTACK_API_KEY'])];
+  console.error(`[patchstack] the preload needs ${missing.join(' and ')} in the environment: the app starts without Patchstack protection.`);
+}
 if (mode !== undefined && mode !== 'block' && mode !== 'dry-run') {
   throw new Error('PATCHSTACK_MODE must be block or dry-run.');
 }
@@ -35,30 +39,33 @@ if (probes) {
 }
 
 const deploymentFile = process.env.PATCHSTACK_DEPLOYMENT_FILE;
-const deployment = deploymentFile === undefined ? undefined : readHostedDeployment(deploymentFile, siteUuid.toLowerCase());
+const deployment = deploymentFile === undefined || site === null ? undefined : readHostedDeployment(deploymentFile, site.siteUuid);
 
 // The configured service has its own transport so screening application egress cannot freeze rule updates.
 const fetchAtStartup = globalThis.fetch.bind(globalThis);
 const serviceFetch: typeof fetch = (input, init) => fetchAtStartup(input, { ...init, redirect: 'error' });
 
-export const protection: Protection = await createProtection({
-  siteUuid: siteUuid.toLowerCase(),
-  buildId: deployment?.buildId,
-  manifestChecksum: deployment?.manifestChecksum,
-  startupRulesRetry: deployment !== undefined,
-  apiKey,
-  pulseAuth: apiKey,
-  pulseRulesUrl,
-  fetchImpl: serviceFetch,
-  ruleFetchImpl: serviceFetch,
-  mode: mode ?? 'block',
-  // `1` screens outbound calls now; left unset, live delivered egress rules with the service's opt-in turn
-  // it on (`0` keeps it off).
-  egress: process.env.PATCHSTACK_EGRESS === '1' ? true : undefined,
-  refreshMs: process.env.PATCHSTACK_ENVIRONMENT === 'sandbox' ? 15_000 : 300_000,
-  reportManifest: false,
-  cacheDir: join(process.cwd(), '.patchstack'),
-  probes,
-});
+export const protection: Protection = site === null
+  // No site: no rules and no service calls, so every request passes.
+  ? await createProtection({ rules: { firewall: [] }, mode: 'block', reportManifest: false, probes })
+  : await createProtection({
+    siteUuid: site.siteUuid,
+    buildId: deployment?.buildId,
+    manifestChecksum: deployment?.manifestChecksum,
+    startupRulesRetry: deployment !== undefined,
+    apiKey: site.apiKey,
+    pulseAuth: site.apiKey,
+    pulseRulesUrl,
+    fetchImpl: serviceFetch,
+    ruleFetchImpl: serviceFetch,
+    mode: mode ?? 'block',
+    // `1` screens outbound calls now; left unset, live delivered egress rules with the service's opt-in turn
+    // it on (`0` keeps it off).
+    egress: process.env.PATCHSTACK_EGRESS === '1' ? true : undefined,
+    refreshMs: process.env.PATCHSTACK_ENVIRONMENT === 'sandbox' ? 15_000 : 300_000,
+    reportManifest: false,
+    cacheDir: join(process.cwd(), '.patchstack'),
+    probes,
+  });
 
 export const expressProtection = protection.express({ screenResponses: true });

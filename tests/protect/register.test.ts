@@ -42,7 +42,7 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
       `)}`;
       const entry = pathToFileURL(register).href;
       return spawnSync(process.execPath, ['--input-type=module', '--eval', `
-        if (!globalThis.fixtureRulesLoaded) throw new Error('Rules were not loaded before the app started');
+        if (!globalThis.fixtureRulesLoaded && ${apiKey !== undefined}) throw new Error('Rules were not loaded before the app started');
         const { protection, expressProtection } = await import(${JSON.stringify(entry)});
         ${app}
       `], {
@@ -101,10 +101,29 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
     expect(result[3]).not.toContain('fixture-value');
   });
 
-  it('reports missing host configuration before running the app', () => {
-    const child = start();
-    expect(child.status).toBe(1);
-    expect(child.stderr).toContain('Patchstack preload requires a valid PATCHSTACK_API_KEY');
-    expect(child.stdout).toBe('');
+  it('starts the app unguarded, with one line in the log, where a secret is missing', () => {
+    const child = start(undefined, `
+      const { default: express } = await import(${JSON.stringify(pathToFileURL(require.resolve('express')).href)});
+      const app = express();
+      app.use(express.json());
+      app.use(expressProtection);
+      app.post('/', (req, res) => res.json({ label: req.body.label }));
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise((resolve, reject) => {
+        server.once('listening', resolve).once('error', reject);
+      });
+      try {
+        const sent = await fetch('http://127.0.0.1:' + server.address().port, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'fixture-block' }),
+        });
+        console.log(JSON.stringify([sent.status, await sent.json(), globalThis.fixtureRulesLoaded === true]));
+      } finally {
+        server.close();
+        await protection.stop();
+      }
+    `);
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split('\n').at(-1)!)).toEqual([200, { label: 'fixture-block' }, false]);
+    expect(child.stderr).toContain('[patchstack] the preload needs a valid PATCHSTACK_API_KEY in the environment: the app starts without Patchstack protection.');
   });
 });
