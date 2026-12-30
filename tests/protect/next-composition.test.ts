@@ -295,6 +295,31 @@ export default withPatchstackProbes({ images: { domains: ['images.example'] } } 
     ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(true);
   });
 
+  it('reads past OpenNext\'s dev hook, which leaves the config as it is', () => {
+    for (const source of [
+      `import type { NextConfig } from "next";
+import { withPatchstackProbes } from '@patchstack/connect/probes';
+const nextConfig: NextConfig = {};
+export default withPatchstackProbes(nextConfig);
+import('@opennextjs/cloudflare').then(m => m.initOpenNextCloudflareForDev());`,
+      `import { initOpenNextCloudflareForDev } from '@opennextjs/cloudflare';
+const nextConfig = { reactStrictMode: true };
+export default nextConfig;
+initOpenNextCloudflareForDev();`,
+    ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(true);
+    for (const source of [
+      `export default { basePath: '/app' };
+import('@opennextjs/cloudflare').then(m => m.initOpenNextCloudflareForDev());`,
+      `export default {};
+import('@opennextjs/cloudflare').then(m => m.other());`,
+      `import { initOpenNextCloudflareForDev, other } from '@opennextjs/cloudflare';
+export default {};
+initOpenNextCloudflareForDev();`,
+      `export default {};
+import('./routing').then(m => m.initOpenNextCloudflareForDev());`,
+    ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(false);
+  });
+
   it('does not overwrite an existing helper or attach middleware to an unrelated file', () => {
     const dir = fixture();
     put(dir, 'middleware.ts', source);

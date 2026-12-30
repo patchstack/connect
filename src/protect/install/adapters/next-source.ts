@@ -54,6 +54,34 @@ function methodExportCount(ts: Compiler, sf: tsType.SourceFile): number {
 }
 
 /** A config that cannot alter URL normalization, established without running it. */
+const OPENNEXT = '@opennextjs/cloudflare';
+const OPENNEXT_DEV = 'initOpenNextCloudflareForDev';
+
+function openNextDevHook(ts: Compiler, s: tsType.Statement): boolean {
+  if (ts.isImportDeclaration(s)) {
+    const bindings = s.importClause?.namedBindings;
+    return ts.isStringLiteral(s.moduleSpecifier) && s.moduleSpecifier.text === OPENNEXT && !s.importClause?.name
+      && !!bindings && ts.isNamedImports(bindings) && bindings.elements.every(e => (e.propertyName ?? e.name).text === OPENNEXT_DEV);
+  }
+  if (!ts.isExpressionStatement(s)) return false;
+  let call = s.expression;
+  if (ts.isAwaitExpression(call) || ts.isVoidExpression(call)) call = call.expression;
+  if (!ts.isCallExpression(call)) return false;
+  // initOpenNextCloudflareForDev(...)
+  if (ts.isIdentifier(call.expression)) return call.expression.text === OPENNEXT_DEV;
+  // import('@opennextjs/cloudflare').then(m => m.initOpenNextCloudflareForDev(...))
+  if (!ts.isPropertyAccessExpression(call.expression) || call.expression.name.text !== 'then' || call.arguments.length !== 1) return false;
+  const imported = call.expression.expression;
+  if (!ts.isCallExpression(imported) || imported.expression.kind !== ts.SyntaxKind.ImportKeyword
+      || imported.arguments.length !== 1 || !ts.isStringLiteral(imported.arguments[0]!) || imported.arguments[0].text !== OPENNEXT) return false;
+  const then = call.arguments[0]!;
+  if (!ts.isArrowFunction(then) || then.parameters.length !== 1 || !ts.isIdentifier(then.parameters[0]!.name)) return false;
+  const param = then.parameters[0]!.name.text;
+  const body = ts.isBlock(then.body) ? undefined : then.body;
+  return !!body && ts.isCallExpression(body) && ts.isPropertyAccessExpression(body.expression)
+    && ts.isIdentifier(body.expression.expression) && body.expression.expression.text === param && body.expression.name.text === OPENNEXT_DEV;
+}
+
 export function standardNextRouting(ts: Compiler, file: string, source: string): boolean {
   const sf = parse(ts, file, source);
   if (!sf) return false;
@@ -67,6 +95,9 @@ export function standardNextRouting(ts: Compiler, file: string, source: string):
       probesWrapper = true;
       continue;
     }
+    // OpenNext's dev hook (`initOpenNextCloudflareForDev()`, imported or through `import()`) sets up local
+    // bindings for `next dev` and leaves the config as it is.
+    if (openNextDevHook(ts, s)) continue;
     if (ts.isVariableStatement(s) && (s.declarationList.flags & ts.NodeFlags.Const)) {
       for (const d of s.declarationList.declarations) {
         if (!ts.isIdentifier(d.name) || !d.initializer) return false;
