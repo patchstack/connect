@@ -533,7 +533,7 @@ const LEGACY_VALUE = 1;
 const LEGACY_CHARSET = 2;
 const LEGACY_LANG = 3;
 
-const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*)/gi;
+const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gi;
 
 /**
  * A multipart field's value, given as latin1, as the multipart parsers read it in the charset its part's
@@ -543,7 +543,7 @@ const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*)/gi;
  */
 function fieldValuesInCharset(text, rawHeaders) {
   const charsets = [];
-  for (const match of rawHeaders.matchAll(PART_CONTENT_TYPE)) charsets.push(...charsetParameters(match[1]));
+  for (const match of rawHeaders.matchAll(PART_CONTENT_TYPE)) charsets.push(...charsetParameters(match[1].replace(/\r?\n/g, '')));
   if (charsets.length === 0) return [decodeLegacyCharset(text, 'utf-8')];
   const values = new Set();
   for (const charset of charsets) {

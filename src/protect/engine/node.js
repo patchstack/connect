@@ -179,7 +179,8 @@ export function readRequestBody(req, maxBytes, done) {
 
 const MULTIPART = /^\s*multipart\/form-data\s*(?:;|$)/i;
 const URLENCODED = /^\s*application\/x-www-form-urlencoded\s*(?:;|$)/i;
-const PART_CHARSET = /content-type[ \t]*:[^\r\n]*charset/i;
+// A cheap gate for the part-charset reading; fieldValuesInCharset reads each part's headers.
+const PART_CHARSET = /charset/i;
 
 /**
  * The texts a body parser could read from `bytes`, the screened prefix: `text` to shape the request from,
@@ -203,8 +204,12 @@ export function bodyReadings(bytes, utf8Text, contentType) {
   };
   let unreadCharset = null;
   const utf8 = utf8Text.charCodeAt(0) === 0xfeff ? utf8Text.slice(1) : utf8Text;
-  for (const label of declaredCharsets(contentType)) {
-    if (isUtf8Charset(label)) {
+  const type = String(contentType ?? '');
+  // A multipart parser reads each part in its own charset and leaves a charset on the body's type unread.
+  const labels = MULTIPART.test(type) ? [] : declaredCharsets(contentType);
+  for (const label of labels) {
+    // An empty charset parameter is read as UTF-8, as the parsers read it.
+    if (label.trim() === '' || isUtf8Charset(label)) {
       add(utf8);
       continue;
     }
@@ -213,7 +218,6 @@ export function bodyReadings(bytes, utf8Text, contentType) {
     else decoded.forEach(add);
   }
   add(utf8);
-  const type = String(contentType ?? '');
   if (URLENCODED.test(type)) {
     for (const text of [...texts]) {
       const referenced = withCharacterReferences(text);

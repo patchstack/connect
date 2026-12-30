@@ -14,10 +14,13 @@ import { charsetParameters, decodeInCharset } from '../../src/protect/engine/cha
 // not let the request through.
 const MARK = 'mark-q7';
 const TEXT_MARK = 'textmark-q7';
+// A marker made of base64 letters, which busboy gives back as written for a part declared in base64.
+const BASE64_MARK = 'markq7AA';
 const rules = {
   firewall: [
     { id: 'field', rule_v2: [{ parameter: 'post.label', match: { type: 'contains', value: MARK } }] },
     { id: 'text', rule_v2: [{ parameter: 'raw', match: { type: 'contains', value: TEXT_MARK } }] },
+    { id: 'base64', rule_v2: [{ parameter: 'post.label', match: { type: 'contains', value: BASE64_MARK } }] },
   ],
   whitelists: [],
   whitelist_keys: {},
@@ -185,6 +188,13 @@ describe('createNodeMiddleware and a declared charset', () => {
     expect((await send(base, cases.find((c) => c.name === 'UTF-7 JSON')!)).status).toBe(415);
     expect((await send(base, { ...cases[0], body: Buffer.from(json('ok'), 'utf16le') })).status).toBe(200);
   });
+  it('reads an empty charset parameter as UTF-8, as the parsers do', async () => {
+    const base = await app();
+    for (const type of ['application/json; charset=', 'application/json; charset=""', 'application/json; charset= ']) {
+      expect((await send(base, { name: '', parser: 'json', type, body: Buffer.from(json('ok')) })).status).toBe(200);
+      expect((await send(base, { name: '', parser: 'json', type, body: Buffer.from(marked) })).status).toBe(403);
+    }
+  });
 });
 
 describe('multipart fields in their part charset', () => {
@@ -207,6 +217,32 @@ describe('multipart fields in their part charset', () => {
     const post = (body: Buffer) => fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B' }, body });
     expect((await post(form(charset, value))).status).toBe(403);
     expect((await post(form(charset, Buffer.from('ok')))).status).toBe(200);
+  });
+  it('reads a field whose part declares base64, on one header line or folded onto two', async () => {
+    const base = await app();
+    const post = (body: Buffer) => fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B' }, body });
+    const value = Buffer.from(BASE64_MARK, 'base64');
+    const folded = Buffer.concat([
+      Buffer.from('--B\r\nContent-Disposition: form-data; name="label"\r\nContent-Type: text/plain;\r\n charset=base64\r\n\r\n'),
+      value,
+      Buffer.from('\r\n--B--\r\n'),
+    ]);
+    expect((await post(form('base64', value))).status).toBe(403);
+    expect((await post(folded)).status).toBe(403);
+  });
+  it('leaves a charset on the multipart type itself unread, as the multipart parsers do', async () => {
+    const base = await app();
+    const body = Buffer.from('--B\r\nContent-Disposition: form-data; name="label"\r\n\r\nok\r\n--B--\r\n');
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B; charset=Shift_JIS' }, body });
+    expect(response.status).toBe(200);
+  });
+  it('reads a large multipart body full of header names in linear time', async () => {
+    const base = await app();
+    const body = Buffer.from('content-type:'.repeat(80000));
+    const started = Date.now();
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B' }, body });
+    expect(response.status).not.toBe(500);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 });
 
