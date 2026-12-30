@@ -355,7 +355,21 @@ function partCollector() {
  * ends of either kind, so a parser more lenient than these sees nothing this one has not.
  */
 function collectParts(rawBody, boundary, collector, onlyNew, partCharsets = false) {
-  const chunks = rawBody.split('--' + boundary);
+  const delimiter = '--' + boundary;
+  const chunks = rawBody.split(delimiter);
+  // The parsers end a part only at a delimiter that starts a line: one inside a value is text to them. Where
+  // the body has one, its parts are read that way too, adding the values the split above cut short.
+  const lined = [chunks[0]];
+  for (let index = 1; index < chunks.length; index++) {
+    if (index > 1 && !chunks[index - 1].endsWith('\r\n')) lined[lined.length - 1] += delimiter + chunks[index];
+    else lined.push(chunks[index]);
+  }
+  const strict = collectChunks(chunks, collector, onlyNew, partCharsets);
+  if (lined.length !== chunks.length) collectChunks(lined, collector, true, partCharsets);
+  return strict;
+}
+
+function collectChunks(chunks, collector, onlyNew, partCharsets) {
   let strict = true;
   let closed = false;
   // The text before the first delimiter is the preamble, not a part: under a boundary the body does not

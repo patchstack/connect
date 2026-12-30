@@ -80,6 +80,19 @@ describe('a part the parsers read under a name the guard has to read too', () =>
     expect((await createFetchMiddleware(fileOnly)(new Request('http://app.test/', { method: 'POST', headers: { 'content-type': TYPE }, body })))?.status).toBe(403);
   });
 
+  it('screens a value holding the delimiter mid-line, as the parsers read it whole', async () => {
+    const body = latin1(multipart(part(['Content-Disposition: form-data; name="label"'], `ab--${BOUNDARY}${MARK}`)));
+    expect(await statuses(body)).toEqual({ fetch: 403, node: 403 });
+  });
+
+  it('screens each filename as a parser reads it, %22 and its quote alike', async () => {
+    const named = { ...rules, firewall: [{ id: 'name', rule_v2: [{ parameter: 'files.up.filename', match: { type: 'contains', value: 'x">' } }] }] };
+    const body = latin1(multipart(part(['Content-Disposition: form-data; name="up"; filename="x%22>.txt"', 'Content-Type: text/plain'])));
+    const read = await new undici7.Request('http://app.test/', { method: 'POST', headers: { 'content-type': TYPE }, body }).formData();
+    expect((read.get('up') as File).name).toBe('x">.txt');
+    expect((await createFetchMiddleware(named)(new Request('http://app.test/', { method: 'POST', headers: { 'content-type': TYPE }, body })))?.status).toBe(403);
+  });
+
   it('screens a part sent base64-encoded, as undici decodes it', async () => {
     const body = latin1(multipart(part(['Content-Disposition: form-data; name="label"', 'Content-Transfer-Encoding: base64'], Buffer.from(MARK).toString('base64'))));
     const read = await new undici7.Request('http://app.test/', { method: 'POST', headers: { 'content-type': TYPE }, body }).formData();
@@ -146,11 +159,11 @@ describe('ordinary multipart traffic', () => {
       ['Content-Disposition: form-data; name="up1"; filename="résumé.txt"', 'Content-Type: text/plain'],
       ['Content-Disposition: form-data; name="up2"; filename="a%22b\\c.txt"', 'Content-Type: text/plain'],
       ['Content-Disposition: form-data; name="empty"; filename=""', 'Content-Type: application/octet-stream'],
-    ], { label: 1, 'naïve': 1 }, { up1: 1, up2: 1, empty: 1 }],
+    ], { label: 1, 'naïve': 1 }, { up1: 1, up2: 2, empty: 1 }],
     ['Python', [
       ['Content-Disposition: form-data; name="label"'],
       ['Content-Disposition: form-data; name="up2"; filename="a%22b\\\\c.txt"', 'Content-Type: text/plain'],
-    ], { label: 1 }, { up2: 1 }],
+    ], { label: 1 }, { up2: 2 }],
     ['Go', [
       ['Content-Disposition: form-data; name="label"'],
       ['Content-Disposition: form-data; name="up2"; filename="a\\"b\\\\c.txt"', 'Content-Type: application/octet-stream'],

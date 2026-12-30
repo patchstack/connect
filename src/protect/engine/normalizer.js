@@ -566,7 +566,8 @@ export function normalizeObject(value, options = {}, depth = 0) {
         const [node, copy, level] = stack.pop();
         // An array's own indices are written directly: defining each one as a property turns a long array's
         // storage into a dictionary, which costs far more per element.
-        const put = Array.isArray(copy) ? (key, item) => { copy[key] = item; } : (key, item) => setOwn(copy, key, item);
+        // `__proto__` as an own key is defined, as on objects: assigned, it would set the copy's prototype.
+        const put = Array.isArray(copy) ? (key, item) => { if (key === '__proto__') setOwn(copy, key, item); else copy[key] = item; } : (key, item) => setOwn(copy, key, item);
 
         for (const key of Object.keys(node)) {
             const child = node[key];

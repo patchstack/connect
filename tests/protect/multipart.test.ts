@@ -61,7 +61,7 @@ describe('multipart/form-data parsing', () => {
       '',
     ].join('\n'); // bare LF, not CRLF
     const shaped: any = await fromFetchRequest(req(lfBody));
-    expect(shaped.body.tag).toEqual(['first', '<script>x</script>']); // duplicates collected
+    expect(shaped.body.tag).toEqual(expect.arrayContaining(['first', '<script>x</script>'])); // duplicates collected
     expect(shaped._rawBody).toContain('<script>');
   });
 

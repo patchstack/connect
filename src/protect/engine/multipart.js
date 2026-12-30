@@ -425,7 +425,8 @@ export function readPartHeaders(block, checked) {
   const readings = [];
   const add = (name, filename, file) => {
     if (typeof name !== 'string') return;
-    const key = `${sameText(name)}\0${filename === undefined ? '' : sameText(filename)}`;
+    // Each filename as read: a rule on a file's name sees the one each parser gives the app.
+    const key = `${sameText(name)}\0${filename === undefined ? '' : filename}`;
     if (!readings.some((r) => r.key === key && r.file === file)) readings.push({ name, filename, file, key });
   };
   const candidates = new Set([dispositions[0], dispositions[dispositions.length - 1]]);
