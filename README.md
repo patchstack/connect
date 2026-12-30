@@ -193,7 +193,7 @@ Then **deploy**. These are source changes, so your live site keeps serving its p
 
 ## Quick start (existing site)
 
-If you already created an "Application" site in the Patchstack dashboard, pre-seed the UUID:
+If you already created an "AI-built" site in the Patchstack dashboard, pre-seed the UUID:
 
 ```bash
 npm install --save @patchstack/connect

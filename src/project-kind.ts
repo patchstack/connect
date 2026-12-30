@@ -61,7 +61,7 @@ export function otherProjectLines(project: OtherProject): string[] {
   return [
     `This is a ${project.name} project (found ${project.marker}). Patchstack Connect checks JavaScript packages, and this folder has no package.json.`,
     ...(folders.length > 0 ? [`There is a package.json in ${folders.map((name) => `${name}/`).join(', ')}. To check those packages, run setup in that folder.`] : []),
-    'The Patchstack widget can still go on its pages: create an "Application" site in the Patchstack dashboard and add the widget snippet it gives you to the shared page template, just before </body>.',
+    'The Patchstack widget can still go on its pages: create an "AI-built" site in the Patchstack dashboard and add the widget snippet it gives you to the shared page template, just before </body>.',
     `The widget does not check ${project.name} packages or block attacks.`,
   ];
 }

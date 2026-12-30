@@ -29,7 +29,7 @@ For a standalone site made of HTML, CSS, and browser JavaScript, with no package
 
 1. Use the public site UUID or widget snippet for the correct site in the Patchstack dashboard. An existing `.patchstackrc.json` can also supply `siteUuid`. Never invent a UUID or use a claim token or API key as the widget identifier. If neither is available, stop before editing the page and give the person these options in plain words, then wait for their choice:
 
-   - **Add the widget with a site from the dashboard.** They create an "Application" site in the Patchstack dashboard and paste its site ID or widget snippet. You add the tag in step 2. Nothing else is added to their folder. They get the widget only.
+   - **Add the widget with a site from the dashboard.** They create an "AI-built" site in the Patchstack dashboard and paste its site ID or widget snippet. You add the tag in step 2. Nothing else is added to their folder. They get the widget only.
    - **Create a Node project in the folder and let Connect set it up.** No trip to the dashboard first: `setup` creates the site and prints the link that connects it to their account. One command adds `package.json`, a lockfile and `node_modules` to their folder; their pages stay where they are. Packages they add later are checked for known security problems. A page with no packages of its own has little to check at first, and there is still no runtime protection without a server. Follow "Creating a Node project for a plain HTML site" below.
    - **Stop here.** Nothing is changed.
 
@@ -409,7 +409,7 @@ choices and wait for theirs:
   and let it continue, so the app still builds and only that build's report is missing. The exception is a
   builder that installs with `bun install`: there the `postinstall` scan fails the install, so remove that
   one script before bringing the changes back.
-- **Add only the Patchstack Connector.** The person creates an "Application" site in the Patchstack
+- **Add only the Patchstack Connector.** The person creates an "AI-built" site in the Patchstack
   dashboard and gives you its site ID or widget snippet, and you add the tag as in steps 2 and 3 of
   "Plain HTML sites", in the app's root HTML shell or layout. Add the tag only, with no production marker
   and no build step: the widget then works out from the page's address whether it is on a preview or the
