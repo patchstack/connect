@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -674,6 +674,18 @@ describe('protect --remove', () => {
     const before = tree(dir);
     runProtect(dir, { probes: false });
     rmSync(join(dir, '.patchstack-rules.json'));
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('removes the rules file as releases up to 0.6.3 shipped it', () => {
+    quiet();
+    const dir = express();
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    rmSync(join(dir, '.patchstack-rules.json'));
+    cpSync(join(__dirname, 'fixtures/rules-0.6.3.json'), join(dir, 'patchstack/rules.json'));
     const removal = removeProtection(dir);
     expect(removal.manual).toEqual([]);
     expect(tree(dir)).toEqual(before);

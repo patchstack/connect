@@ -309,6 +309,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       this.emitFile({ type: 'asset', fileName, source: JSON.stringify(s.manifest()) });
     },
     writeBundle(output, bundle) {
+      if (isServer(this)) writeGuardRules(output, bundle);
       // Vite drops assets from server builds unless `build.ssrEmitAssets` is set, so write the map directly.
       const s = sessions.get(envKey(this));
       const fileName = s?.manifestName();
@@ -330,6 +331,27 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
  */
 export function patchstackProbeOriginals(): ProbePlugin {
   return { ...patchstackProbes({ target: 'browser' }), name: 'patchstack:probe-originals' };
+}
+
+/** How a guard that is an ES module finds its rules: a file beside the code, wherever a bundler puts that. */
+const RULES_BESIDE = /new URL\(\s*["']\.\/rules\.json["']\s*,\s*import\.meta\.url\s*\)/;
+
+/** Copy the rules file of a guard bundled into this server build beside the chunk the guard is in. */
+function writeGuardRules(output: { dir?: string; file?: string }, bundle: Record<string, unknown>): void {
+  const out = output.dir ?? (output.file ? dirname(output.file) : null);
+  if (!out) return;
+  for (const [fileName, chunk] of Object.entries(bundle)) {
+    for (const id of (chunk as { moduleIds?: string[] }).moduleIds ?? []) {
+      if (!/[\\/]patchstack[\\/][^\\/]+\.m?js$/.test(id) || /[\\/]node_modules[\\/]/.test(id)) continue;
+      try {
+        if (!RULES_BESIDE.test(readFileSync(id, 'utf8'))) continue;
+        const rules = readFileSync(join(dirname(id), 'rules.json'));
+        writeFileSync(join(out, dirname(fileName), 'rules.json'), rules);
+      } catch {
+        // No rules file beside the guard: it says so when it starts.
+      }
+    }
+  }
 }
 
 /** Every instrumented module in the build, including those whose transform Rollup took from its cache. */

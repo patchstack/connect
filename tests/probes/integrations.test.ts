@@ -822,6 +822,25 @@ describe('Turbopack production builds for Node', () => {
     }
   });
 
+  it('keep the names a webpack build wrote into the map itself, and say nothing about them', () => {
+    const { dir, remove } = scratchDir('webpack-gather');
+    try {
+      const chunks = join(dir, '.next', 'server', 'chunks');
+      const records = join(dir, 'records');
+      mkdirSync(chunks, { recursive: true });
+      mkdirSync(records);
+      const record = (name: string) => ({ prefix: `p@1:${name}.js:`, returnProbes: false, names: [name], fingerprints: '00000000', skipped: [] });
+      writeFileSync(join(chunks, 'a.js'), '__patchstack_probes.r("aaaaaaaaaa",1,"p@1:a.js:",0);__patchstack_probes.r("bbbbbbbbbb",1,"p@1:b.js:",0)');
+      writeFileSync(join(chunks, 'patchstack-probes.json'), JSON.stringify({ version: 2, modules: { aaaaaaaaaa: record('a'), bbbbbbbbbb: record('b') } }));
+      // One of the modules was built by Turbopack before, which left its record.
+      writeFileSync(join(records, 'aaaaaaaaaa.json'), JSON.stringify(record('a')));
+      expect(gatherProbeMap(join(dir, '.next', 'server'), records)).toEqual({ modules: 2, missing: [] });
+      expect(Object.keys(JSON.parse(readFileSync(join(chunks, 'patchstack-probes.json'), 'utf8')).modules)).toEqual(['aaaaaaaaaa', 'bbbbbbbbbb']);
+    } finally {
+      remove();
+    }
+  });
+
   it('find the registrations the transform actually writes, whatever their flags', () => {
     const { dir, remove } = scratchDir('turbopack-real');
     try {

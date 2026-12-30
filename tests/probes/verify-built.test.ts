@@ -657,6 +657,43 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
     }
   });
 
+  it('reads the chunks a small start entry loads', () => {
+    const { dir, remove } = scratchDir('verify-split-bundle');
+    try {
+      app(dir, GUARD_BESIDE);
+      instrumentOnDisk(dir, {});
+      withScripts(dir, { start: 'node dist/server.js' });
+      mkdirSync(join(dir, 'dist'), { recursive: true });
+      const chunk = (text: string) => writeFileSync(join(dir, 'dist', 'app-1.js'), text);
+      writeFileSync(join(dir, 'dist', 'server.js'), "const { app } = await import('./app-1.js');\napp();\n");
+      // Rollup's CommonJS helper, and no notes: nothing says what is in it.
+      chunk('function getDefaultExportFromCjs(x) { return x; }\nexport const app = () => {};\n');
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/app-1.js', packages: [], instrumented: false, unreadable: true, chunk: true });
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("? dist/app-1.js, which the start script's entry loads, is a bundle with no notes");
+      expect(run.status).toBe(2);
+      // A large file with neither is one too, in the build's output.
+      chunk(`export const app = () => {};\n${'// a line of ordinary code, forty long\n'.repeat(4000)}`);
+      expect(verifyProbes(dir).entryBundle?.unreadable).toBe(true);
+      // esbuild's notes name the packages.
+      chunk('// node_modules/tiny-dep/index.js\nexport const app = () => {};\n');
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/app-1.js', packages: ['tiny-dep'], instrumented: false, chunk: true });
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      // The app's own files are no bundle, however large, nor where they name a path in node_modules.
+      const table = Array.from({ length: 4000 }, (_, i) => `export const x${i} = "a line of ordinary code";\n`).join('');
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ ...manifest, dependencies: { 'tiny-dep': '1.0.0' } }));
+      chunk(`import { shout } from 'tiny-dep';\nexport const app = () => shout('./node_modules/tiny-dep/index.js');\n${table}`);
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      // Nor is the server Next.js writes for standalone output, with the app's config on one line.
+      writeFileSync(join(dir, 'dist', 'server.js'), `const nextConfig = {"alias":"./node_modules/.cache/patchstack-probes/stub.mjs"${',"a":1'.repeat(500)}};\nprocess.env.__NEXT_PRIVATE_STANDALONE_CONFIG = JSON.stringify(nextConfig);\n`);
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
+    } finally {
+      remove();
+    }
+  });
+
   it('cannot pass a start bundle it cannot read, and fails one that inlines the guard without probes', () => {
     const { dir, remove } = scratchDir('verify-unnoted-bundle');
     try {

@@ -386,16 +386,29 @@ describe('dormant probe transform', () => {
       expect(code).not.toMatch(/\bexport\s+(?!async\s+function\b)/);
     });
 
+    it('leaves an async arrow async, so a library that tells it from a callback function still can', async () => {
+      const source = 'module.exports = { f: async ({ id }) => { if (!id) throw new Error("none"); return String(id); }, g: ({ id }) => id, h: async ({ id }, ...rest) => Promise.resolve([id, rest]) };';
+      const original = evaluate(source);
+      const changed = evaluate(transform(source, { trivialFunctions: true })!.code);
+      for (const name of ['f', 'g', 'h']) {
+        expect(Object.prototype.toString.call(changed[name])).toBe(Object.prototype.toString.call(original[name]));
+        expect([changed[name].name, changed[name].length]).toEqual([original[name].name, original[name].length]);
+      }
+      for (const args of [[{ id: 7 }], [{}], [], [{ id: 1 }, 2, 3]]) {
+        for (const name of ['f', 'h']) expect(await outcome(changed[name], args)).toEqual(await outcome(original[name], args));
+      }
+    });
+
     it('takes a wrapper back from a cache only as a fixed template', () => {
       const source = 'const f = ({ a }, b = 1) => a + b;';
       const plan = planProbes(source, { file, package: pkg, trivialFunctions: true })!;
-      expect(plan.sites[0]!.wrap).toEqual({ params: 2, length: 1, rest: false });
+      expect(plan.sites[0]!.wrap).toEqual({ params: 2, length: 1, rest: false, async: false });
       const cached = JSON.parse(JSON.stringify(plan));
       const expected = { prefix: plan.prefix, returnProbes: false, trivialFunctions: true };
       expect(checkPlan(cached, source, expected)).toBeNull();
       expect(renderPlan(source, cached, { prelude: 'none' }).code).toBe(renderPlan(source, plan, { prelude: 'none' }).code);
       const site = cached.sites[0];
-      for (const wrap of [{ params: '1);x(' , length: 0, rest: false }, { params: 2, length: 3, rest: false }, { params: 1, length: 1, rest: true }, { params: 0, length: 0, rest: false }, null]) {
+      for (const wrap of [{ params: '1);x(', length: 0, rest: false, async: false }, { params: 2, length: 3, rest: false, async: false }, { params: 1, length: 1, rest: true, async: false }, { params: 0, length: 0, rest: false, async: false }, { params: 2, length: 1, rest: false }, null]) {
         expect(checkPlan({ ...cached, sites: [{ ...site, wrap }] }, source, expected)).toBe('bad wrapper');
       }
       const { wrap: _, ...unwrapped } = site;

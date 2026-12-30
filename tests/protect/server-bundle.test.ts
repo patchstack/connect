@@ -48,6 +48,22 @@ describe('a build script that bundles the server for Node', () => {
     expect(buildScript(dir)).toBe(wired);
   });
 
+  it('knows a rollup bundle for the server where the start script runs its output', () => {
+    const rolled = (config: string) => {
+      const dir = app('rollup -c && cp -R patchstack dist/');
+      writeFileSync(join(dir, 'rollup.config.js'), config);
+      wireProbes(dir, 'express');
+      return buildScript(dir).split(' && ').findIndex((part) => / probes instrument /.test(part)) === 1;
+    };
+    expect(rolled("export default { input: 'server.js', output: { dir: './dist', format: 'es' } };\n")).toBe(true);
+    expect(rolled("export default { input: 'server.js', output: { file: 'dist/server.cjs', format: 'cjs' } };\n")).toBe(true);
+    // Another output, a browser build, or one beside the server's.
+    expect(rolled("export default { input: 'src/client.js', output: { dir: 'dist', format: 'es' } };\n")).toBe(false);
+    expect(rolled("export default { input: 'app.js', output: { dir: 'public', format: 'es' } };\n")).toBe(false);
+    expect(rolled("export default { input: 'app.js', output: { file: 'dist/app.js', format: 'iife' } };\n")).toBe(false);
+    expect(rolled("export default [{ input: 'server.js', output: { dir: 'dist' } }, { input: 'app.js', output: { dir: 'dist' } }];\n")).toBe(false);
+  });
+
   it('puts the originals back straight after the bundle where a browser build follows it, instruments again at the end, once, and removal takes it all out', () => {
     const original = `${BUNDLE} && vite build`;
     const dir = app(original);
