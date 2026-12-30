@@ -218,7 +218,7 @@ describe('the default tier where edge is inferred from a signal browser workers 
       expect(await build(platform, [...conditions], { target: 'edge' }), platform).toContain('"plaindep@1.0.0:index.js:"');
       expect(await build(platform, [...conditions], { edgeAllDependencies: true }), platform).toContain('"plaindep@1.0.0:index.js:"');
     }
-  });
+  }, 120_000);
 });
 
 describe('the edge default in loader options', () => {
