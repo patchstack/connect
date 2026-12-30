@@ -1,0 +1,65 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import { runProtect } from '../../src/protect/install/index.js';
+import { installTemplate } from '../../src/protect/install/template-upgrade.js';
+
+// The TypeScript templates read the environment as `process.env["NAME"]`: a project with
+// noPropertyAccessFromIndexSignature on (Angular's default tsconfig) rejects `process.env.NAME`.
+
+const SITE = '11111111-2222-4333-8444-555555555555';
+const dirs: string[] = [];
+const temporary = (prefix: string) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+};
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+const templates = [
+  'astro-middleware.ts', 'express-guard.ts', 'fastify-plugin.ts', 'generic-guard.ts', 'guard.ts', 'next-guard.ts',
+  'next-middleware.ts', 'nuxt-middleware.ts', 'react-router-guard.server.ts', 'sveltekit-hooks.ts',
+];
+const source = (name: string) => readFileSync(new URL(`../../src/protect/templates/${name}`, import.meta.url), 'utf8');
+// The template as the release before this one wrote it.
+const dotted = (text: string) => text.replace(/process\.env\["(\w+)"\]/g, 'process.env.$1');
+
+describe('TypeScript templates and the environment', () => {
+  it('type-check under the strict options a scaffold may turn on', () => {
+    execFileSync(process.execPath, ['scripts/typecheck-templates.mjs'], { cwd: new URL('../..', import.meta.url), stdio: 'pipe' });
+  }, 120_000);
+
+  it.each(templates)('%s reads no environment variable by property access', (name) => {
+    expect(source(name)).not.toMatch(/process\.env\.\w/);
+  });
+
+  it.each(templates)('%s upgrades from the version that did, keeping its site identity', (name) => {
+    const cwd = temporary('ps-env-access-');
+    const before = dotted(source(name)).replace('__PATCHSTACK_SITE_UUID__', SITE);
+    expect(before).toMatch(/process\.env\.PATCHSTACK_MODE/);
+    writeFileSync(join(cwd, 'helper.ts'), before);
+    expect(installTemplate(cwd, 'helper.ts', name)).toBe(true);
+    const after = readFileSync(join(cwd, 'helper.ts'), 'utf8');
+    expect(after).not.toMatch(/process\.env\.\w/);
+    expect(after).toContain(SITE);
+  });
+
+  it('a rerun of protect upgrades the unmodified older Express guard', () => {
+    const cwd = temporary('ps-env-access-app-');
+    writeFileSync(join(cwd, 'package.json'), JSON.stringify({ name: 'x', type: 'module', dependencies: { express: '^5.0.0' } }));
+    writeFileSync(join(cwd, 'tsconfig.json'), '{}\n');
+    mkdirSync(join(cwd, 'src'), { recursive: true });
+    writeFileSync(join(cwd, 'src/server.ts'), "import express from 'express';\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+    expect(runProtect(cwd)).toMatchObject({ status: 'wired', adapter: 'express' });
+    const guard = join(cwd, 'src/patchstack/guard.ts');
+    writeFileSync(guard, dotted(readFileSync(guard, 'utf8')));
+    expect(readFileSync(guard, 'utf8')).toMatch(/process\.env\.PATCHSTACK_MODE/);
+    runProtect(cwd);
+    expect(readFileSync(guard, 'utf8')).not.toMatch(/process\.env\.\w/);
+  });
+});

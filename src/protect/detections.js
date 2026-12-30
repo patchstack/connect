@@ -1,6 +1,7 @@
 import { pulseFetch } from '../pulse-token.js';
 import { ACTIONS } from './rules/contract.js';
 import { clientIpFields } from './client-ip.js';
+import { wallClock } from './clock.js';
 import { readRuleParameters, ruleParameters } from './rule-parameters.js';
 import { isSafeOrigin } from './safe-origin.js';
 
@@ -1096,7 +1097,7 @@ export function createDetectionReporter(opts) {
         // so a present-but-empty field cannot read as a failed lookup of a real address; the provenance is
         // always present, because "this could not be established" is the part a reader needs.
         ...clientIpFields({ ip: detection.ip ?? null, source: detection.clientIpSource ?? 'unavailable' }),
-        detected_at: new Date().toISOString(),
+        detected_at: new Date(wallClock()).toISOString(),
       });
 
       // `kick` decides whether this is due now or waits for the interval, so the batch bound and the

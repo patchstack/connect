@@ -1227,3 +1227,66 @@ describe('probe rules that name an advisory', () => {
     }
   });
 });
+
+describe('a probe hit inside a prerender', () => {
+  beforeEach(resetProbeGlobals);
+
+  // Next.js with Cache Components fails a build, or stops refreshing a cached page, that reads the clock or
+  // a random value while it prerenders (`Date.now()`, `new Date()`, `Math.random()`, `crypto.randomUUID()`).
+  // A matching rule, in monitor mode and with its detection reported, reads none of them.
+  it('reads no clock or random value Next.js refuses, reporting on, and the detection still goes out', async () => {
+    const lib = loadLib();
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-prerender-'));
+    const sent: any[] = [];
+    const fetchImpl = vi.fn(async (url: string, init: { body?: string }) => {
+      if (String(url).endsWith('/token')) return new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 });
+      if (String(url).includes('/detections')) {
+        sent.push(JSON.parse(String(init.body)));
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(JSON.stringify({ firewall: [], whitelists: [], whitelist_keys: {}, probes: [{ ...probeRule, mode: 'monitor' }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const protection = await createProtection({
+      siteUuid: '11111111-2222-4333-8444-555555555555',
+      pulseAuth: 'the-secret-987',
+      pulseRulesUrl: 'https://x.test/monitor/pulse',
+      ruleFetchImpl: fetchImpl,
+      fetchImpl,
+      cacheDir,
+      mode: 'block',
+      refreshMs: 3_600_000,
+      detectionFlushMs: 10,
+      probes: true,
+    } as never);
+    const RealDate = Date;
+    const reads: string[] = [];
+    const spies = [
+      vi.spyOn(RealDate, 'now').mockImplementation(function (this: unknown) { reads.push('Date.now()'); return 0; }),
+      vi.spyOn(Math, 'random').mockImplementation(() => { reads.push('Math.random()'); return 0.5; }),
+      vi.spyOn(globalThis.crypto, 'randomUUID').mockImplementation(() => { reads.push('crypto.randomUUID()'); return '00000000-0000-4000-8000-000000000000'; }),
+    ];
+    (globalThis as any).Date = class extends RealDate {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) reads.push('new Date()');
+        super(...(args as []));
+      }
+    };
+    let value: string;
+    try {
+      value = lib.parse('too long');
+    } finally {
+      (globalThis as any).Date = RealDate;
+      for (const spy of spies) spy.mockRestore();
+    }
+    try {
+      expect(value).toBe('too long');
+      expect(reads).toEqual([]);
+      await vi.waitFor(() => expect(sent.flatMap((body) => body.detections)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ rule_id: 'P1', enforced: false, detected_at: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) }),
+      ])), { timeout: 3_000 });
+    } finally {
+      await protection.stop();
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+});

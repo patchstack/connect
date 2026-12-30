@@ -910,6 +910,8 @@ function hostAndPort(v) {
  */
 function compileRef(ref, phase, uses) {
   const parsed = parseRef(ref, true);
+  // Date.now(), not the monotonic clock: a `$now` compared with a token's expiry must follow the wall clock
+  // across a suspend or a clock step.
   if (parsed.variable === 'now') return Object.assign(() => Date.now(), { isNow: true });
   if (parsed.variable === 'env') {
     // Read once, as the rule is compiled: the process's own configuration, never anything a request sets.

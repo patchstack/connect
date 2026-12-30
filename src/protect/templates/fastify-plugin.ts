@@ -29,7 +29,7 @@ async function getProtection() {
 }
 
 function psMode() {
-  return (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+  return (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
 }
 
 // The URL a request is screened under: Fastify's target alone, against a fixed origin. The visitor's
@@ -48,9 +48,9 @@ function psScreeningUrl(target: string | undefined) {
 // them too, so both come from the same rules source.
 function psOptions() {
   const mode = psMode();
-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
+  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
+  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
+  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
   // The dependency manifest is reported at install and build time; re-posting it from every worker on every
   // rule refresh would repeat the same report, so a refresh fetches rules only.
   const common = { mode, egress: true, refreshMs, reportManifest: false } as const;

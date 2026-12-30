@@ -79,6 +79,51 @@ describe('protect --probes', () => {
     expect(text(strict, 'next.config.js')).toBe("'use strict';\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');\nmodule.exports = withPatchstackProbes({ reactStrictMode: true });\n");
   });
 
+  it('leave next out of the step where OpenNext rewrites its server files, say so in --check, and keep it on removal', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const dir = app({ 'next.config.ts': 'export default {};\n', 'app/page.tsx': 'export default function Page() { return null; }\n' },
+      { next: '16.0.0', '@opennextjs/cloudflare': '1.21.2' }, { build: 'next build', preview: 'opennextjs-cloudflare build && opennextjs-cloudflare preview' });
+    try {
+      wireProbes(dir, 'nextjs');
+      const build = JSON.parse(text(dir, 'package.json')).scripts.build;
+      expect(build).toMatch(/patchstack-connect probes instrument --include "[^"]*profile:nextjs[^"]*" --exclude next --best-effort && next build/);
+      // Again: the step stays as it is.
+      expect(wireProbes(dir, 'nextjs').changed).not.toContain('package.json');
+      const note = probeChecks(dir, false).find((check) => check.label === 'Next.js itself carries no probes on OpenNext');
+      expect(note).toMatchObject({ ok: true, info: true });
+      expect(note?.hint).toContain('probe rules on Next.js itself do not apply');
+      // Without OpenNext, next keeps its probes and there is no note.
+      const plain = app({ 'next.config.ts': 'export default {};\n', 'app/page.tsx': 'export default function Page() { return null; }\n' }, { next: '16.0.0' }, { build: 'next build' });
+      wireProbes(plain, 'nextjs');
+      expect(JSON.parse(text(plain, 'package.json')).scripts.build).not.toContain('--exclude');
+      expect(probeChecks(plain, false).some((check) => check.label.includes('OpenNext'))).toBe(false);
+      // The step this wrote is the step removal takes out.
+      unwireProbes(dir);
+      expect(JSON.parse(text(dir, 'package.json')).scripts.build).toBe('next build');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('fail --check on OpenNext while the step still instruments next, and find OpenNext from its config in a workspace app', () => {
+    const files = { 'next.config.ts': 'export default {};\n', 'app/page.tsx': 'export default function Page() { return null; }\n' };
+    // A step an earlier installer wrote, naming packages, is kept as it is: --check says next is still in it.
+    const named = app(files, { next: '16.0.0', '@opennextjs/cloudflare': '1.21.2' },
+      { build: 'patchstack-connect probes instrument --include "profile:advisories,next,lodash" --best-effort && next build' });
+    const check = probeChecks(named, false).find((c) => c.label === 'the probe step leaves next out on OpenNext');
+    expect(check).toMatchObject({ ok: false });
+    expect(check?.hint).toContain('--exclude next');
+    // The dependency at the workspace root: the app's open-next.config.ts still gets next left out.
+    const member = app({ ...files, 'open-next.config.ts': 'export default {};\n' }, { next: '16.0.0' }, { build: 'next build' });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      wireProbes(member, 'nextjs');
+    } finally {
+      log.mockRestore();
+    }
+    expect(JSON.parse(text(member, 'package.json')).scripts.build).toContain('--exclude next');
+  });
+
   it('add the Nuxt module', () => {
     const dir = app({ 'nuxt.config.ts': "export default defineNuxtConfig({\n  modules: ['@nuxt/ui'],\n});\n" });
     wireProbes(dir, 'nuxt');

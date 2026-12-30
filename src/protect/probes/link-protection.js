@@ -1,6 +1,7 @@
 // Links a protection to the probe runtime (see `link.js`). Loaded with the runtime, only by a guard that
 // links probes: a guard with no instrumented code and no probe rules never evaluates it.
 import { notify } from '../notify.js';
+import { wallClock } from '../clock.js';
 import {
   configureLinks,
   configureShared,
@@ -28,7 +29,7 @@ function logFromEnvironment() {
  * @param {true | { onProbe?: (event: object) => void, manifest?: object }} config
  * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number }} hooks
  */
-export function linkProbes(config, { onError, record, now = Date.now } = {}) {
+export function linkProbes(config, { onError, record, now = wallClock } = {}) {
   // The caller loads the runtime first (`loadProbeRuntime`); where it is not loaded, nothing is linked.
   const ps = probeRuntime();
   // Owners are numbered on the shared registry: a protection of another copy never takes this one's id.
