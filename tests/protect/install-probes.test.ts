@@ -1146,11 +1146,17 @@ describe('protect --probes: the Vite config Vite reads', () => {
       expect(text(dir, 'build.mjs')).toContain("import pino from \"esbuild-plugin-pino\";\nimport { patchstackProbesEsbuild } from '@patchstack/connect/probes';\n");
       expect(text(dir, 'build.mjs')).toContain('pino({ transports: ["pino-pretty"] }), patchstackProbesEsbuild()\n  ],');
       expect(wireProbes(dir, 'express').changed).not.toContain('build.mjs');
+      // Removal takes out exactly what was added, so the build runs once Connect is uninstalled.
+      expect(unwireProbes(dir).changed).toContain('build.mjs');
+      expect(text(dir, 'build.mjs')).toBe(build);
       // No `plugins` yet, in a CommonJS build file: both added.
       writeFileSync(path.join(dir, 'build.cjs'), 'const esbuild = require("esbuild");\nesbuild.build({ bundle: true, platform: "node", entryPoints: ["src/index.ts"], outfile: "dist/index.cjs" });\n');
       writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5' }, scripts: { build: 'node build.cjs' } }));
       wireProbes(dir, 'express');
       expect(text(dir, 'build.cjs')).toBe("const { patchstackProbesEsbuild } = require('@patchstack/connect/probes');\nconst esbuild = require(\"esbuild\");\nesbuild.build({ plugins: [patchstackProbesEsbuild()], bundle: true, platform: \"node\", entryPoints: [\"src/index.ts\"], outfile: \"dist/index.cjs\" });\n");
+      const cjs = 'const esbuild = require("esbuild");\nesbuild.build({ bundle: true, platform: "node", entryPoints: ["src/index.ts"], outfile: "dist/index.cjs" });\n';
+      unwireProbes(dir);
+      expect(text(dir, 'build.cjs')).toBe(cjs);
     } finally {
       log.mockRestore();
       rmSync(dir, { recursive: true, force: true });

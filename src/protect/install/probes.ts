@@ -1969,17 +1969,48 @@ function unwireSibling(dir: string, rel: string): ProbeWiring {
 }
 
 function unwireOne(cwd: string): ProbeWiring {
-  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwireWranglerBuild(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
+  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwireWranglerBuild(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd), ...unwireEsbuildFiles(cwd)])];
   // Whatever is still there after that is in a shape this did not write: say where, never "nothing found".
   const configs = ['vite.config', 'nuxt.config', 'next.config', 'astro.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
-  const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json'].filter((name) => {
+  const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json', ...esbuildBuildFiles(cwd)].filter((name) => {
     if (!existsSync(join(cwd, name))) return false;
-    return /\b(patchstackProbes|patchstackProbeOriginals|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam|installNodeServerSeam)\b|probes instrument|probes\/register/.test(read(join(cwd, name)));
+    return /\b(patchstackProbes|patchstackProbesEsbuild|patchstackProbeOriginals|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam|installNodeServerSeam)\b|probes instrument|probes\/register/.test(read(join(cwd, name)));
   });
   const hint = remaining.length > 0 ? `dormant probes: remove what remains in ${remaining.join(', ')} by hand` : null;
   if (hint) log(hint);
   for (const file of changed) log(`removed dormant probes from ${file}`);
   return { changed, hint };
+}
+
+/**
+ * The esbuild plugin `wireEsbuildFile` added to a build file the build script runs, and its import: exactly
+ * the text it wrote, so the file builds once Connect is uninstalled. A file where any other mention is left
+ * stays as it is, for the hand.
+ */
+function unwireEsbuildFiles(cwd: string): string[] {
+  const call = `${ESBUILD_PLUGIN}()`;
+  const changed: string[] = [];
+  for (const file of esbuildBuildFiles(cwd)) {
+    const source = read(join(cwd, file));
+    if (!source.includes(ESBUILD_PLUGIN)) continue;
+    let out = source;
+    for (const [from, to] of [[` plugins: [${call}],`, ''], [`, ${call}`, ''], [`[${call}]`, '[]']] as const) {
+      if (out.includes(from)) {
+        out = out.replace(from, to);
+        break;
+      }
+    }
+    for (const eol of ['\r\n', '\n']) {
+      for (const line of [`import { ${ESBUILD_PLUGIN} } from '${MODULE}';`, `const { ${ESBUILD_PLUGIN} } = require('${MODULE}');`]) {
+        if (out.includes(`${eol}${line}`)) out = out.replace(`${eol}${line}`, '');
+        else if (out.includes(`${line}${eol}`)) out = out.replace(`${line}${eol}`, '');
+      }
+    }
+    if (out.includes(ESBUILD_PLUGIN)) continue;
+    writeProjectFileSync(cwd, file, out);
+    changed.push(file);
+  }
+  return changed;
 }
 
 function unwrapNextConfig(cwd: string): string[] {
