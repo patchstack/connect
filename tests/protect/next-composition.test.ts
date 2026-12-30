@@ -94,6 +94,38 @@ export const config = { matcher: ['/members/:path*', '/account'] };
     expect(event.waitUntil).toHaveBeenCalledTimes(5);
   });
 
+  it('composes a matcher that excludes paths with one negative lookahead, as the stock Supabase middleware has', async () => {
+    const stock = `
+export async function proxy(request: Request) {
+  return new Response('session', { headers: { 'x-session': '1' } });
+}
+export const config = {
+  matcher: [
+    '/((?!_next/static|_next/image|favicon.ico|.*\\\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+  ],
+};
+`;
+    const composed = composeNextMiddleware(ts, 'proxy.ts', stock, './guard.mjs')!;
+    expect(composed).not.toBeNull();
+    const api = await load(composed, GUARD_STUB);
+    expect(api.config.matcher).toBe('/:path*');
+    for (const path of ['/', '/dashboard', '/api/notes', '/_next/data/b/page.json']) {
+      expect((await api.proxy(new Request(`https://app.example${path}`))).headers.get('x-session')).toBe('1');
+    }
+    for (const path of ['/_next/static/chunk.js', '/_next/image', '/favicon.ico', '/logo.svg', '/img/a.webp']) {
+      const next = await api.proxy(new Request(`https://app.example${path}`));
+      expect(next.headers.get('x-session')).toBeNull();
+      expect(next.headers.get('x-middleware-next')).toBe('1');
+    }
+    expect((await api.proxy(new Request('https://app.example/logo.svg', { headers: { 'x-test-deny': '1' } }))).status).toBe(403);
+    const dir = fixture();
+    put(dir, 'package.json', JSON.stringify({ type: 'module', dependencies: { next: '^16.0.0' } }));
+    put(dir, 'proxy.ts', stock);
+    runProtect(dir);
+    expect(read(dir, 'proxy.ts')).toContain('matcher: "/:path*"');
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
   it('passes every continuing request on marked as screened, and replaces a marker the client sent', async () => {
     const composed = composeNextMiddleware(ts, 'middleware.ts', `
 export async function middleware(request: Request) {
@@ -184,7 +216,7 @@ async function rewrite(request: Request) {
     `export { middleware } from './auth';`,
     `export const middleware = makeMiddleware();`,
     `export function middleware(request: Request) {}\nexport const config = { matcher: [{ source: '/private', has: [{ type: 'header', key: 'x-a' }] }] };`,
-    `export function middleware(request: Request) {}\nexport const config = { matcher: '/((?!api).*)' };`,
+    `export function middleware(request: Request) {}\nexport const config = { matcher: '/docs/:id(\\d+)' };`,
     `export function middleware(request: Request) {}\nexport const config = getConfig();`,
   ])('does not guess unsupported exports or matchers', source => {
     expect(composeNextMiddleware(ts, 'middleware.ts', source, './guard.mjs')).toBeNull();
@@ -323,13 +355,16 @@ export default withPatchstackProbes({ images: { domains: ['images.example'] } } 
     `export { auth as middleware } from './auth';`,
     `export default function middleware(request: Request): Response { return new Response('ok'); }`,
     `export function middleware(request: Request) {}\nexport const config = { matcher: [{ source: '/private', missing: [{ type: 'cookie', key: 'session' }] }] };`,
-    `export function middleware(request: Request) {}\nexport const config = { matcher: '/((?!api|_next/static|favicon.ico).*)', runtime: 'nodejs' };`,
+    `export function middleware(request: Request) {}\nexport const config = { matcher: '/((?!api).*)/settings', runtime: 'nodejs' };`,
   ])('reports unsupported authentication and routing shapes without editing them', source => {
     const dir = fixture();
     put(dir, 'middleware.ts', source);
     runProtect(dir);
     expect(read(dir, 'middleware.ts')).toBe(source);
-    expect(runVerify(dir).wired).toBe(false);
+    const report = runVerify(dir);
+    expect(report.wired).toBe(false);
+    // Not advice to run protect again, which just left the file as it is.
+    expect(report.checks.find((c) => c.label.includes('catch-all matcher'))?.hint).toContain('running it again changes nothing');
   });
 });
 

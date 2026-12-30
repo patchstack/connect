@@ -467,7 +467,10 @@ build, before the bundler runs, the same way each time. It makes no network requ
 The `|| exit 0` keeps a `protect` failure from failing the build: the app then builds without the guard,
 and the build log says why. Read the log of the first build after the change: a line `patchstack protect:
 left proxy.ts untouched` (or `middleware.ts`) means the existing file has a shape `protect` does not compose
-into, so the guard is not in the request path; offer the copy route above instead.
+into, so the guard is not in the request path; offer the copy route above instead. A matcher of literal paths,
+a terminal `/:path*`, or every path but those one negative lookahead names (the stock Next.js and Supabase
+`'/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png)$).*)'`) is composed: the guard runs on every
+path (`matcher: "/:path*"`), and the original function only on the paths the original matcher named.
 
 The builder must install the new dependency. A builder that installs from a frozen lockfile (`npm ci`,
 `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`) fails the install until the lockfile
@@ -535,8 +538,11 @@ It is server-only. Never put it in the widget tag, client bundles, or public env
    **Next.js:** `protect` uses the installed TypeScript parser to compose supported middleware while
    preserving its original routing scope, and edits supported `app/**/route.ts`/`route.js` handlers to
    check requests and filter returned responses. It writes a shared server-only `patchstack.next`
-   helper alongside `patchstack.rules.json`. Unsupported exports, complex matchers or handlers are
-   left unchanged and reported by `--check`; re-run `protect` after adding routes. An existing
+   helper alongside `patchstack.rules.json`. A matcher of literal paths, a terminal `/:path*`, or every
+   path but those one negative lookahead names (`'/((?!_next/static|favicon.ico).*)'`) is composed: the
+   guard runs first on every path (`matcher: "/:path*"`) and the original function keeps its scope as a
+   test inside it. Unsupported exports, other matchers or handlers are left unchanged and reported by
+   `--check`, which says what to add by hand; re-run `protect` after adding routes. An existing
    `proxy.ts`/`proxy.js` is composed on Next 16+ using the same conservative export/matcher rules;
    a new Next 16+ install uses `proxy.ts`. Conflicting entries stay untouched. Middleware/proxy alone
    cannot filter downstream page bodies. Rendered pages, Server Actions and Pages API response

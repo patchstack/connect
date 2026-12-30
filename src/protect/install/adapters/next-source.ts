@@ -138,9 +138,23 @@ function probesWrapperImport(ts: Compiler, s: tsType.ImportDeclaration): boolean
   return rest.length === 0 && !!only && !only.isTypeOnly && !only.propertyName && only.name.text === PROBES_WRAPPER;
 }
 
-/** Only literal paths and a terminal catch-all are widened automatically. */
+/**
+ * Only literal paths, a terminal catch-all, and every path but those one negative lookahead names
+ * (`/((?!_next/static|favicon.ico|.*\\.svg$).*)`, the stock Next.js and Supabase matcher) are widened
+ * automatically.
+ */
 function matcherRegex(value: string): string | null {
   if (value === '/:path*') return '^/';
+  const except = /^\/\(\(\?!((?:[^()]|\((?:\?:)?[^()]*\))*)\)\.\*\)$/.exec(value);
+  if (except) {
+    const pattern = `^/(?!${except[1]}).*$`;
+    try {
+      new RegExp(pattern);
+      return pattern;
+    } catch {
+      return null;
+    }
+  }
   if (!/^\/[\w-]+(?:\/[\w-]+)*(?:\/:\w+\*)?$/.test(value)) return null;
   const catchAll = /\/:\w+\*$/.test(value);
   const prefix = value.replace(/\/:\w+\*$/, '');

@@ -254,7 +254,9 @@ function verify(cwd: string): VerifyResult {
       { label: 'Next middleware request guard has a catch-all matcher', ok: present,
         hint: routing?.kind === 'custom'
           ? `${routing.file} sets ${routing.key}, which changes the paths the middleware sees: wire the guard into ${mw.relFile} by hand for that routing`
-          : `run \`patchstack-connect protect\`; review any unsupported middleware shape in ${mw.relFile}` },
+          : mw.exists && !source.includes(NEXT_MARKER) && !source.includes('#region patchstack-next (')
+            ? `${mw.relFile} has an export or matcher \`protect\` cannot compose, so running it again changes nothing: put the guard first in it by hand as AGENT-INSTALL.md's "Completing guard wiring" describes, with \`matcher: "/:path*"\` and the original matcher's scope as a test inside the function; or, where the matcher can be written as literal paths, \`/:path*\` or \`/((?!…).*)\`, write it so and run \`patchstack-connect protect\` again`
+            : `run \`patchstack-connect protect\`; review any unsupported middleware shape in ${mw.relFile}` },
       ...(routing?.kind === 'unreadable'
         ? [{ label: 'Next.js config routing options read', ok: false, optional: true, hint: routingReview(routing.file) }]
         : []),
