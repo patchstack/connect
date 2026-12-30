@@ -383,7 +383,8 @@ The canary counts as no instrumented module, takes no probe rule, and is called 
 is not run during a Next.js build or off Node.
 
 `probes instrument` also writes `node_modules/.patchstack-probes/inventory.json`: the Connect version
-that ran, each instrumented package's folder and version, and the app's direct dependencies. In the
+that ran, each instrumented package's folder and version, and the app's direct dependencies (in a
+workspace, those of the apps it instrumented for, with their folders, never the root's). In the
 background after the self-test, the guard compares it with what is installed (one read of each listed
 `package.json`, at most 5000) and, when packages were reinstalled at another version, removed, or added
 as dependencies since (where the run covered every dependency), logs

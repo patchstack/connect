@@ -76,6 +76,11 @@ export interface ProbeInventory {
   dependencies: string[];
   /** Whether a direct dependency added since would have been instrumented by the run's settings. */
   everyDependency: boolean;
+  /**
+   * The application folders whose dependencies those are, relative to the folder holding `node_modules`
+   * (`packages/api` in a workspace); absent where it is that folder's own package.json.
+   */
+  apps?: string[];
 }
 // The lock sits beside the journal's folder, not in it: `restore` removes that folder while it still
 // holds the lock, so no other run can start in between and lose its journal.
@@ -368,6 +373,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           })),
           dependencies: directDependencies(root, options.appDir),
           everyDependency: include === undefined || include === '*' || include.includes('*'),
+          ...(options.appDir === undefined ? {} : { apps: appFolders(root, options.appDir) }),
         });
       }
       if (!options.dryRun && (earlier === null || (earlier !== settings && !result.settingsChanged)) && existsSync(join(root, DISK_JOURNAL_DIR))) {
@@ -1089,6 +1095,12 @@ function installedPackage(folder: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** The application folders a run instruments for, relative to the folder holding `root`, with `/`. */
+function appFolders(root: string, appDir: string | readonly string[]): string[] {
+  const list = typeof appDir === 'object' ? [...appDir] : [appDir];
+  return [...new Set(list.map((dir) => relative(dirname(root), resolve(dir)).split(sep).join('/') || '.'))].sort();
 }
 
 /** The direct runtime dependencies of the application(s) a run instruments for. */

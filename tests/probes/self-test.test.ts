@@ -171,6 +171,26 @@ describe('staleness', () => {
     }
   });
 
+  it('in a workspace, compares the dependencies of the app it instrumented for, not the root\'s', async () => {
+    const { dir, remove } = scratchDir('stale-workspace');
+    try {
+      app(dir, { lib: '1.0.0', esbuild: '0.25.0', webpack: '5.0.0' });
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'], dependencies: { esbuild: '*', webpack: '*' } }));
+      const api = join(dir, 'packages', 'api');
+      mkdirSync(api, { recursive: true });
+      writeFileSync(join(api, 'package.json'), JSON.stringify({ name: 'api', dependencies: { '@patchstack/connect': '*', lib: '*' } }));
+      instrumentOnDisk(dir, { appDir: [api] });
+      // Straight after instrumenting: nothing stale, the root's build tools no dependency of the app.
+      expect(await checkStaleness(api)).toMatchObject({ stale: 0, missing: 0 });
+      // A dependency added to the app since, installed at the root, is missing.
+      pkg(dir, 'added', '3.0.0');
+      writeFileSync(join(api, 'package.json'), JSON.stringify({ name: 'api', dependencies: { '@patchstack/connect': '*', lib: '*', added: '*' } }));
+      expect(await checkStaleness(api)).toMatchObject({ stale: 0, missing: 1, names: ['added@3.0.0'] });
+    } finally {
+      remove();
+    }
+  });
+
   it('counts no added dependency where the run named its packages', async () => {
     const { dir, remove } = scratchDir('stale-named');
     try {

@@ -2,7 +2,7 @@
 //
 // `probes instrument` leaves an inventory beside its journal (`node_modules/.patchstack-probes/
 // inventory.json`): each instrumented package's folder and version, and the application's direct
-// dependencies at the time. A package installed since at another version, or removed, is stale; a direct
+// dependencies at the time, with the application folders in a workspace. A package installed since at another version, or removed, is stale; a direct
 // dependency added since, which that run's settings would have instrumented, is missing. Either means the
 // install or build that should have instrumented it did not, and probe rules do not reach that code.
 //
@@ -78,14 +78,21 @@ export async function checkStaleness(cwd) {
   let missing = 0;
   if (inventory.everyDependency === true && Array.isArray(inventory.dependencies)) {
     const known = new Set(inventory.dependencies);
-    let current = [];
-    try {
-      const manifest = JSON.parse(await fs.readFile(path.join(path.dirname(root), 'package.json'), 'utf8'));
-      current = [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.optionalDependencies ?? {})];
-    } catch {
-      current = [];
+    // The applications the run instrumented for (in a workspace, not the root), else the folder holding
+    // node_modules.
+    const apps = Array.isArray(inventory.apps)
+      ? inventory.apps.filter((app) => typeof app === 'string' && !app.split('/').includes('..') && !path.isAbsolute(app)).slice(0, 100)
+      : ['.'];
+    const current = new Set();
+    for (const app of apps) {
+      try {
+        const manifest = JSON.parse(await fs.readFile(path.join(path.dirname(root), ...app.split('/'), 'package.json'), 'utf8'));
+        for (const name of [...Object.keys(manifest.dependencies ?? {}), ...Object.keys(manifest.optionalDependencies ?? {})]) current.add(name);
+      } catch {
+        // No manifest there: nothing to compare.
+      }
     }
-    for (const name of current.slice(0, MAX_PACKAGES)) {
+    for (const name of [...current].slice(0, MAX_PACKAGES)) {
       if (known.has(name) || name === '@patchstack/connect' || name === 'typescript') continue;
       const now = await version(name);
       if (now === null) continue;
