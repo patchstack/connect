@@ -71,10 +71,10 @@ describe('the install prompt', () => {
     expect(tested).not.toMatch(/report a vulnerability/i);
   });
 
-  it('asks for a deploy reminder without authorizing a deploy', () => {
-    // A live site keeps serving its previous build, so the user has to deploy — but an
+  it('asks for a publish reminder without authorizing a publish or a deploy', () => {
+    // A live site keeps serving its previous build, so the user has to publish — but an
     // assistant that reads this as permission to ship would be a side effect nobody asked for.
-    expect(tested).toMatch(/remind me to deploy/i);
-    expect(tested).toMatch(/I will do the deploy myself/i);
+    expect(tested).toMatch(/remind me to publish/i);
+    expect(tested).toMatch(/do not publish or deploy anything/i);
   });
 });
