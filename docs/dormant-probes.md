@@ -618,7 +618,10 @@ included. They also instrument every package the probe rules the guard holds or 
 (`probe.package`), as it loads from then on, unless an exclude leaves it out (Connect itself, its
 compiler, `PATCHSTACK_PROBES_EXCLUDE`). They keep that list beside the plan cache (`rule-packages.json`,
 rewritten only when it grows, never pruned: a package no rule targets any more stays instrumented), so
-the next start instruments those packages from the beginning. A rule whose package already loaded without
+the next start instruments those packages as they load, which reaches a package loaded after the guard but
+not one an ES module entry imports statically (that loads before the guard; `probes instrument` after
+install covers it). Under `node --import @patchstack/connect/probes/register` the guard installs no hooks
+of its own and hands those packages to the preload's hooks. A rule whose package already loaded without
 probes is named once in the log (`[patchstack] probes: probe rules target N packages loaded without probes
 (…)`), counted as `unprobed_rule_pkgs=N` in the probe coverage, and turns the self-test to `partial`; on
 Node before 24 that count covers CommonJS packages only, since ES modules load in the off-thread loader. `protect` puts the guard's import or require first in the entry. Where the hooks would run (probes

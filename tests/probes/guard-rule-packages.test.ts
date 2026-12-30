@@ -136,6 +136,9 @@ describe.skipIf(!built)('the packages the guard\'s probe rules target, and packa
       expect(report.ids).not.toContain('plain-lib@1.0.0');
       expect(report.unprobed).toBe(1);
       expect(out).toMatch(/\[patchstack\] probes: probe rules target 1 package loaded without probes \(plain-lib\)/);
+      // It promises the next start only where a package loads after the guard: a static import of an ES
+      // module entry loads before it, every start.
+      expect(out).toMatch(/from the next start they get probes where they load after the guard; for one loaded before it \(a static import of an ES module entry\), run `npx @patchstack\/connect probes instrument` after install/);
       expect(out).toMatch(/\[patchstack\] probe self-test: partial \(/);
       // Loaded after the hooks went in: not one of the packages loaded before the guard.
       expect(report.preloaded).toBe(0);

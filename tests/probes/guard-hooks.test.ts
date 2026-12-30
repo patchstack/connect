@@ -143,6 +143,15 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     expect(out).not.toMatch(/probe self-test: working/);
   }, 120_000);
 
+  it('an ES module entry started with the register preload: the guard adds no hooks, and nothing is counted as unprobed', () => {
+    const { out, report } = start('server.mjs', { PATCHSTACK_PROBES_INCLUDE: '*', NODE_OPTIONS: '--import @patchstack/connect/probes/register' });
+    // The preload's hooks probed the statically imported package before the guard ran.
+    expect(report.packages).toEqual(expect.arrayContaining(['express', 'esm-lib']));
+    expect(report.preloaded).toBeNull();
+    expect(out).not.toMatch(/loaded before the guard/);
+    expect(out).toMatch(/\[patchstack\] probe self-test: working/);
+  }, 120_000);
+
   it('a CommonJS entry that requires a framework above the guard: the self-test says partial, not working', () => {
     const { out, report } = start('late.cjs');
     expect(report.packages).not.toContain('express');

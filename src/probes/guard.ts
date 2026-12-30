@@ -39,6 +39,8 @@ const HOOKED = Symbol.for('@patchstack/connect.probeHooksInstalled');
 const COUNT = Symbol.for('@patchstack/connect.countProbesPreloaded');
 const RULE_PACKAGES = Symbol.for('@patchstack/connect.probeRulePackages');
 const UNPROBED = Symbol.for('@patchstack/connect.unprobedRulePackages');
+/** Set by `node --import @patchstack/connect/probes/register`, whose hooks already instrument what loads. */
+const PRELOAD = Symbol.for('@patchstack/connect.probePreloadHooks');
 
 function readManifest(dir: string): Record<string, unknown> | null {
   try {
@@ -97,6 +99,9 @@ export function hooksInclude(list: string[]): string[] {
 export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookResult | null {
   // Node's module hooks only: Bun and Deno load modules their own way.
   if (process.versions.bun !== undefined || process.versions.deno !== undefined) return null;
+  // The preload's hooks are in: a second set would not see what loaded through the first, and count it as
+  // loaded without probes.
+  if ((globalThis as Record<symbol, unknown>)[PRELOAD] === true) return null;
   const settings = probeSettings(process.env, dir);
   // `protect --no-probes` or `--remove-probes` recorded the opt-out.
   if (!settings.enabled) return null;
@@ -129,6 +134,22 @@ export function installGuardProbeHooks(dir: string = process.cwd()): ProbeHookRe
   const later = setImmediate(count);
   later.unref?.();
   return result;
+}
+
+/**
+ * For `node --import @patchstack/connect/probes/register`, once its hooks are in: the guard installs none
+ * of its own, and the packages probe rules target go to these hooks, from this start and kept for the next.
+ */
+export function notePreloadHooks(dir: string = process.cwd()): void {
+  try {
+    Object.defineProperty(globalThis, PRELOAD, { value: true, configurable: true });
+    Object.defineProperty(globalThis, HOOKED, { value: true, configurable: true });
+    for (const name of readRulePackages(dir)) rulePackages.add(name);
+    addProbePackages(rulePackages);
+    Object.defineProperty(globalThis, RULE_PACKAGES, { value: (names: unknown) => noteRulePackages(names, dir), configurable: true });
+  } catch {
+    // The hooks run with what they were given.
+  }
 }
 
 /** The canary beside this build (`dist/probe-canary.cjs`). */
@@ -315,7 +336,7 @@ function noteRulePackages(names: unknown, dir: string): number {
       for (const name of news) saidUnprobed.add(name);
       console.warn(
         `[patchstack] probes: probe rules target ${news.length} package${news.length === 1 ? '' : 's'} loaded without probes (${news.slice(0, 8).join(', ')}${news.length > 8 ? ', …' : ''}); ` +
-          'they get probes from the next start, or now with `npx @patchstack/connect probes instrument` after install',
+          'from the next start they get probes where they load after the guard; for one loaded before it (a static import of an ES module entry), run `npx @patchstack/connect probes instrument` after install',
       );
     }
     return missed.length;
