@@ -46,8 +46,8 @@ const routeRegistration = (appVar: string) =>
  * Both prefixed and bare router mounts count. An identifier passed to `app.use` can be a router, so it
  * cannot safely be treated as a non-terminating middleware merely because the prefix is absent. A
  * statement that matches `anchor` (a path-scoped body parser, `app.use('/api', express.json())`) is not a
- * route: it registers no handler. Neither is `app.use(name)` for a name in `passThrough`: a function known
- * to hand every request on.
+ * route: it registers no handler. Neither is `app.use(name)` or `app.use('/path', name)` for a name in
+ * `passThrough`: a function known to hand every request on, or a rate limiter.
  */
 export function routesBefore(
   source: string,
@@ -58,13 +58,13 @@ export function routesBefore(
 ): number[] {
   if (guardIndex < 0) return [];
   const pattern = routeRegistration(appVar);
-  const bareUse = new RegExp(`^\\s*${appVar}\\.use\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)`);
+  const bareUse = new RegExp(`^\\s*${appVar}\\.use\\(\\s*(?:(['"\`])[^'"\`]*\\1\\s*,\\s*)?([A-Za-z_$][\\w$]*)\\s*\\)`);
   const lines = source.split('\n');
 
   return lines
     .map((line, index) => ({ line, index }))
     .filter(({ line, index }) => index < guardIndex && pattern.test(line) && !(anchor && anchoredAt(lines, index, anchor)))
-    .filter(({ line }) => !passThrough?.has(bareUse.exec(line)?.[1] ?? ''))
+    .filter(({ line }) => !passThrough?.has(bareUse.exec(line)?.[2] ?? ''))
     .map(({ index }) => index + 1); // 1-based, for a message a person reads
 }
 

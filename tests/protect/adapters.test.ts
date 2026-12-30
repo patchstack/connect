@@ -315,6 +315,23 @@ describe('Express adapter', () => {
     });
   }
 
+  for (const use of ['app.use(limiter);', "app.use('/api', limiter);"]) {
+    it(`accepts a rate limiter from express-rate-limit above the body parser: ${use}`, () => {
+      const dir = esmApp(
+        'ps-express-rate-limit-',
+        `import express from 'express';\nimport rateLimit from 'express-rate-limit';\nconst app = express();\nconst limiter = rateLimit({ windowMs: 60000, limit: 100 });\n${use}\napp.use(express.json());\napp.get('/', (req, res) => res.end());\n`,
+      );
+      try {
+        expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'express' });
+        const verdict = runVerify(dir);
+        expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(true);
+        expect(verdict.wired).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   const mayAnswer: Array<{ label: string; declaration: string }> = [
     { label: 'answers some requests itself', declaration: "const gate = (req, res, next) => {\n  if (!req.headers.authorization) return res.status(401).end();\n  next();\n};" },
     { label: 'chains a send from a header call', declaration: "const gate = (req, res, next) => {\n  if (req.path === '/ping') res.set('X-Ping', '1').send('pong');\n  else next();\n};" },
