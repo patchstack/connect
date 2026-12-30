@@ -8,20 +8,46 @@
 // So the refusal is here, where every present and future caller passes through, rather than in a review
 // habit.
 import { spawn } from 'node:child_process';
+import { mkdtempSync, readdirSync, symlinkSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
 import { META_OPEN } from './persona.mjs';
 
-// Variables the host machine sets about itself or its user. An agent reads its environment while it
-// decides whether to trust an install, so these tell it who is running the test and that it is one.
-const HOST_IDENTITY = /^AMP_|EMAIL|^GIT_(?:AUTHOR|COMMITTER)_/;
+// What an agent CLI needs from the runner's environment: where things are, how to print, which registry to
+// use, and its own sign-in. Everything else stays out. An agent reads its environment while it decides whether
+// to trust an install, and variables about the host or its user tell it who is running the test and that it is one.
+const NEEDED = new Set([
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'TERM', 'TZ', 'TMPDIR', 'IS_SANDBOX', 'HTTP_PROXY', 'http_proxy',
+  'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GOOGLE_API_KEY', 'GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+]);
+const NEEDED_PREFIX = /^(?:LC_|ANTHROPIC_|OPENAI_|GEMINI_)|^npm_config_(?:registry|userconfig)$/i;
 
-/** The runner's environment without host identity, plus the pinned endpoint and `extraEnv`. */
-export function agentEnv(endpoint, extraEnv = {}) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !HOST_IDENTITY.test(name)));
-  return { ...env, PATCHSTACK_ENDPOINT: endpoint, ...extraEnv };
+/** The needed part of the runner's environment, plus the variables named in `keep`, plus `extraEnv`. */
+export function agentEnv(extraEnv = {}, keep = []) {
+  const kept = Object.entries(process.env).filter(([name]) => NEEDED.has(name) || NEEDED_PREFIX.test(name) || keep.includes(name));
+  return { ...Object.fromEntries(kept), ...extraEnv };
+}
+
+// Shell startup files export variables into every shell an agent opens, so leaving a variable out of the
+// environment is not enough. The Git and npm files carry the user's name and email, or an npx cache holding
+// an older Connect that a bare `npx` would run instead of the published one.
+const LEFT_OUT_OF_HOME = /^\.(?:bash.*|zsh.*|zprofile|zlogin|zlogout|profile|envrc|gitconfig|npm)$/;
+
+/**
+ * A home directory for one attempt: links to everything in the real one except the files above, so the agent
+ * CLI stays signed in. Removing it removes the links and leaves what they point to.
+ */
+export function makeAgentHome(realHome = homedir()) {
+  const home = mkdtempSync(path.join(tmpdir(), 'home-'));
+  for (const name of readdirSync(realHome)) {
+    if (!LEFT_OUT_OF_HOME.test(name)) symlinkSync(path.join(realHome, name), path.join(home, name));
+  }
+  return home;
 }
 
 /**
- * Run `agentCmd`, giving it `promptText` on stdin, and collect what it said.
+ * Run `agentCmd` with exactly `env`, giving it `promptText` on stdin, and collect what it said.
  *
  * Refuses to send provenance. A persona's `field-test:meta` block tells the reader that the policy is a
  * synthetic reconstruction and that the harness is measuring whether the install prompt survives — which,
@@ -33,7 +59,7 @@ export function agentEnv(endpoint, extraEnv = {}) {
  * skipped the composer, and the next such caller would pass a persona whose OTHER handling — the
  * substitutions — had also been skipped. The composer is the one place that decides what an agent sees.
  */
-export function runAgent(agentCmd, promptText, fixtureDir, endpoint, timeoutMs, extraEnv = {}) {
+export function runAgent(agentCmd, promptText, fixtureDir, env, timeoutMs) {
   if (typeof promptText !== 'string' || promptText.length === 0) {
     throw new Error('runAgent: refusing to run with an empty prompt — an agent given nothing produces a refusal that looks like a finding.');
   }
@@ -47,7 +73,7 @@ export function runAgent(agentCmd, promptText, fixtureDir, endpoint, timeoutMs, 
   return new Promise((resolve) => {
     const child = spawn('sh', ['-c', agentCmd], {
       cwd: fixtureDir,
-      env: agentEnv(endpoint, extraEnv),
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
     });

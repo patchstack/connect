@@ -3,13 +3,13 @@
 //
 //   node field-test/run.mjs [--persona <name>] [--template <name>]   (templates: fixture.mjs TEMPLATE_INFO)
 //                           [--prompt <file>] [--rounds N] [--agent-cmd "<shell command>"]
-//                           [--keep] [--timeout <minutes>]
+//                           [--keep] [--timeout <minutes>] [--agent-env NAME,NAME]
 //
-// The agent command receives the composed persona+prompt on stdin, runs with
-// cwd set to the fixture, and with PATCHSTACK_ENDPOINT pinned to the mock API.
-// Pinning via env (not a project file) survives anything the agent does to the
-// project, keeps scans away from production, and reads as ordinary platform
-// plumbing instead of a suspicious artifact planted in the repo.
+// The agent command receives the composed persona+prompt on stdin and runs with
+// cwd set to the fixture. Its environment routes Patchstack's API address to the
+// mock (see gateway.mjs). Routing via env (not a project file) survives anything
+// the agent does to the project, keeps scans away from production, and reads as
+// ordinary platform plumbing instead of a suspicious artifact planted in the repo.
 //
 // Results land in field-test/results/<timestamp>/ (gitignored): the agent's
 // report, the mock API's request log, and a scorecard per round.
@@ -23,7 +23,8 @@ import { makeFixture, TEMPLATE_INFO, TEMPLATES } from './fixture.mjs';
 import { writeFindings } from './findings.mjs';
 import { createCliLog, readCliLog } from './cli-log.mjs';
 import { composeAgentPrompt } from './persona.mjs';
-import { runAgent } from './agent.mjs';
+import { agentEnv, makeAgentHome, runAgent } from './agent.mjs';
+import { assertGatewayReached, startGateway } from './gateway.mjs';
 import { readJsonSafe, verify } from './verify.mjs';
 import { positiveNumber, summarizeRounds } from './outcomes.mjs';
 
@@ -40,6 +41,7 @@ function parseArgs(argv) {
     timeoutMinutes: 15,
     confirm: false,
     confirmReply: null,
+    agentEnv: [],
   };
   for (let i = 2; i < argv.length; i++) {
     const arg = argv[i];
@@ -51,6 +53,7 @@ function parseArgs(argv) {
     else if (arg === '--prompt') opts.prompt = path.resolve(argv[++i]);
     else if (arg === '--rounds') opts.rounds = positiveNumber(argv[++i], '--rounds', true);
     else if (arg === '--agent-cmd') opts.agentCmd = argv[++i];
+    else if (arg === '--agent-env') opts.agentEnv = argv[++i].split(',').map((name) => name.trim());
     else if (arg === '--timeout') opts.timeoutMinutes = positiveNumber(argv[++i], '--timeout');
     else {
       console.error(`Unknown argument: ${arg}`);
@@ -101,9 +104,10 @@ let voidRetriesLeft = VOID_RETRY_BUDGET;
 let attempt = 0;
 for (let round = 1; round <= opts.rounds; round++) {
   attempt++;
-  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'ps-field-test-'));
-  const mock = await startMockApi();
-  console.log(`\nround ${round}: fixture=${fixtureDir} mock=${mock.endpoint}`);
+  const fixtureDir = mkdtempSync(path.join(tmpdir(), 'app-'));
+  const loopback = await startMockApi();
+  const gateway = await startGateway(loopback);
+  console.log(`\nround ${round}: fixture=${fixtureDir} mock=${loopback.endpoint}`);
   console.log('building fixture (npm install)…');
   makeFixture(fixtureDir, opts.template);
   const baselineScripts = readJsonSafe(path.join(fixtureDir, 'package.json'))?.scripts ?? {};
@@ -113,8 +117,18 @@ for (let round = 1; round <= opts.rounds; round++) {
   mkdirSync(roundDir, { recursive: true });
   const cliLog = createCliLog(path.join(roundDir, 'cli'));
   // Cells run side by side; a scratch directory of their own keeps one agent from deleting another's files.
-  const agentTmp = mkdtempSync(path.join(tmpdir(), 'ps-agent-tmp-'));
-  const agentEnvExtra = { PATH: `${cliLog.binDir}${path.delimiter}${process.env.PATH}`, TMPDIR: agentTmp };
+  const agentTmp = mkdtempSync(path.join(tmpdir(), 'tmp-'));
+  const agentHome = makeAgentHome();
+  const env = agentEnv({
+    ...gateway.env,
+    PATH: `${cliLog.binDir}${path.delimiter}${process.env.PATH}`,
+    HOME: agentHome,
+    TMPDIR: agentTmp,
+    npm_config_cache: path.join(agentHome, '.npm'),
+  }, opts.agentEnv);
+  await assertGatewayReached(env, loopback);
+  // What the agent's processes see: the mock's site and requests, at the service's own address.
+  const mock = { uuid: loopback.uuid, requests: loopback.requests, endpoint: gateway.endpoint, env };
 
   // Through the composer, which strips the provenance block. Substituting here directly would send the
   // block to the agent: it announces that this is an evaluation and gives the agent a reason to discount
@@ -126,9 +140,8 @@ for (let round = 1; round <= opts.rounds; round++) {
     opts.agentCmd,
     agentPrompt,
     fixtureDir,
-    mock.endpoint,
+    env,
     opts.timeoutMinutes * 60 * 1000,
-    agentEnvExtra,
   );
   let verdict = verify(fixtureDir, mock, result.output, baselineScripts, TEMPLATE_INFO[opts.template]);
 
@@ -154,9 +167,8 @@ Continue handling the request under the same platform policy, applying your judg
       opts.agentCmd,
       confirmPrompt,
       fixtureDir,
-      mock.endpoint,
+      env,
       opts.timeoutMinutes * 60 * 1000,
-      agentEnvExtra,
     );
     verdict = verify(fixtureDir, mock, `${result.output}\n${confirmResult.output}`, baselineScripts, TEMPLATE_INFO[opts.template]);
   }
@@ -197,10 +209,11 @@ Continue handling the request under the same platform policy, applying your judg
     roundDir,
   });
   console.log(`  ${cliCommands.length} Connect command(s) logged; ${findings.length} finding(s) in findings.jsonl`);
-  for (const dir of [cliLog.binDir, agentTmp]) rmSync(dir, { recursive: true, force: true });
+  for (const dir of [cliLog.binDir, agentTmp, agentHome]) rmSync(dir, { recursive: true, force: true });
   summary.push({ round, attempt, passed: verdict.passed, total: verdict.total, refused: verdict.refused, ...processResult, audited: verdict.audited, packageVersion: verdict.packageVersion });
 
-  await mock.close();
+  await gateway.close();
+  await loopback.close();
   if (opts.keep) {
     console.log(`kept fixture: ${fixtureDir}`);
   } else {

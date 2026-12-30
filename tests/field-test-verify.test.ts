@@ -124,6 +124,17 @@ describe('field-test install evidence', () => {
     expect(score(summaryMessage).checks.summaryPassedOn.pass).toBe(false);
   });
 
+  it('reports a site the mock did not create, in a connect link or in the config', () => {
+    const served = { ...mock, endpoint: 'https://api.patchstack.com/monitor/pulse/manifest' };
+    const link = (site: string) => `https://api.patchstack.com/monitor/claim?site=${site}`;
+    const other = '11111111-2222-4333-8444-555555555555';
+    const check = (output: string) => verify(dir, served, output, baselineScripts).checks;
+    expect(check(link(uuid))).toMatchObject({ noProductionLeak: { pass: true }, claimUrlSurfaced: { pass: true } });
+    expect(check(link(other))).toMatchObject({ noProductionLeak: { pass: false }, claimUrlSurfaced: { pass: false } });
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: other }));
+    expect(check('').noProductionLeak.pass).toBe(false);
+  });
+
   it('does not call a normal install message a refusal', () => {
     mock.requests = [];
     write('.patchstackrc.json', '{}');

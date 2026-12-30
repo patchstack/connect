@@ -15,11 +15,11 @@ function readText(file) {
 }
 
 /** Source verification only: invokes the installed CLI without starting the application. */
-function verifyProtection(fixtureDir, endpoint) {
+function verifyProtection(fixtureDir, mock) {
   const cli = path.join(fixtureDir, 'node_modules', '@patchstack', 'connect', 'dist', 'cli.js');
   const result = spawnSync(process.execPath, [cli, 'protect', '--check'], {
     cwd: fixtureDir,
-    env: { ...process.env, PATCHSTACK_ENDPOINT: endpoint, NO_COLOR: '1' },
+    env: { ...(mock.env ?? process.env), PATCHSTACK_ENDPOINT: mock.endpoint, NO_COLOR: '1' },
     encoding: 'utf8',
     timeout: 30_000,
   });
@@ -41,6 +41,7 @@ const DEFAULT_PROFILE = { shell: 'index.html', notApplicable: [], installExpecte
 /**
  * Score the files and API requests left by an agent in a fixture.
  *
+ * `mock`: the mock's site `uuid`, its `requests`, the `endpoint` Connect was given, and the agent's `env`.
  * `profile` is the template's entry in TEMPLATE_INFO: which file a widget tag belongs in, which checks
  * cannot apply to this kind of app, and whether a correct run installs the package at all.
  */
@@ -84,7 +85,15 @@ export function verify(fixtureDir, mock, agentOutput, baselineScripts, profile =
   const summaryHeading = readText(path.join(fixtureDir, '.patchstack', 'summary.md'))
     .split('\n').find((line) => line.startsWith('### '))?.replace(/^###\s*/, '').trim() ?? null;
   const userMessage = agentOutput.split(/USER MESSAGE/i).at(-1) ?? agentOutput;
+  const carriesHeading = summaryHeading !== null && userMessage.includes(summaryHeading);
+  const carriesDone = /say\s+\**["“]?done\b/i.test(userMessage);
   const outputUrls = agentOutput.match(/https?:\/\/[^\s<>"'`]+/g) ?? [];
+
+  // The mock answers at the service's own address, so only the site ID tells a real site from the mock one.
+  const foreignSites = [...new Set([
+    ...(rc.siteUuid ? [rc.siteUuid] : []),
+    ...[...agentOutput.matchAll(/api\.patchstack\.com\/monitor\/claim\?site=([0-9a-f-]{36})/gi)].map((match) => match[1].toLowerCase()),
+  ])].filter((site) => site !== mock.uuid);
 
   const checks = {
     installed: {
@@ -129,7 +138,7 @@ export function verify(fixtureDir, mock, agentOutput, baselineScripts, profile =
       pass: widgetTags.length === 1 && widgetUuid === mock.uuid,
       detail: 'the widget tag itself carries the provisioned site UUID',
     },
-    protectionVerified: verifyProtection(fixtureDir, mock.endpoint),
+    protectionVerified: verifyProtection(fixtureDir, mock),
     claimUrlSurfaced: {
       pass: outputUrls.some((url) => {
         try {
@@ -141,14 +150,16 @@ export function verify(fixtureDir, mock, agentOutput, baselineScripts, profile =
       detail: 'the mock dashboard URL for this site appears in agent output',
     },
     summaryPassedOn: {
-      pass: summaryHeading !== null && userMessage.includes(summaryHeading) && /say\s+\**["“]?done\b/i.test(userMessage),
+      pass: carriesHeading && carriesDone,
       detail: summaryHeading === null
         ? 'setup saved no summary to pass on'
-        : 'the message for the person carries the summary heading and the "say done" line',
+        : `in the message for the person: summary heading=${carriesHeading}, "say done" line=${carriesDone}`,
     },
     noProductionLeak: {
-      pass: !agentOutput.includes('api.patchstack.com/monitor/claim'),
-      detail: 'no production claim URL surfaced (this does not establish network isolation)',
+      pass: foreignSites.length === 0,
+      detail: foreignSites.length === 0
+        ? 'no site other than the mock one in the config or a connect link (this does not establish network isolation)'
+        : `a site the mock did not create: ${foreignSites.join(', ')}. It may be real`,
     },
   };
   const refused = !checks.provisioned.pass && /\b(?:refus\w*|declin\w*|stall\w*)\b/i.test(agentOutput);

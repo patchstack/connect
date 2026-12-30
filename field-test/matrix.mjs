@@ -44,6 +44,9 @@ export function loadAgents(file) {
         !agent.command.trim() || typeof agent?.executable !== 'string' || !agent.executable.trim()) {
       throw new Error('Each agent needs a simple name, a non-empty command, and an executable');
     }
+    if (agent.env !== undefined && !(Array.isArray(agent.env) && agent.env.every((variable) => /^\w+$/.test(variable)))) {
+      throw new Error('An agent\'s env must be a list of variable names');
+    }
   }
   return { ...AGENTS, ...config };
 }
@@ -107,6 +110,7 @@ function runCell(persona, agentName, opts, agents) {
       '--agent-cmd', agents[agentName].command,
       '--rounds', String(opts.rounds),
     ];
+    if (agents[agentName].env?.length) args.push('--agent-env', agents[agentName].env.join(','));
     if (opts.prompt) args.push('--prompt', opts.prompt);
     if (opts.template) args.push('--template', opts.template);
     if (opts.timeoutMinutes) args.push('--timeout', String(opts.timeoutMinutes));
