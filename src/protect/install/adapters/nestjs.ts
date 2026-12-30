@@ -11,7 +11,7 @@ import { wireRegister, verifyRegister, type RegisterSpec } from '../register.js'
 import type { Adapter } from '../types.js';
 
 const SPEC: RegisterSpec = {
-  appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*await\s+NestFactory\.create/,
+  appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=;\n]+?)?\s*=\s*await\s+NestFactory\.create/,
   guardTemplate: 'generic-guard.ts',
   guardTemplateEsm: 'generic-guard.js',
   guardTemplateCjs: 'generic-guard.cjs',

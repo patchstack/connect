@@ -189,7 +189,7 @@ function verify(cwd: string): VerifyResult {
 }
 
 const SPEC: RegisterSpec = {
-  appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*express\(\)/,
+  appRe: /(?:const|let|var)\s+([A-Za-z_$][\w$]*)(?:\s*:\s*[^=;\n]+?)?\s*=\s*express\(\)/,
   guardTemplate: 'express-guard.ts',
   guardTemplateEsm: 'express-guard.js',
   guardTemplateCjs: 'express-guard.cjs',

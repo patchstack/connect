@@ -38,6 +38,20 @@ describe('Express adapter', () => {
     }
   });
 
+  it('recognises an app whose variable has a type: const app: Express = express()', () => {
+    const dir = expressApp();
+    try {
+      writeFileSync(path.join(dir, 'src/server.ts'), "import express, { type Express } from 'express';\nconst app: Express = express();\napp.use(express.json());\napp.listen(3000);\n");
+      const res: any = runProtect(dir);
+      expect(res.status).toBe('wired');
+      expect(res.adapter).toBe('express');
+      expect(read(dir, 'src/server.ts')).toContain('app.use(patchstackMiddleware);');
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent (re-run does not duplicate the middleware)', () => {
     const dir = expressApp();
     try {
@@ -465,6 +479,18 @@ describe('Fastify adapter', () => {
     writeFileSync(path.join(dir, 'src/server.ts'), "import Fastify from 'fastify';\nconst app = fastify();\napp.listen({ port: 3000 });\n");
     return dir;
   }
+
+  it('recognises an app whose variable has a type: const app: FastifyInstance = Fastify()', () => {
+    const dir = fastifyApp();
+    try {
+      writeFileSync(path.join(dir, 'src/server.ts'), "import Fastify, { type FastifyInstance } from 'fastify';\nconst app: FastifyInstance = Fastify();\napp.listen({ port: 3000 });\n");
+      expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'fastify' });
+      expect(read(dir, 'src/server.ts')).toContain('app.register(patchstackFastify);');
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   it('recognises an app made by calling the required module: require(\'fastify\')()', () => {
     const dir = tmp('ps-fastify-require-');
