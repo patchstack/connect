@@ -110,3 +110,41 @@ describe('the Fetch guard and a declared charset', () => {
     });
   });
 });
+
+describe('the Fetch guard on multipart bodies', () => {
+  it('does not refuse a multipart body for a charset on its type, nor an empty charset', async () => {
+    const screen = await guard();
+    const form = '--B\r\nContent-Disposition: form-data; name="label"\r\n\r\nok\r\n--B--\r\n';
+    expect(await screen(nextRequest('http://app.test/api/echo', post('multipart/form-data; boundary=B; charset=Shift_JIS', form)))).toBeNull();
+    expect(await screen(nextRequest('http://app.test/api/echo', post('application/json; charset=', json('ok'))))).toBeNull();
+    expect(await screen(nextRequest('http://app.test/api/echo', post('application/json; charset=""', json('ok'))))).toBeNull();
+  });
+
+  // Crafted 1 MiB bodies, each read well inside the time an ordinary body of that size takes.
+  const MiB = 1024 * 1024;
+  const fill = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+  const part = (headers: string, value = 'v') => `--B\r\n${headers}\r\n\r\n${value}\r\n`;
+  const field = 'Content-Disposition: form-data; name="label"';
+  it.each([
+    ['content-type: repeated', fill('content-type:', MiB)],
+    ['a part header of content-type: repeated', part(`${field}\r\n${fill('content-type:', MiB - 4096)}`)],
+    ['charset repeated', part(`${field}\r\nContent-Type: text/plain; ${fill('charset=', MiB - 4096)}`)],
+    ['a long fold', part(`${field}\r\nContent-Type: text/plain; charset=koi8-r${fill('\r\n x', MiB - 4096)}`)],
+    ['spaces, semicolons and quotes', part(`${field}\r\nContent-Type: text/plain; charset=${fill(' ;"', MiB - 4096)}`)],
+    ['many parts that declare a charset', fill(part(`${field}\r\nContent-Type: text/plain; charset=utf-16le`, 'x'), MiB - 4096)],
+    ['a part with many Content-Type headers', part(`${field}\r\n${fill('Content-Type: text/plain; charset=koi8-r\r\n', MiB - 4096).replace(/\r\n[^\r\n]*$/, '')}`)],
+    ['a part with thousands of names and a koi8-r charset', part(`Content-Disposition: form-data${Array.from({ length: 5000 }, (_, i) => `; name="n${i}"`).join('')}\r\nContent-Type: text/plain; charset=koi8-r`, fill('abcdefgh', 900 * 1024))],
+  ])('reads %s in linear time', async (_name, body) => {
+    for (const maxBodyBytes of [undefined, 8 * MiB]) {
+      const protection = await createProtection({ rules, mode: 'block', reportManifest: false, maxBodyBytes } as any);
+      const started = Date.now();
+      await protection.fetchGuard()(new Request('http://app.test/', post('multipart/form-data; boundary=B', `${body}--B--\r\n`)));
+      expect(Date.now() - started).toBeLessThan(3000);
+    }
+  });
+  it('reads a form full of numeric character references in linear time', async () => {
+    const started = Date.now();
+    await (await guard())(new Request('http://app.test/', post('application/x-www-form-urlencoded; charset=iso-8859-1', `label=${fill('%26%23109%3B', MiB)}`)));
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+});

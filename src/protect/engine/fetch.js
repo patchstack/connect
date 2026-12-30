@@ -13,7 +13,7 @@ import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
-import { bodyReadings, charsetParameters, declaredCharsets } from './charset.js';
+import { bodyReadings, declaredCharsets } from './charset.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
 // (fail-open) rather than buffered into memory — matches the node adapter's maxBodyBytes.
@@ -350,19 +350,26 @@ function collectParts(rawBody, boundary, collector, onlyNew, partCharsets = fals
     const sep = /\r?\n\r?\n/.exec(part);
     if (!sep) continue;
     const rawHeaders = part.slice(0, sep.index);
+    // A bounded number of names per part, as the parsers pick them: busboy reads the first Content-Disposition
+    // header and its first `name`, @fastify/busboy that header's last `name`, Request.formData() the last
+    // header. The first and last header are read, and the first and last name of each.
+    const headers = [...rawHeaders.matchAll(CONTENT_DISPOSITION)];
     const names = new Set();
     let filename;
     let asField = false;
-    for (const match of rawHeaders.matchAll(CONTENT_DISPOSITION)) {
+    for (const match of new Set([headers[0], headers[headers.length - 1]])) {
+      if (match === undefined) continue;
       const folded = match[1];
       // busboy and the dicer-based parsers unfold by dropping the line end; a parser that does not fold
       // reads the first line alone. The names of both readings are kept.
       const unfolded = folded.replace(/\r?\n(?=[ \t])/g, '');
-      const fields = dispositionFields(unfolded);
-      if (unfolded !== folded) fields.names.push(...dispositionFields(folded.split(/\r?\n/, 1)[0]).names);
-      for (const name of fields.names) names.add(name);
-      if (fields.filename === undefined) asField = true;
-      else filename ??= fields.filename;
+      const readings = [dispositionFields(unfolded)];
+      if (unfolded !== folded) readings.push(dispositionFields(folded.split(/\r?\n/, 1)[0]));
+      for (const fields of readings) {
+        if (fields.names.length > 0) names.add(fields.names[0]).add(fields.names[fields.names.length - 1]);
+      }
+      if (readings[0].filename === undefined) asField = true;
+      else filename ??= readings[0].filename;
     }
     if (names.size === 0) continue;
     const content = part.slice(sep.index + sep[0].length).replace(/\r?\n$/, '');

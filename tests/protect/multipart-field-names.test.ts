@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { createProtection } from '../../src/protect/runtime.js';
-import { dispositionFields, parseMultipart } from '../../src/protect/engine/fetch.js';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { dispositionFields, fromFetchRequest, parseMultipart } from '../../src/protect/engine/fetch.js';
+import { createNodeMiddleware } from '../../src/protect/engine/node.js';
 
 /**
  * A multipart part is filed under the field name its Content-Disposition declares — read as the
@@ -103,10 +106,11 @@ describe('parsing a hostile body', () => {
     expect(large / Math.max(small, 0.5)).toBeLessThan(24);
   });
 
-  it('files the part under every name, with its metadata read once', () => {
+  it('files the part under the first and last name, with its metadata read once', () => {
     const { files } = parseMultipart(hostile(50), BOUNDARY);
 
-    expect(Object.keys(files)).toHaveLength(50);
+    // A bounded number of names per part: the first and last of a header, as the parsers pick them.
+    expect(Object.keys(files).sort()).toEqual(['f0', 'f49']);
     expect(files.f0).toMatchObject({ filename: 'a.txt', type: 'text/plain' });
     expect(files.f49).toBe(files.f0);
   });
@@ -135,5 +139,38 @@ describe('a rule on an upload field', () => {
       expect((await send(disposition))?.status, disposition).toBe(403);
     }
     expect(await send('form-data; name="cmd"; filename="a.png"')).toBeNull();
+  });
+});
+
+describe('a bounded number of names per part', () => {
+  const names = 5000;
+  const many = body(part(`form-data${Array.from({ length: names }, (_, i) => `; name="n${i}"`).join('')}`, 'value'));
+  const twoHeaders = `--${BOUNDARY}\r\nContent-Disposition: form-data; name="a"; name="b"\r\nContent-Disposition: form-data; name="c"; name="d"; name="e"\r\n\r\nvalue\r\n--${BOUNDARY}--\r\n`;
+
+  it('files a part under the first and last name of its first and last Content-Disposition header', () => {
+    expect(Object.keys(parseMultipart(many, BOUNDARY).body).sort()).toEqual(['n0', `n${names - 1}`]);
+    expect(Object.keys(parseMultipart(twoHeaders, BOUNDARY).body).sort()).toEqual(['a', 'b', 'c', 'e']);
+  });
+
+  it('shapes as many fields on the Fetch path and on the Node path', async () => {
+    const request = () => new Request('http://app.test/', { method: 'POST', headers: { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` }, body: many });
+    expect(Object.keys((await fromFetchRequest(request())).body)).toHaveLength(2);
+    // Every reading the Node guard evaluates, the part-charset one included, carries the same two names.
+    const seen: number[] = [];
+    const engine = { evaluate: (shaped: any) => (seen.push(Object.keys(shaped.body).length), { blocked: false }) };
+    const guard = createNodeMiddleware(engine as any);
+    const server = createServer((req, res) => guard(req, res, () => res.end('ok')));
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const withCharset = many.replace('\r\n\r\nvalue', '\r\nContent-Type: text/plain; charset=koi8-r\r\n\r\nvalue');
+      for (const sent of [many, withCharset]) {
+        await (await fetch(`http://127.0.0.1:${port}/`, { method: 'POST', headers: { 'content-type': `multipart/form-data; boundary=${BOUNDARY}` }, body: sent })).text();
+      }
+    } finally {
+      server.close();
+    }
+    expect(seen.length).toBeGreaterThanOrEqual(3);
+    expect(seen.every((count) => count === 2)).toBe(true);
   });
 });
