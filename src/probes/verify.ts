@@ -316,6 +316,9 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     const dependencies = Object.keys((JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { dependencies?: Record<string, string> }).dependencies ?? {})
       .filter((name) => !ALWAYS_EXCLUDED.includes(name));
     for (const part of entryFiles(fs, path, file)) {
+      // The server Next.js writes for standalone output holds the app's config on one long line, and loads the
+      // build and node_modules beside it.
+      if (part.entry && part.text.includes('__NEXT_PRIVATE_STANDALONE_CONFIG')) return null;
       const at = relative(dir, part.file).split('\\').join('/');
       // A quoted `./node_modules/…` is webpack's module id only in webpack's output: an app serves such paths too.
       const webpack = part.text.includes('__webpack_');

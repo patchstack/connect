@@ -686,8 +686,8 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       chunk(`import { shout } from 'tiny-dep';\nexport const app = () => shout('./node_modules/tiny-dep/index.js');\n${table}`);
       expect(verifyProbes(dir).entryBundle).toBeUndefined();
       expect(cli(['probes', 'verify', dir]).status).toBe(0);
-      // Next.js writes a path in a cache folder into its standalone server.
-      writeFileSync(join(dir, 'dist', 'server.js'), 'const config = { alias: "./node_modules/.cache/patchstack-probes/stub.mjs", __webpack_: 1 };\n');
+      // Nor is the server Next.js writes for standalone output, with the app's config on one line.
+      writeFileSync(join(dir, 'dist', 'server.js'), `const nextConfig = {"alias":"./node_modules/.cache/patchstack-probes/stub.mjs"${',"a":1'.repeat(500)}};\nprocess.env.__NEXT_PRIVATE_STANDALONE_CONFIG = JSON.stringify(nextConfig);\n`);
       expect(verifyProbes(dir).entryBundle).toBeUndefined();
     } finally {
       remove();
