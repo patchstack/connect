@@ -449,7 +449,7 @@ start script runs a bundle outside node_modules (`node dist/server.cjs`) whose b
 dependencies inside it (esbuild's `// node_modules/…` comments, webpack's module ids; minified output has
 none), that bundle must carry probes too, since the server runs it and not node_modules: otherwise
 `probes verify` exits 1, with or without `--runtime`. So must a bundle that inlines the guard or the
-canary. The local files that entry loads (`import`, `import()`, `require` with a relative path) are read
+canary, unless it imports Connect and the app's dependencies from node_modules (tsup's default). The local files that entry loads (`import`, `import()`, `require` with a relative path) are read
 with it, as a bundler that splits its output leaves the dependency code in chunks beside a small entry. Each
 file whose notes place dependency functions in it is judged by its own probes and named where it has none,
 as one built apart without the plugin has none; not where the app's `probes instrument` step names only some packages. A file loaded only under another

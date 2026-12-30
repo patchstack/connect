@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, write
 import { join } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
-import { instrumentOnDisk } from '../../src/probes/disk.js';
+import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { probeVerifyPassed, readZip, verifyProbes } from '../../src/probes/verify.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
@@ -714,6 +714,29 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       expect(run.status).toBe(1);
       await build('query.cjs', true);
       expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/server.cjs', instrumented: true });
+    } finally {
+      remove();
+    }
+  });
+
+  it('passes a build that bundles only the app\'s own code and guard, and leaves packages external', async () => {
+    const { dir, remove } = scratchDir('verify-packages-external');
+    try {
+      const esbuild = await import('esbuild');
+      app(dir, GUARD_INLINED);
+      instrumentOnDisk(dir, {});
+      withScripts(dir, { build: 'tsup', start: 'node dist/server.mjs' });
+      const build = (external: Record<string, unknown>) => esbuild.build({ entryPoints: [join(dir, 'server.mjs')], bundle: true, platform: 'node', format: 'esm', outfile: join(dir, 'dist', 'server.mjs'), absWorkingDir: dir, logLevel: 'silent', legalComments: 'none', ...external });
+      await build({ packages: 'external' });
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      // Connect alone left out: the dependencies are in it.
+      for (const minifyWhitespace of [false, true]) {
+        restoreOnDisk(dir);
+        await build({ external: ['@patchstack/connect'], minifyWhitespace });
+        instrumentOnDisk(dir, {});
+        expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      }
     } finally {
       remove();
     }

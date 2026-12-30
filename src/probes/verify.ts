@@ -313,6 +313,9 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     // The first file that names packages it bundles, that inlines the guard, or that has no notes to read.
     let noted: string | null = null;
     let inlined: string | null = null;
+    // One that inlines the guard but imports Connect: a bundler that leaves packages external (tsup's default)
+    // where the app's dependencies are imported too.
+    let guardOnly: string | null = null;
     let unnoted: string | null = null;
     // A large file the entry loads, which may be the app's own (a data table, a generated client): only
     // where no file here imports one of the app's dependencies, which a bundle would hold.
@@ -333,7 +336,8 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
       for (const name of found) packages.add(name);
       if (found.length > 0) noted ??= at;
       // A guard or canary inlined in it: the bundle carries its dependencies too.
-      if (part.text.includes(CANARY_FUNCTION) || INLINED_RULES.test(part.text)) inlined ??= at;
+      if (part.text.includes(CANARY_FUNCTION) || (INLINED_RULES.test(part.text) && !CONNECT_IMPORT.test(part.text))) inlined ??= at;
+      else if (INLINED_RULES.test(part.text)) guardOnly ??= at;
       if ((part.entry ? UNNOTED_BUNDLE : BUNDLER_RUNTIME).test(part.text)) unnoted ??= at;
       else if (!part.entry && part.size >= CHUNK_SIZE && (LONG_LINE.test(part.text) || BUILD_OUTPUT.test(at))) large ??= at;
       imports.add(part);
@@ -343,6 +347,7 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
       if (noProbes.length > 0) bare = { file: at, packages: noProbes.sort() };
     }
     if (registered && bare !== null && !narrowStep(manifest)) return { ...bare, instrumented: false, ...(bare.file === rel ? {} : { chunk: true as const }) };
+    if (!imports.external()) inlined ??= guardOnly;
     const bundle = noted ?? inlined ?? unnoted ?? (imports.external() ? null : large);
     if (bundle === null) return !registered && imports.unseen() ? { file: rel, packages: [], instrumented: false, unreadable: true, unseen: true } : null;
     return {
