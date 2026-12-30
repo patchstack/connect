@@ -24,7 +24,7 @@ import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
+import { bodyTextOf, fromNodeRequest, readRequestBody, replayRequestBody } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
@@ -2450,7 +2450,8 @@ export async function createProtection(options = {}) {
 
     // Node / Connect middleware — buffers the body itself (request phase). Register it BEFORE any body
     // parser: it reads the request stream, and exposes what it read as `req.body` so a parser is not
-    // also needed. (`.express()` is the other way round — it reads a body somebody else parsed.)
+    // also needed; a parser after it reads the same bytes. (`.express()` is the other way round — it
+    // reads a body somebody else parsed.)
     // Pass { screenResponses: true } to also screen the outgoing response (buffers it).
     node(nodeOptions = {}) {
       const inspectBody = nodeOptions.inspectBody !== false;
@@ -2479,6 +2480,9 @@ export async function createProtection(options = {}) {
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
+          // What reads the request after the guard (a body parser, a handler piping it) reads the same
+          // bytes. A body past the cap was not kept whole, and is not handed on.
+          if (!read.overflow && !read.failed) replayRequestBody(req, read.raw);
           screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
         });
       });

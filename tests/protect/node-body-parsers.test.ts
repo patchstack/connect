@@ -1,0 +1,89 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
+import { gzipSync } from 'node:zlib';
+import express5 from 'express';
+import express4 from 'express4';
+import { createProtection } from '../../src/protect/runtime.js';
+
+// The Node guard reads the request stream to screen the body. A parser or handler after it still has to get
+// the body: Express 4's body-parser 1.x refused a stream already read ("stream is not readable"), and a
+// parser of another type than the guard's own parse (text, raw) needs the bytes, not the guard's object.
+const rules = {
+  firewall: [{ id: 'b', rule_v2: [{ parameter: 'post.title', match: { type: 'contains', value: 'blockme' } }] }],
+  whitelists: [],
+  whitelist_keys: {},
+};
+
+const servers: Server[] = [];
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))));
+});
+
+async function serve(app: any): Promise<string> {
+  const server = createServer(app);
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+const echo = (req: any, res: any) => res.json({ type: Buffer.isBuffer(req.body) ? 'buffer' : typeof req.body, body: Buffer.isBuffer(req.body) ? req.body.toString() : req.body });
+
+describe.each([
+  ['Express 4', express4 as any],
+  ['Express 5', express5 as any],
+])('the Node guard ahead of a body parser, on %s', (_name, express) => {
+  async function app(parser: any) {
+    const protection = await createProtection({ rules, mode: 'block' });
+    const instance = express();
+    instance.use(protection.node());
+    instance.use(parser);
+    instance.post('/', echo);
+    return serve(instance);
+  }
+
+  it('lets express.json() parse the body after it', async () => {
+    const base = await app(express.json());
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'ok', n: 1 }) });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ type: 'object', body: { title: 'ok', n: 1 } });
+  });
+
+  it('hands a compressed body on as it was sent, for the parser to decode', async () => {
+    const base = await app(express.json());
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json', 'content-encoding': 'gzip' }, body: gzipSync('{"title":"ok"}') });
+    expect(await response.json()).toEqual({ type: 'object', body: { title: 'ok' } });
+  });
+
+  it('still blocks a match before the parser', async () => {
+    const base = await app(express.json());
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'blockme' }) });
+    expect(response.status).toBe(403);
+  });
+
+  it('gives express.urlencoded(), express.text() and express.raw() the body as they parse it', async () => {
+    const form = await app(express.urlencoded({ extended: true }));
+    expect(await (await fetch(form, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'title=ok&a[b]=c' })).json())
+      .toEqual({ type: 'object', body: { title: 'ok', a: { b: 'c' } } });
+    const text = await app(express.text());
+    expect(await (await fetch(text, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: 'title=ok' })).json())
+      .toEqual({ type: 'string', body: 'title=ok' });
+    const raw = await app(express.raw({ type: 'application/octet-stream' }));
+    expect(await (await fetch(raw, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: 'bytes' })).json())
+      .toEqual({ type: 'buffer', body: 'bytes' });
+  });
+
+  it('lets a handler that pipes the request read the body', async () => {
+    const protection = await createProtection({ rules, mode: 'block' });
+    const instance = express();
+    instance.use(protection.node());
+    instance.post('/', (req: any, res: any) => {
+      const chunks: Buffer[] = [];
+      req.pipe(new Writable({ write(chunk, _encoding, done) { chunks.push(chunk); done(); }, final(done) { res.end(Buffer.concat(chunks)); done(); } }));
+    });
+    const base = await serve(instance);
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"title":"ok"}' });
+    expect(await response.text()).toBe('{"title":"ok"}');
+  });
+});
