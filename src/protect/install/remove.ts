@@ -186,9 +186,12 @@ function compiledGuardOnly(dir: string): boolean {
   }
 }
 
-/** The digests of the rules files `protect` ships, for a file an earlier release wrote without a record. */
+/** The digest of the rules.json that releases up to 0.6.3 shipped: they wrote it without a record. */
+const UNRECORDED_RULES = '3eab9d25fd1cf018d146b7b824fec409e018cffeb2bf81b657ffb0daabf840eb';
+
+/** The digests of the rules files `protect` ships or shipped, for a file an earlier release wrote without a record. */
 function shippedRulesDigests(): Set<string> {
-  return new Set(['rules.json', 'demo-rules.json'].map((name) => rulesDigest(read(join(templatesDir(), name)))).filter((digest) => digest !== null));
+  return new Set([UNRECORDED_RULES, ...['rules.json', 'demo-rules.json'].map((name) => rulesDigest(read(join(templatesDir(), name)))).filter((digest) => digest !== null)]);
 }
 
 /**
