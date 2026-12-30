@@ -719,6 +719,40 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
     }
   });
 
+  it('passes a chunk without probes where the plugin was told to leave its packages out', async () => {
+    const { dir, remove } = scratchDir('verify-narrowed-plugin');
+    try {
+      const esbuild = await import('esbuild');
+      app(dir, GUARD_BESIDE);
+      cpSync(join(dir, 'node_modules', 'tiny-dep'), join(dir, 'node_modules', 'left-out'), { recursive: true });
+      writeFileSync(join(dir, 'node_modules', 'left-out', 'package.json'), JSON.stringify({ name: 'left-out', version: '1.0.0', main: 'index.js' }));
+      withScripts(dir, { build: 'node build.mjs', start: 'node release/server.js' });
+      writeFileSync(join(dir, 'server.mjs'), "import './patchstack/guard.mjs';\nimport { shout } from 'tiny-dep';\nconst { ask } = await import('./query.mjs');\nconsole.log(shout(ask('ok')));\n");
+      writeFileSync(join(dir, 'query.mjs'), "import { shout } from 'left-out';\nexport const ask = (text) => shout(text);\n");
+      const build = (options: object) => esbuild.build({
+        entryPoints: [join(dir, 'server.mjs')], bundle: true, splitting: true, platform: 'node', format: 'esm', outdir: join(dir, 'release'), chunkNames: 'chunks/[name]-[hash]',
+        absWorkingDir: dir, logLevel: 'silent', external: ['typescript', '@patchstack/connect/*', './patchstack/*'], plugins: [patchstackProbesEsbuild(options) as never],
+      });
+      for (const options of [{ exclude: ['left-out'] }, { include: ['tiny-dep'] }]) {
+        restoreOnDisk(dir);
+        rmSync(join(dir, 'release'), { recursive: true, force: true });
+        await build(options);
+        cpSync(join(dir, 'patchstack'), join(dir, 'release', 'patchstack'), { recursive: true });
+        instrumentOnDisk(dir, {});
+        expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/server.js', instrumented: true });
+        expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      }
+      // A map that does not say so, as an older version writes it, leaves the chunk to be judged by its probes.
+      const map = join(dir, 'release', 'patchstack-probes.json');
+      const { narrowed, ...older } = JSON.parse(readFileSync(map, 'utf8'));
+      expect(narrowed).toBe(true);
+      writeFileSync(map, JSON.stringify(older));
+      expect(verifyProbes(dir).entryBundle).toMatchObject({ packages: ['left-out'], instrumented: false, chunk: true });
+    } finally {
+      remove();
+    }
+  });
+
   it('passes a build that bundles only the app\'s own code and guard, and leaves packages external', async () => {
     const { dir, remove } = scratchDir('verify-packages-external');
     try {

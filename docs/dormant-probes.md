@@ -148,7 +148,9 @@ The probe names and fingerprints go in the build's probe map, `patchstack-probes
 server output (version 2: `modules`, by file key, each with `prefix`, `returnProbes`, `names`,
 `fingerprints` and `skipped`, the functions left without a probe as `{ name, reason }` with `reason`
 `trivial`, `asm`, `source-read`, `export-form` (a function of a CommonJS export form Node reads as text), `own-arguments`, `server-function`, `async-rest` or `async-types`). The runtime finds it by looking beside the bundle and in up to six folders
-above it, or takes it from `probes: { manifest }`. Edge builds, the webpack loader used without its plugin
+above it, or takes it from `probes: { manifest }`. `narrowed: true` in it says that the build's options leave
+packages without probes (`include`, `exclude`), so that `probes verify` and the self-test do not count a
+chunk without them as a fault. Edge builds, the webpack loader used without its plugin
 and the load-time hooks keep the names in the code instead, since there is no file to read beside them.
 Browser builds get no probe map.
 
@@ -454,7 +456,7 @@ none), that bundle must carry probes too, since the server runs it and not node_
 canary, unless it imports Connect and the app's dependencies from node_modules (tsup's default). The local files that entry loads (`import`, `import()`, `require` with a relative path) are read
 with it, as a bundler that splits its output leaves the dependency code in chunks beside a small entry. Each
 file whose notes place dependency functions in it is judged by its own probes and named where it has none,
-as one built apart without the plugin has none; not where the app's `probes instrument` step names only some packages. A file loaded only under another
+as one built apart without the plugin has none; not where the app's `probes instrument` step or the build plugin's options (`narrowed` in the probe map) name only some packages. A file loaded only under another
 `NODE_ENV` (`if (process.env.NODE_ENV === 'development') require('./preview.cjs')`) is left out: the value is the one
 the start script sets, else the environment's. One behind any other condition counts, as production may load it. A bundle with no notes to read (minified or webpack production output, or a compiled executable
 the start script runs, as `bun build --compile` makes) and no probes is a `?`

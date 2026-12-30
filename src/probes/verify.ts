@@ -19,7 +19,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
-import { BUNDLER_RUNTIME, dependencyImports, entryFiles, LONG_LINE, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
+import { BUNDLER_RUNTIME, dependencyImports, entryFiles, LONG_LINE, narrowedBuild, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
@@ -322,6 +322,7 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     let large: string | null = null;
     const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
     const imports = dependencyImports(path, isBuiltin, dir, manifest);
+    const narrow = narrowStep(manifest);
     // The first file with dependency code and no probes of its own: another file's say nothing about it.
     let bare: { file: string; packages: string[] } | null = null;
     for (const part of entryFiles(fs, path, file, startNodeEnv(dir))) {
@@ -343,10 +344,10 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
       imports.add(part);
       const own = [...part.text.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
       registered ||= own;
-      const noProbes: string[] = own || bare !== null ? [] : notedPackages(part.text);
-      if (noProbes.length > 0) bare = { file: at, packages: noProbes.sort() };
+      const noProbes: string[] = own || narrow || bare !== null ? [] : notedPackages(part.text);
+      if (noProbes.length > 0 && !narrowedBuild(fs, path, part.file)) bare = { file: at, packages: noProbes.sort() };
     }
-    if (registered && bare !== null && !narrowStep(manifest)) return { ...bare, instrumented: false, ...(bare.file === rel ? {} : { chunk: true as const }) };
+    if (registered && bare !== null) return { ...bare, instrumented: false, ...(bare.file === rel ? {} : { chunk: true as const }) };
     if (!imports.external()) inlined ??= guardOnly;
     const bundle = noted ?? inlined ?? unnoted ?? (imports.external() ? null : large);
     if (bundle === null) return !registered && imports.unseen() ? { file: rel, packages: [], instrumented: false, unreadable: true, unseen: true } : null;

@@ -2,6 +2,8 @@
 // specifier, a dynamic import() and require included. A bundler that splits its output leaves a small entry
 // and puts the dependency code in chunks beside it, so what the entry holds says nothing about them.
 
+import { PROBE_MAP_FILE } from './core.js';
+
 const SPECIFIER = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`](\.\.?\/[^"'`\n]+)["'`]/g;
 /** What an `if` on NODE_ENV and nothing else guards, up to a specifier: its one statement, or its block so far. */
 const NODE_ENV_IF = /[\n;{}][ \t]*if\s*\(\s*process\.env\.NODE_ENV\s*(===?|!==?)\s*["'](\w+)["']\s*\)\s*(?:\{[^{}]*|[^;{}\n]*)$/;
@@ -128,6 +130,22 @@ export function notedPackages(text) {
     if (PROBE_WORTHY.test(text.slice(start.index + start[0].length, starts[i + 1]?.index))) names.add(name);
   });
   return [...names];
+}
+
+/**
+ * Whether the build that wrote `file` was told to leave packages without probes: the nearest probe map, in its
+ * folder or up to five above it (as the runtime looks), says so. One an older version wrote says nothing.
+ */
+export function narrowedBuild(fs, path, file) {
+  let dir = path.dirname(file);
+  for (let i = 0; i < 6; i++, dir = path.dirname(dir)) {
+    try {
+      return JSON.parse(fs.readFileSync(path.join(dir, PROBE_MAP_FILE), 'utf8'))?.narrowed === true;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') return false;
+    }
+  }
+  return false;
 }
 
 /** Whether the app's `probes instrument` step names fewer packages than all, so that code without probes can be meant. */

@@ -175,6 +175,12 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     expect(two('/***/ "./own.js":\n/***/ ((module, exports, __webpack_require__) => {\nconst qs = __webpack_require__(/*! qs */ "./node_modules/qs/lib/index.js"); exports.f = function (s) { return qs.parse(s); };\n/***/ })\n')).toBeNull();
     expect(two(webpack('module.exports = { a: 1 };'))).toBeNull();
     expect(two(webpack('module.exports = function (str) { return decode(str); };'))).toBe('query.js');
+    // So may the build plugin's options: the probe map beside the build, or above its chunks, says so.
+    for (const [text, expected] of [['{"version":2,"narrowed":true,"modules":{}}', null], ['{"version":2,"modules":{}}', 'query.js'], ['{', 'query.js']] as const) {
+      expect(start({
+        'package.json': '{"dependencies":{"qs":"6"}}', 'dist/server.js': `${FLAG}\nrequire('./chunks/query.js');\n`, 'dist/chunks/query.js': query, 'dist/patchstack-probes.json': text,
+      }, 'dist/server.js')).toBe(expected);
+    }
     // A step that names some packages leaves the others without probes on purpose.
     expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"hono\\""}}')).toBeNull();
     expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"*,profile:hono\\" --best-effort"}}')).toBe('query.js');

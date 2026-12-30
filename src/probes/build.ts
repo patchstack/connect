@@ -123,6 +123,8 @@ export interface ProbeMap {
   transform: number;
   /** Which source decided the advisory list the build used (see advisory-list.ts), where it was looked up. */
   advisoryList?: AdvisoryListSource;
+  /** Set where the build's options leave packages without probes (`include`, `exclude`): a chunk with none is no fault then. */
+  narrowed?: true;
   modules: Record<string, ProbeMapModule>;
 }
 
@@ -233,6 +235,13 @@ export class ProbeBuildSession {
     this.patches = patchSiteFilter(options.patchSites, advisories);
   }
 
+  /** Whether the options, or the target's default set, name fewer packages than all. */
+  private get narrowed(): boolean {
+    const { include, exclude } = this.options;
+    const all = include === undefined || include.includes('*');
+    return !all || (exclude?.some((entry) => entry !== '*') ?? false) || (include !== '*' && this.target === 'edge' && !edgeAllDependencies(this.options));
+  }
+
   /** Where names travel for this target. */
   get names(): 'inline' | 'manifest' {
     return this.options.names ?? (this.target === 'node' ? 'manifest' : 'inline');
@@ -324,7 +333,7 @@ export class ProbeBuildSession {
     const modules: Record<string, ProbeMapModule> = {};
     for (const key of [...this.modules.keys()].sort()) modules[key] = this.modules.get(key)!;
     const source = this.options.advisoryList?.source;
-    return { version: 2, transform: TRANSFORM_VERSION, ...(source ? { advisoryList: source } : {}), modules };
+    return { version: 2, transform: TRANSFORM_VERSION, ...(source ? { advisoryList: source } : {}), ...(this.narrowed ? { narrowed: true } : {}), modules };
   }
 
   /** The probe map's file name, or null: none asked for, nothing instrumented, or a browser build (its output is public). */

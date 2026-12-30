@@ -14,7 +14,7 @@
 // The canary has no probe rule of its own, and the result is kept for the process.
 import canaryModule from '@patchstack/connect/probe-canary';
 import { probesSwitchedOff } from './core.js';
-import { dependencyImports, entryFiles, narrowStep, notedPackages } from './entry-files.js';
+import { dependencyImports, entryFiles, narrowedBuild, narrowStep, notedPackages } from './entry-files.js';
 import { currentRegistry } from './stub.js';
 
 const RESULT = Symbol.for('@patchstack/connect.probeSelfTest');
@@ -145,7 +145,7 @@ export function uninstrumentedEntryBundle() {
         probed = true;
         continue;
       }
-      if (bare === null && !narrow && notedPackages(part.text).length > 0) bare = part.file;
+      if (bare === null && !narrow && notedPackages(part.text).length > 0 && !narrowedBuild(fs, path, part.file)) bare = part.file;
       if (probed) continue;
       imports.add(part);
       if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && !(dependencyProbes() && (!part.entry || imports.written()))))) bundle = part.file;
