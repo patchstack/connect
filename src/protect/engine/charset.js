@@ -161,3 +161,80 @@ function utf32(bytes, littleEndian) {
   if (i < bytes.length) out += '\ufffd';
   return out;
 }
+
+const MULTIPART = /^\s*multipart\/form-data\s*(?:;|$)/i;
+const URLENCODED = /^\s*application\/x-www-form-urlencoded\s*(?:;|$)/i;
+// A cheap gate for the part-charset reading; fieldValuesInCharset reads each part's headers.
+const PART_CHARSET = /charset/i;
+
+/**
+ * The texts a body parser could read from `bytes`, the screened prefix: `text` to shape the request from,
+ * `readings` to screen besides it, each `{ text, partCharsets }`, and `unreadCharset`, a declared charset
+ * no decoder here reads, or null.
+ *
+ * `text` is the body in its declared charset (the first `charset` parameter, as Express 5 reads it), or
+ * in UTF-8 with none; a leading byte-order mark is dropped, as the parsers drop it. `readings` holds the
+ * other texts that differ from it: the last `charset` parameter (Express 4), the other byte order of a
+ * `utf-16` or `utf-32` body that does not give one, and UTF-8, which is what a handler reading the bytes
+ * itself, or a parser after a header it cannot parse, decodes. A form body whose values hold numeric
+ * character references is read with them in place as well, as `qs` reads it with `interpretNumericEntities`.
+ * A multipart body whose parts declare a charset is read again from its bytes, each field in its part's
+ * charset. With no charset declared and none in the parts, `text` is the UTF-8 text and there are no
+ * readings.
+ */
+export function bodyReadings(bytes, utf8Text, contentType) {
+  const texts = [];
+  const add = (text) => {
+    if (!texts.includes(text)) texts.push(text);
+  };
+  let unreadCharset = null;
+  const utf8 = utf8Text.charCodeAt(0) === 0xfeff ? utf8Text.slice(1) : utf8Text;
+  const type = String(contentType ?? '');
+  // A multipart parser reads each part in its own charset and leaves a charset on the body's type unread, so
+  // one with no decoder here is not refused; a parser taking any type still reads the body in it.
+  const multipart = MULTIPART.test(type);
+  const labels = declaredCharsets(contentType);
+  for (const label of labels) {
+    // An empty charset parameter is read as UTF-8, as the parsers read it.
+    if (label.trim() === '' || isUtf8Charset(label)) {
+      add(utf8);
+      continue;
+    }
+    const decoded = decodeInCharset(bytes, label);
+    if (decoded === null) {
+      if (!multipart) unreadCharset ??= label;
+    } else decoded.forEach(add);
+  }
+  add(utf8);
+  if (URLENCODED.test(type)) {
+    for (const text of [...texts]) {
+      const referenced = withCharacterReferences(text);
+      if (referenced !== null) add(referenced);
+    }
+  }
+  const readings = texts.slice(1).map((text) => ({ text, partCharsets: false }));
+  if (MULTIPART.test(type) && PART_CHARSET.test(utf8)) readings.push({ text: latin1(bytes), partCharsets: true });
+  return { text: texts[0], readings, unreadCharset };
+}
+
+// A form body with each value's `&#NNN;` references read as the characters they name, as `qs` reads them
+// with `interpretNumericEntities`; null when no value holds one.
+function withCharacterReferences(text) {
+  if (!text.includes('#')) return null;
+  const out = new URLSearchParams();
+  let changed = false;
+  for (const [key, value] of new URLSearchParams(text)) {
+    const read = value.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(parseInt(code, 10)));
+    if (read !== value) changed = true;
+    out.append(key, read);
+  }
+  return changed ? out.toString() : null;
+}
+
+// The bytes as latin1, one character per byte. TextDecoder's `latin1` is windows-1252, which reads
+// 0x80-0x9F as other characters, so the characters are made here.
+function latin1(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return out;
+}

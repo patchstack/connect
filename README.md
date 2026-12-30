@@ -1505,6 +1505,15 @@ in a charset the guard does not read (`utf-7`; the multi-byte East Asian charset
 EUC-JP; or a name it does not know) is reported as a `body-charset` skip, and in block mode answered with 415 rather than
 passed on unscreened. A Shift_JIS, GBK, Big5, EUC-KR or EUC-JP body therefore gets 415 in block mode.
 
+The Fetch adapters (`fetch()`, `fetchGuard()`, and the Next.js middleware, proxy and route wrappers) screen the body in
+its declared charset as well as in UTF-8, read the same way: Next.js's Pages Router API routes parse a body in the
+charset it declares, while `request.text()`, `request.json()` and `request.formData()` read UTF-8. A body in a charset
+the guard does not read is reported as a `body-charset` skip. On Next.js, a JSON, form or text body in such a charset is
+also answered with 415 in block mode, whatever the path: a rewrite, a basePath or a locale prefix can send any path to
+an API route, and App Router's `text()` and `json()` cannot read such a body either. An application that reads those
+bytes itself, with `arrayBuffer()`, gets 415 for those charsets in block mode too. Other Fetch hosts only report the
+skip.
+
 `node()` hands the body on in the request stream: a body parser or handler after it reads the bytes as they were sent.
 A body over the byte limit is read only up to the limit, and the rest is left in the request for the next reader, so a
 large upload reaches its parser whole. Only the first `maxBodyBytes` of a body are screened; the rest reaches the

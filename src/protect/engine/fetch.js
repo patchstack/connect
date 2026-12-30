@@ -13,7 +13,7 @@ import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
-import { charsetParameters, declaredCharsets } from './charset.js';
+import { bodyReadings, charsetParameters, declaredCharsets } from './charset.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
 // (fail-open) rather than buffered into memory — matches the node adapter's maxBodyBytes.
@@ -40,9 +40,16 @@ export async function fromFetchRequest(request, options = {}) {
   let bodyInspectionSkip = null;
   let bodyEncoding = null;
   let receivedBody = null;
+  let readings = [];
+  let unreadCharset = null;
   if (method !== 'GET' && method !== 'HEAD') {
     const read = await readCappedText(request, maxBodyBytes, requestCodings(headers['content-encoding']));
     rawBody = read.text;
+    if (read.bytes) {
+      // The body in its declared charset as well as UTF-8: a host that parses it in that charset (Next's
+      // Pages Router API routes) reads text a UTF-8 read does not.
+      ({ text: rawBody, readings, unreadCharset } = bodyReadings(read.bytes, read.text, headers['content-type']));
+    }
     bodyInspectionSkip = read.skip;
     bodyEncoding = read.encoding ?? null;
     if (read.received !== undefined && read.received !== rawBody) receivedBody = read.received;
@@ -90,7 +97,8 @@ export async function fromFetchRequest(request, options = {}) {
     // drops, so prototype-pollution rules on `raw` are robust.
     _rawBody: rawBody,
     ...(bodyInspectionSkip === null ? {} : { _bodyInspectionSkip: bodyInspectionSkip }),
-    ...(bodyInspectionSkip === null || bodyEncoding === null ? {} : { _bodyEncoding: bodyEncoding })
+    ...(bodyInspectionSkip === null || bodyEncoding === null ? {} : { _bodyEncoding: bodyEncoding }),
+    ...(unreadCharset === null ? {} : { _bodyCharset: unreadCharset })
   };
   if (receivedBody !== null) {
     // A Fetch handler reads the bytes as they were sent, not decoded, so those are screened as well.
@@ -101,24 +109,49 @@ export async function fromFetchRequest(request, options = {}) {
     else asReceived[MULTIPART_PARTS] = received.parts;
     Object.defineProperty(shaped, AS_RECEIVED, { value: asReceived });
   }
-  return shaped;
+  return withReadings(shaped, readings);
 }
 
 /** The shape of a decoded request's body as it was received, when that differs from the decoded one. */
 export const AS_RECEIVED = Symbol('patchstack.asReceived');
 
+/** The other readings of a shaped request's body (in another charset, or another decoder's), each shaped as the request. */
+export const OTHER_READINGS = Symbol('patchstack.otherReadings');
+
 /**
- * Evaluate a shaped Fetch request: as decoded, then, unless that matched, as received. The skips both
- * evaluations reached are reported together.
+ * `shaped` with each of `readings` (`{ text, partCharsets }`, from `bodyReadings`) attached under
+ * `OTHER_READINGS`, shaped as the request with that body text.
  */
-export function evaluateFetchRequest(engine, shaped) {
-  const decoded = engine.evaluate(shaped);
-  const received = shaped?.[AS_RECEIVED];
-  if (decoded.blocked || !received) return decoded;
-  const asReceived = engine.evaluate(received);
-  const skips = [...new Set([...(decoded.skips ?? []), ...(asReceived.skips ?? [])])];
-  const result = asReceived.blocked ? asReceived : decoded;
-  return skips.length > 0 ? { ...result, skips } : result;
+export function withReadings(shaped, readings) {
+  if (!readings?.length) return shaped;
+  const contentType = shaped.headers?.['content-type'] || '';
+  const others = readings.map(({ text, partCharsets }) => {
+    const parsed = text ? parseBody(text, contentType, { partCharsets }) : { body: {}, files: undefined, parts: noPartsRecord(contentType) };
+    const reading = { ...shaped, body: parsed.body, files: parsed.files, _rawBody: text };
+    if (parsed.parts === undefined) delete reading[MULTIPART_PARTS];
+    else reading[MULTIPART_PARTS] = parsed.parts;
+    return reading;
+  });
+  Object.defineProperty(shaped, OTHER_READINGS, { value: others });
+  return shaped;
+}
+
+/**
+ * Evaluate a shaped request: as decoded, then, unless that matched, as received, then each other reading of
+ * its body, until one matches. The skips every evaluation reached are reported together.
+ */
+export function evaluateFetchRequest(engine, shaped, evaluateOptions) {
+  let result = engine.evaluate(shaped, evaluateOptions);
+  const others = [shaped?.[AS_RECEIVED], ...(shaped?.[OTHER_READINGS] ?? [])].filter(Boolean);
+  if (others.length === 0) return result;
+  const skips = new Set(result.skips ?? []);
+  for (const other of others) {
+    if (result.blocked) break;
+    const next = engine.evaluate(other, evaluateOptions);
+    for (const skip of next.skips ?? []) skips.add(skip);
+    if (next.blocked) result = next;
+  }
+  return skips.size > 0 ? { ...result, skips: [...skips] } : result;
 }
 
 // Read a bounded request-body prefix for inspection. The clone is cancelled as soon as the cap is
@@ -154,7 +187,8 @@ async function readCappedText(request, max, codings = []) {
         if (buffered >= max) {
           void reader.cancel().catch(() => {});
           if (codings.length > 0) return decodeContent(concatChunks(chunks, buffered), codings, max, true);
-          return { text: decodeChunks(chunks, buffered), skip: 'body-cap' };
+          const bytes = concatChunks(chunks, buffered);
+          return { text: decodeChunks([bytes], buffered), bytes, skip: 'body-cap' };
         }
       }
     } catch {
@@ -164,7 +198,8 @@ async function readCappedText(request, max, codings = []) {
       reader.releaseLock();
     }
     if (codings.length > 0) return decodeContent(concatChunks(chunks, buffered), codings, max, false);
-    return { text: decodeChunks(chunks, buffered), skip: null };
+    const bytes = concatChunks(chunks, buffered);
+    return { text: decodeChunks([bytes], buffered), bytes, skip: null };
   }
 
   return { text: '', skip: 'unreadable-body' };
@@ -175,6 +210,7 @@ async function decodeContent(bytes, codings, maxBytes, truncated) {
   // `TextDecoder` replaces a character cut off at the end of a partial body rather than throwing.
   return {
     text: decodeChunks([decoded.bytes], decoded.bytes.byteLength),
+    bytes: decoded.bytes,
     received: decoded.bytes === bytes ? undefined : decodeChunks([bytes], bytes.byteLength),
     skip: decoded.skip,
     encoding: codings.join(', '),

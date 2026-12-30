@@ -1319,6 +1319,7 @@ export async function createProtection(options = {}) {
           ...(shaped._bodyEncoding ? { encoding: shaped._bodyEncoding } : {}),
         });
       }
+      if (shaped?._bodyCharset) recordSkip('request', 'body-charset', { charset: shaped._bodyCharset });
       result = evaluateFetchRequest(engine, shaped);
       recordEvaluationSkips(result);
     } catch (err) {
@@ -1330,7 +1331,11 @@ export async function createProtection(options = {}) {
       'request',
       result,
       () => blockResponse(result, request),
-      () => null,
+      // A JSON, form or text body in a charset the guard does not read, sent to Next.js: a Pages Router API
+      // route reads it in that charset, and the guard cannot tell which route a request ends at (a rewrite,
+      // a basePath or a locale changes the path after it). Refused when blocking; elsewhere a Fetch handler
+      // reads the body as UTF-8, which was screened, and the skip is only reported.
+      () => (shaped?._bodyCharset && mode === 'block' && isNextRequest(request) && PARSED_AS_TEXT.test(shaped.headers?.['content-type'] ?? '') ? unsupportedCharsetResponse() : null),
       () => requestMeta(shaped, request),
     );
 
@@ -2921,6 +2926,22 @@ function headersSentError(verb) {
  * Resolve runtime enforcement mode.
  * Precedence: PATCHSTACK_MODE env > Patchstack for JavaScript `enforcement` on the rules bundle > options.mode > dry-run.
  */
+// The bodies Next.js's API routes parse as text in their declared charset: JSON, forms and text.
+const PARSED_AS_TEXT = /^\s*(?:application\/(?:[\w.+-]*\+)?json|application\/x-www-form-urlencoded|text\/[\w.+-]+)\s*(?:;|$)/i;
+
+/** Whether `request` is a Next.js request (a `NextRequest`, which carries `nextUrl`). */
+function isNextRequest(request) {
+  return typeof request === 'object' && request !== null && 'nextUrl' in request;
+}
+
+/** The answer to a request whose body is in a charset the guard does not read. */
+function unsupportedCharsetResponse() {
+  return new Response(JSON.stringify({ error: 'Unsupported charset', message: 'The request body charset is not supported.' }), {
+    status: 415,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
 function resolveMode(options, bundle) {
   const env = typeof process !== 'undefined' ? process.env?.PATCHSTACK_MODE : undefined;
   if (env === 'block' || env === 'dry-run') return env;

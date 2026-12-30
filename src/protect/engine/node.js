@@ -9,13 +9,13 @@
 // bytes on to a parser or handler that reads the request after it.
 import { resolveClientIp } from '../client-ip.js';
 import { RuleEngine } from './engine.js';
-import { noPartsRecord, parseBody } from './fetch.js';
+import { evaluateFetchRequest, noPartsRecord, parseBody, withReadings } from './fetch.js';
 import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
-import { decodeInCharset, declaredCharsets, isUtf8Charset } from './charset.js';
+import { bodyReadings } from './charset.js';
 
 /**
  * Read a Node request body, keeping at most `maxBytes` of it.
@@ -177,75 +177,6 @@ export function readRequestBody(req, maxBytes, done) {
   });
 }
 
-const MULTIPART = /^\s*multipart\/form-data\s*(?:;|$)/i;
-const URLENCODED = /^\s*application\/x-www-form-urlencoded\s*(?:;|$)/i;
-// A cheap gate for the part-charset reading; fieldValuesInCharset reads each part's headers.
-const PART_CHARSET = /charset/i;
-
-/**
- * The texts a body parser could read from `bytes`, the screened prefix: `text` to shape the request from,
- * `readings` to screen besides it, each `{ text, partCharsets }`, and `unreadCharset`, a declared charset
- * no decoder here reads, or null.
- *
- * `text` is the body in its declared charset (the first `charset` parameter, as Express 5 reads it), or
- * in UTF-8 with none; a leading byte-order mark is dropped, as the parsers drop it. `readings` holds the
- * other texts that differ from it: the last `charset` parameter (Express 4), the other byte order of a
- * `utf-16` or `utf-32` body that does not give one, and UTF-8, which is what a handler reading the bytes
- * itself, or a parser after a header it cannot parse, decodes. A form body whose values hold numeric
- * character references is read with them in place as well, as `qs` reads it with `interpretNumericEntities`.
- * A multipart body whose parts declare a charset is read again from its bytes, each field in its part's
- * charset. With no charset declared and none in the parts, `text` is the UTF-8 text and there are no
- * readings.
- */
-export function bodyReadings(bytes, utf8Text, contentType) {
-  const texts = [];
-  const add = (text) => {
-    if (!texts.includes(text)) texts.push(text);
-  };
-  let unreadCharset = null;
-  const utf8 = utf8Text.charCodeAt(0) === 0xfeff ? utf8Text.slice(1) : utf8Text;
-  const type = String(contentType ?? '');
-  // A multipart parser reads each part in its own charset and leaves a charset on the body's type unread, so
-  // one with no decoder here is not refused; a parser taking any type still reads the body in it.
-  const multipart = MULTIPART.test(type);
-  const labels = declaredCharsets(contentType);
-  for (const label of labels) {
-    // An empty charset parameter is read as UTF-8, as the parsers read it.
-    if (label.trim() === '' || isUtf8Charset(label)) {
-      add(utf8);
-      continue;
-    }
-    const decoded = decodeInCharset(bytes, label);
-    if (decoded === null) {
-      if (!multipart) unreadCharset ??= label;
-    } else decoded.forEach(add);
-  }
-  add(utf8);
-  if (URLENCODED.test(type)) {
-    for (const text of [...texts]) {
-      const referenced = withCharacterReferences(text);
-      if (referenced !== null) add(referenced);
-    }
-  }
-  const readings = texts.slice(1).map((text) => ({ text, partCharsets: false }));
-  if (MULTIPART.test(type) && PART_CHARSET.test(utf8)) readings.push({ text: bytes.toString('latin1'), partCharsets: true });
-  return { text: texts[0], readings, unreadCharset };
-}
-
-// A form body with each value's `&#NNN;` references read as the characters they name, as `qs` reads them
-// with `interpretNumericEntities`; null when no value holds one.
-function withCharacterReferences(text) {
-  if (!text.includes('#')) return null;
-  const out = new URLSearchParams();
-  let changed = false;
-  for (const [key, value] of new URLSearchParams(text)) {
-    const read = value.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(parseInt(code, 10)));
-    if (read !== value) changed = true;
-    out.append(key, read);
-  }
-  return changed ? out.toString() : null;
-}
-
 /**
  * The body text of a `readRequestBody` result to shape the request from: undefined when the read was cut
  * short with nothing to show for it, so an empty text is not taken for a body read in full and empty.
@@ -254,46 +185,13 @@ export function bodyTextOf(read) {
   return read.text || read.skip === null ? read.text : undefined;
 }
 
-/** The other readings of a shaped Node request's body, each shaped as the request. */
-export const OTHER_READINGS = Symbol('patchstack.otherReadings');
-
-/**
- * Shape a Node request from a `readRequestBody` result, with each of its other readings attached under
- * `OTHER_READINGS`.
- */
+/** Shape a Node request from a `readRequestBody` result, with each of its other readings attached. */
 export function shapeNodeRequest(req, read, options = {}) {
-  const shaped = fromNodeRequest(req, bodyTextOf(read), options);
-  if (read.readings?.length > 0) {
-    const contentType = shaped.headers['content-type'] || '';
-    const others = read.readings.map(({ text, partCharsets }) => {
-      const parsed = text ? parseBody(text, contentType, { partCharsets }) : { body: {}, files: undefined, parts: noPartsRecord(contentType) };
-      const reading = { ...shaped, body: parsed.body, files: parsed.files, _rawBody: text };
-      if (parsed.parts === undefined) delete reading[MULTIPART_PARTS];
-      else reading[MULTIPART_PARTS] = parsed.parts;
-      return reading;
-    });
-    Object.defineProperty(shaped, OTHER_READINGS, { value: others });
-  }
-  return shaped;
+  return withReadings(fromNodeRequest(req, bodyTextOf(read), options), read.readings);
 }
 
-/**
- * Evaluate a shaped Node request, then each of its other readings until one matches. The skips every
- * evaluation reached are reported together.
- */
-export function evaluateNodeRequest(engine, shaped, evaluateOptions) {
-  let result = engine.evaluate(shaped, evaluateOptions);
-  const others = shaped?.[OTHER_READINGS];
-  if (!others) return result;
-  const skips = new Set(result.skips ?? []);
-  for (const other of others) {
-    if (result.blocked) break;
-    const next = engine.evaluate(other, evaluateOptions);
-    for (const skip of next.skips ?? []) skips.add(skip);
-    if (next.blocked) result = next;
-  }
-  return skips.size > 0 ? { ...result, skips: [...skips] } : result;
-}
+/** Evaluate a shaped Node request and each of its other readings, as `evaluateFetchRequest` does. */
+export const evaluateNodeRequest = evaluateFetchRequest;
 
 // The length of `bytes` without a UTF-8 sequence left incomplete at its end.
 function completeUtf8Length(bytes) {
