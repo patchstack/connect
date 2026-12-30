@@ -1203,7 +1203,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   return [
     ...(openNextCloudflare(cwd) && hasDependency(cwd, 'next')
       ? [step && typeof scripts[stepIn!] === 'string' && !/ --exclude next\b/.test(scripts[stepIn!] as string)
-        ? { group: 'probes' as const, label: 'the probe step leaves next out on OpenNext', ok: false, hint: `${OPENNEXT_NOTE}. Run \`npx @patchstack/connect protect\` again, or add \`--exclude next\` to the \`${stepIn}\` script's \`probes instrument\` step: without it every route of the deployed worker fails` }
+        ? { group: 'probes' as const, label: 'the probe step leaves next out on OpenNext', ok: false, hint: `${OPENNEXT_NOTE}. Add \`--exclude next\` to the \`${stepIn}\` script's \`probes instrument\` step: without it every route of the deployed worker fails` }
         : { group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE }]
       : []),
     pnp && !plugin
