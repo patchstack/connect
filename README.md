@@ -1212,6 +1212,25 @@ the app already needs. The ESM preload and the middleware import use the same
 guard instance. CommonJS apps can load the same export with `await import()`
 during their async startup.
 
+Set `PATCHSTACK_PROBES=1` as well to add dormant probes: the preload then
+instruments the app's dependencies as Node loads them, so probe rules for a
+vulnerable package apply. Without it the preload adds request screening through
+the mount only.
+
+This route needs no command: `@patchstack/connect` in `dependencies`, the
+`--import` in the start script and the mount, so an agent with file edits only
+can set it up ("File edits only: a Node server started with the preload" in
+AGENT-INSTALL.md). Its limits:
+
+- the site ID and API key are the host's secrets, set in the running app's
+  environment, never in a file;
+- a frozen install (`npm ci`, `--frozen-lockfile`) fails until the lockfile
+  lists `@patchstack/connect`, which takes a command to update;
+- a server the build bundles into one file, and a Next.js app, need the CLI
+  (`protect`): the preload's hooks cannot reach dependency code a bundle
+  carries inside it, and a bundler that inlines `@patchstack/connect/register`
+  can fail the build.
+
 The Fastify startup pilot attaches the existing adapter without editing the app
 source or copying a plugin file. On a Node runtime with synchronous module
 hooks and `require(esm)`, start a Fastify 5.12.1 app that imports one installed

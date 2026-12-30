@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -123,6 +123,40 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
     `);
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout.trim().split('\n').at(-1)!)).toEqual([200, 1]);
+  });
+
+  // AGENT-INSTALL.md's file-only route for a Node server: the start script and the mount, as written there.
+  it('screens requests through the documented file-only route for a Node server', () => {
+    const doc = readFileSync(resolve('AGENT-INSTALL.md'), 'utf8').split('### File edits only: a Node server started with the preload')[1]!.split('\n## ')[0]!;
+    const version = (JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version: string }).version;
+    expect(doc).toContain(`\`"@patchstack/connect": "^${version}"\``);
+    expect(doc).toContain('`"start": "node --import @patchstack/connect/register server.js"`');
+    const snippet = /```js\n([\s\S]*?)```/.exec(doc)![1]!.replace(/^ {3}/gm, '');
+    const imported = snippet.split('\n').find((line) => line.startsWith('import '))!;
+    expect(imported).toBe("import { expressProtection } from '@patchstack/connect/register';");
+    const mount = snippet.split('\n').find((line) => line.startsWith('app.use('))!;
+    const child = start('synthetic-key-1', `
+      const { default: express } = await import(${JSON.stringify(pathToFileURL(require.resolve('express')).href)});
+      const app = express();
+      app.use(express.json());
+      ${mount}
+      app.post('/', (req, res) => res.json({ label: req.body.label }));
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise((resolve, reject) => {
+        server.once('listening', resolve).once('error', reject);
+      });
+      try {
+        const post = (label) => fetch('http://127.0.0.1:' + server.address().port, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label }),
+        });
+        console.log(JSON.stringify([(await post('fixture-block')).status, (await post('fixture-allow')).status]));
+      } finally {
+        server.close();
+        await protection.stop();
+      }
+    `);
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split('\n').at(-1)!)).toEqual([403, 200]);
   });
 
   it('starts the app unguarded, with one line in the log, where a secret is missing', () => {

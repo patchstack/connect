@@ -403,8 +403,8 @@ Handle it in this order:
 Some hosted builders refuse any third-party CLI that contacts an outside service, and offer the person
 neither a terminal nor a way to approve it. Then none of the options above exists in that workspace, and
 running the command again, under any spelling, gets the same answer. Step 1 still applies: do not route
-around the block, and leave `package.json` and the source tree as they were unless the person picks the
-file-edit choice below, which changes `package.json` in the open.
+around the block, and leave `package.json` and the source tree as they were unless the person picks one
+of the file-edit choices below, which change them in the open.
 
 That includes rebuilding by hand what `setup` would have done. Do not write a build plugin or script that
 imitates a Patchstack step, do not set `window.__PATCHSTACK_PROD__` or `window.__PATCHSTACK_ENV__`
@@ -434,6 +434,10 @@ choices and wait for theirs:
   Start app or a Next.js app, and only when the builder installs the project's dependencies and runs its
   `build` script itself. See "File edits only: runtime protection from the build" below; say what it adds
   before the person chooses.
+- **Start the app's Node server with the Patchstack preload (file edits only).** Offer this only for an
+  Express server that Node runs from its own source files (`node server.js`, not a bundle the build
+  writes), and only when the person can set secrets for the running app. See "File edits only: a Node
+  server started with the preload" below; say what it needs before the person chooses.
 - **Stop here.** Nothing else changes.
 
 If you installed `@patchstack/connect` for this attempt, it stays in `dependencies` with nothing wired to
@@ -478,6 +482,47 @@ lists it, and you cannot update the lockfile without running a command: then thi
 there. Whether the files `protect` writes come back into the workspace depends on where the builder builds;
 if they do, keep them, and running the build again changes nothing. Report the result as **runtime
 protection added through the build**, not as a Patchstack installation: `setup` has still not run.
+
+### File edits only: a Node server started with the preload
+
+For an agent that can edit files and run no command, where the person has chosen this. It covers runtime
+protection only, for a site that already exists in Patchstack: no package check, no widget, no map of the
+app. It works for an Express server that Node starts from the app's own files. A server the build bundles
+into one file (esbuild, a Vite server build, `ncc`) and a Next.js app need the CLI, or for Next.js the
+build route above: the preload's hooks cannot reach dependency code a bundle carries inside it, and a
+bundler that inlines `@patchstack/connect/register` can fail the build.
+
+1. In `dependencies`, add `"@patchstack/connect": "^0.6.1"`.
+2. Start the server with the preload: put `--import @patchstack/connect/register` after `node` in the
+   `start` script, keeping the rest, e.g. `"start": "node --import @patchstack/connect/register server.js"`.
+3. In the server entry, mount the guard after the app's body parsers and before its routes. The preload
+   alone screens no requests:
+
+   ```js
+   import { expressProtection } from '@patchstack/connect/register';
+   // after app.use(express.json()) and the app's other parsers:
+   app.use(expressProtection);
+   ```
+
+   A CommonJS entry, which cannot `import` it at the top, takes it with `await import()` during its async
+   startup, before the routes are added.
+
+What the running app needs, which you cannot set from files:
+
+- **The site ID and API key as secrets:** `PATCHSTACK_SITE_UUID` and `PATCHSTACK_API_KEY` in the
+  environment of the running app, set by the person in the platform's secrets. Never write them into a
+  file. Where either is missing, the preload logs one line and the app starts without protection.
+- **`PATCHSTACK_PROBES=1`,** also in that environment, for dormant probes: it instruments the
+  dependencies as they load, so the rules Patchstack sends for a vulnerable package apply. Without it the
+  guard screens requests only.
+- **An updated lockfile.** A builder that installs from a frozen lockfile (`npm ci`,
+  `pnpm install --frozen-lockfile`, `bun install --frozen-lockfile`) fails the install until the lockfile
+  lists `@patchstack/connect`, and you cannot update it without running a command: then this choice does
+  not work there.
+
+The guard fetches the site's rules as the app starts and refreshes them while it runs. Report the result
+as **runtime protection added through the start script**, not as a Patchstack installation: `setup` has
+still not run.
 
 ## Manual setup
 
@@ -794,7 +839,7 @@ cancellation. See the [SSE writer example](README.md#serialize-server-sent-event
 - The CLI never opens the dashboard link and never asks for Patchstack credentials.
 - Label hosted workspace scans with `PATCHSTACK_ENVIRONMENT=sandbox` in that process only. Leave production builds unset (a platform's own tier or production branch name, or the hosted builder the project belongs to, makes the build report `production`; a developer machine or a CI runner this does not know reports `local`) and never commit a sandbox label into files shared with production.
 - If a step fails, stop and report it. Don't proceed with placeholders.
-- If your tool refuses to execute the CLI, stop and hand the command to the person — see "When your tool will not run this CLI", and "When the platform blocks the CLI outright" when nobody can approve it there. Never work around a permission refusal, and never stand in for the CLI with a build step, a production marker or API calls of your own. The one build step you may add is the documented `patchstack-connect protect` in "File edits only: runtime protection from the build", when the person chooses it.
+- If your tool refuses to execute the CLI, stop and hand the command to the person — see "When your tool will not run this CLI", and "When the platform blocks the CLI outright" when nobody can approve it there. Never work around a permission refusal, and never stand in for the CLI with a build step, a production marker or API calls of your own. The one build step you may add is the documented `patchstack-connect protect` in "File edits only: runtime protection from the build", and the one start-script change the `--import @patchstack/connect/register` preload in "File edits only: a Node server started with the preload", each when the person chooses it.
 - CI never has the credential in a file: `.patchstackrc.local.json` is git-ignored by design, so set `PATCHSTACK_API_KEY` as an env var there (and `PATCHSTACK_SITE_UUID` too where `.patchstackrc.json` is also absent). Precedence for the site UUID and settings: CLI flag → env var → `.patchstackrc.json`. For the API key: env var → `.patchstackrc.local.json` → `.patchstackrc.json` (where installs made before the split still hold it). `login` is interactive and refuses to run in CI, so CI always takes its credential from the environment.
 
 ## Which build a rule belongs to
