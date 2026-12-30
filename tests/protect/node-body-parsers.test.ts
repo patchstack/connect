@@ -379,6 +379,8 @@ describe.each([
     expect(await slowRequest(port, 'Transfer-Encoding: chunked', ['0\r\n\r\n'])).toBe('200');
     const ok = '{"title":"ok"}';
     expect(await slowRequest(port, 'Transfer-Encoding: chunked', [`${ok.length.toString(16)}\r\n${ok}\r\n`, '0\r\n\r\n'])).toBe('200');
+    // The same, read by a parser that starts late: the empty body is handed back once its last chunk arrives.
+    expect(await slowRequest(await app(true), 'Transfer-Encoding: chunked', ['0\r\n\r\n'])).toBe('200');
   });
 
   it('keeps serving after a request that closes right after its headers', async () => {
