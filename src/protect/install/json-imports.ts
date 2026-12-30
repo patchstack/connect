@@ -120,8 +120,8 @@ function addCompilerOption(cwd: string, project: TsProject, name: string, why: s
  * `import ... = require("./rules.json")`, which `tsc` emits with rules.json beside it. Where Node runs the
  * TypeScript itself, it needs the attribute whatever the project's compiler options say.
  */
-export function jsonImportStyle(cwd: string, project = tsProject(cwd)): JsonLoad {
-  if (nodeRunsTypeScript(cwd)) return 'attribute';
+export function jsonImportStyle(cwd: string, project = tsProject(cwd), entryRel?: string): JsonLoad {
+  if (nodeRunsTypeScript(cwd, entryRel)) return 'attribute';
   if (!project) return 'import';
   try {
     if (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')).type !== 'module') return 'import';
@@ -138,8 +138,8 @@ export function jsonImportStyle(cwd: string, project = tsProject(cwd)): JsonLoad
  * Where Node runs the TypeScript itself, a guard whose rules import lacks `with { type: "json" }` stops the
  * app at start. A check for that, or null where Node does not run the TypeScript.
  */
-export function nodeLoadsRules(cwd: string, guardRel: string): { label: string; ok: boolean; hint: string } | null {
-  if (!nodeRunsTypeScript(cwd) || !existsSync(join(cwd, guardRel))) return null;
+export function nodeLoadsRules(cwd: string, guardRel: string, entryRel?: string): { label: string; ok: boolean; hint: string } | null {
+  if (!nodeRunsTypeScript(cwd, entryRel) || !existsSync(join(cwd, guardRel))) return null;
   const ok = /from\s*["']\.\/rules\.json["']\s*with\s*\{\s*type\s*:\s*["']json["']\s*\}/.test(readFileSync(join(cwd, guardRel), 'utf8'));
   return {
     label: 'the guard loads its rules where Node runs the TypeScript itself',

@@ -95,6 +95,18 @@ describe('nodeRunsTypeScript', () => {
     ]) expect(runs(script), script).toBe(true);
   });
 
+  it('counts another script only where it runs the entry being wired', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ps-node-ts-scripts-'));
+    dirs.push(dir);
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      scripts: { build: 'tsc', start: 'node dist/server.js', seed: 'node scripts/seed.ts', worker: 'node ./src/worker.ts' },
+    }));
+    expect(nodeRunsTypeScript(dir)).toBe(false);
+    expect(nodeRunsTypeScript(dir, 'src/server.ts')).toBe(false);
+    expect(nodeRunsTypeScript(dir, 'scripts/seed.ts')).toBe(true);
+    expect(nodeRunsTypeScript(dir, 'src/worker.ts')).toBe(true);
+  });
+
   it('leaves a loader, a compiled file and another runner to the compiler', () => {
     for (const script of [
       'tsx server.ts',
@@ -153,6 +165,31 @@ describe.runIf(built)('an app Node runs as TypeScript', () => {
     const report = runVerify(dir);
     expect(report.wired).toBe(false);
   });
+});
+
+describe('a compiled server with a TypeScript script run by Node beside it', () => {
+  const COMPILED = { build: 'tsc', start: 'node dist/server.js', seed: 'node scripts/seed.ts' };
+  for (const [label, type, compilerOptions, specifier, rulesImport] of [
+    ['commonjs', undefined, { module: 'commonjs', outDir: 'dist', esModuleInterop: true }, '"./patchstack/guard"', 'import fallbackRules from "./rules.json";'],
+    ['node16', 'module', { module: 'node16', outDir: 'dist', esModuleInterop: true }, '"./patchstack/guard.js"', 'import fallbackRules = require("./rules.json");'],
+  ] as const) {
+    it(`wires it as before for the compiler (${label})`, () => {
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const dir = project(COMPILED, { compilerOptions });
+      if (type === undefined) {
+        const pkg = JSON.parse(readFileSync(path.join(dir, 'package.json'), 'utf8'));
+        delete pkg.type;
+        writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg));
+      }
+      runProtect(dir);
+      expect(readFileSync(path.join(dir, 'server.ts'), 'utf8')).toContain(`import { patchstackMiddleware } from ${specifier};`);
+      expect(readFileSync(path.join(dir, 'patchstack', 'guard.ts'), 'utf8')).toContain(rulesImport);
+      expect(JSON.parse(readFileSync(path.join(dir, 'tsconfig.json'), 'utf8')).compilerOptions).not.toHaveProperty('allowImportingTsExtensions');
+      expect(JSON.parse(readFileSync(path.join(dir, 'tsconfig.json'), 'utf8')).compilerOptions).not.toHaveProperty('rewriteRelativeImportExtensions');
+      expect(typeErrors(dir).join('\n')).toBe('');
+      expect(runVerify(dir).wired).toBe(true);
+    });
+  }
 });
 
 describe('a Fastify app Node runs as TypeScript, in a subfolder', () => {

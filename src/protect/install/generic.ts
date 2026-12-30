@@ -113,6 +113,8 @@ export function scaffoldGeneric(
   opts: WireOptions,
   guardTemplate?: string,
   guardFile?: string,
+  /** The server entry the guard is wired into, where there is one. */
+  entryRel?: string,
 ): { changed: string[]; dir: string } {
   // The register-based adapters name the file themselves, from the entry they are patching. With no entry
   // to read — which is why the generic scaffold exists — the project's own configuration decides.
@@ -126,7 +128,7 @@ export function scaffoldGeneric(
   const guardRel = `${dir}/${guardFile}`;
   const changed: string[] = [];
   const project = guardFile.endsWith('.ts') ? tsProject(cwd) : null;
-  if (installTemplate(cwd, guardRel, guardTemplate, jsonImportStyle(cwd, project))) changed.push(guardRel);
+  if (installTemplate(cwd, guardRel, guardTemplate, jsonImportStyle(cwd, project, entryRel))) changed.push(guardRel);
   if (!opts.demo && matchesGuardTemplate(cwd, guardRel, guardTemplate)) bakeSiteUuid(cwd, guardRel);
   const rulesDst = join(dst, 'rules.json');
   if (opts.demo || !existsSync(rulesDst)) {
@@ -134,7 +136,7 @@ export function scaffoldGeneric(
     changed.push(`${dir}/rules.json`);
   }
   if (guardFile.endsWith('.ts')) changed.push(...allowJsonImports(cwd, project));
-  if (guardFile.endsWith('.ts') && nodeRunsTypeScript(cwd)) changed.push(...allowTsImports(cwd, project));
+  if (guardFile.endsWith('.ts') && nodeRunsTypeScript(cwd, entryRel)) changed.push(...allowTsImports(cwd, project));
   return { changed, dir };
 }
 
