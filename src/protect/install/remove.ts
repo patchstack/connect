@@ -30,13 +30,24 @@ export interface RemovalResult {
   manual: string[];
 }
 
-/** Record the text `protect` inserted into tsconfig.json, beside the guard. */
-export function recordTsconfigEdit(cwd: string, guardDir: string, before: string, after: string): void {
+/** The text `protect` inserted into tsconfig.json, or null where the edit was not a single insertion. */
+function insertion(before: string, after: string): { inserted: string; at: number } | null {
   let at = 0;
   while (at < before.length && before[at] === after[at]) at++;
   const inserted = after.slice(at, at + after.length - before.length);
-  if (after.slice(0, at) + after.slice(at + inserted.length) !== before) return;
-  updateEdits(cwd, join(cwd, guardDir), (edits) => ({ ...edits, tsconfig: { inserted, at } }));
+  return after.slice(0, at) + after.slice(at + inserted.length) === before ? { inserted, at } : null;
+}
+
+/** Record the `resolveJsonModule` option `protect` inserted into tsconfig.json, beside the guard. */
+export function recordTsconfigEdit(cwd: string, guardDir: string, before: string, after: string): void {
+  const edit = insertion(before, after);
+  if (edit) updateEdits(cwd, join(cwd, guardDir), (edits) => ({ ...edits, tsconfig: edit }));
+}
+
+/** Record the option `protect` inserted into tsconfig.json so Node can import the guard as guard.ts. */
+export function recordTsImportsEdit(cwd: string, guardDir: string, before: string, after: string, option: string): void {
+  const edit = insertion(before, after);
+  if (edit) updateEdits(cwd, join(cwd, guardDir), (edits) => ({ ...edits, tsconfigTsImports: { ...edit, option } }));
 }
 
 const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.svelte-kit', '.vercel', '.netlify', '.turbo', '.cache', 'coverage', 'dist', 'build', 'out']);
@@ -375,22 +386,28 @@ export function removeProtection(cwd: string): RemovalResult {
     if (existsSync(record) && !keptDirs.has(dir)) {
       try {
         const edits = readEdits(record);
+        // Take an inserted option back out where tsconfig.json still holds it once; say so where it does not.
+        const takeOut = (edit: { inserted: string; at: number }, option: string, why: string) => {
+          const text = existsSync(tsconfig) ? read(tsconfig) : null;
+          const at = text === null ? -1 : text.slice(edit.at, edit.at + edit.inserted.length) === edit.inserted ? edit.at : text.indexOf(edit.inserted);
+          if (text !== null && at !== -1 && text.indexOf(edit.inserted, at + 1) === -1) {
+            writeProjectFileSync(cwd, tsconfig, text.slice(0, at) + text.slice(at + edit.inserted.length), { encoding: 'utf8' });
+            if (!result.changed.includes('tsconfig.json')) result.changed.push('tsconfig.json');
+          } else if (text !== null) {
+            result.manual.push(`tsconfig.json: protect turned on "${option}"; take it out if nothing else ${why}`);
+          }
+        };
+        // The guard.ts import that needed it is gone with the guard.
+        if (edits.tsconfigTsImports) takeOut(edits.tsconfigTsImports, edits.tsconfigTsImports.option, 'imports a .ts file by its extension');
         const edit = edits.tsconfig;
         const json = edit ? jsonImporters() : [];
         if (edit && json.length > 0) {
           result.manual.push(`tsconfig.json: protect turned on "resolveJsonModule", which ${json.join(', ')} now ${json.length === 1 ? 'uses' : 'use'} to import JSON, so it was left on; take it out if nothing needs it`);
-        } else if (edit && existsSync(tsconfig)) {
-          const text = read(tsconfig);
-          const at = text.slice(edit.at, edit.at + edit.inserted.length) === edit.inserted ? edit.at : text.indexOf(edit.inserted);
-          if (at !== -1 && text.indexOf(edit.inserted, at + 1) === -1) {
-            writeProjectFileSync(cwd, tsconfig, text.slice(0, at) + text.slice(at + edit.inserted.length), { encoding: 'utf8' });
-            result.changed.push('tsconfig.json');
-          } else {
-            result.manual.push('tsconfig.json: protect turned on "resolveJsonModule"; take it out if nothing else imports JSON');
-          }
+        } else if (edit) {
+          takeOut(edit, 'resolveJsonModule', 'imports JSON');
         }
       } catch {
-        result.manual.push(`${dir}/${EDITS_FILE} could not be read; check tsconfig.json for the "resolveJsonModule" option protect turned on`);
+        result.manual.push(`${dir}/${EDITS_FILE} could not be read; check tsconfig.json for the options protect turned on ("resolveJsonModule", and "allowImportingTsExtensions" or "rewriteRelativeImportExtensions")`);
       }
       rmSync(record);
       result.removed.push(`${dir}/${EDITS_FILE}`);

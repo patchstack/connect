@@ -12,7 +12,10 @@ import { writeProjectFileSync } from '../../safe-file.js';
 export const EDITS_FILE = 'protect-edits.json';
 
 export interface Edits {
+  /** The `resolveJsonModule` option protect turned on. */
   tsconfig?: { inserted: string; at: number };
+  /** The option protect turned on for an entry that imports the guard as guard.ts, by name. */
+  tsconfigTsImports?: { inserted: string; at: number; option: string };
 }
 
 export function readEdits(file: string): Edits {

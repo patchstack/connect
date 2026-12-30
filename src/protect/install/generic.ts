@@ -13,7 +13,7 @@ import { matchesGuardTemplate } from './template-match.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
-import { recordTsconfigEdit } from './remove.js';
+import { recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
 import { recordRulesFile } from './rules-record.js';
 import {
   stripComments,
@@ -147,11 +147,20 @@ export function scaffoldGeneric(
   }
   if (guardFile.endsWith('.ts')) {
     const tsconfig = join(cwd, 'tsconfig.json');
-    const before = existsSync(tsconfig) ? read(tsconfig) : null;
-    const edited = [...allowJsonImports(cwd, project)];
-    if (nodeRunsTypeScript(cwd, entryRel)) edited.push(...allowTsImports(cwd, project));
-    if (edited.length > 0 && before !== null) recordTsconfigEdit(cwd, dir, before, read(tsconfig));
-    changed.push(...edited);
+    const current = () => (existsSync(tsconfig) ? read(tsconfig) : null);
+    // Each option recorded on its own, so --remove can take out the one an app no longer needs.
+    const beforeJson = current();
+    const json = allowJsonImports(cwd, project);
+    const afterJson = current();
+    if (json.length > 0 && beforeJson !== null && afterJson !== null) recordTsconfigEdit(cwd, dir, beforeJson, afterJson);
+    changed.push(...json);
+    if (nodeRunsTypeScript(cwd, entryRel)) {
+      const tsImports = allowTsImports(cwd, project);
+      const afterTs = current();
+      const option = afterTs?.includes('"rewriteRelativeImportExtensions"') && !afterJson?.includes('"rewriteRelativeImportExtensions"') ? 'rewriteRelativeImportExtensions' : 'allowImportingTsExtensions';
+      if (tsImports.length > 0 && afterJson !== null && afterTs !== null) recordTsImportsEdit(cwd, dir, afterJson, afterTs, option);
+      for (const file of tsImports) if (!changed.includes(file)) changed.push(file);
+    }
   }
   return { changed, dir };
 }
