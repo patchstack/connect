@@ -546,7 +546,8 @@ function fieldValuesInCharset(text, rawHeaders) {
   const headers = [...rawHeaders.matchAll(PART_CONTENT_TYPE)];
   // The dicer-based parsers file a header with a space before its colon under another name, so their first
   // Content-Type can be a later one than the first matched here: the first and last of those are read too.
-  const strict = headers.filter((match) => /content-type:/i.test(match[0]));
+  // Only the header name is tested, and the line must start after a CRLF, as dicer splits header lines.
+  const strict = headers.filter((match) => /^\n?content-type:/i.test(match[0]) && (match.index === 0 || rawHeaders[match.index - 1] === '\r'));
   const chosen = new Set([headers[0], headers[headers.length - 1], strict[0], strict[strict.length - 1]]);
   const charsets = new Set();
   for (const match of chosen) {

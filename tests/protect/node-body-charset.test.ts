@@ -232,6 +232,8 @@ describe('multipart fields in their part charset', () => {
   });
   it.each([
     ['a header with a space before its colon around it', 'Content-Type : text/plain; charset=a\r\nContent-Type: text/plain; charset=base64\r\nContent-Type : text/plain; charset=a'],
+    ['headers around it whose values name the header', 'Content-Type : text/plain; charset=a; z="content-type:"\r\nContent-Type: text/plain; charset=base64\r\nContent-Type : text/plain; charset=a; z="content-type:"'],
+    ['headers around it after a bare line feed', 'X-A: b\nContent-Type: text/plain; charset=a\r\nContent-Type: text/plain; charset=base64\r\nX-C: d\nContent-Type: text/plain; charset=a'],
     ['an RFC 2231 charset', "Content-Type: text/plain; charset*=''base64"],
     ['an RFC 2231 charset with a language', "Content-Type: text/plain; charset*=utf-8''base64"],
     ['a quote inside the charset', 'Content-Type: text/plain; charset=bas"e64"'],
