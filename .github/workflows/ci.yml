@@ -42,6 +42,42 @@ jobs:
         # unable to tell it is behind — the same silent drift the manifest exists to remove.
         run: node scripts/check-capability-version.mjs --base "origin/${{ github.base_ref || github.event.repository.default_branch }}"
 
+  # The Claude plugin, checked the way Anthropic's plugin directory checks it before a version can go live.
+  #
+  # The directory reads `claude-plugin/` straight from `main`, not from the npm package, so a pull request
+  # can break the listing without touching anything the other jobs test. The validator runs a subset of the
+  # directory's checks offline and needs no credentials. The directory's safety scan and policy review run
+  # only on Anthropic's side; reviewing skill changes is what covers those.
+  #
+  # Claude Code is pinned so a new release cannot turn this job red, or green, on a pull request that did
+  # not change the plugin. Raise the pin on purpose, after checking the plugin still passes.
+  claude-plugin:
+    name: Claude plugin directory checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The version check compares the plugin against the base branch, so it needs history.
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      - name: Install Claude Code
+        run: npm install --global @anthropic-ai/claude-code@2.1.355
+
+      - name: Plugin passes the directory's checks
+        run: claude plugin validate --profile directory --strict ./claude-plugin
+
+      - name: Marketplace manifest is valid
+        run: claude plugin validate --strict .
+
+      - name: Plugin changes carry a version bump
+        run: node scripts/check-claude-plugin-version.mjs --base "origin/${{ github.base_ref || github.event.repository.default_branch }}"
+
   # Does the PUBLISHED package work when a real consumer installs it?
   #
   # Everything in `validate` tests the source, or `dist/` from inside the repository. Neither can see the
@@ -553,6 +589,7 @@ jobs:
     if: always()
     needs:
       - capability-contract
+      - claude-plugin
       - consumers
       - pack
       - declared-floor
