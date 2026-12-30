@@ -680,7 +680,8 @@ const instrumentCommand = (include: string | null, bestEffort = true, exclude?: 
  * `next` out there.
  */
 export function openNextCloudflare(cwd: string): boolean {
-  return hasDependency(cwd, '@opennextjs/cloudflare');
+  // A workspace app can take the dependency from the root; its own `open-next.config.*` still names it.
+  return hasDependency(cwd, '@opennextjs/cloudflare') || EXTENSIONS.some((ext) => existsSync(join(cwd, `open-next.config.${ext}`)));
 }
 
 const OPENNEXT_NOTE = 'OpenNext rewrites Next.js\'s server files by matching their source, which probes would change, so the `probes instrument` step leaves `next` out (`--exclude next`): probe rules on Next.js itself do not apply in this deploy; those on the app\'s other dependencies do';
@@ -1201,7 +1202,9 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
           : `set up. They are added to your dependencies when the \`${stepIn}\` script runs. ${now}`;
   return [
     ...(openNextCloudflare(cwd) && hasDependency(cwd, 'next')
-      ? [{ group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE }]
+      ? [step && typeof scripts[stepIn!] === 'string' && !/ --exclude next\b/.test(scripts[stepIn!] as string)
+        ? { group: 'probes' as const, label: 'the probe step leaves next out on OpenNext', ok: false, hint: `${OPENNEXT_NOTE}. Run \`npx @patchstack/connect protect\` again, or add \`--exclude next\` to the \`${stepIn}\` script's \`probes instrument\` step: without it every route of the deployed worker fails` }
+        : { group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE }]
       : []),
     pnp && !plugin
       ? { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: hooks,

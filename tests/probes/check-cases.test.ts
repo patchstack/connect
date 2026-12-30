@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { runInThisContext } from 'node:vm';
 import { generateKeyPairSync } from 'node:crypto';
 import { transformProbes } from '../../src/probes/transform.js';
@@ -567,6 +567,14 @@ describe('checks that compare, count, test kinds, read site values and keep stat
     expect(checkProblem(expired)).toBeNull();
     expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) - 10 }])).toBe(true);
     expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) + 600 }])).toBe(false);
+    // The wall clock, not the monotonic one: after a suspend or a clock step the monotonic clock lags, and a
+    // token that expired in that gap must still read as expired.
+    const lag = vi.spyOn(performance, 'now').mockReturnValue(performance.now() - 3_600_000);
+    try {
+      expect(t(expired, [{ exp: Math.floor(Date.now() / 1000) - 10 }])).toBe(true);
+    } finally {
+      lag.mockRestore();
+    }
     expect(checkProblem({ on: 'arg:0', type: 'lessThan', ref: '$nowish' })).toMatch(/unknown variable/);
     // An ISO-8601 date against $now: its time in milliseconds (a delegation's expiresAt).
     const lapsed = { on: 'arg:0.expiresAt', type: 'lessThan', ref: '$now' };

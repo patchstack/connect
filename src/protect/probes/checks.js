@@ -41,7 +41,6 @@
 // input (the budget, a length, a depth) also sets `budget.limited`: input past a bound is input the check
 // was written for, so a block rule blocks on it unless it says `inconclusive: "report"` (see `limited`).
 // A value that cannot be read (an accessor, a proxy, an unresolved variable) leaves it inconclusive only.
-import { wallClock } from '../clock.js';
 import { matchValue } from '../engine/engine.js';
 import { probePatternProblem, probeRegExp } from './linear-regex.js';
 import { MATCH_TYPES } from '../rules/contract.js';
@@ -911,7 +910,9 @@ function hostAndPort(v) {
  */
 function compileRef(ref, phase, uses) {
   const parsed = parseRef(ref, true);
-  if (parsed.variable === 'now') return Object.assign(() => wallClock(), { isNow: true });
+  // Date.now(), not the monotonic clock: a `$now` compared with a token's expiry must follow the wall clock
+  // across a suspend or a clock step.
+  if (parsed.variable === 'now') return Object.assign(() => Date.now(), { isNow: true });
   if (parsed.variable === 'env') {
     // Read once, as the rule is compiled: the process's own configuration, never anything a request sets.
     const value = environmentValue(parsed.name);
