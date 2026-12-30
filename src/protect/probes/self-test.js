@@ -14,6 +14,7 @@
 // The canary has no probe rule of its own, and the result is kept for the process.
 import canaryModule from '@patchstack/connect/probe-canary';
 import { probesSwitchedOff } from './core.js';
+import { entryFiles } from './entry-files.js';
 import { currentRegistry } from './stub.js';
 
 const RESULT = Symbol.for('@patchstack/connect.probeSelfTest');
@@ -89,26 +90,35 @@ const BUNDLE_SIZE = 128 * 1024;
  */
 const BUNDLE_NOTES = /\/\/ node_modules\/|["'(\s]\.\/node_modules\/(?!\.cache\/)[^"'\s]+\.[cm]?js["']/;
 
+/** Whether a dependency's code registered probes in this process: anything but the canary. */
+function dependencyProbes() {
+  return (currentRegistry()?.m ?? []).some((module) => !String(module?.[2]).startsWith('@patchstack/connect@'));
+}
+
 /**
- * The start entry (`node <file>`), where it is a bundle of dependency code that carries no probe: a file
- * outside node_modules of at least `BUNDLE_SIZE`, or with a bundler's notes on the dependency files it
- * inlines, with no instrumented function in it. The canary loads from node_modules, so it can pass while
- * the code that serves requests runs from such a bundle without probes. Its path, or null (on Node
- * without `process.getBuiltinModule`, too). Reads the file once; never throws.
+ * The start entry (`node <file>`), or a file it loads (`entryFiles`), where that is a bundle of dependency
+ * code and none of them carries a probe: a file outside node_modules with a bundler's notes on the
+ * dependency files it inlines, or of at least `BUNDLE_SIZE` (for one the entry loads, only where no
+ * dependency registered a probe either, as an app can have a large file of its own). The canary loads from
+ * node_modules, so it can pass while the code that serves requests runs from such a bundle without probes.
+ * Its path, or null (on Node without `process.getBuiltinModule`, too). Reads each file once; never throws.
  */
 export function uninstrumentedEntryBundle() {
   try {
     const proc = globalThis.process;
     const entry = proc?.argv?.[1];
-    const fs = typeof proc?.getBuiltinModule === 'function' ? proc.getBuiltinModule('node:fs') : null;
-    if (typeof entry !== 'string' || !fs) return null;
+    if (typeof entry !== 'string' || typeof proc?.getBuiltinModule !== 'function') return null;
+    const fs = proc.getBuiltinModule('node:fs');
     const file = fs.realpathSync(entry);
     if (/[\\/]node_modules[\\/]/.test(file)) return null;
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > 256 * 1024 * 1024) return null;
-    const text = fs.readFileSync(file, 'utf8');
-    if (ENTRY_FLAG.test(text)) return null;
-    return stat.size >= BUNDLE_SIZE || BUNDLE_NOTES.test(text) ? file : null;
+    let bundle = null;
+    for (const part of entryFiles(fs, proc.getBuiltinModule('node:path'), file)) {
+      if (ENTRY_FLAG.test(part.text)) return null;
+      if (bundle === null && (BUNDLE_NOTES.test(part.text) || (part.size >= BUNDLE_SIZE && (part.entry || !dependencyProbes())))) bundle = part.file;
+    }
+    return bundle;
   } catch {
     return null;
   }

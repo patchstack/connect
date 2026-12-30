@@ -37,7 +37,7 @@ function webpackForNode(cwd: string, step: string): boolean {
   return targets.length > 0 && targets.length >= entries && targets.every((target) => /^(?:async-)?node\b/.test(target));
 }
 
-/** A rollup step whose config resolves packages for Node and leaves Node's built-ins out, with no browser output. */
+/** A rollup step with no browser output whose config resolves for Node or leaves its built-ins out, or whose output the start script runs. */
 function rollupForNode(cwd: string, step: string): boolean {
   if (!ROLLUP.test(step)) return false;
   const text = configText(cwd, step, 'rollup');
@@ -45,7 +45,20 @@ function rollupForNode(cwd: string, step: string): boolean {
   const browser = /\bformat\s*:\s*["'](?:iife|umd)["']/.test(text) || /\bbrowser\s*:\s*true\b/.test(text)
     || /exportConditions\s*:\s*\[[^\]]*["']browser["']/.test(text);
   const node = /exportConditions\s*:\s*\[[^\]]*["']node["']/.test(text) || /\bbuiltinModules\b/.test(text);
-  return node && !browser;
+  return !browser && (node || startsOutput(cwd, text));
+}
+
+/** Whether the config has one input and the start script runs `node` on a file in the output it names. */
+function startsOutput(cwd: string, text: string): boolean {
+  const output = [...text.matchAll(/\b(?:dir|file)\s*:\s*["'`](?:\.\/)?([^"'`]+?)\/?["'`]/g)].map((match) => match[1]!);
+  if ((text.match(/\binput\s*:/g) ?? []).length !== 1 || output.length !== 1) return false;
+  try {
+    const start = (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { scripts?: { start?: unknown } }).scripts?.start;
+    const file = /(?:^|\s)node\s+(?:-\S+\s+)*(?:\.\/)?([^\s&|;]+)/.exec(typeof start === 'string' ? start : '')?.[1];
+    return file !== undefined && (file === output[0] || file.startsWith(`${output[0]}/`));
+  } catch {
+    return false;
+  }
 }
 
 /** Whether `step`, a part of a build script in `cwd`, bundles the server with webpack or rollup. */

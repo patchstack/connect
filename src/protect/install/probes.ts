@@ -37,7 +37,7 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
-import { angularServerBuild, angularServerGap, entryBundle, startRuntime } from '../../probes/verify.js';
+import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime } from '../../probes/verify.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1610,7 +1610,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     ...((): ProbeCheck[] => {
       const bundle = entryBundle(cwd);
       if (!bundle) return [];
-      const label = `the start script's entry ${bundle.file} carries probes for what it bundles`;
+      const label = `${entryBundleName(bundle)} carries probes for what it bundles`;
       if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
       const what = bundle.packages.length > 0 ? `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}` : 'the guard and its dependencies';
       const fix = bundle.unreadable === true

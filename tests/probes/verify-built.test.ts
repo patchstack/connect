@@ -657,6 +657,37 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
     }
   });
 
+  it('reads the chunks a small start entry loads', () => {
+    const { dir, remove } = scratchDir('verify-split-bundle');
+    try {
+      app(dir, GUARD_BESIDE);
+      instrumentOnDisk(dir, {});
+      withScripts(dir, { start: 'node dist/server.js' });
+      mkdirSync(join(dir, 'dist'), { recursive: true });
+      const chunk = (text: string) => writeFileSync(join(dir, 'dist', 'app-1.js'), text);
+      writeFileSync(join(dir, 'dist', 'server.js'), "const { app } = await import('./app-1.js');\napp();\n");
+      // Rollup's CommonJS helper, and no notes: nothing says what is in it.
+      chunk('function getDefaultExportFromCjs(x) { return x; }\nexport const app = () => {};\n');
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/app-1.js', packages: [], instrumented: false, unreadable: true, chunk: true });
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("? dist/app-1.js, which the start script's entry loads, is a bundle with no notes");
+      expect(run.status).toBe(2);
+      // A large file with neither is one too, in the build's output.
+      chunk(`export const app = () => {};\n${'export const x = "a line of ordinary code";\n'.repeat(4000).replace(/x =/g, () => `x${Math.random().toString(36).slice(2)} =`)}`);
+      expect(verifyProbes(dir).entryBundle?.unreadable).toBe(true);
+      // esbuild's notes name the packages.
+      chunk('// node_modules/tiny-dep/index.js\nexport const app = () => {};\n');
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'dist/app-1.js', packages: ['tiny-dep'], instrumented: false, chunk: true });
+      expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      // The app's own files are no bundle.
+      chunk("import { shout } from 'tiny-dep';\nexport const app = () => shout('x');\n");
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+    } finally {
+      remove();
+    }
+  });
+
   it('cannot pass a start bundle it cannot read, and fails one that inlines the guard without probes', () => {
     const { dir, remove } = scratchDir('verify-unnoted-bundle');
     try {

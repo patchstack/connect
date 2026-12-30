@@ -105,6 +105,38 @@ describe.skipIf(!built)('the probe self-test where the server runs from a bundle
   }, 120_000);
 });
 
+describe('a start entry that loads its bundle from a chunk beside it', () => {
+  const FLAG = 'if(typeof $psaaaaaaaaaa0=="function")$psaaaaaaaaaa0(void 0);';
+  const start = (files: Record<string, string>): string | null => {
+    const { dir, remove } = scratchDir('self-test-chunks');
+    try {
+      for (const [name, text] of Object.entries(files)) {
+        mkdirSync(join(dir, name, '..'), { recursive: true });
+        writeFileSync(join(dir, name), text);
+      }
+      vi.spyOn(process, 'argv', 'get').mockReturnValue([process.execPath, join(dir, 'server.js')]);
+      return uninstrumentedEntryBundle()?.replace(/\\/g, '/').split('/').pop() ?? null;
+    } finally {
+      vi.restoreAllMocks();
+      remove();
+    }
+  };
+  const big = `export const table = [\n${'  "a line of ordinary code",\n'.repeat(6000)}];\n`;
+
+  it('is found through import, import() and require, and through another chunk', () => {
+    const chunk = '// node_modules/qs/lib/parse.js\nexport const x = 1;\n';
+    expect(start({ 'server.js': "const { app } = await import('./app-1.js');\n", 'app-1.js': chunk })).toBe('app-1.js');
+    expect(start({ 'server.js': 'import{a as b}from"./c/one.js";\n', 'c/one.js': 'import "./two.js";\n', 'c/two.js': chunk })).toBe('two.js');
+    expect(start({ 'server.js': "require('./app');\n", 'app.js': chunk })).toBe('app.js');
+    expect(start({ 'server.js': "import './app.js';\n", 'app.js': big })).toBe('app.js');
+  });
+
+  it('is none where any of its files carries a probe, or it only loads its own code', () => {
+    expect(start({ 'server.js': "import './a.js'; import './b.js';\n", 'a.js': big, 'b.js': FLAG })).toBeNull();
+    expect(start({ 'server.js': "import './a.js'; import './missing.js'; import 'qs';\n", 'a.js': "import './server.js';\n" })).toBeNull();
+  });
+});
+
 describe('the start entry taken for a bundle of dependency code', () => {
   const entry = (text: string): string | null => {
     const { dir, remove } = scratchDir('self-test-entry');
