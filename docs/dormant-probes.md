@@ -390,8 +390,9 @@ canary once with an observer on its probe and logs one line, `[patchstack] probe
   no probes, or that probe rules target and loaded without probes (see "How probes get into the
   production build"): the guard's import is not first in the entry, an ES module entry imports them
   statically, or a rule arrived after its package loaded. Also where the start entry (`node <file>`) is a
-  bundle of dependency code outside node_modules (128 KiB or more, or with a bundler's notes on the
-  `node_modules` files it inlines) with no instrumented function in it, or loads a file whose notes place
+  bundle of dependency code outside node_modules (with a bundler's notes on the `node_modules` files it
+  inlines, or of 128 KiB or more, unless it is plainly the app's own source and imports a dependency, with
+  probes live) with no instrumented function in it, or loads a file whose notes place
   dependency functions in it and that has none, whatever its other files carry (unless the app's
   `probes instrument` step names only some packages): the canary loads from
   node_modules, so it can carry a probe while the code that serves requests carries none, as after a

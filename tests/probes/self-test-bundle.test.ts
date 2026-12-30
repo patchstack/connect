@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { uninstrumentedEntryBundle } from '../../src/protect/probes/self-test.js';
+import { REGISTRY_VERSION } from '../../src/protect/probes/stub.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
 // The self-test where the server runs from a bundle of its dependencies. The canary loads from
@@ -168,6 +169,27 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     // A step that names some packages leaves the others without probes on purpose.
     expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"hono\\""}}')).toBeNull();
     expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"*,profile:hono\\" --best-effort"}}')).toBe('query.js');
+  });
+
+  it('is not a large entry of the app\'s own that imports dependencies whose probes are live', () => {
+    const live = (text: string, name = 'server.js') => {
+      const registry = { v: REGISTRY_VERSION, m: [['k', 1, 'qs@6.14.0:lib/parse.js:']] };
+      vi.stubGlobal('__patchstack_probes', registry);
+      try {
+        return start({ 'package.json': '{"dependencies":{"qs":"6"}}', [name]: text }, name);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    };
+    const own = `import qs from 'qs';\n${big}`;
+    expect(live(own)).toBeNull();
+    // Without live probes, a dependency it imports, or a source file's shape, size still tells.
+    expect(start({ 'package.json': '{"dependencies":{"qs":"6"}}', 'server.js': own })).toBe('server.js');
+    expect(live(big)).toBe('server.js');
+    expect(live(own, 'dist/server.js')).toBe('server.js');
+    expect(live(`${own}function getDefaultExportFromCjs(x) { return x; }\n`)).toBe('server.js');
+    expect(live(`${own}${'var a=1;'.repeat(400)}\n`)).toBe('server.js');
+    expect(live(`${own}// node_modules/qs/lib/parse.js\n`)).toBe('server.js');
   });
 
   it('is none in a file only another NODE_ENV loads, and still one behind any other condition', () => {

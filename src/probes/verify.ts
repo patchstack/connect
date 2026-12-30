@@ -19,7 +19,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
-import { dependencyImports, entryFiles, LONG_LINE, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
+import { BUNDLER_RUNTIME, dependencyImports, entryFiles, LONG_LINE, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
@@ -249,7 +249,6 @@ const BUNDLED_FROM = /(?:^\s*\/\/ |["'`]\.\/)node_modules\/(?!\.)((?:@[^/\s"'`]+
 const BUNDLED_NOTE = new RegExp(BUNDLED_FROM.source, 'm');
 
 /** Signs of a bundle whose bundler left no notes of what is in it: bundler runtimes, minified lines. */
-const BUNDLER_RUNTIME = /__webpack_require__|__webpack_modules__|\b__commonJS\(|\b__toESM\(|\bgetDefaultExportFromCjs\b/;
 const UNNOTED_BUNDLE = new RegExp(`${BUNDLER_RUNTIME.source}|${LONG_LINE.source}`, 'm');
 /** Size from which a file the entry loads is taken for a bundle, where it is minified or in a build's output. */
 const CHUNK_SIZE = 128 * 1024;

@@ -115,8 +115,9 @@ function appManifest(fs, path, from) {
  * The start entry (`node <file>`), or a file it loads (`entryFiles`), where that is a bundle of dependency
  * code with no probe: one whose bundler's notes place dependency code in it, whatever the others carry
  * (each can be a build of its own), or, where none of them carries a probe, a file outside node_modules with a bundler's notes on the
- * dependency files it inlines, or of at least `BUNDLE_SIZE` (for one the entry loads, only where no
- * dependency registered a probe either, as an app can have a large file of its own). The canary loads from
+ * dependency files it inlines, or of at least `BUNDLE_SIZE` (only where no
+ * dependency registered a probe either, for one the entry loads or an entry that is plainly source and
+ * imports a dependency, as an app can have a large file of its own). The canary loads from
  * node_modules, so it can pass while the code that serves requests runs from such a bundle without probes.
  * The start entry too where nothing tells whether it is one (`unseen`): no file it runs carries a probe or
  * imports a dependency, and no dependency registered one.
@@ -147,7 +148,7 @@ export function uninstrumentedEntryBundle() {
       if (bare === null && !narrow && notedPackages(part.text).length > 0) bare = part.file;
       if (probed) continue;
       imports.add(part);
-      if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && (part.entry || !dependencyProbes())))) bundle = part.file;
+      if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && !(dependencyProbes() && (!part.entry || imports.written()))))) bundle = part.file;
     }
     if (probed || bare !== null) return bare === null ? null : { file: bare, unseen: false };
     if (bundle !== null) return { file: bundle, unseen: false };

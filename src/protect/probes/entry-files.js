@@ -45,6 +45,8 @@ export function* entryFiles(fs, path, entry, nodeEnv) {
   }
 }
 
+/** Runtimes and helpers bundlers put in their output. */
+export const BUNDLER_RUNTIME = /__webpack_require__|__webpack_modules__|\b__commonJS\(|\b__toESM\(|\bgetDefaultExportFromCjs\b/;
 /** A minified line. */
 export const LONG_LINE = /^.{2000}/m;
 const PACKAGE_SPECIFIER = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]([^."'`\n][^"'`\n]*)["'`]/g;
@@ -61,7 +63,8 @@ const OWN_CODE = 64 * 1024;
  * Whether the files a start entry runs hold the app's dependencies or import them, where neither may show:
  * a minified bundle has no notes, and probes in node_modules say nothing about it. `add` takes each file of
  * `entryFiles`; `unseen` is then true where none imports a dependency and they are not plainly the app's own
- * code. `manifest` is the app's package.json, null where there is none, and `root` its folder.
+ * code. `written` is true where the entry is the app's own source and imports one, however large it is: no
+ * bundler's helper, nothing minified. `manifest` is the app's package.json, null where there is none, and `root` its folder.
  */
 export function dependencyImports(path, isBuiltin, root, manifest) {
   // Not the development ones: a server's bundle can import its bundler in a branch production never takes.
@@ -75,11 +78,13 @@ export function dependencyImports(path, isBuiltin, root, manifest) {
   let size = 0;
   let source = true;
   let minified = false;
+  let bundled = false;
   return {
     add(part) {
       files++;
       size += part.size;
       if (part.entry && !SOURCE_ENTRY.test(path.relative(root, part.file).split(path.sep).join('/'))) source = false;
+      bundled ||= BUNDLER_RUNTIME.test(part.text);
       minified ||= LONG_LINE.test(part.text);
       for (const [, specifier] of part.text.replace(COMMENT_LINE, '').matchAll(PACKAGE_SPECIFIER)) {
         const name = specifier.split('/').slice(0, specifier.startsWith('@') ? 2 : 1).join('/');
@@ -89,6 +94,7 @@ export function dependencyImports(path, isBuiltin, root, manifest) {
       }
     },
     external: () => external,
+    written: () => external && source && !minified && !bundled,
     unseen: () => some && !external && files < MAX_FILES && !((source || unlisted) && !minified && size < OWN_CODE),
   };
 }
