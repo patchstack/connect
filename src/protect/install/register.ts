@@ -5,6 +5,8 @@
 import { existsSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { read, log } from './util.js';
+import { nodeRunsTypeScript } from './node-typescript.js';
+import { nodeLoadsRules } from './json-imports.js';
 import { scaffoldGeneric } from './generic.js';
 import { findAppInstance, importSpecifier } from './find-app.js';
 import {
@@ -139,15 +141,16 @@ function guardTarget(cwd: string, entryRel: string, spec: RegisterSpec): GuardTa
   }
 
   // An ES module package resolves an import only with its extension: `.js`, which TypeScript, tsx, ts-node and
-  // Bun map to the `.ts` guard, or `.ts` where the entry's own relative imports name it (Node's own
-  // TypeScript support).
+  // Bun map to the `.ts` guard, or `.ts` where Node runs the TypeScript itself (a script runs `node x.ts`) or
+  // the entry's own relative imports name it.
   const esm = packageType(cwd) === 'module';
-  const tsImports = esm && /\bfrom\s+["']\.{1,2}\/[^"']+\.ts["']/.test(read(join(cwd, entryRel)));
+  const nodeTs = nodeRunsTypeScript(cwd);
+  const tsImports = nodeTs || (esm && /\bfrom\s+["']\.{1,2}\/[^"']+\.ts["']/.test(read(join(cwd, entryRel))));
   return {
     template: spec.guardTemplate,
     file: 'guard.ts',
     importLine: (name, target) => `import { ${name} } from "${esm && !tsImports ? target.replace(/\.ts$/, '.js') : target}";`,
-    preserveExtension: esm,
+    preserveExtension: esm || nodeTs,
   };
 }
 
@@ -267,11 +270,30 @@ function bindsGuard(
  * names something the loader will not look for is a `MODULE_NOT_FOUND` at boot, not a wired guard.
  */
 function namesGuardModule(specifier: string, fileRel: string, guard: GuardLocation): boolean {
+  const kind = moduleKindOf(fileRel, packageType(guard.cwd) === 'module');
   return resolvesToGuardModule(specifier, {
     fromFile: join(guard.cwd, fileRel),
     guardDir: resolve(join(guard.cwd, guard.guardDir)),
-    kind: moduleKindOf(fileRel, packageType(guard.cwd) === 'module'),
+    // Node running the TypeScript itself resolves as it does for JavaScript: the file named, nothing guessed.
+    kind: kind === 'ts' && nodeRunsTypeScript(guard.cwd) ? 'esm' : kind,
     strictExtensions: true,
+  });
+}
+
+/**
+ * Where Node runs the TypeScript itself, an import of the `.ts` guard as `guard.js` or `guard` (as an earlier
+ * version wrote it) cannot load, and the app stops at start. Such a specifier is made to name `guard.ts`.
+ */
+function nameTsGuard(cwd: string, fileRel: string, source: string, guardDir: string): string {
+  if (!/\.(?:ts|mts)$/.test(fileRel) || !nodeRunsTypeScript(cwd)) return source;
+  const guard = resolve(join(cwd, guardDir, 'guard'));
+  if (!existsSync(`${guard}.ts`) || existsSync(`${guard}.js`)) return source;
+  const from = dirname(join(cwd, fileRel));
+  return source.replace(/(\bfrom\s*|\bimport\s*\(\s*)(["'])([^"'\n]+)\2/g, (whole, lead: string, quote: string, specifier: string) => {
+    if (!specifier.startsWith('.')) return whole;
+    const target = resolve(from, specifier);
+    if (target !== guard && target !== `${guard}.js`) return whole;
+    return `${lead}${quote}${specifier.replace(/\.js$/, '')}.ts${quote}`;
   });
 }
 
@@ -298,11 +320,18 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   }
 
   const p = join(cwd, entry.relPath);
-  const s = read(p);
+  let s = read(p);
   const compiler = sourceCompiler(cwd);
   if (!compiler || !parsedSource(compiler, entry.relPath, s)) {
     log(`${entry.relPath} left untouched: a working TypeScript parser is required for source edits; ${spec.manualHint}`);
     return { ok: false, changed };
+  }
+  const named = nameTsGuard(cwd, entry.relPath, s, dir);
+  if (named !== s && parsedSource(compiler, entry.relPath, named)) {
+    writeProjectFileSync(cwd, p, named, { encoding: 'utf8' });
+    s = named;
+    changed.push(entry.relPath);
+    log(`${entry.relPath}: the guard's import now names guard.ts, the file Node loads when it runs the TypeScript itself`);
   }
   const state = wiringState(s, spec, entry.appVar, entry.relPath, { cwd, guardDir: dir });
   const isGuard = (specifier: string): boolean => namesGuardModule(specifier, entry.relPath, { cwd, guardDir: dir });
@@ -482,6 +511,7 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     ? wiringState(entrySource, spec, entry.appVar, entry.relPath, { cwd, guardDir: dir })
     : { importAtTopLevel: false, callInAppScope: false, ordered: false, callIndex: -1, appIndex: -1 };
   const wired = state.importAtTopLevel && state.callInAppScope && state.ordered;
+  const rulesLoad = target?.file === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${target.file}`) : null;
 
   // "After the parser" was the only ordering checked, and it is only half the question. A route registered
   // above the guard is served without it, so reporting the app fully wired would name protection that this
@@ -498,10 +528,11 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     .map((other) => other.relPath);
 
   return {
-    wired: scaffolded && helperVerified && wired && noEarlyRoutes && unguarded.length === 0,
+    wired: scaffolded && helperVerified && wired && noEarlyRoutes && unguarded.length === 0 && rulesLoad?.ok !== false,
     checks: [
       { label: `${spec.label} guard scaffolded`, ok: scaffolded, hint: 'run `patchstack-connect protect`' },
       { label: 'guard helper implementation verified', ok: helperVerified, hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
+      ...(rulesLoad ? [rulesLoad] : []),
       { label: `guard registered on the ${spec.label}`, ok: wired, hint: spec.manualHint },
       ...(entry && entry.others.length > 0
         ? [

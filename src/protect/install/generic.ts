@@ -11,7 +11,8 @@ import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { matchesGuardTemplate } from './template-match.js';
 import { installTemplate } from './template-upgrade.js';
-import { allowJsonImports, jsonImportStyle, tsProject } from './json-imports.js';
+import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
+import { nodeRunsTypeScript } from './node-typescript.js';
 import {
   stripComments,
   maskStringContents,
@@ -78,8 +79,10 @@ export function genericGuardTarget(cwd: string): GenericGuardTarget {
     return { template: 'generic-guard.js', file: 'guard.js', specifier: 'guard.js' };
   }
   if (hasTypeScript(cwd)) {
-    // Node resolves an ES module import only with its extension; `.js` is the one TypeScript maps to `.ts`.
-    return { template: 'generic-guard.ts', file: 'guard.ts', specifier: packageIsEsm(cwd) ? 'guard.js' : 'guard' };
+    // Node resolves an ES module import only with its extension; `.js` is the one TypeScript maps to `.ts`,
+    // and `.ts` the one Node loads where it runs the TypeScript itself.
+    const specifier = nodeRunsTypeScript(cwd) ? 'guard.ts' : packageIsEsm(cwd) ? 'guard.js' : 'guard';
+    return { template: 'generic-guard.ts', file: 'guard.ts', specifier };
   }
   if (packageIsEsm(cwd)) {
     return { template: 'generic-guard.js', file: 'guard.js', specifier: 'guard.js' };
@@ -131,6 +134,7 @@ export function scaffoldGeneric(
     changed.push(`${dir}/rules.json`);
   }
   if (guardFile.endsWith('.ts')) changed.push(...allowJsonImports(cwd, project));
+  if (guardFile.endsWith('.ts') && nodeRunsTypeScript(cwd)) changed.push(...allowTsImports(cwd, project));
   return { changed, dir };
 }
 
@@ -230,7 +234,7 @@ const GUARD_EXPORTS = ['protectFetch', 'patchstackMiddleware', 'patchstackHeader
  * comments removed, string CONTENTS blanked, and the declarations themselves excluded from the search for
  * a use. What is left is what executes.
  */
-function importsAndUsesGuard(source: string, sourcePath: string, guardDir: string, packageIsModule: boolean): boolean {
+function importsAndUsesGuard(source: string, sourcePath: string, guardDir: string, packageIsModule: boolean, nodeTs = false): boolean {
   const code = stripComments(source);
   // Same length as `code`, so a match found here can be read back out of `code` — which is how the module
   // specifier is recovered after being blanked.
@@ -239,7 +243,8 @@ function importsAndUsesGuard(source: string, sourcePath: string, guardDir: strin
   const declarations = guardImportDeclarations(code, masked, {
     fromFile: sourcePath,
     guardDir,
-    kind: moduleKindOf(sourcePath, packageIsModule),
+    // Node running the TypeScript itself resolves as it does for JavaScript: the file named, nothing guessed.
+    kind: nodeTs && moduleKindOf(sourcePath, packageIsModule) === 'ts' ? 'esm' : moduleKindOf(sourcePath, packageIsModule),
     // The scaffold now matches the project's module format and the printed plan names the specifier that
     // format resolves, so there is nothing left to excuse: a specifier this file's loader would not find is
     // not a wired guard here either.
@@ -377,12 +382,14 @@ export function genericVerify(cwd: string): VerifyResult {
   const template = present?.endsWith('.ts') ? 'generic-guard.ts' : present?.endsWith('.cjs') ? 'generic-guard.cjs' : 'generic-guard.js';
   const helperVerified = !!present && matchesGuardTemplate(cwd, `${dir}/${present}`, template);
   const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
+  const rulesLoad = present === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${present}`) : null;
   const workerEnv = workerEnvNote(cwd);
   return {
-    wired: scaffolded && helperVerified && imported,
+    wired: scaffolded && helperVerified && imported && rulesLoad?.ok !== false,
     checks: [
       { label: 'generic guard scaffolded', ok: scaffolded, hint: 'run `patchstack-connect protect`' },
       { label: 'guard helper implementation verified', ok: helperVerified, hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
+      ...(rulesLoad ? [rulesLoad] : []),
       {
         label: 'guard imported and called in a server entry',
         ok: imported,
@@ -422,6 +429,7 @@ const NON_RUNTIME_DIRS = new Set([
 function guardIsImported(cwd: string, guardPath: string): boolean {
   const guardDir = dirname(guardPath);
   const packageIsModule = packageIsEsm(cwd);
+  const nodeTs = nodeRunsTypeScript(cwd);
   const root = existsSync(join(cwd, 'src')) ? join(cwd, 'src') : cwd;
   let found = false;
   const walk = (d: string, depth: number): void => {
@@ -446,7 +454,7 @@ function guardIsImported(cwd: string, guardPath: string): boolean {
       if (st.isDirectory()) walk(p, depth + 1);
       else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(name) && p !== guardPath) {
         try {
-          if (importsAndUsesGuard(readFileSync(p, 'utf8'), p, guardDir, packageIsModule)) found = true;
+          if (importsAndUsesGuard(readFileSync(p, 'utf8'), p, guardDir, packageIsModule, nodeTs)) found = true;
         } catch {
           /* ignore */
         }
