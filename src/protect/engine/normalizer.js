@@ -564,22 +564,25 @@ export function normalizeObject(value, options = {}, depth = 0) {
 
     while (stack.length > 0) {
         const [node, copy, level] = stack.pop();
+        // An array's own indices are written directly: defining each one as a property turns a long array's
+        // storage into a dictionary, which costs far more per element.
+        const put = Array.isArray(copy) ? (key, item) => { copy[key] = item; } : (key, item) => setOwn(copy, key, item);
 
         for (const key of Object.keys(node)) {
             const child = node[key];
 
             if (typeof child === 'string') {
-                setOwn(copy, key, normalize(child, options));
+                put(key, normalize(child, options));
             } else if (child === null || typeof child !== 'object') {
-                setOwn(copy, key, child);
+                put(key, child);
             } else if (copies.has(child)) {
-                setOwn(copy, key, copies.get(child));
+                put(key, copies.get(child));
             } else if (level + 1 >= MAX_NORMALIZE_DEPTH) {
-                setOwn(copy, key, child);
+                put(key, child);
                 options.onLimit?.();
             } else {
                 const childCopy = copyOf(child);
-                setOwn(copy, key, childCopy);
+                put(key, childCopy);
                 stack.push([child, childCopy, level + 1]);
             }
         }
