@@ -492,7 +492,8 @@ into one file (esbuild, a Vite server build, `ncc`) and a Next.js app need the C
 build route above: the preload's hooks cannot reach dependency code a bundle carries inside it, and a
 bundler that inlines `@patchstack/connect/register` can fail the build.
 
-1. In `dependencies`, add `"@patchstack/connect": "^0.6.1"`.
+1. In `dependencies`, add `"@patchstack/connect": "latest"`. The builder's install resolves it to the
+   current release, and its lockfile, where it keeps one, pins that version.
 2. Start the server with the preload: put `--import @patchstack/connect/register` after `node` in the
    `start` script, keeping the rest, e.g. `"start": "node --import @patchstack/connect/register server.js"`.
 3. In the server entry, mount the guard after the app's body parsers and before its routes. The preload

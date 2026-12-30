@@ -128,8 +128,8 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
   // AGENT-INSTALL.md's file-only route for a Node server: the start script and the mount, as written there.
   it('screens requests through the documented file-only route for a Node server', () => {
     const doc = readFileSync(resolve('AGENT-INSTALL.md'), 'utf8').split('### File edits only: a Node server started with the preload')[1]!.split('\n## ')[0]!;
-    const version = (JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as { version: string }).version;
-    expect(doc).toContain(`\`"@patchstack/connect": "^${version}"\``);
+    expect(doc).toContain('`"@patchstack/connect": "latest"`');
+    expect(doc).not.toMatch(/"@patchstack\/connect": "\^?\d/);
     expect(doc).toContain('`"start": "node --import @patchstack/connect/register server.js"`');
     const snippet = /```js\n([\s\S]*?)```/.exec(doc)![1]!.replace(/^ {3}/gm, '');
     const imported = snippet.split('\n').find((line) => line.startsWith('import '))!;
