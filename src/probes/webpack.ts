@@ -584,8 +584,19 @@ export function gatherProbeMap(server: string, records: string): { modules: numb
   };
   walk(server);
   const modules: Record<string, ProbeMapModule> = {};
+  // The webpack plugin writes the map itself, under `next build --webpack` too: what it holds stands.
+  let written: Record<string, ProbeMapModule> = {};
+  try {
+    written = (JSON.parse(readFileSync(join(server, 'chunks', DEFAULT_MANIFEST), 'utf8')) as { modules?: Record<string, ProbeMapModule> }).modules ?? {};
+  } catch {
+    // Not written yet: a Turbopack build.
+  }
   const missing: string[] = [];
   for (const key of [...keys].sort()) {
+    if (Object.hasOwn(written, key)) {
+      modules[key] = written[key]!;
+      continue;
+    }
     try {
       modules[key] = JSON.parse(readFileSync(join(records, `${key}.json`), 'utf8')) as ProbeMapModule;
     } catch {
