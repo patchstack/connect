@@ -52,6 +52,20 @@ describe('Express adapter', () => {
     }
   });
 
+  it('finds the app in a .tsx entry, as Qwik City writes it: src/entry.express.tsx', () => {
+    const dir = tmp('ps-express-tsx-');
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', type: 'module', dependencies: { express: '^4.19.0' } }));
+      mkdirSync(path.join(dir, 'src'), { recursive: true });
+      writeFileSync(path.join(dir, 'src/entry.express.tsx'), "import express from 'express';\nconst app = express();\napp.use(router);\napp.listen(3000);\n");
+      expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'express' });
+      expect(read(dir, 'src/entry.express.tsx')).toContain('app.use(patchstackMiddleware);');
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent (re-run does not duplicate the middleware)', () => {
     const dir = expressApp();
     try {
