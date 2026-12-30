@@ -1613,6 +1613,10 @@ function from mock versions of a vulnerable and a fixed function.
 - Code that is not bundled, loaded through the hooks or instrumented on disk gets no probes: packages a
   config keeps external (`ssr.external`, `serverExternalPackages`), or packages loaded before the hooks are
   installed.
+- `probes verify` and the self-test cannot tell a minified server build that leaves every package in
+  `node_modules` from one that holds some packages without probes and imports the others: neither has notes
+  of what is in it, and both import a dependency. Such a build passes on the probes in `node_modules`. Give a
+  build that bundles packages the build plugin, or run `probes instrument` before it.
 - A blocked call throws. In an async function that is a rejected promise; in a generator it surfaces on the
   first `next()`, not at the call.
 - Blocking needs a request context. Without `AsyncLocalStorage` (it is global on Workers with Node

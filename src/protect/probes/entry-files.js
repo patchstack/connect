@@ -109,8 +109,8 @@ export function dependencyImports(path, isBuiltin, root, manifest) {
  */
 export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-dom-webpack', 'react-server-dom-turbopack', 'scheduler', '@swc/helpers', 'styled-jsx'];
 
-/** Where a file's code starts in a bundle: esbuild's note, or webpack's module id with the function it opens. */
-const FILE_START = /^\/\/ (\S.*)$|^\/\*{3}\/ ?["'](\.\/[^"'\n]+)["']:\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/.*)\s*)*\(?(?:function\s*)?\([^)]*\)\s*(?:=>\s*)?\{/gm;
+/** Where a file's code starts in a bundle: esbuild's note, or webpack's module id with the function it opens (after a colon, or as a method since 5.114). */
+const FILE_START = /^\/\/ (\S.*)$|^\/\*{3}\/ ?["'](\.\/[^"'\n]+)["']:?\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/.*)\s*)*\(?(?:function\s*)?\([^)]*\)\s*(?:=>\s*)?\{/gm;
 const TRIVIAL_BODY = '(?!\\s*(?:return\\b[^()\\n]*;?\\s*)?\\})';
 /** A function that would carry a probe: one that does more than return a value it was given (`isTrivial` in src/probes/transform.ts). */
 const PROBE_WORTHY = new RegExp([
