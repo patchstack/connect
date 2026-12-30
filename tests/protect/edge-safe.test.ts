@@ -42,6 +42,13 @@ describe('protect runtime stays edge-safe', () => {
     expect(offenders.map((f) => f.replace(PROTECT_DIR, ''))).toEqual([]);
   });
 
+  // Next's edge build fails on a direct reference to a Node-only global such as `process.nextTick`; the
+  // runtime reads those through `globalThis.process`.
+  it('never names a Node-only process API directly in the runtime graph', () => {
+    const offenders = files.filter((file) => /(?<![\w.$])process\.(?:nextTick|hrtime|binding|dlopen|cpuUsage|memoryUsage)\b/.test(readFileSync(file, 'utf8').replace(/\/\/[^\n]*/g, '')));
+    expect(offenders).toEqual([]);
+  });
+
   it('the built protect bundle has no static Node-builtin import (when dist is fresh)', () => {
     const dist = fileURLToPath(new URL('../../dist/protect.js', import.meta.url));
     // `dist/` is gitignored, so a fresh local checkout has nothing to assert against. CI builds before it

@@ -119,7 +119,9 @@ export function readBodyPrefix(req, maxBytes, done) {
       if (empty()) return giveBack();
       req.on('readable', onReadable);
     };
-    if (typeof process !== 'undefined' && typeof process.nextTick === 'function') process.nextTick(listen);
+    // Through globalThis: Next's edge build rejects a bundle that names `process.nextTick` directly.
+    const proc = globalThis.process;
+    if (typeof proc?.nextTick === 'function') proc.nextTick(listen);
     else queueMicrotask(listen);
   } else req.on('data', take);
   req.on('error', onError);
