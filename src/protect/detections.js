@@ -1,6 +1,7 @@
 import { pulseFetch } from '../pulse-token.js';
 import { ACTIONS } from './rules/contract.js';
 import { clientIpFields } from './client-ip.js';
+import { outsideRender } from './outside-render.js';
 import { wallClock } from './clock.js';
 import { readRuleParameters, ruleParameters } from './rule-parameters.js';
 import { isSafeOrigin } from './safe-origin.js';
@@ -480,23 +481,6 @@ export function splitToFit(events, maxBytes, wrap = (batch) => ({ detections: ba
 }
 
 /** A timer that cannot hold a process open: a pending retry must never be why a command does not exit. */
-/**
- * Runs a function in the async context this is called in, where the runtime can capture one.
- *
- * A send started from a framework's render inherits that render's context: Next.js hands a fetch made
- * inside a prerender (a cached page it regenerates) a promise that never settles. The reporter's sends run
- * in the context it was created in instead, outside any one render.
- */
-function creationContext() {
-  try {
-    const snapshot = globalThis.AsyncLocalStorage?.snapshot?.();
-    if (typeof snapshot === 'function') return snapshot;
-  } catch {
-    // Runs in the caller's context below.
-  }
-  return (fn) => fn();
-}
-
 function unattended(timer) {
   if (timer && typeof timer.unref === 'function') timer.unref();
 
@@ -599,8 +583,6 @@ export function createDetectionReporter(opts) {
   let capabilityFailed = 0;
   /** @type {string | null} */
   let lastCapabilityAckAt = null;
-
-  const outside = creationContext();
 
   /** @type {Array<Record<string, unknown>>} */
   let queue = [];
@@ -841,7 +823,7 @@ export function createDetectionReporter(opts) {
       retryTimer = unattended(
         setTimeout(() => {
           retryTimer = null;
-          void outside(attempt);
+          void outsideRender(attempt);
         }, delay),
       );
 
@@ -925,7 +907,7 @@ export function createDetectionReporter(opts) {
 
     sequence += 1;
     inFlight = { key: `${instanceId}-${sequence}`, events, dropped: droppedWith, state, attempts: 0 };
-    void outside(attempt);
+    void outsideRender(attempt);
   };
 
   /**
@@ -1236,7 +1218,7 @@ export function createDetectionReporter(opts) {
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
-        void outside(attempt);
+        void outsideRender(attempt);
 
         return drainPromise;
       }
