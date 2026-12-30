@@ -1180,7 +1180,9 @@ If the host configures startup through environment variables, add
 `--import=@patchstack/connect/register` to the application's existing
 `NODE_OPTIONS`. Scope it to the running application. The preload needs both
 values: where either is missing it logs one line and the app starts without
-Patchstack protection (the middleware below passes every request). It waits for
+Patchstack protection (the middleware below passes every request). Whitespace
+around a value is ignored; a value that is set but not valid (a quoted key, say)
+stops the app with an error naming it. It waits for
 the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable

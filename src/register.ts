@@ -5,16 +5,24 @@ import { readHostedDeployment } from './deployment-metadata.js';
 import { isCanonicalUuid, isCredential, safeRemoteUrl } from './endpoint-policy.js';
 import { switchSetting } from './protect/probes/switch.js';
 
-const siteUuid = process.env.PATCHSTACK_SITE_UUID;
-const apiKey = process.env.PATCHSTACK_API_KEY;
+// Surrounding whitespace (a trailing newline pasted with a secret) is not part of either value.
+const siteUuid = process.env.PATCHSTACK_SITE_UUID?.trim() || undefined;
+const apiKey = process.env.PATCHSTACK_API_KEY?.trim() || undefined;
 const mode = process.env.PATCHSTACK_MODE;
 const configuredRulesUrl = process.env.PATCHSTACK_PULSE_RULES_URL;
 const pulseRulesUrl = safeRemoteUrl(configuredRulesUrl)?.replace(/\/+$/, '');
 
-// A missing secret is logged and the app starts unguarded: stopping it would take the site down.
-const site = isCanonicalUuid(siteUuid) && isCredential(apiKey) ? { siteUuid: siteUuid.toLowerCase(), apiKey } : null;
+// A value that is set but not valid is a mistake to fix, so it stops the app as before. A missing one is
+// logged and the app starts unguarded: stopping it would take the site down.
+if (siteUuid !== undefined && !isCanonicalUuid(siteUuid)) {
+  throw new Error('PATCHSTACK_SITE_UUID is set but is not a valid site ID: check it for quotes or other stray characters.');
+}
+if (apiKey !== undefined && !isCredential(apiKey)) {
+  throw new Error('PATCHSTACK_API_KEY is set but is not a valid API key: check it for quotes or other stray characters.');
+}
+const site = siteUuid !== undefined && apiKey !== undefined ? { siteUuid: siteUuid.toLowerCase(), apiKey } : null;
 if (site === null) {
-  const missing = [...(isCanonicalUuid(siteUuid) ? [] : ['PATCHSTACK_SITE_UUID']), ...(isCredential(apiKey) ? [] : ['a valid PATCHSTACK_API_KEY'])];
+  const missing = [...(siteUuid === undefined ? ['PATCHSTACK_SITE_UUID'] : []), ...(apiKey === undefined ? ['PATCHSTACK_API_KEY'] : [])];
   console.error(`[patchstack] the preload needs ${missing.join(' and ')} in the environment: the app starts without Patchstack protection.`);
 }
 if (mode !== undefined && mode !== 'block' && mode !== 'dry-run') {

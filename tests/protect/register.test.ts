@@ -11,10 +11,11 @@ const register = resolve('dist/register.js');
 const siteUuid = '11111111-1111-4111-8111-111111111111';
 
 describe.skipIf(!existsSync(register))('built Node preload', () => {
-  function start(apiKey?: string, app = `
+  const report = `
     const status = protection.synchronization;
     console.log(JSON.stringify({ siteUuid: status.siteUuid, rules: status.rules.request, origin: status.source.origin }));
-  `) {
+  `;
+  function start(apiKey?: string, app = report, site: string | undefined = siteUuid) {
     const cwd = mkdtempSync(join(tmpdir(), 'ps-register-'));
     try {
       const mockService = `data:text/javascript,${encodeURIComponent(`
@@ -42,7 +43,7 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
       `)}`;
       const entry = pathToFileURL(register).href;
       return spawnSync(process.execPath, ['--input-type=module', '--eval', `
-        if (!globalThis.fixtureRulesLoaded && ${apiKey !== undefined}) throw new Error('Rules were not loaded before the app started');
+        if (!globalThis.fixtureRulesLoaded && ${Boolean(apiKey?.trim())}) throw new Error('Rules were not loaded before the app started');
         const { protection, expressProtection } = await import(${JSON.stringify(entry)});
         ${app}
       `], {
@@ -50,7 +51,7 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
         env: {
           ...process.env,
           NODE_OPTIONS: `--import=${mockService} --import=${entry}`,
-          PATCHSTACK_SITE_UUID: siteUuid,
+          PATCHSTACK_SITE_UUID: site,
           PATCHSTACK_API_KEY: apiKey,
           PATCHSTACK_PULSE_RULES_URL: 'https://rules.example.test/monitor/pulse',
           PATCHSTACK_MODE: 'block',
@@ -182,6 +183,33 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
     `);
     expect(child.status, child.stderr).toBe(0);
     expect(JSON.parse(child.stdout.trim().split('\n').at(-1)!)).toEqual([200, { label: 'fixture-block' }, false]);
-    expect(child.stderr).toContain('[patchstack] the preload needs a valid PATCHSTACK_API_KEY in the environment: the app starts without Patchstack protection.');
+    expect(child.stderr).toContain('[patchstack] the preload needs PATCHSTACK_API_KEY in the environment: the app starts without Patchstack protection.');
+  });
+
+  // Whitespace around a value (a newline pasted with a secret) is not part of it.
+  it('reads a site ID and key with whitespace around them', () => {
+    const child = start('synthetic-key-1\n', report, ` ${siteUuid}\n`);
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout)).toEqual({ siteUuid, rules: 1, origin: 'api' });
+  });
+
+  // Only a value that is not there starts the app unguarded; one that is there and wrong stops it, as before.
+  it.each([
+    ['a quoted key', '"synthetic-key-1"', siteUuid, 'PATCHSTACK_API_KEY is set but is not a valid API key'],
+    ['a site ID with a stray character', 'synthetic-key-1', `${siteUuid}'`, 'PATCHSTACK_SITE_UUID is set but is not a valid site ID'],
+  ])('stops the app on %s', (_label, key, site, message) => {
+    const child = start(key, report, site);
+    expect(child.status).not.toBe(0);
+    expect(child.stderr).toContain(message);
+  });
+
+  it('starts the app unguarded where a secret is set empty', () => {
+    const child = start('  ', `
+      console.log(JSON.stringify(protection.synchronization.rules.request));
+      await protection.stop();
+    `);
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split('\n').at(-1)!)).toBe(0);
+    expect(child.stderr).toContain('[patchstack] the preload needs PATCHSTACK_API_KEY in the environment: the app starts without Patchstack protection.');
   });
 });

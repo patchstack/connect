@@ -512,7 +512,9 @@ What the running app needs, which you cannot set from files:
 
 - **The site ID and API key as secrets:** `PATCHSTACK_SITE_UUID` and `PATCHSTACK_API_KEY` in the
   environment of the running app, set by the person in the platform's secrets. Never write them into a
-  file. Where either is missing, the preload logs one line and the app starts without protection.
+  file. Where either is missing, the preload logs one line and the app starts without protection. One
+  that is set but not valid (quoted, say) stops the app with an error naming it; whitespace around a
+  value is ignored.
 - **`PATCHSTACK_PROBES=1`,** also in that environment, for dormant probes: it instruments the
   dependencies as they load, so the rules Patchstack sends for a vulnerable package apply. Without it the
   guard screens requests only.
