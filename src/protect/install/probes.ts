@@ -448,9 +448,10 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
   // Yarn Plug'n'Play keeps packages in zip archives, which no step can change: a Node server gets the
   // load-time hooks in its start script instead.
   const pnp = include !== null && !plugin && yarnPnp(cwd);
+  if (include !== null && kind === 'next' && openNextCloudflare(cwd)) log(`dormant probes: ${OPENNEXT_NOTE}`);
   const parts = [
     ...(config ? [config] : []),
-    ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin })] : []),
+    ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
     ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
     ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
@@ -670,8 +671,19 @@ function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt'
 
 // --- `probes instrument` in the app's scripts ------------------------------------------------------------
 
-const instrumentCommand = (include: string | null, bestEffort = true) =>
-  `${INSTRUMENT}${include ? ` --include "${include}"` : ''}${bestEffort ? ' --best-effort' : ''}`;
+const instrumentCommand = (include: string | null, bestEffort = true, exclude?: string) =>
+  `${INSTRUMENT}${include ? ` --include "${include}"` : ''}${exclude ? ` --exclude ${exclude}` : ''}${bestEffort ? ' --best-effort' : ''}`;
+
+/**
+ * Whether the app deploys Next.js through OpenNext on Cloudflare, which rewrites Next.js's server files by
+ * matching their source: a probe in those files stops the match, and every route fails. The step leaves
+ * `next` out there.
+ */
+export function openNextCloudflare(cwd: string): boolean {
+  return hasDependency(cwd, '@opennextjs/cloudflare');
+}
+
+const OPENNEXT_NOTE = 'OpenNext rewrites Next.js\'s server files by matching their source, which probes would change, so the `probes instrument` step leaves `next` out (`--exclude next`): probe rules on Next.js itself do not apply in this deploy; those on the app\'s other dependencies do';
 
 /** Whether a relative path leaves the package. */
 const outside = (file: string) => file === '..' || file.startsWith('../') || isAbsolute(file);
@@ -763,8 +775,8 @@ function instrumentStepScript(scripts: Record<string, unknown>): string | undefi
   return STEP_SCRIPTS.find((name) => typeof scripts[name] === 'string' && NAMES_INSTRUMENT.test(scripts[name] as string));
 }
 
-export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean; afterInstall?: boolean } = {}): ProbeWiring {
-  const base = instrumentCommand(include);
+export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean; afterInstall?: boolean; exclude?: string } = {}): ProbeWiring {
+  const base = instrumentCommand(include, true, options.exclude);
   let command = base;
   const manual = (why: string): ProbeWiring => {
     const hint = `dormant probes: ${why}; run \`${command}\` after each install, before the app starts`;
@@ -1099,10 +1111,10 @@ const stepForms = (step: string) => new RegExp(`^(?:${step}(?:${MISSING_COMMAND_
  * A step as this or an earlier version wrote it from profiles alone, which a re-run brings up to
  * today's include. Not one naming packages, which may be the application's own.
  */
-const UPGRADABLE_STEP = stepForms('patchstack-connect probes instrument(?: --include "(?:(?:\\*,)?profile:advisories(?:,profile:[a-z-]+)*|\\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?(?: \\.\\.(?:/\\.\\.)*)?');
+const UPGRADABLE_STEP = stepForms('patchstack-connect probes instrument(?: --include "(?:(?:\\*,)?profile:advisories(?:,profile:[a-z-]+)*|\\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --exclude next)?(?: --best-effort)?(?: \\.\\.(?:/\\.\\.)*)?');
 
 /** A part of a script chain that this, or an earlier version, wrote. */
-const WRITTEN_STEP = stepForms('patchstack-connect probes instrument(?: --include "(?:(?:\\*,)?profile:advisories(?:,profile:[a-z-]+)*(?:,(?:@[a-zA-Z0-9._~-]+\\/)?[a-zA-Z0-9._~-]+)*(?:,profile:realtime)?|\\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --best-effort)?(?: \\.\\.(?:/\\.\\.)*)?');
+const WRITTEN_STEP = stepForms('patchstack-connect probes instrument(?: --include "(?:(?:\\*,)?profile:advisories(?:,profile:[a-z-]+)*(?:,(?:@[a-zA-Z0-9._~-]+\\/)?[a-zA-Z0-9._~-]+)*(?:,profile:realtime)?|\\*,profile:(?:nextjs|react-router|sveltekit))")?(?: --exclude next)?(?: --best-effort)?(?: \\.\\.(?:/\\.\\.)*)?');
 
 function unwireInstrumentScript(cwd: string): string[] {
   const pkg = readPackageJson(cwd);
@@ -1188,6 +1200,9 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
           ? `set up. They are added to your dependencies each time the server starts (the deno.json start task runs \`probes instrument\`). ${now}`
           : `set up. They are added to your dependencies when the \`${stepIn}\` script runs. ${now}`;
   return [
+    ...(openNextCloudflare(cwd) && hasDependency(cwd, 'next')
+      ? [{ group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE }]
+      : []),
     pnp && !plugin
       ? { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: hooks,
         hint: `Yarn Plug'n'Play keeps packages in zip archives, which \`probes instrument\` cannot change: start the server with \`node ${REGISTER_FLAG}\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml`,
