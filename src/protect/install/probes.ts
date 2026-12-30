@@ -484,6 +484,8 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     // wrangler bundles node_modules on every deploy: its own build command instruments them first.
     ...(worker && include !== null && deploysWorker(cwd) ? [wireWranglerBuild(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
+    // The same config building the server too: the build plugin, which gives the browser the originals as well.
+    ...(include !== null && !pnp && expressWithVite(cwd, stack) && viteServerBuild(cwd) ? [wireConfig(cwd, 'vite')] : []),
     // Their documented deploy copies the build and makes a production install beside it, where no build runs
     // and their guards install no load-time hooks: the install instruments too.
     ...(include !== null && !pnp && INSTALL_TOO.has(stack) ? [wireInstallStep(cwd, include)] : []),
@@ -524,7 +526,29 @@ function wireInstallStep(cwd: string, include: string): ProbeWiring {
  * probes out of what the Vite dev server sends the browser.
  */
 function devServerOriginals(cwd: string, stack: string): boolean {
+  return expressWithVite(cwd, stack) && !viteServerBuild(cwd);
+}
+
+function expressWithVite(cwd: string, stack: string): boolean {
   return stack === 'express' && conventionalViteConfigs(cwd).length > 0 && hasDependency(cwd, 'vite');
+}
+
+/**
+ * Whether the build script also runs a Vite server build (`vite build --ssr …`): the Vite config then builds
+ * the server too, which Connect's build plugin gives probes, where the plugin that only reads the originals
+ * would leave the server bundle without any.
+ */
+/** Whether the Vite config Vite reads has Connect's plugin that only reads the originals, and not the build plugin. */
+function viteConfigReadsOriginalsOnly(cwd: string): boolean {
+  const file = conventionalViteConfigs(cwd)[0];
+  const text = file === undefined ? '' : read(join(cwd, file));
+  return text.includes(ORIGINALS_PLUGIN) && !/\bpatchstackProbes\b/.test(text);
+}
+
+function viteServerBuild(cwd: string): boolean {
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  const build = scripts.build;
+  return typeof build === 'string' && sequentialSteps(expandScripts(build, scripts).replace(/[()]/g, ' ')).some((step) => /\bvite\s+build\b[^&|;]*\s--ssr\b/.test(step));
 }
 
 /**
@@ -1411,6 +1435,11 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       : { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: step || plugin || guardHooks,
         hint: 'run `npx @patchstack/connect protect` again, or add `npx @patchstack/connect probes instrument` after install, or after the build with `npx @patchstack/connect probes restore` before it',
         said: `${instrumented ? 'node_modules carries them now, but nothing in the build or install adds them again after the next install' : 'nothing in the build or install adds them'}. Run \`npx @patchstack/connect protect\` again, or add \`npx @patchstack/connect probes instrument\` after install, or after the build with \`npx @patchstack/connect probes restore\` before it.` },
+    ...(viteServerBuild(cwd) && viteConfigReadsOriginalsOnly(cwd)
+      ? [{ group: 'probes' as const, label: 'the Vite build of the server adds probes', ok: false, deploy: true as const,
+        hint: `the build script runs \`vite build --ssr\`, and the Vite config has only ${ORIGINALS_PLUGIN}(), which keeps probes out of what it bundles into the server: run \`npx @patchstack/connect protect\` again, which puts patchstackProbes() there instead`,
+        said: `the Vite config builds the server too, and ${ORIGINALS_PLUGIN}() keeps probes out of it. Run \`npx @patchstack/connect protect\` again.` }]
+      : []),
     ...(nextTurbopackWithoutRules(cwd) && step && !instrumentStepAfterBuild(scripts)
       ? [{ group: 'probes' as const, label: 'the browser build reads the original files', ok: false,
         hint: 'before Next.js 16, `next build --turbopack` reads the files `probes instrument` changed for the browser too; run `npx @patchstack/connect protect` again, which moves the step after the build',

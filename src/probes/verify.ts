@@ -324,6 +324,9 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
   const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
   let canaryInstrumented = false;
   let canarySeen = false;
+  // A copy of the canary in built output (a server bundle that inlines Connect) is the one that server calls.
+  let builtCanary = false;
+  let builtCanaryInstrumented = false;
   // The installed copy (`node_modules` at the top of the folder), and whether built output beside it carries
   // probes: where it does, the app runs that output, and the installed canary is not the one it calls.
   let canaryInstalled = false;
@@ -364,13 +367,18 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
       if (installed) canaryInstalled = true;
       else canarySeen = true;
     }
+    const built = !IN_NODE_MODULES.test(rel);
+    if (built && source.includes(CANARY_FUNCTION)) builtCanary = true;
     if (isInstrumented(source)) {
       const seen = new Set<string>();
       for (const match of source.matchAll(REGISTRATION)) {
         const pkg = packageOfPrefix(match[3]!);
         if (!pkg) continue;
         if (pkg.name === PROBE_CANARY.name) {
-          if (pkg.rel === PROBE_CANARY.rel) canaryInstrumented = true;
+          if (pkg.rel === PROBE_CANARY.rel) {
+            canaryInstrumented = true;
+            if (built) builtCanaryInstrumented = true;
+          }
           continue;
         }
         // A bundle registers many files of one package: count files, not bundles.
@@ -474,9 +482,13 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
     }
   };
   visit(dir);
-  report.canary = canaryInstrumented ? 'instrumented' : canarySeen || (canaryInstalled && !builtInstrumented) ? 'not_instrumented' : 'absent';
+  report.canary = builtCanary && !builtCanaryInstrumented
+    ? 'not_instrumented'
+    : canaryInstrumented ? 'instrumented' : canaryInstalled && !builtInstrumented ? 'not_instrumented' : 'absent';
   // Node's module hooks: Bun and Deno run none.
-  report.loadTimeHooks = report.runtime === null && ((guardWithHooks && hooksShipped && hooksEnabled(dir)) || startsWithHooks(dir));
+  // Not for a server bundle that inlines Connect: its guard carries no hooks, and the code inlined with it
+  // loads from the bundle, never through them.
+  report.loadTimeHooks = report.runtime === null && !(builtCanary && !builtCanaryInstrumented) && ((guardWithHooks && hooksShipped && hooksEnabled(dir)) || startsWithHooks(dir));
   // A walk stopped at its limit may not have reached the importing file.
   report.unimportedGuards = guardImported || report.truncated ? [] : guards;
   // A zip that could not be read may hold some.

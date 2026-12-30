@@ -591,7 +591,7 @@ what skips them.
 | Express, Fastify, NestJS, Hono on Node, and other Node servers with one of them or h3 among their dependencies, CommonJS entry (JS or `tsc` output) | The `probes instrument` step; where it did not run, the guard import: the generated guard's `startGuardProbeRules()` installs the load-time hooks as it loads, so `node server.js` is enough | Nothing |
 | The same with an ES module entry (`"type": "module"`, `.mjs`) | As above, but the entry's static imports load before the guard | The packages the entry imports statically: the step (a deploy that skips it is a ✗, and fails `--check --strict`) |
 | Koa and other Node servers it does not recognise | None: `protect` prints how to add `probes instrument` or the `--import` preload | — |
-| Express with a Vite client | As Express. `patchstackProbeOriginals()` keeps the Vite dev server on the originals | Nothing |
+| Express with a Vite client | As Express. `patchstackProbeOriginals()` keeps the Vite dev server on the originals; where the build script also runs `vite build --ssr`, the same config builds the server, and gets `patchstackProbes()` instead | Nothing |
 | Next.js (webpack, or Turbopack from Next.js 15 with nested rules) | `withPatchstackProbes` in next.config | Next.js's own server and its external packages: the build script |
 | Next.js before 16 under `next build --turbopack` without nested rules | The build script, after the build | Everything |
 | Vite SSR: React Router, SvelteKit, TanStack Start | `patchstackProbes()` in vite.config | Dependencies the server build leaves external: the build script |

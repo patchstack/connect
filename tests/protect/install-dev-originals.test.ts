@@ -46,6 +46,31 @@ describe('a Vite dev server beside a server in one package', () => {
     }
   });
 
+  it('gets the build plugin where the same config builds the server too, and --check fails the plugin that reads the originals there', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const config = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nexport default defineConfig({ plugins: [react()], ssr: { noExternal: true } });\n";
+    const dir = app(
+      { 'vite.config.ts': config, 'src/server/entry.ts': "import express from 'express';\nexpress().listen(3000);\n", 'index.html': '<script type="module" src="/src/main.tsx"></script>\n', 'src/main.tsx': 'export {};\n' },
+      { express: '5', react: '19', vite: '6' },
+      { dev: 'vite', build: 'vite build && vite build --ssr src/server/entry.ts' },
+    );
+    try {
+      wireProbes(dir, 'express');
+      expect(text(dir, 'vite.config.ts')).toContain('plugins: [react(), patchstackProbes()]');
+      expect(text(dir, 'vite.config.ts')).not.toContain('patchstackProbeOriginals');
+      expect(probeChecks(dir, false).find((check) => check.label === 'the Vite build of the server adds probes')).toBeUndefined();
+      // The plugin an earlier protect put there: --check fails it, and protect swaps it for the build plugin.
+      writeFileSync(path.join(dir, 'vite.config.ts'), config.replace('plugins: [react()]', 'plugins: [react(), patchstackProbeOriginals()]').replace("from 'vite';\n", "from 'vite';\nimport { patchstackProbeOriginals } from '@patchstack/connect/probes';\n"));
+      expect(probeChecks(dir, false).find((check) => check.label === 'the Vite build of the server adds probes')).toMatchObject({ ok: false, deploy: true });
+      wireProbes(dir, 'express');
+      expect(text(dir, 'vite.config.ts')).toContain('patchstackProbes()');
+      expect(text(dir, 'vite.config.ts')).not.toContain('patchstackProbeOriginals()');
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is no step of its own for Astro: the build plugin in its vite key sends the browser the originals', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const config = "import { defineConfig } from 'astro/config';\nimport node from '@astrojs/node';\nexport default defineConfig({ output: 'server', vite: { plugins: [patchstackProbeOriginals()] }, adapter: node({ mode: 'standalone' }) });\n";

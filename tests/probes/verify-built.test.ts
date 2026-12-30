@@ -121,6 +121,30 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     }
   });
 
+  it('judges a server bundle that inlines Connect, not node_modules `probes instrument` changed after the build', async () => {
+    const { dir, remove } = scratchDir('verify-inlined');
+    try {
+      app(dir, GUARD_INLINED);
+      const esbuild = await import('esbuild');
+      const build = (plugins: unknown[]) => esbuild.build({
+        entryPoints: [join(dir, 'server.mjs')], bundle: true, platform: 'node', format: 'esm', target: 'node22',
+        outfile: join(dir, 'dist', 'server.bundle.mjs'), absWorkingDir: dir, logLevel: 'silent', external: ['typescript'], plugins: plugins as never[],
+      });
+      await build([]);
+      instrumentOnDisk(dir);
+      // The bundle's own canary carries no probe: that is the one the server calls, and no load-time hooks reach it.
+      const report = verifyProbes(dir);
+      expect(report.canary).toBe('not_instrumented');
+      expect(report.loadTimeHooks).toBe(false);
+      expect(probeVerifyPassed(report)).toBe(false);
+      await build([patchstackProbesEsbuild({ include: ['*'] })]);
+      expect(verifyProbes(dir).canary).toBe('instrumented');
+      expect(probeVerifyPassed(verifyProbes(dir))).toBe(true);
+    } finally {
+      remove();
+    }
+  });
+
   it('passes on an unbundled app after `probes instrument`, and fails once its rules file is gone', () => {
     const { dir, remove } = scratchDir('verify-disk');
     try {
