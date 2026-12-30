@@ -37,7 +37,7 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
-import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime } from '../../probes/verify.js';
+import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, UNSEEN } from '../../probes/verify.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1195,7 +1195,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       scripts.build = bundle >= 0
         ? [RESTORE, ...parts.slice(0, bundle), after, parts[bundle]!, ...(following.length > 0 ? [RESTORE, ...following, again!] : [])].join(' && ')
         : `${RESTORE} && ${build} && ${after}`;
-      // A webpack or rollup build not known to be the server's: the step after it does not reach a server bundle.
+      // A webpack, rollup or tsup build not known to be the server's: the step after it does not reach a server bundle.
       const unclear = bundle < 0 ? unclearBundler(cwd, build) : null;
       if (unclear !== null) {
         log(`dormant probes: the build script runs ${unclear}, and its config does not show it bundles the server for Node only, so the step runs after it. If the server runs that bundle, it carries no probes: put \`${command}\` before ${unclear} in the build script and \`${RESTORE}\` after it${unclear === 'webpack' ? ', or add `new PatchstackProbesWebpackPlugin()` from @patchstack/connect/probes to its plugins' : ''}.`);
@@ -1613,7 +1613,9 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       const label = `${entryBundleName(bundle)} carries probes for what it bundles`;
       if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
       const what = bundle.packages.length > 0 ? `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}` : 'the guard and its dependencies';
-      const fix = bundle.unreadable === true
+      const fix = bundle.unseen === true
+        ? `it and the files it loads ${UNSEEN}: if a bundler put them there, build with a Connect build plugin, or run \`probes instrument\` before the bundler (\`npx @patchstack/connect protect\` says how)`
+        : bundle.unreadable === true
         ? 'it is a bundle with no notes of what it holds (minified or webpack production output, or a compiled executable) and no probes, and the server runs that file, not node_modules: build it with a Connect build plugin, or run `npx @patchstack/connect probes verify --runtime`'
         : `it bundles ${what} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
       // What ships until the next build: a bundle older than package.json (built before the wiring) fails

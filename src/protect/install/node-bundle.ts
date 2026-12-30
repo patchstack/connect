@@ -1,7 +1,6 @@
-// webpack and rollup steps that bundle the server for Node.
+// webpack, rollup and tsup steps that bundle the server for Node.
 //
-// esbuild and ncc say so on the command line (`--platform=node`, `ncc build`). webpack and rollup mostly say
-// it in their config, so the config is read as text, never run: a step counts only where the command or
+// esbuild and ncc say so on the command line (`--platform=node`, `ncc build`). The others mostly say it in their config, so the config is read as text, never run: a step counts only where the command or
 // config clearly targets Node and nothing in the same config builds for the browser. Such a bundle carries
 // the files as they are when it runs, so `probes instrument` has to run before it.
 
@@ -11,6 +10,11 @@ import { basename, join } from 'node:path';
 const EXTENSIONS = ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'];
 const WEBPACK = /(?:^|[\s;&|(/])webpack(?:-cli)?(?=\s|$)(?!\s+(?:serve|watch)\b)/;
 const ROLLUP = /(?:^|[\s;&|(/])rollup(?=\s|$)/;
+const TSUP = /(?:^|[\s;&|(/])tsup(?=\s|$)/;
+/** An input named as browser code: a build with one is not the server's alone. */
+const BROWSER_INPUT = /client|browser|front|widget|public|\.(?:[jt]sx|vue|svelte)$/i;
+/** `external` naming Node's built-ins: nothing that runs in a browser is built so. */
+const NODE_EXTERNAL = /\bexternal\s*:[^\n]*(?:["'`^/]node:|["'`](?:https?|net|fs)["'`])/;
 
 function configText(cwd: string, step: string, name: string): string | null {
   const given = /\s(?:--config|-c)[= ]["']?([^\s"';&|]+)/.exec(step)?.[1];
@@ -45,37 +49,70 @@ function rollupForNode(cwd: string, step: string): boolean {
   const browser = /\bformat\s*:\s*["'](?:iife|umd)["']/.test(text) || /\bbrowser\s*:\s*true\b/.test(text)
     || /exportConditions\s*:\s*\[[^\]]*["']browser["']/.test(text);
   const node = /exportConditions\s*:\s*\[[^\]]*["']node["']/.test(text) || /\bbuiltinModules\b/.test(text);
-  return !browser && (node || startsOutput(cwd, text));
+  const output = [...text.matchAll(/\b(?:dir|file)\s*:\s*["'`](?:\.\/)?([^"'`]+?)\/?["'`]/g)].map((match) => match[1]!);
+  return !browser && (node || (output.length === 1 && startsOutput(cwd, text, 'input', output[0]!, NODE_EXTERNAL.test(text))));
 }
 
-/** Whether the config has one input and the start script runs `node` on the file made from it. */
-function startsOutput(cwd: string, text: string): boolean {
-  const output = [...text.matchAll(/\b(?:dir|file)\s*:\s*["'`](?:\.\/)?([^"'`]+?)\/?["'`]/g)].map((match) => match[1]!);
-  if ((text.match(/\binput\s*:/g) ?? []).length !== 1 || output.length !== 1) return false;
+/**
+ * A tsup step that puts dependencies in its output (`noExternal`; it leaves them out by default) for Node only:
+ * each config says `platform: 'node'`, or none names a platform (tsup's default is Node) and the start script
+ * runs the output.
+ */
+function tsupForNode(cwd: string, step: string): boolean {
+  if (!TSUP.test(step)) return false;
+  const text = configText(cwd, step, 'tsup');
+  if (text === null || !/\bnoExternal\s*:/.test(text) || /["'`]iife["'`]/.test(text)) return false;
+  const platforms = [...`${text} ${step}`.matchAll(/(?:\bplatform\s*:\s*["'`]|--platform[= ]["']?)(\w+)/g)].map((match) => match[1]);
+  if (platforms.some((platform) => platform !== 'node')) return false;
+  if (platforms.length > 0 && (/--platform\b/.test(step) || platforms.length >= (text.match(/\bentry\s*:/g) ?? []).length)) return true;
+  return startsOutput(cwd, text, 'entry', /\boutDir\s*:\s*["'`](?:\.\/)?([^"'`]+?)\/?["'`]/.exec(text)?.[1] ?? 'dist', true);
+}
+
+/** The inputs of the config's one `key`, by the name of the file made from each, or null where they cannot be read. */
+function inputsOf(text: string, key: string): Array<{ name: string; file: string }> | null {
+  if ((text.match(new RegExp(`\\b${key}\\s*:`, 'g')) ?? []).length !== 1) return null;
+  const value = new RegExp(`\\b${key}\\s*:\\s*(?:(["'\`][^"'\`]+["'\`])|\\[([^\\]]*)\\]|\\{([^}]*)\\})`).exec(text);
+  if (value === null) return null;
+  const list = (value[1] ?? value[2] ?? value[3])!.split(',').map((part) => part.trim()).filter(Boolean);
+  const inputs = list.map((part) => {
+    const [, name, file] = /^(?:["']?([^"'`:]+?)["']?\s*:\s*)?["'`]([^"'`]+)["'`]$/.exec(part) ?? [];
+    return file === undefined || (name === undefined) !== (value[3] === undefined) ? null : { name: name ?? stem(file), file };
+  });
+  return inputs.length === 0 || inputs.includes(null) ? null : (inputs as Array<{ name: string; file: string }>);
+}
+
+const stem = (path: string) => basename(path).replace(/\.[^.]+$/, '');
+
+/**
+ * Whether the start script runs `node` on the file one of the config's inputs makes in `output`. With more
+ * inputs than one, the build must be known to be for Node (`node`), and no input named as browser code.
+ */
+function startsOutput(cwd: string, text: string, key: 'input' | 'entry', output: string, node: boolean): boolean {
+  const inputs = inputsOf(text, key);
+  if (inputs === null || (inputs.length > 1 && (!node || inputs.some(({ name, file }) => BROWSER_INPUT.test(name) || BROWSER_INPUT.test(file))))) return false;
   try {
     const start = (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { scripts?: { start?: unknown } }).scripts?.start;
     const file = /(?:^|\s)node\s+(?:-\S+\s+)*(?:\.\/)?([^\s&|;]+)/.exec(typeof start === 'string' ? start : '')?.[1];
-    if (file === undefined || file === output[0]) return file !== undefined;
-    // A folder: the start script's file in it is the one made from this input.
-    const input = /\binput\s*:\s*["'`]([^"'`]+)["'`]/.exec(text)?.[1];
-    const stem = (path: string) => basename(path).replace(/\.[^.]+$/, '');
-    return input !== undefined && file.startsWith(`${output[0]}/`) && stem(input) === stem(file);
+    if (file === undefined || file === output) return file !== undefined;
+    // A folder: the start script's file in it is the one made from an input.
+    return file.startsWith(`${output}/`) && inputs.some(({ name }) => name === stem(file));
   } catch {
     return false;
   }
 }
 
-/** Whether `step`, a part of a build script in `cwd`, bundles the server with webpack or rollup. */
+/** Whether `step`, a part of a build script in `cwd`, bundles the server with webpack, rollup or tsup. */
 export function nodeBundlerStep(cwd: string): (step: string) => boolean {
-  return (step) => webpackForNode(cwd, step) || rollupForNode(cwd, step);
+  return (step) => webpackForNode(cwd, step) || rollupForNode(cwd, step) || tsupForNode(cwd, step);
 }
 
-/** The webpack or rollup a build script runs where it cannot be told whether the bundle is the server's. */
+/** The webpack, rollup or tsup (one that bundles dependencies) a build script runs where it cannot be told whether the bundle is the server's. */
 export function unclearBundler(cwd: string, build: string): string | null {
   for (const part of build.split(' && ')) {
     if (nodeBundlerStep(cwd)(part)) continue;
     if (WEBPACK.test(part)) return 'webpack';
     if (ROLLUP.test(part)) return 'rollup';
+    if (TSUP.test(part) && /\bnoExternal\s*:/.test(configText(cwd, part, 'tsup') ?? '')) return 'tsup';
   }
   return null;
 }

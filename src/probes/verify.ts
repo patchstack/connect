@@ -13,12 +13,13 @@
 import * as fs from 'node:fs';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
+import { isBuiltin } from 'node:module';
 import * as path from 'node:path';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
-import { entryFiles } from '../protect/probes/entry-files.js';
+import { dependencyImports, entryFiles, LONG_LINE } from '../protect/probes/entry-files.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
@@ -27,8 +28,9 @@ export interface ProbeVerifyReport {
   /**
    * The file the start script runs (`node <file>`), where it is a bundle of dependencies outside
    * node_modules: the server runs that, so probes in node_modules do not reach the packages inside it.
+   * `unseen`: the entry's files carry no probes and import none of the app's dependencies, so nothing tells.
    */
-  entryBundle?: { file: string; packages: string[]; instrumented: boolean; unreadable?: true; chunk?: true };
+  entryBundle?: { file: string; packages: string[]; instrumented: boolean; unreadable?: true; unseen?: true; chunk?: true };
   /** `dir` is not a folder that exists. */
   missing?: true;
   /** Files read (JavaScript only). */
@@ -248,11 +250,9 @@ const BUNDLED_NOTE = new RegExp(BUNDLED_FROM.source, 'm');
 
 /** Signs of a bundle whose bundler left no notes of what is in it: bundler runtimes, minified lines. */
 const BUNDLER_RUNTIME = /__webpack_require__|__webpack_modules__|\b__commonJS\(|\b__toESM\(|\bgetDefaultExportFromCjs\b/;
-const LONG_LINE = /^.{2000}/m;
 const UNNOTED_BUNDLE = new RegExp(`${BUNDLER_RUNTIME.source}|${LONG_LINE.source}`, 'm');
 /** Size from which a file the entry loads is taken for a bundle, where it is minified or in a build's output. */
 const CHUNK_SIZE = 128 * 1024;
-const PACKAGE_SPECIFIER = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]([^."'`\n][^"'`\n]*)["'`]/g;
 const BUILD_OUTPUT = /^(?:dist|build|out|output|\.output)\//;
 
 /**
@@ -288,7 +288,7 @@ function compiledStart(dir: string): string | null {
 /**
  * The start script's entry, or a file it loads (`entryFiles`), where it is a bundle outside node_modules: one whose bundler's notes name the
  * dependencies in it, one that inlines the guard or the canary, or one with no notes to read
- * (`unreadable`, as minified or webpack production output is). Null for any other entry.
+ * (`unreadable`, as minified or webpack production output is), or one that may be one (`unseen`). Null for any other entry.
  */
 export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | null {
   try {
@@ -312,9 +312,7 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     // A large file the entry loads, which may be the app's own (a data table, a generated client): only
     // where no file here imports one of the app's dependencies, which a bundle would hold.
     let large: string | null = null;
-    let external = false;
-    const dependencies = Object.keys((JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { dependencies?: Record<string, string> }).dependencies ?? {})
-      .filter((name) => !ALWAYS_EXCLUDED.includes(name));
+    const imports = dependencyImports(path, isBuiltin, dir, JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>);
     for (const part of entryFiles(fs, path, file)) {
       // The server Next.js writes for standalone output holds the app's config on one long line, and loads the
       // build and node_modules beside it.
@@ -330,11 +328,11 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
       if (part.text.includes(CANARY_FUNCTION) || INLINED_RULES.test(part.text)) inlined ??= at;
       if ((part.entry ? UNNOTED_BUNDLE : BUNDLER_RUNTIME).test(part.text)) unnoted ??= at;
       else if (!part.entry && part.size >= CHUNK_SIZE && (LONG_LINE.test(part.text) || BUILD_OUTPUT.test(at))) large ??= at;
-      external ||= [...part.text.matchAll(PACKAGE_SPECIFIER)].some((m) => dependencies.some((name) => m[1] === name || m[1]!.startsWith(`${name}/`)));
+      imports.add(part);
       registered ||= [...part.text.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
     }
-    const bundle = noted ?? inlined ?? unnoted ?? (external ? null : large);
-    if (bundle === null) return null;
+    const bundle = noted ?? inlined ?? unnoted ?? (imports.external() ? null : large);
+    if (bundle === null) return !registered && imports.unseen() ? { file: rel, packages: [], instrumented: false, unreadable: true, unseen: true } : null;
     return {
       file: bundle, packages: [...packages].sort(), instrumented: registered,
       ...(noted === null && inlined === null && !registered ? { unreadable: true as const } : {}),
@@ -344,6 +342,9 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     return null;
   }
 }
+
+/** What the reports say of an entry whose files show nothing of the app's dependencies. */
+export const UNSEEN = "carry no probes and import none of the app's dependencies, so this cannot tell whether what the server runs has probes";
 
 /** How the reports name it. */
 export const entryBundleName = (bundle: { file: string; chunk?: true }): string =>
@@ -679,7 +680,9 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
   const bundle = report.entryBundle;
   if (bundle !== undefined) {
     const shown = `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}`;
-    lines.push(bundle.unreadable === true
+    lines.push(bundle.unseen === true
+      ? `  ? ${entryBundleName(bundle)} and the files it loads ${UNSEEN}: if a bundler put them there, build with a Connect build plugin, or run \`probes instrument\` before the bundler`
+      : bundle.unreadable === true
       ? `  ? ${entryBundleName(bundle)} is a bundle with no notes of what it holds (minified or webpack production output, or a compiled executable) and no probes: the server runs that file, not node_modules; run \`probes verify --runtime\`, or build it with a Connect build plugin`
       : bundle.instrumented
         ? `  ✓ ${entryBundleName(bundle)} is a bundle, and carries probes${shown === '' ? '' : ` (${shown})`}`

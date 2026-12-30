@@ -107,15 +107,15 @@ describe.skipIf(!built)('the probe self-test where the server runs from a bundle
 
 describe('a start entry that loads its bundle from a chunk beside it', () => {
   const FLAG = 'if(typeof $psaaaaaaaaaa0=="function")$psaaaaaaaaaa0(void 0);';
-  const start = (files: Record<string, string>): string | null => {
+  const start = (files: Record<string, string>, entry = 'server.js'): string | null => {
     const { dir, remove } = scratchDir('self-test-chunks');
     try {
       for (const [name, text] of Object.entries(files)) {
         mkdirSync(join(dir, name, '..'), { recursive: true });
         writeFileSync(join(dir, name), text);
       }
-      vi.spyOn(process, 'argv', 'get').mockReturnValue([process.execPath, join(dir, 'server.js')]);
-      return uninstrumentedEntryBundle()?.replace(/\\/g, '/').split('/').pop() ?? null;
+      vi.spyOn(process, 'argv', 'get').mockReturnValue([process.execPath, join(dir, entry)]);
+      return uninstrumentedEntryBundle()?.file.replace(/\\/g, '/').split('/').pop() ?? null;
     } finally {
       vi.restoreAllMocks();
       remove();
@@ -131,6 +131,25 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     expect(start({ 'server.js': "import './app.js';\n", 'app.js': big })).toBe('app.js');
   });
 
+  it('is found in a small build whose files neither carry probes nor import a dependency', () => {
+    const manifest = JSON.stringify({ dependencies: { hono: '5', '@patchstack/connect': '1' } });
+    const dist = (app: string) => start({
+      'package.json': manifest,
+      'dist/server.js': "import{protectFetch}from'./patchstack/guard.js';const{start}=await import('./app-1.js');start(protectFetch);\n",
+      'dist/patchstack/guard.js': "import { createProtection } from '@patchstack/connect/protect';\n",
+      'dist/app-1.js': app,
+    }, 'dist/server.js');
+    expect(dist("import{createServer}from'node:http';export const start=()=>{};\n")).toBe('server.js');
+    // An example in a comment the bundler kept is no import.
+    expect(dist("/**\n * import { Hono } from 'hono'\n */\nexport const start = () => {};\n")).toBe('server.js');
+    expect(dist(`/*! licence */import{Hono}from"hono";export const start=()=>{};\n`)).toBeNull();
+    expect(dist("import { app } from '#app';\nexport const start = () => {};\n")).toBeNull();
+    expect(dist(FLAG)).toBeNull();
+    // Nor is a server that imports nothing, where it is plainly the app's own source.
+    expect(start({ 'package.json': manifest, 'server.js': "require('node:http').createServer().listen(0);\n" })).toBeNull();
+    expect(start({ 'package.json': '{"dependencies":{"@patchstack/connect":"1"}}', 'dist/server.js': "import 'node:http';\n" }, 'dist/server.js')).toBeNull();
+  });
+
   it('is none where any of its files carries a probe, or it only loads its own code', () => {
     expect(start({ 'server.js': "import './a.js'; import './b.js';\n", 'a.js': big, 'b.js': FLAG })).toBeNull();
     expect(start({ 'server.js': "import './a.js'; import './missing.js'; import 'qs';\n", 'a.js': "import './server.js';\n" })).toBeNull();
@@ -140,7 +159,7 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
 });
 
 describe('the start entry taken for a bundle of dependency code', () => {
-  const entry = (text: string): string | null => {
+  const entry = (text: string): ReturnType<typeof uninstrumentedEntryBundle> => {
     const { dir, remove } = scratchDir('self-test-entry');
     try {
       const file = join(dir, 'server.js');
