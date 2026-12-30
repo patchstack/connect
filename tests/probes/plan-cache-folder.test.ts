@@ -79,4 +79,28 @@ describe('plan files', () => {
     expect(readFileSync(target, 'utf8')).toBe('unchanged');
     expect(readFileSync(file, 'utf8')).toBe('null');
   });
+
+  it('are written a few at a time', async () => {
+    let active = 0;
+    let most = 0;
+    let written = 0;
+    vi.doMock('../../src/probes/write-whole.js', async (original) => ({
+      ...(await original<typeof import('../../src/probes/write-whole.js')>()),
+      writeWholeAsync: async () => {
+        active++;
+        most = Math.max(most, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active--;
+        written++;
+      },
+    }));
+    const { openPlanCache } = await import('../../src/probes/plan-cache.js');
+    const { dir, remove } = scratchDir('cache-burst');
+    removers.push(remove);
+    const cache = openPlanCache(dir);
+    for (let i = 0; i < 100; i++) cache.set(i.toString(16).padStart(64, '0'), null);
+    await vi.waitFor(() => expect(written).toBe(100), { timeout: 5000 });
+    expect(most).toBe(16);
+    expect(existsSync(dir)).toBe(true);
+  });
 });

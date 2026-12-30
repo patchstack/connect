@@ -67,6 +67,8 @@ export const PLAN_FOLDER = `plans-v${TRANSFORM_VERSION}`;
 
 /** How long to wait after a new plan before writing, so a burst is written together. */
 const FLUSH_MS = 100;
+/** How many plans are written at once, so a cold start holds few file descriptors. */
+const WRITES_AT_ONCE = 16;
 const HASH = /^[0-9a-f]{64}$/;
 
 export interface PlanCache {
@@ -86,6 +88,7 @@ export function openPlanCache(dir: string | null): PlanCache {
   const made = new Set<string>();
   let usable = folder !== null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let flushing = false;
   const fileOf = (key: string): string => join(folder!, key.slice(0, 2), `${key}.json`);
   const shard = (key: string): void => {
     const at = join(folder!, key.slice(0, 2));
@@ -98,23 +101,38 @@ export function openPlanCache(dir: string | null): PlanCache {
   };
   const flush = (): void => {
     timer = null;
+    flushing = true;
     const batch = [...pending];
-    let left = batch.length;
-    const done = (key: string, plan: ProbePlan | null) => () => {
-      if (pending.get(key) === plan) pending.delete(key);
-      if (--left === 0 && pending.size > 0 && usable) schedule();
-    };
-    for (const [key, plan] of batch) {
-      try {
-        shard(key);
-      } catch {
-        return failed();
+    let next = 0;
+    let active = 0;
+    const pump = (): void => {
+      while (usable && active < WRITES_AT_ONCE && next < batch.length) {
+        const [key, plan] = batch[next++]!;
+        try {
+          shard(key);
+        } catch {
+          failed();
+          break;
+        }
+        active++;
+        writeWholeAsync(fileOf(key), JSON.stringify(plan), 0o600)
+          .then(() => {
+            if (pending.get(key) === plan) pending.delete(key);
+          }, failed)
+          .finally(() => {
+            active--;
+            pump();
+          });
       }
-      writeWholeAsync(fileOf(key), JSON.stringify(plan), 0o600).then(done(key, plan), failed);
-    }
+      if (active === 0 && (next >= batch.length || !usable)) {
+        flushing = false;
+        if (pending.size > 0 && usable) schedule();
+      }
+    };
+    pump();
   };
   const schedule = (): void => {
-    if (timer !== null) return;
+    if (timer !== null || flushing) return;
     timer = setTimeout(flush, FLUSH_MS);
     (timer as { unref?: () => void }).unref?.();
   };
