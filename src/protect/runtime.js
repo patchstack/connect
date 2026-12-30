@@ -1738,8 +1738,11 @@ export async function createProtection(options = {}) {
       }
     }
 
-    // Everything else the application can observe answers as it would once a head had been sent.
-    Object.defineProperty(res, 'headersSent', {
+    // Everything else the application can observe answers as it would once a head had been sent. Not where
+    // the response defines the flag as its own and fixed (an adapter's response object): that one keeps
+    // answering for the real head, and the header operations below still refuse while one is held.
+    const ownSent = Object.getOwnPropertyDescriptor(res, 'headersSent');
+    if (!ownSent || ownSent.configurable) Object.defineProperty(res, 'headersSent', {
       configurable: true,
       enumerable: true,
       get: () => pendingHead !== null || reallySent(),

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { Readable } from 'node:stream';
 import { createProtection, createSupabaseGuard, GUARD_PATH } from '../../src/protect/runtime.js';
 
@@ -200,6 +200,26 @@ describe('express() — response screening', () => {
     });
     expect(res.body.includes(AWS)).toBe(false);
     expect(res.body.includes('[REDACTED]')).toBe(true);
+  });
+
+  // An adapter mounted earlier (a universal-middleware bridge, say) can define the flag on the response
+  // itself, fixed in place. The response is still screened, and the flag keeps answering for the real head.
+  it('screens a response whose headersSent an earlier middleware fixed in place', async () => {
+    const p = await createProtection({ mode: 'block' });
+    const res: any = mockRes();
+    let headWritten = false;
+    Object.defineProperty(res, 'headersSent', { get: () => headWritten });
+    const end = res.end;
+    res.end = function (this: any, ...args: any[]) { headWritten = true; return end.apply(this, args); };
+    const req: any = { method: 'GET', url: '/', query: {}, body: {}, headers: {} };
+    await run(p.express({ screenResponses: true }), req, res, (r: any) => {
+      r.setHeader('content-type', 'application/json');
+      r.end(JSON.stringify({ api_key: AWS }));
+    });
+    await vi.waitFor(() => expect(res.ended).toBe(true));
+    expect(res.body.includes(AWS)).toBe(false);
+    expect(res.body.includes('[REDACTED]')).toBe(true);
+    expect(res.headersSent).toBe(true);
   });
 
   it('does NOT screen when screenResponses is omitted', async () => {
