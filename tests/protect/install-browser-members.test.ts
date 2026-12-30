@@ -37,6 +37,18 @@ function workspace(siteScripts: Record<string, string>, siteFiles: Record<string
 }
 
 describe('browser-only workspace packages', () => {
+  it('name the package in the "no server code was found" line', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { root } = workspace({ build: 'vite build' });
+    try {
+      runProtect(root, { probes: true });
+      expect(log.mock.calls.map((call) => String(call[0])).find((line) => line.includes('no server code was found'))).toContain('no server code was found in site');
+    } finally {
+      log.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('get a Vite config that only reads the originals where they have none, and removal takes it out', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const { root, site } = workspace({ build: 'vite build' });

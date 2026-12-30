@@ -280,10 +280,12 @@ const MANUAL: Record<Kind, string> = {
  * (a `start` script that runs a server the signs did not name, say), no step is added and one already
  * there is kept.
  */
-const NO_SERVER_HINT =
-  'dormant probes: no server code was found (the build runs a client bundler, and there is no server dependency, ' +
+const noServerHint = (cwd: string): string => {
+  const name = readPackageJson(cwd)?.data.name;
+  return 'dormant probes: no server code was found in ' + (typeof name === 'string' && name !== '' ? name : 'this package') + ' (the build runs a client bundler, and there is no server dependency, ' +
   'server entry or SSR adapter), so only the post-build `probes instrument` step was skipped; the guard is in place. ' +
   'The widget and dependency scanning still apply. Once a server is wired, run `npx @patchstack/connect protect` again';
+};
 const UNSURE_SERVER_HINT =
   'dormant probes: no server dependency, server entry or SSR adapter was found, but the scripts or sources do not rule a ' +
   'server out, so no post-build `probes instrument` step was added; the guard is in place. If the app runs a server, ' +
@@ -420,10 +422,10 @@ function addConnectDevDependency(cwd: string): string[] | null {
 
 /** A package already known to be a browser-only workspace package: its build reads the originals. */
 export function wireBrowserMember(cwd: string): ProbeWiring {
-  log(NO_SERVER_HINT);
+  log(noServerHint(cwd));
   const removed = removeInstrumentStep(cwd);
   const originals = wireOriginals(cwd);
-  return { ...originals, changed: [...new Set([...removed, ...originals.changed])], hint: originals.hint ?? NO_SERVER_HINT };
+  return { ...originals, changed: [...new Set([...removed, ...originals.changed])], hint: originals.hint ?? noServerHint(cwd) };
 }
 
 /**
@@ -435,8 +437,8 @@ export function wireProbes(cwd: string, stack: string, workspaceRoot?: string): 
   if (noServer === 'client') {
     // In a workspace, another package's `probes instrument` may change the node_modules its bundler reads.
     if (sharesWorkspaceNodeModules(cwd, workspaceRoot)) return wireBrowserMember(cwd);
-    log(NO_SERVER_HINT);
-    return { changed: [...new Set([...removeInstrumentStep(cwd), ...unwireOriginals(cwd)])], hint: NO_SERVER_HINT };
+    log(noServerHint(cwd));
+    return { changed: [...new Set([...removeInstrumentStep(cwd), ...unwireOriginals(cwd)])], hint: noServerHint(cwd) };
   }
   // No longer browser-only: the plugin that only reads originals would keep probes out of a server build,
   // except where it is there for a dev server beside the server (see `devServerOriginals`).
