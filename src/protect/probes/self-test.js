@@ -19,8 +19,8 @@ import { currentRegistry } from './stub.js';
 const RESULT = Symbol.for('@patchstack/connect.probeSelfTest');
 const TOKEN = 'patchstack-probe-self-test';
 // The entry probe of an instrumented function reads its flag as `typeof $ps<key><k>=="function"`, which a
-// bundler may space out or a minifier turn round.
-const ENTRY_FLAG = /typeof\s+(\$ps[A-Za-z0-9_$]+)\s*===?\s*["']function["']|["']function["']\s*===?\s*typeof\s+(\$ps[A-Za-z0-9_$]+)/;
+// bundler may space out or a minifier turn round, and quote with backticks (webpack's and rolldown's).
+const ENTRY_FLAG = /typeof\s+(\$ps[A-Za-z0-9_$]+)\s*===?\s*["'`]function["'`]|["'`]function["'`]\s*===?\s*typeof\s+(\$ps[A-Za-z0-9_$]+)/;
 
 /**
  * The canary the self-test calls: the one this copy of Connect loaded, or the copy the guard's load-time

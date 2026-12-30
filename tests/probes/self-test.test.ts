@@ -83,6 +83,20 @@ describe('the probe self-test', () => {
     }
   });
 
+  it('is working where a minifier quoted the probe\'s "function" with backticks', () => {
+    const { dir, remove } = scratchDir('self-test-backtick');
+    try {
+      const file = app(dir);
+      instrumentOnDisk(dir);
+      const quoted = readFileSync(file, 'utf8').replace(/(["'])function\1/g, '`function`');
+      expect(quoted).toMatch(/typeof \$ps\w+\s*===?\s*`function`/);
+      writeFileSync(file, quoted);
+      expect(probeSelfTest(createRequire(file)(file).patchstackProbeCanary)).toBe('working');
+    } finally {
+      remove();
+    }
+  });
+
   it('counts as no instrumented code on its own', async () => {
     const { instrumentedCodeRegistered } = await import('../../src/protect/probes/core.js');
     const { dir, remove } = scratchDir('self-test-alone');

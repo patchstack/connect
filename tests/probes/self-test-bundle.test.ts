@@ -129,3 +129,74 @@ describe('the start entry taken for a bundle of dependency code', () => {
     expect(entry('// node_modules/lodash/lodash.js\nvar x = 1;\n')).not.toBeNull();
   });
 });
+
+// The same with webpack, whose bundle of the guard finds the load-time hooks where it was built (it writes
+// the build machine's path for `import.meta.url`), so the canary those load says `working` on its own.
+describe.skipIf(!built)('the probe self-test where the server runs from a webpack bundle', () => {
+  const scratch = scratchDir('self-test-webpack');
+  const dir = scratch.dir;
+
+  beforeAll(() => {
+    const connect = join(dir, 'node_modules', '@patchstack', 'connect');
+    mkdirSync(connect, { recursive: true });
+    cpSync(join(repoRoot, 'package.json'), join(connect, 'package.json'));
+    cpSync(join(repoRoot, 'dist'), join(connect, 'dist'), { recursive: true, filter: (src) => !src.endsWith('.map') });
+    symlinkSync(join(repoRoot, 'node_modules', 'typescript'), join(dir, 'node_modules', 'typescript'));
+    const dep = join(dir, 'node_modules', 'big-dep');
+    mkdirSync(dep, { recursive: true });
+    writeFileSync(join(dep, 'package.json'), JSON.stringify({ name: 'big-dep', version: '1.0.0', main: 'index.js' }));
+    writeFileSync(join(dep, 'index.js'), bigDep());
+    // The step `protect` writes, so the guard installs the hooks where it did not run.
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: 'app', private: true, type: 'module', dependencies: { '@patchstack/connect': '*', 'big-dep': '1.0.0' },
+      scripts: { postinstall: 'patchstack-connect probes instrument --include "*"' },
+    }));
+    mkdirSync(join(dir, 'patchstack'), { recursive: true });
+    writeFileSync(join(dir, 'patchstack', 'guard.mjs'), [
+      "import { createProtection, startGuardProbeRules } from '@patchstack/connect/protect';",
+      "import rules from './rules.json' with { type: 'json' };",
+      "startGuardProbeRules({ rules, mode: 'block' });",
+      "export const protection = await createProtection({ rules, mode: 'block' });",
+    ].join('\n'));
+    cpSync(join(repoRoot, 'src', 'protect', 'templates', 'rules.json'), join(dir, 'patchstack', 'rules.json'));
+    writeFileSync(join(dir, 'server.mjs'), SERVER);
+  });
+  afterAll(() => scratch.remove());
+
+  async function webpackBundle(name: string, options: { minify: boolean; esm: boolean }): Promise<string> {
+    const webpack = (await import('webpack')).default;
+    const filename = `${name}.${options.esm ? 'mjs' : 'cjs'}`;
+    await new Promise<void>((resolve, reject) => {
+      webpack({
+        mode: options.minify ? 'production' : 'development', devtool: false, target: 'node22', context: dir, entry: './server.mjs',
+        output: { path: join(dir, 'out'), filename, ...(options.esm ? { module: true, chunkFormat: 'module', library: { type: 'module' } } : {}) },
+        experiments: { outputModule: options.esm }, externals: { typescript: 'commonjs typescript' }, infrastructureLogging: { level: 'none' },
+      }, (error, stats) => (error || stats?.hasErrors() ? reject(error ?? new Error(stats!.toString('errors-only'))) : resolve()));
+    });
+    return join(dir, 'out', filename);
+  }
+
+  function selfTest(file: string): string {
+    const run = spawnSync(process.execPath, [file], {
+      cwd: dir, encoding: 'utf8', timeout: 60_000,
+      env: { ...process.env, PATCHSTACK_TELEMETRY: 'off', PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', NODE_OPTIONS: '' },
+    });
+    const out = `${run.stdout}${run.stderr}`;
+    return /\[patchstack\] probe self-test: [^\n]*/.exec(out)?.[0] ?? out;
+  }
+
+  it('is partial for a bundle of dependencies with no probes, started where it was built', async () => {
+    restoreOnDisk(dir);
+    expect(selfTest(await webpackBundle('plain', { minify: false, esm: false }))).toMatch(/probe self-test: partial \(the start entry/);
+    expect(selfTest(await webpackBundle('plain-min', { minify: true, esm: true }))).toMatch(/probe self-test: partial \(the start entry/);
+  }, 180_000);
+
+  it('is working for a minified ES module bundle of dependencies `probes instrument` gave probes', async () => {
+    instrumentOnDisk(dir);
+    try {
+      expect(selfTest(await webpackBundle('probed-min', { minify: true, esm: true }))).toMatch(/probe self-test: working/);
+    } finally {
+      restoreOnDisk(dir);
+    }
+  }, 180_000);
+});
