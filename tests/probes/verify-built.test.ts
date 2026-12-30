@@ -694,6 +694,31 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
     }
   });
 
+  it('fails a file with dependency code and no probes beside one that carries them, by name', async () => {
+    const { dir, remove } = scratchDir('verify-two-builds');
+    try {
+      const esbuild = await import('esbuild');
+      app(dir, GUARD_BESIDE);
+      withScripts(dir, { build: 'node build.mjs', start: 'node release/server.cjs' });
+      writeFileSync(join(dir, 'server.cjs'), "const { shout } = require('tiny-dep');\nconsole.log(shout(require('./query.cjs').ask('ok')));\n");
+      writeFileSync(join(dir, 'query.cjs'), "exports.ask = (text) => require('tiny-dep').shout(text);\n");
+      const build = (name: string, plugin: boolean) => esbuild.build({
+        entryPoints: [join(dir, name)], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir, 'release', name), absWorkingDir: dir, logLevel: 'silent',
+        external: name === 'server.cjs' ? ['./query.cjs'] : [], plugins: plugin ? [patchstackProbesEsbuild({ include: ['*'] }) as never] : [],
+      });
+      await build('server.cjs', true);
+      await build('query.cjs', false);
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'release/query.cjs', packages: ['tiny-dep'], instrumented: false, chunk: true });
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("✗ release/query.cjs, which the start script's entry loads, bundles tiny-dep without probes");
+      expect(run.status).toBe(1);
+      await build('query.cjs', true);
+      expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/server.cjs', instrumented: true });
+    } finally {
+      remove();
+    }
+  });
+
   it('cannot pass a build whose files neither carry probes nor import a dependency', () => {
     const { dir, remove } = scratchDir('verify-unseen');
     try {

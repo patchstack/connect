@@ -14,7 +14,7 @@
 // The canary has no probe rule of its own, and the result is kept for the process.
 import canaryModule from '@patchstack/connect/probe-canary';
 import { probesSwitchedOff } from './core.js';
-import { dependencyImports, entryFiles } from './entry-files.js';
+import { dependencyImports, entryFiles, narrowStep, notedPackages } from './entry-files.js';
 import { currentRegistry } from './stub.js';
 
 const RESULT = Symbol.for('@patchstack/connect.probeSelfTest');
@@ -113,7 +113,8 @@ function appManifest(fs, path, from) {
 
 /**
  * The start entry (`node <file>`), or a file it loads (`entryFiles`), where that is a bundle of dependency
- * code and none of them carries a probe: a file outside node_modules with a bundler's notes on the
+ * code with no probe: one whose bundler's notes place dependency code in it, whatever the others carry
+ * (each can be a build of its own), or, where none of them carries a probe, a file outside node_modules with a bundler's notes on the
  * dependency files it inlines, or of at least `BUNDLE_SIZE` (for one the entry loads, only where no
  * dependency registered a probe either, as an app can have a large file of its own). The canary loads from
  * node_modules, so it can pass while the code that serves requests runs from such a bundle without probes.
@@ -134,12 +135,21 @@ export function uninstrumentedEntryBundle() {
     const path = proc.getBuiltinModule('node:path');
     const app = appManifest(fs, path, path.dirname(file));
     const imports = dependencyImports(path, proc.getBuiltinModule('node:module').isBuiltin, app.root, app.manifest);
+    const narrow = narrowStep(app.manifest);
     let bundle = null;
+    let probed = false;
+    let bare = null;
     for (const part of entryFiles(fs, path, file)) {
+      if (ENTRY_FLAG.test(part.text)) {
+        probed = true;
+        continue;
+      }
+      if (bare === null && !narrow && notedPackages(part.text).length > 0) bare = part.file;
+      if (probed) continue;
       imports.add(part);
-      if (ENTRY_FLAG.test(part.text)) return null;
       if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && (part.entry || !dependencyProbes())))) bundle = part.file;
     }
+    if (probed || bare !== null) return bare === null ? null : { file: bare, unseen: false };
     if (bundle !== null) return { file: bundle, unseen: false };
     return /\.[cm]?js$/.test(file) && imports.unseen() && !dependencyProbes() ? { file, unseen: true } : null;
   } catch {

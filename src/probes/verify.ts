@@ -19,7 +19,7 @@ import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
-import { dependencyImports, entryFiles, LONG_LINE } from '../protect/probes/entry-files.js';
+import { dependencyImports, entryFiles, LONG_LINE, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
@@ -312,7 +312,10 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     // A large file the entry loads, which may be the app's own (a data table, a generated client): only
     // where no file here imports one of the app's dependencies, which a bundle would hold.
     let large: string | null = null;
-    const imports = dependencyImports(path, isBuiltin, dir, JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>);
+    const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+    const imports = dependencyImports(path, isBuiltin, dir, manifest);
+    // The first file with dependency code and no probes of its own: another file's say nothing about it.
+    let bare: { file: string; packages: string[] } | null = null;
     for (const part of entryFiles(fs, path, file)) {
       // The server Next.js writes for standalone output holds the app's config on one long line, and loads the
       // build and node_modules beside it.
@@ -329,8 +332,12 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
       if ((part.entry ? UNNOTED_BUNDLE : BUNDLER_RUNTIME).test(part.text)) unnoted ??= at;
       else if (!part.entry && part.size >= CHUNK_SIZE && (LONG_LINE.test(part.text) || BUILD_OUTPUT.test(at))) large ??= at;
       imports.add(part);
-      registered ||= [...part.text.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
+      const own = [...part.text.matchAll(REGISTRATION)].some((m) => packageOfPrefix(m[3]!)?.name !== PROBE_CANARY.name);
+      registered ||= own;
+      const noProbes: string[] = own || bare !== null ? [] : notedPackages(part.text);
+      if (noProbes.length > 0) bare = { file: at, packages: noProbes.sort() };
     }
+    if (registered && bare !== null && !narrowStep(manifest)) return { ...bare, instrumented: false, ...(bare.file === rel ? {} : { chunk: true as const }) };
     const bundle = noted ?? inlined ?? unnoted ?? (imports.external() ? null : large);
     if (bundle === null) return !registered && imports.unseen() ? { file: rel, packages: [], instrumented: false, unreadable: true, unseen: true } : null;
     return {

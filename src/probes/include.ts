@@ -15,6 +15,7 @@
 // left out unless an entry names them, by name, pattern or profile, or `include` is the string `'*'`.
 
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
+import { FRAMEWORK_PACKAGES } from '../protect/probes/entry-files.js';
 
 /** Always left out: Connect itself and its compiler. */
 export const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
@@ -26,11 +27,7 @@ export const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
 export const PROBE_CANARY = { name: '@patchstack/connect', rel: 'dist/probe-canary.cjs' } as const;
 const isCanary = (name: string, rel: string) => name === PROBE_CANARY.name && rel === PROBE_CANARY.rel;
 
-/**
- * Framework internals, left out unless `include` names them: they are a large share of a server build
- * (most of the modules of a Next.js build are `next/dist`) and are rarely where an advisory's fix lands.
- */
-export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-dom-webpack', 'react-server-dom-turbopack', 'scheduler', '@swc/helpers', 'styled-jsx'];
+export { FRAMEWORK_PACKAGES };
 
 /**
  * Curated include lists, one per framework: the files where its security fixes land, and the parsers it

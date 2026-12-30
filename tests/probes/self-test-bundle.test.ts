@@ -150,6 +150,26 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     expect(start({ 'package.json': '{"dependencies":{"@patchstack/connect":"1"}}', 'dist/server.js': "import 'node:http';\n" }, 'dist/server.js')).toBeNull();
   });
 
+  it('is a chunk whose notes place dependency code in it, whatever another carries', () => {
+    const query = '// node_modules/qs/lib/parse.js\nvar require_parse = __commonJS({\n  "node_modules/qs/lib/parse.js"(exports2, module2) {\n    module2.exports = function(str) {\n      return decode(str);\n    };\n  }\n});\n';
+    const two = (text: string, manifest = '{"dependencies":{"qs":"6"}}') => start({ 'package.json': manifest, 'server.js': "require('./app.js');\n", 'app.js': `// node_modules/hono/dist/hono.js\n${FLAG}\nrequire('./query.js');\n`, 'query.js': text });
+    expect(two(query)).toBe('query.js');
+    expect(two(query.replaceAll('node_modules/qs', '../../node_modules/.pnpm/qs@6.14.0/node_modules/qs'))).toBe('query.js');
+    expect(two('// node_modules/kit/index.js\nvar Box = class {\n  open(text) {\n    return decode(text);\n  }\n};\n')).toBe('query.js');
+    expect(two(query.replace('module2.exports =', `${FLAG} module2.exports =`))).toBeNull();
+    // Code no probe goes in: data, small getters, a framework's internals, the app's own after it, Connect.
+    expect(two("// node_modules/codes/index.js\nvar codes = { ok: 200 };\nvar id = (x) => x.id;\nfunction same(x) {\n  return x;\n}\n\n// src/own.js\nfunction own(x) {\n  return codes[lookup(x)];\n}\n")).toBeNull();
+    for (const name of ['react', '@patchstack/connect']) expect(two(query.replaceAll('node_modules/qs', `node_modules/${name}`))).toBeNull();
+    // webpack names modules another chunk holds where it loads them.
+    const webpack = (body: string) => `/***/ "./node_modules/qs/lib/parse.js":\n/*!***!*\\\n  !*** ./node_modules/qs/lib/parse.js ***!\n  \\***/\n/***/ ((module, __unused_webpack_exports, __webpack_require__) => {\n\n${body}\n\n/***/ })\n`;
+    expect(two('/***/ "./own.js":\n/***/ ((module, exports, __webpack_require__) => {\nconst qs = __webpack_require__(/*! qs */ "./node_modules/qs/lib/index.js"); exports.f = function (s) { return qs.parse(s); };\n/***/ })\n')).toBeNull();
+    expect(two(webpack('module.exports = { a: 1 };'))).toBeNull();
+    expect(two(webpack('module.exports = function (str) { return decode(str); };'))).toBe('query.js');
+    // A step that names some packages leaves the others without probes on purpose.
+    expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"hono\\""}}')).toBeNull();
+    expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"*,profile:hono\\" --best-effort"}}')).toBe('query.js');
+  });
+
   it('is none where any of its files carries a probe, or it only loads its own code', () => {
     expect(start({ 'server.js': "import './a.js'; import './b.js';\n", 'a.js': big, 'b.js': FLAG })).toBeNull();
     expect(start({ 'server.js': "import './a.js'; import './missing.js'; import 'qs';\n", 'a.js': "import './server.js';\n" })).toBeNull();

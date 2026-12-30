@@ -391,7 +391,9 @@ canary once with an observer on its probe and logs one line, `[patchstack] probe
   production build"): the guard's import is not first in the entry, an ES module entry imports them
   statically, or a rule arrived after its package loaded. Also where the start entry (`node <file>`) is a
   bundle of dependency code outside node_modules (128 KiB or more, or with a bundler's notes on the
-  `node_modules` files it inlines) with no instrumented function in it: the canary loads from
+  `node_modules` files it inlines) with no instrumented function in it, or loads a file whose notes place
+  dependency functions in it and that has none, whatever its other files carry (unless the app's
+  `probes instrument` step names only some packages): the canary loads from
   node_modules, so it can carry a probe while the code that serves requests carries none, as after a
   rollup or webpack build the step ran after, or a bundler run without the step. And where nothing shows
   whether it is one: no file the entry loads carries a probe or imports one of the app's dependencies, none
@@ -447,7 +449,9 @@ dependencies inside it (esbuild's `// node_modules/…` comments, webpack's modu
 none), that bundle must carry probes too, since the server runs it and not node_modules: otherwise
 `probes verify` exits 1, with or without `--runtime`. So must a bundle that inlines the guard or the
 canary. The local files that entry loads (`import`, `import()`, `require` with a relative path) are read
-with it, as a bundler that splits its output leaves the dependency code in chunks beside a small entry. A bundle with no notes to read (minified or webpack production output, or a compiled executable
+with it, as a bundler that splits its output leaves the dependency code in chunks beside a small entry. Each
+file whose notes place dependency functions in it is judged by its own probes and named where it has none,
+as one built apart without the plugin has none; not where the app's `probes instrument` step names only some packages. A bundle with no notes to read (minified or webpack production output, or a compiled executable
 the start script runs, as `bun build --compile` makes) and no probes is a `?`
 line: the result cannot be established, exit 2. So is an entry whose files carry no probes and import none
 of the dependencies package.json lists, as a small split build without notes does: probes in node_modules

@@ -87,3 +87,38 @@ export function dependencyImports(path, isBuiltin, root, manifest) {
     unseen: () => some && !external && files < MAX_FILES && !((source || unlisted) && !minified && size < OWN_CODE),
   };
 }
+
+/**
+ * Framework internals, left without probes unless `include` names them: they are a large share of a server
+ * build (most of the modules of a Next.js build are `next/dist`) and are rarely where an advisory's fix lands.
+ */
+export const FRAMEWORK_PACKAGES = ['next', 'react', 'react-dom', 'react-server-dom-webpack', 'react-server-dom-turbopack', 'scheduler', '@swc/helpers', 'styled-jsx'];
+
+/** Where a file's code starts in a bundle: esbuild's note, or webpack's module id with the function it opens. */
+const FILE_START = /^\/\/ (\S.*)$|^\/\*{3}\/ ?["'](\.\/[^"'\n]+)["']:\s*(?:(?:\/\*[\s\S]*?\*\/|\/\/.*)\s*)*\(?(?:function\s*)?\([^)]*\)\s*(?:=>\s*)?\{/gm;
+const TRIVIAL_BODY = '(?!\\s*(?:return\\b[^()\\n]*;?\\s*)?\\})';
+/** A function that would carry a probe: one that does more than return a value it was given (`isTrivial` in src/probes/transform.ts). */
+const PROBE_WORTHY = new RegExp([
+  `(?:\\bfunction\\b[^(]*\\([^)]*\\)|=>)\\s*\\{${TRIVIAL_BODY}`,
+  '=>\\s*[^\\s{(;,][^\\n;,]*[\\w$\\])]\\(',
+  `^\\s+(?:static |async |get |set |\\*)*#?(?!(?:if|for|while|switch|catch|with)\\b)[\\w$]+\\([^()]*\\) \\{${TRIVIAL_BODY}`,
+].join('|'), 'm');
+
+/** The packages whose code a bundler's notes place in this file, where that code has functions a probe goes in. */
+export function notedPackages(text) {
+  const starts = [...text.matchAll(FILE_START)];
+  const names = new Set();
+  starts.forEach((start, i) => {
+    const file = start[1] ?? start[2];
+    const name = /^(?!\.)((?:@[^/]+\/)?[^/]+)\//.exec(file.slice(file.lastIndexOf('node_modules/') + 13))?.[1];
+    if (!file.includes('node_modules/') || name === undefined || names.has(name) || NOT_THE_APPS.includes(name) || FRAMEWORK_PACKAGES.includes(name)) return;
+    if (PROBE_WORTHY.test(text.slice(start.index + start[0].length, starts[i + 1]?.index))) names.add(name);
+  });
+  return [...names];
+}
+
+/** Whether the app's `probes instrument` step names fewer packages than all, so that code without probes can be meant. */
+export function narrowStep(manifest) {
+  const steps = Object.values(manifest?.scripts ?? {}).flatMap((script) => String(script).split('&&')).filter((part) => /probes\s+instrument\b/.test(part));
+  return steps.some((step) => /--exclude\b/.test(step) || (/--include\b/.test(step) && !/--include[= ]\s*["']?(?:[^"'\s]*,)?\*(?=[,"'\s]|$)/.test(step)));
+}
