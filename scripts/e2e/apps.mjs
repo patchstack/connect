@@ -11,7 +11,80 @@ const MERGE_JS = `const out = merge({}, body);
   const polluted = ({}).psE2ePolluted === 1;
   delete Object.prototype.psE2ePolluted;`;
 
+// NestJS on its default Express platform (the latest release, and the 11 and 10 lines, which run on Express 5
+// and Express 4), in TypeScript as `nest new` writes it. `protect` wires the guard
+// after `NestFactory.create`, ahead of the body parsers Nest adds when it starts. `POST /api/echo` answers
+// what the body parser gave the controller, for the body checks in run.mjs (`bodyChecks`).
+const nest = (version) => ({
+  dependencies: [
+    `@nestjs/core${version}`, `@nestjs/common${version}`, `@nestjs/platform-express${version}`,
+    'reflect-metadata', 'rxjs', 'typescript', '@types/node', 'lodash.merge@4.6.1',
+  ],
+  manifest: { type: 'commonjs', scripts: { build: 'tsc -p tsconfig.json', start: 'node dist/src/main.js' } },
+  files: {
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        module: 'commonjs', target: 'ES2022', outDir: 'dist', rootDir: '.', experimentalDecorators: true,
+        emitDecoratorMetadata: true, esModuleInterop: true, skipLibCheck: true, strict: false, types: ['node'],
+      },
+      exclude: ['node_modules', 'dist'],
+    }, null, 2),
+    'src/main.ts': `import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
+import { AppModule } from './app.module';
+
+async function bootstrap() {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, { logger: ['error'] });
+  app.useBodyParser('json', { limit: '10mb' });
+  await app.listen(Number(process.env.PORT), '127.0.0.1');
+}
+bootstrap();
+`,
+    'src/app.module.ts': `import { Module } from '@nestjs/common';
+import { AppController } from './app.controller';
+
+@Module({ controllers: [AppController] })
+export class AppModule {}
+`,
+    'src/app.controller.ts': `import { Body, Controller, Get, HttpCode, Post } from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import merge from 'lodash.merge';
+
+@Controller()
+export class AppController {
+  @Get()
+  root() {
+    return 'ok';
+  }
+
+  @Post('api/merge')
+  @HttpCode(200)
+  merge(@Body() body: any) {
+    const out = merge({}, body);
+    const polluted = ({} as any).psE2ePolluted === 1;
+    delete (Object.prototype as any).psE2ePolluted;
+    return { polluted, keys: Object.keys(out).length };
+  }
+
+  @Post('api/echo')
+  @HttpCode(200)
+  echo(@Body() body: any) {
+    const json = JSON.stringify(body ?? null);
+    return { body: json.length > 10000 ? undefined : body, length: json.length, sha256: createHash('sha256').update(json).digest('hex') };
+  }
+}
+`,
+  },
+  start: ['node', 'dist/src/main.js'],
+  browser: [],
+  bodyChecks: true,
+});
+
 export const apps = {
+  nest: nest(''),
+  nest11: nest('@11'),
+  nest10: nest('@10'),
   express: {
     dependencies: ['express', 'lodash.merge@4.6.1'],
     manifest: { type: 'commonjs', scripts: { start: 'node server.js' } },

@@ -48,8 +48,11 @@ describe('the end-to-end helpers', () => {
       const served = await read('site-1');
       expect(served.status).toBe(200);
       expect((await served.json()).probes).toEqual([{ id: 'r1' }]);
+      const firewallVersion = service.setFirewall([{ id: 'f1' }]);
+      expect(firewallVersion).toBe(version + 1);
+      expect((await (await read('site-1')).json()).firewall).toEqual([{ id: 'f1' }]);
       expect(ruleActive(service.polls(), version, 'r1')).toBe(true);
-      expect(ruleActive(service.polls(), version + 1, 'r1')).toBe(false);
+      expect(ruleActive(service.polls(), version + 2, 'r1')).toBe(false);
       expect(ruleActive(service.polls(), version, 'r')).toBe(false);
       await fetch(`http://127.0.0.1:${service.port}/monitor/pulse/manifest`, { method: 'POST', body: '{}' });
       expect(service.other()).toEqual([{ method: 'POST', path: '/monitor/pulse/manifest', length: 2 }]);
@@ -59,7 +62,7 @@ describe('the end-to-end helpers', () => {
   });
 
   it('cover the frameworks the weekly run names', () => {
-    expect(Object.keys(apps).sort()).toEqual(['astro', 'express', 'fastify', 'hono', 'koa', 'next', 'nuxt', 'vite-express']);
+    expect(Object.keys(apps).sort()).toEqual(['astro', 'express', 'fastify', 'hono', 'koa', 'nest', 'nest10', 'nest11', 'next', 'nuxt', 'vite-express']);
     for (const app of Object.values(apps) as { files: Record<string, string>; guard?: unknown }[]) {
       const placeholders = Object.values(app.files).some((text) => text.includes('/*GUARD_IMPORT*/'));
       expect(placeholders).toBe(app.guard !== undefined);

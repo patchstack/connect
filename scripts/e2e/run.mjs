@@ -2,23 +2,29 @@
 //
 //   node scripts/e2e/run.mjs <app> [connect spec, default @patchstack/connect@latest]
 //
+// A connect spec of `local` packs this checkout (`npm pack`, which builds it) and installs that instead.
+//
 // It writes the app (scripts/e2e/apps.mjs), installs it, runs `protect`, builds and starts it, and checks:
 // `protect --check` passes; the probe self-test the guard logs at startup says `working` (skipped, and
 // said, for a Connect release without one); a probe rule served by a local rules service blocks the
 // request it targets while an ordinary request passes; and the browser output carries no probes. The
 // app talks to nothing but 127.0.0.1: the rules service, the manifest endpoint and telemetry are local or
-// off. Prints one JSON line with every result and exits 1 when any check failed.
+// off. Apps with `bodyChecks` (NestJS) also check what reaches the controller when the guard runs ahead of
+// the body parser: a JSON body, a nested form, a 3 MB JSON body whole, and a request rule that blocks a JSON
+// and a form body. Prints one JSON line with every result and exits 1 when any check failed.
 
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { apps } from './apps.mjs';
 import { filesWithProbes, ruleActive, selfTestFromLog, startRulesService } from './lib.mjs';
 
-const [name, connect = '@patchstack/connect@latest'] = process.argv.slice(2);
+const [name, connectArg = '@patchstack/connect@latest'] = process.argv.slice(2);
 const app = apps[name];
 if (!app) {
   console.error(`usage: node scripts/e2e/run.mjs <${Object.keys(apps).join('|')}> [connect spec]`);
@@ -35,6 +41,26 @@ const RULE = {
   action: 'block',
   mode: 'block',
 };
+
+// A request rule, served by the local rules service, for the body checks.
+const FIREWALL_RULE = {
+  id: 'e2e-body-title',
+  title: 'end-to-end body rule',
+  rule_v2: [{ parameter: 'post.title', match: { type: 'contains', value: 'e2e-block-me' } }],
+};
+
+// `local`: this checkout, packed.
+let connect = connectArg;
+if (connectArg === 'local') {
+  const repo = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const packDir = mkdtempSync(join(tmpdir(), 'connect-e2e-pack-'));
+  const packed = spawnSync('npm', ['pack', '--json', '--pack-destination', packDir], { cwd: repo, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (packed.status !== 0) {
+    console.error(`npm pack failed:\n${`${packed.stdout}${packed.stderr}`.slice(-4000)}`);
+    process.exit(2);
+  }
+  connect = join(packDir, JSON.parse(packed.stdout.slice(packed.stdout.indexOf('['))).at(-1).filename);
+}
 
 const freePort = () => new Promise((resolve) => {
   const server = createServer();
@@ -188,6 +214,8 @@ try {
   if (targeted.status === 403) results.ruleBlocks = 'ok';
   else fail('ruleBlocks', targeted);
 
+  if (app.bodyChecks) await bodyChecks(url);
+
   // The browser output carries the original files.
   const leaked = app.browser.flatMap((out) => filesWithProbes(join(dir, out)).map((file) => `${out}/${file}`));
   if (app.browser.length === 0) results.browserClean = 'n/a';
@@ -203,6 +231,55 @@ try {
   }
   await rules.close();
   if (process.env.E2E_KEEP !== '1') rmSync(dir, { recursive: true, force: true });
+}
+
+/**
+ * What reaches the controller with the guard ahead of the body parser: the body as the parser gives it,
+ * whole past the guard's 1 MiB limit, and a request rule that blocks on a JSON and on a form body.
+ */
+async function bodyChecks(url) {
+  const echo = async (body, type) => {
+    try {
+      const response = await fetch(`${url}/api/echo`, { method: 'POST', headers: { 'content-type': type }, body, signal: AbortSignal.timeout(30000) });
+      const text = await response.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch { /* not JSON */ }
+      return { status: response.status, json: json ?? text.slice(0, 300) };
+    } catch (err) {
+      return { status: 'error', json: String(err) };
+    }
+  };
+  const brief = (answer) => ({ status: answer.status, body: answer.json?.body ?? answer.json, length: answer.json?.length });
+
+  const json = await echo(JSON.stringify({ title: 'ok', n: 1 }), 'application/json');
+  if (json.status === 200 && json.json?.body?.title === 'ok' && json.json.body.n === 1) results.jsonBody = 'ok';
+  else fail('jsonBody', brief(json));
+
+  const form = await echo('title=ok&a[b]=c', 'application/x-www-form-urlencoded');
+  if (form.status === 200 && form.json?.body?.title === 'ok' && form.json.body.a?.b === 'c') results.formBody = 'ok';
+  else fail('formBody', brief(form));
+
+  const large = JSON.stringify({ title: 'ok', pad: 'x'.repeat(3 * 1024 * 1024) });
+  const sha256 = createHash('sha256').update(large).digest('hex');
+  const big = await echo(large, 'application/json');
+  if (big.status === 200 && big.json?.length === large.length && big.json.sha256 === sha256) results.largeBody = 'ok';
+  else fail('largeBody', { status: big.status, length: big.json?.length, expected: large.length, sha256Matches: big.json?.sha256 === sha256 });
+
+  // The rule served, then picked up at a later refresh: until it is, the request it targets still passes.
+  rules.setFirewall([FIREWALL_RULE]);
+  let blockedJson = null;
+  for (let i = 0; i < 60 && blockedJson?.status !== 403; i++) {
+    blockedJson = await echo(JSON.stringify({ title: 'e2e-block-me' }), 'application/json');
+    if (blockedJson.status !== 403) await delay(1000);
+  }
+  if (blockedJson.status === 403) results.ruleBlocksJson = 'ok';
+  else fail('ruleBlocksJson', brief(blockedJson));
+  const blockedForm = await echo('title=e2e-block-me&a[b]=c', 'application/x-www-form-urlencoded');
+  if (blockedForm.status === 403) results.ruleBlocksForm = 'ok';
+  else fail('ruleBlocksForm', brief(blockedForm));
+  const after = await echo(JSON.stringify({ title: 'ok', n: 2 }), 'application/json');
+  if (after.status === 200 && after.json?.body?.n === 2) results.afterRule = 'ok';
+  else fail('afterRule', brief(after));
 }
 
 console.log(JSON.stringify(results));

@@ -59,6 +59,7 @@ const body = (req) => new Promise((resolve) => {
 export async function startRulesService({ siteUuid, key, port = 0 }) {
   const tokens = new Set();
   let probes = [];
+  let firewall = [];
   let version = 0;
   const polls = [];
   const other = [];
@@ -82,7 +83,7 @@ export async function startRulesService({ siteUuid, key, port = 0 }) {
       const auth = req.headers.authorization ?? '';
       const allowed = auth.startsWith('Bearer ') && tokens.has(auth.slice(7));
       const reads = typeof req.headers['x-patchstack-probes'] === 'string';
-      const bundle = { firewall: [], whitelists: [], whitelist_keys: {}, enforcement: 'block', ...(reads ? { probes } : {}), ...(reads && probes.length > 0 ? { site: { hosts: ['127.0.0.1', 'localhost'] } } : {}) };
+      const bundle = { firewall, whitelists: [], whitelist_keys: {}, enforcement: 'block', ...(reads ? { probes } : {}), ...(reads && probes.length > 0 ? { site: { hosts: ['127.0.0.1', 'localhost'] } } : {}) };
       const etag = `"${createHash('sha256').update(JSON.stringify(bundle)).digest('hex').slice(0, 32)}"`;
       const status = !allowed ? 401 : decodeURIComponent(rules[1]) !== siteUuid ? 404 : 200;
       polls.unshift({ at: Date.now(), status, version, rules: req.headers['x-patchstack-probe-rules'] ?? null, coverage: req.headers['x-patchstack-probe-coverage'] ?? null });
@@ -99,6 +100,11 @@ export async function startRulesService({ siteUuid, key, port = 0 }) {
     /** Serve these probe rules from now on; returns the version the next answers carry. */
     set(next) {
       probes = next;
+      return ++version;
+    },
+    /** Serve these request (firewall) rules from now on; returns the version the next answers carry. */
+    setFirewall(next) {
+      firewall = next;
       return ++version;
     },
     polls: () => polls.slice(),
