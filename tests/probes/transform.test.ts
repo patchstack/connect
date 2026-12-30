@@ -176,6 +176,9 @@ describe('dormant probe transform', () => {
       return calls;
     }
 
+    /** V8 words a pattern that got null or undefined another way where it is nested in one, as an async arrow's is. */
+    const wording = (error: unknown) => String(error).replace(/Cannot (?:destructure property '(\w+)' of '(?:object )?(\w+)' as it is \w+\.|read properties of (\w+) \(reading '(\w+)'\))/, (_, a, b, c, d) => `no ${a ?? d} in ${b ?? c}`);
+
     /** What a function does with these arguments: its value, or the error it throws, and for a promise what it settles with. */
     async function outcome(fn: (...args: any[]) => any, args: unknown[], self?: unknown): Promise<unknown> {
       let value: unknown;
@@ -188,7 +191,7 @@ describe('dormant probe transform', () => {
         try {
           return { resolved: await value };
         } catch (error) {
-          return { rejected: String(error) };
+          return { rejected: wording(error) };
         }
       }
       if (value && typeof value === 'object' && typeof (value as Iterator<unknown>).next === 'function') {
@@ -387,16 +390,69 @@ describe('dormant probe transform', () => {
     });
 
     it('leaves an async arrow async, so a library that tells it from a callback function still can', async () => {
-      const source = 'module.exports = { f: async ({ id }) => { if (!id) throw new Error("none"); return String(id); }, g: ({ id }) => id, h: async ({ id }, ...rest) => Promise.resolve([id, rest]) };';
+      const source = 'module.exports = { f: async ({ id }) => { if (!id) throw new Error("none"); return String(id); }, g: ({ id }) => id, h: async (n, { id }, m = 1) => Promise.resolve([n, id, m]) };';
       const original = evaluate(source);
       const changed = evaluate(transform(source, { trivialFunctions: true })!.code);
       for (const name of ['f', 'g', 'h']) {
         expect(Object.prototype.toString.call(changed[name])).toBe(Object.prototype.toString.call(original[name]));
         expect([changed[name].name, changed[name].length]).toEqual([original[name].name, original[name].length]);
       }
-      for (const args of [[{ id: 7 }], [{}], [], [{ id: 1 }, 2, 3]]) {
+      for (const args of [[{ id: 7 }], [{}], [{ id: 1 }, 2, 3], [0, { id: 2 }], [0, { id: 2 }, 3, 4]]) {
         for (const name of ['f', 'h']) expect(await outcome(changed[name], args)).toEqual(await outcome(original[name], args));
       }
+    });
+
+    it('settles an async arrow in the same order as the original, and calls back a library that looks for AsyncFunction', async () => {
+      const source = [
+        'module.exports = {',
+        '  value: async ({ id }) => String(id),',
+        '  awaits: async ({ id }, n = 1) => { await null; return String(id * n); },',
+        '  promise: async ({ id }) => Promise.resolve(String(id)),',
+        '  throws: async ({ id }) => { throw new Error(String(id)); },',
+        '  destructures: async ({ id: { deep } }) => String(deep),',
+        '};',
+      ].join('\n');
+      // Which microtask each call settles in, counted beside it.
+      const order = async (m: any): Promise<string[]> => {
+        const log: string[] = [];
+        for (const name of ['value', 'awaits', 'promise', 'throws', 'destructures']) {
+          m[name]({ id: 7 }, 2).then((v: unknown) => log.push(`${name} ${v}`), (e: Error) => log.push(`${name} rejected ${e.constructor.name}`));
+          const rejected = m[name]();
+          rejected.catch(() => log.push(`${name} rejected for nothing passed`));
+          let tick = Promise.resolve();
+          for (let i = 0; i < 6; i++) tick = tick.then(() => void log.push(`tick ${i}`));
+          await tick;
+        }
+        log.push(await Promise.race([m.value({ id: 'fresh' }), Promise.resolve('cached')]));
+        return log;
+      };
+      // How the `async` package's `map` calls an iteratee: one that is not an AsyncFunction gets a callback.
+      const map = (list: unknown[], fn: any) => Promise.all(list.map((item) => (fn[Symbol.toStringTag] === 'AsyncFunction' ? fn(item) : new Promise((done) => fn(item, (_: unknown, v: unknown) => done(v))))));
+      const original = evaluate(source);
+      const expected = await order(original);
+      expect(expected.at(-1)).toBe('fresh');
+      const out = transform(source, { trivialFunctions: true })!;
+      const changed = evaluate(out.code);
+      expect(await order(changed)).toEqual(expected);
+      expect(await map([{ id: 7 }], changed.value)).toEqual(['7']);
+      // With the probes on and answering nothing, too.
+      listen(out.plan);
+      expect(await order(changed)).toEqual(expected);
+      // A block thrown by a probe rejects the promise.
+      for (let k = 0; k < out.plan.probes.length; k++) {
+        const hook: any = () => { throw new Error('blocked'); };
+        hook.p = hook;
+        (globalThis as any)[flagName(out.plan.key, k)] = hook;
+      }
+      await expect(changed.value({ id: 1 })).rejects.toThrow('blocked');
+    });
+
+    it('leaves an async arrow with a rest parameter beside a destructured one without a probe, and says so', async () => {
+      const source = 'module.exports = { f: async ({ id }, ...rest) => Promise.resolve([id, rest]), g: ({ id }, ...rest) => String([id, rest]), h: async (id, ...rest) => String([id, rest]) };';
+      const out = transform(source)!;
+      expect(out.plan.probes.map((p) => p.name)).toEqual(['module.exports.g', 'module.exports.h']);
+      expect(out.plan.skipped).toEqual([{ name: 'module.exports.f', reason: 'async-rest' }]);
+      expect(await evaluate(out.code).f({ id: 1 }, 2, 3)).toEqual([1, [2, 3]]);
     });
 
     it('takes a wrapper back from a cache only as a fixed template', () => {
@@ -408,7 +464,7 @@ describe('dormant probe transform', () => {
       expect(checkPlan(cached, source, expected)).toBeNull();
       expect(renderPlan(source, cached, { prelude: 'none' }).code).toBe(renderPlan(source, plan, { prelude: 'none' }).code);
       const site = cached.sites[0];
-      for (const wrap of [{ params: '1);x(', length: 0, rest: false, async: false }, { params: 2, length: 3, rest: false, async: false }, { params: 1, length: 1, rest: true, async: false }, { params: 0, length: 0, rest: false, async: false }, { params: 2, length: 1, rest: false }, null]) {
+      for (const wrap of [{ params: '1);x(', length: 0, rest: false, async: false }, { params: 2, length: 3, rest: false, async: false }, { params: 1, length: 1, rest: true, async: false }, { params: 0, length: 0, rest: false, async: false }, { params: 2, length: 1, rest: true, async: true }, { params: 2, length: 1, rest: false }, null]) {
         expect(checkPlan({ ...cached, sites: [{ ...site, wrap }] }, source, expected)).toBe('bad wrapper');
       }
       const { wrap: _, ...unwrapped } = site;
