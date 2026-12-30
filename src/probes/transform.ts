@@ -62,7 +62,7 @@ import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 export const INSTRUMENTED_HEADER = ['/*patchstack', 'instrumented*/'].join(':');
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 11;
+export const TRANSFORM_VERSION = 12;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -203,9 +203,12 @@ export interface ProbePlan {
  * source text the file reads, or a function inside one; `export-form`, a function of a CommonJS export
  * form Node reads as text (a re-export callback, an export getter), or a function inside one;
  * `own-arguments`, a `function` that destructures a parameter but binds a name `arguments` of its own, so
- * its probe could not see the value passed (a rule aimed at it finds no probe, and says so).
+ * its probe could not see the value passed (a rule aimed at it finds no probe, and says so);
+ * `server-function`, a React Server Function (`'use server'`, `'use cache'`) that reads `arguments`,
+ * calls `eval` or destructures a parameter: the probe could only see its arguments through `arguments`, or
+ * a wrapper, which the framework's compiler refuses there.
  */
-export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form' | 'own-arguments';
+export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form' | 'own-arguments' | 'server-function';
 
 export interface SkippedFunction {
   /** Named as a probe would be. */
@@ -213,7 +216,7 @@ export interface SkippedFunction {
   reason: SkipReason;
 }
 
-const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form', 'own-arguments'] satisfies SkipReason[];
+const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form', 'own-arguments', 'server-function'] satisfies SkipReason[];
 
 export type PreludeMode =
   /** Registers the probes; the build adds the registry stub once per output chunk. */
@@ -376,6 +379,9 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
   }
   const diagnostics = (sf as TS.SourceFile & { parseDiagnostics?: unknown[] }).parseDiagnostics;
   if (!Array.isArray(diagnostics) || diagnostics.length > 0) return null;
+  // The stub looks up `globalThis` at the top of the file (see `STUB_SOURCE`): a file that declares that
+  // name anywhere, written out or with escapes (`globalThi\u0073`), is left as it is.
+  if ((source.includes('globalThis') || source.includes('\\u')) && declaresName(ts, sf, 'globalThis')) return null;
 
   const pkg = options.package ?? packageInfo(options.file);
   const prefix = probeIdPrefix(pkg, options.file);
@@ -388,11 +394,15 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
     return null;
   }
   if (planner.probes.length === 0) return null;
+  const key = fileKey(prefix, source, returnProbes, options.trivialFunctions === true, options.patchSites !== false);
+  // The flags the probes read (`$ps<key>0`…) take the key, which comes from the file's own hash: only a
+  // file written to hold one can name one, and it is left as it is.
+  if (source.includes(FLAG_PREFIX + key)) return null;
 
   return {
     transform: TRANSFORM_VERSION,
     prefix,
-    key: fileKey(prefix, source, returnProbes, options.trivialFunctions === true, options.patchSites !== false),
+    key,
     returnProbes,
     trivialFunctions: options.trivialFunctions === true,
     patchSites: options.patchSites !== false,
@@ -406,6 +416,26 @@ export function planProbes(source: string, options: ProbeTransformOptions): Prob
     ops: planner.ops.sort((a, b) => a[0] - b[0]),
     skipped: planner.skipped,
   };
+}
+
+/**
+ * Whether any declaration in the file binds `name`, at any depth: a variable, parameter, function, class,
+ * import, enum or namespace, including inside a destructuring pattern.
+ */
+function declaresName(ts: typeof TS, sf: TS.SourceFile, name: string): boolean {
+  const binds = (n: TS.Node): boolean =>
+    ts.isVariableDeclaration(n) || ts.isBindingElement(n) || ts.isParameter(n) || ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)
+    || ts.isClassDeclaration(n) || ts.isClassExpression(n) || ts.isImportClause(n) || ts.isImportSpecifier(n) || ts.isNamespaceImport(n)
+    || ts.isImportEqualsDeclaration(n) || ts.isEnumDeclaration(n) || ts.isModuleDeclaration(n);
+  let found = false;
+  const visit = (n: TS.Node): void => {
+    if (found) return;
+    const declared = binds(n) ? (n as TS.Node & { name?: TS.Node }).name : undefined;
+    if (declared && ts.isIdentifier(declared) && declared.text === name) found = true;
+    else ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
 }
 
 const IDENTIFIER = /^[\p{ID_Start}$_][\p{ID_Continue}$‌‍]*$/u;
@@ -667,6 +697,18 @@ function preludePosition(ts: typeof TS, sf: TS.SourceFile): number {
 
 function isDirective(ts: typeof TS, statement: TS.Statement): boolean {
   return ts.isExpressionStatement(statement) && ts.isStringLiteral(statement.expression);
+}
+
+/** `'use server'` and `'use cache'` (`'use cache: remote'` too): the compiler of a React Server Function refuses `this` and `arguments` in it. */
+const SERVER_DIRECTIVE = /^use (?:server|cache)(?:$|:)/;
+
+/** Whether a directive prologue (a file's or a function body's) marks React Server Functions. */
+function serverPrologue(ts: typeof TS, statements: readonly TS.Statement[]): boolean {
+  for (const statement of statements) {
+    if (!isDirective(ts, statement)) return false;
+    if (SERVER_DIRECTIVE.test(((statement as TS.ExpressionStatement).expression as TS.StringLiteral).text)) return true;
+  }
+  return false;
 }
 
 /** Past whitespace and comments. */
@@ -1417,14 +1459,19 @@ class Planner {
     // cannot see the argument: a rule aimed at it then finds no probe, and says so. An arrow is wrapped.
     const opaque = this.opaqueParameters(fn);
     const ownArguments = !arrow && opaque && this.shadowsArguments(fn);
-    const trivial = asm || sourceRead || this.quiet > 0 || ownArguments || (!this.trivialFunctions && this.isTrivial(fn));
+    // A React Server Function: one whose body opens with `'use server'`/`'use cache'`, or a top-level
+    // function of a file that does. Its probe passes no `this`, and it gets none where the probe would need
+    // `arguments` or an arrow wrapper (which would also export a function that is not async).
+    const server = (ts.isBlock(body) && serverPrologue(ts, body.statements)) || (outer === null && serverPrologue(ts, this.sf.statements));
+    const serverSkip = server && (opaque || /\b(?:arguments|eval)\b/.test(this.text.slice(body.pos, body.end)));
+    const trivial = asm || sourceRead || this.quiet > 0 || ownArguments || serverSkip || (!this.trivialFunctions && this.isTrivial(fn));
     const k = trivial ? -1 : this.probes.length;
     const frame: FnFrame = { k, arrow, derivedCtor, outer, usesArguments: false };
 
     this.frame = frame;
     this.names.push(base);
     if (trivial) {
-      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : ownArguments ? 'own-arguments' : 'trivial' });
+      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : ownArguments ? 'own-arguments' : serverSkip ? 'server-function' : 'trivial' });
       // The functions inside one whose text is read are part of that text: they are named, so the names
       // after them stay the same, but get no probe either.
       if (sourceRead) this.quiet++;
@@ -1444,7 +1491,7 @@ class Planner {
       const wrap = arrow && opaque ? this.arrowWrap(fn) : undefined;
       const site: ProbeSite = {
         args: null,
-        noThis: arrow || derivedCtor,
+        noThis: arrow || derivedCtor || server,
         lead: this.needsSemicolon(fn),
         params: this.parameterList(fn),
         canReturn: !generator && kind !== 'constructor',

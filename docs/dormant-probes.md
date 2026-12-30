@@ -72,6 +72,22 @@ declaration in its body) has no way to see the value passed. It is left without 
 `skipped` with `reason: "own-arguments"`, so a rule aimed at it is reported `unsupported`, naming the
 function, instead of running blind.
 
+Each instrumented file, and each bundle the build plugins write, starts with the registry stub, which
+looks up one name in the scope it runs in, `globalThis`, and reads it inside a `try` (it takes `Object`
+from an object literal, so a module that declares its own `Object` or `String`, as TypeBox and core-js
+do, keeps working). Where `globalThis` there is a declaration not yet initialised or not an object, the
+stub does nothing and those probes stay dormant. A file that declares `globalThis` itself (core-js's
+modules, global-agent) gets no probes. `probes instrument` plans again, from the kept originals, the
+files an earlier version wrote with another stub, and swaps in the new stub where an original is gone,
+so upgrading and installing again repairs them without a clean `node_modules`.
+
+A React Server Function (a function whose body opens with `'use server'` or `'use cache'`, or a
+top-level function of a file that does) gets a probe that passes no `this`: the framework's compiler
+refuses `this` and `arguments` there. Where its probe would need `arguments` (it reads `arguments`,
+calls `eval`, or destructures a parameter), or an arrow wrapper (which would also export a function that
+is not async), it is left without one and listed with `reason: "server-function"`. The directive stays
+first in the function body or the file.
+
 Functions of at most 120 characters with plain parameters whose body is empty or a single `return` of an
 expression without calls, assignments, computed-key reads, `in`, `instanceof`, `++`/`--` or `arguments`
 are left without a probe: a getter, an identity function, `a + b`. They cannot reach anything by
@@ -113,7 +129,7 @@ __patchstack_probes.r("1x8k2q0a", 3, "example-decoder@2.4.0:lib/decode.js:", 0);
 The probe names and fingerprints go in the build's probe map, `patchstack-probes.json`, written beside the
 server output (version 2: `modules`, by file key, each with `prefix`, `returnProbes`, `names`,
 `fingerprints` and `skipped`, the functions left without a probe as `{ name, reason }` with `reason`
-`trivial`, `asm`, `source-read`, `export-form` (a function of a CommonJS export form Node reads as text) or `own-arguments`). The runtime finds it by looking beside the bundle and in up to six folders
+`trivial`, `asm`, `source-read`, `export-form` (a function of a CommonJS export form Node reads as text), `own-arguments` or `server-function`). The runtime finds it by looking beside the bundle and in up to six folders
 above it, or takes it from `probes: { manifest }`. Edge builds, the webpack loader used without its plugin
 and the load-time hooks keep the names in the code instead, since there is no file to read beside them.
 Browser builds get no probe map.
