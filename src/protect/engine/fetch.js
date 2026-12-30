@@ -342,11 +342,10 @@ function collectParts(rawBody, boundary, collector, onlyNew, partCharsets = fals
     // A part is recorded under every name its headers could be read as: parsers disagree on a repeated
     // `name` (some keep the first, some the last), and a rule addressed to either must see the value. A
     // part whose Content-Disposition headers disagree on a filename is filed both as a file and a field.
+    const values = !file || asField ? (partCharsets ? fieldValuesInCharset(content, rawHeaders) : [content]) : [];
     for (const name of names) {
       if (file) collector.add(true, name, file, fileIdentity, onlyNew);
-      if (!file || asField) {
-        for (const value of partCharsets ? fieldValuesInCharset(content, rawHeaders) : [content]) collector.add(false, name, value, value, onlyNew);
-      }
+      for (const value of values) collector.add(false, name, value, value, onlyNew);
     }
   }
 }
@@ -522,7 +521,7 @@ export function multipartBoundaries(contentType) {
     if (typeof value === 'string' && !found.includes(value)) found.push(value);
   };
   add(contentTypeParameters(text).get('boundary'));
-  add(legacyBoundary(text));
+  add(legacyParameter(text, 'boundary'));
   const formidable = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(text);
   if (formidable) add(formidable[1] || formidable[2]);
   return found;
@@ -539,14 +538,24 @@ const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r
  * A multipart field's value, given as latin1, as the multipart parsers read it in the charset its part's
  * Content-Type declares: busboy reads a charset outside its own list with TextDecoder, and leaves out a
  * value it cannot read; @fastify/busboy reads one outside its list as UTF-8. Every distinct reading, of
- * the first and last charset of the part's first and last Content-Type header (busboy reads the first).
+ * the first and last charset of the part's first and last Content-Type header (busboy reads the first),
+ * and the charset @fastify/busboy's parameter reading takes from each.
  * With none, the value is read as UTF-8.
  */
 function fieldValuesInCharset(text, rawHeaders) {
   const headers = [...rawHeaders.matchAll(PART_CONTENT_TYPE)];
+  // The dicer-based parsers file a header with a space before its colon under another name, so their first
+  // Content-Type can be a later one than the first matched here: the first and last of those are read too.
+  const strict = headers.filter((match) => /content-type:/i.test(match[0]));
+  const chosen = new Set([headers[0], headers[headers.length - 1], strict[0], strict[strict.length - 1]]);
   const charsets = new Set();
-  for (const match of headers.length > 1 ? [headers[0], headers[headers.length - 1]] : headers) {
-    for (const charset of declaredCharsets(match[1].replace(/\r?\n/g, ''))) charsets.add(charset.toLowerCase());
+  for (const match of chosen) {
+    if (match === undefined) continue;
+    const value = match[1].replace(/\r?\n/g, '');
+    for (const charset of declaredCharsets(value)) charsets.add(charset.toLowerCase());
+    // @fastify/busboy's own parameter reading: an RFC 2231 `charset*=`, and quotes dropped inside a value.
+    const legacy = legacyParameter(value, 'charset');
+    if (legacy) charsets.add(legacy.toLowerCase());
   }
   if (charsets.size === 0) return [decodeLegacyCharset(text, 'utf-8')];
   const values = new Set();
@@ -606,7 +615,7 @@ function decodeLegacyCharset(text, charset, other) {
  * The boundary as the dicer-based parsers read it: a port of @fastify/busboy's `parseParams`, kept to the
  * steps that decide the value. The first parameter named `boundary`, in any case, wins.
  */
-function legacyBoundary(text) {
+function legacyParameter(text, name) {
   if (text.indexOf(';') === -1) return undefined;
   const res = [];
   let state = LEGACY_KEY;
@@ -671,7 +680,7 @@ function legacyBoundary(text) {
   if (res[p] === undefined) {
     if (tmp) res[p] = tmp;
   } else res[p][1] = tmp;
-  for (const entry of res) if (Array.isArray(entry) && /^boundary$/i.test(entry[0])) return entry[1];
+  for (const entry of res) if (Array.isArray(entry) && entry[0].toLowerCase() === name) return entry[1];
   return undefined;
 }
 

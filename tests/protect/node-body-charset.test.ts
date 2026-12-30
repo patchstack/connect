@@ -230,6 +230,30 @@ describe('multipart fields in their part charset', () => {
     expect((await post(form('base64', value))).status).toBe(403);
     expect((await post(folded)).status).toBe(403);
   });
+  it.each([
+    ['a header with a space before its colon around it', 'Content-Type : text/plain; charset=a\r\nContent-Type: text/plain; charset=base64\r\nContent-Type : text/plain; charset=a'],
+    ['an RFC 2231 charset', "Content-Type: text/plain; charset*=''base64"],
+    ['an RFC 2231 charset with a language', "Content-Type: text/plain; charset*=utf-8''base64"],
+    ['a quote inside the charset', 'Content-Type: text/plain; charset=bas"e64"'],
+  ])('reads a base64 field whose part declares it with %s', async (_label, typeHeaders) => {
+    const base = await app();
+    const body = Buffer.concat([
+      Buffer.from(`--B\r\nContent-Disposition: form-data; name="label"\r\n${typeHeaders}\r\n\r\n`),
+      Buffer.from(BASE64_MARK, 'base64'),
+      Buffer.from('\r\n--B--\r\n'),
+    ]);
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B' }, body });
+    expect(response.status).toBe(403);
+  });
+  it('reads a part with many names in its charset once', async () => {
+    const base = await app();
+    const names = Array.from({ length: 3000 }, (_, i) => `Content-Disposition: form-data; name="a${i}"\r\n`).join('');
+    const body = Buffer.from(`--B\r\n${names}Content-Type: text/plain; charset=koi8-r\r\n\r\n${'a'.repeat(128 * 1024)}\r\n--B--\r\n`);
+    const started = Date.now();
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B' }, body });
+    expect(response.status).not.toBe(500);
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
   it('leaves a charset on the multipart type itself unread, as the multipart parsers do', async () => {
     const base = await app();
     const body = Buffer.from('--B\r\nContent-Disposition: form-data; name="label"\r\n\r\nok\r\n--B--\r\n');
