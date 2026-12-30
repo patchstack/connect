@@ -486,11 +486,89 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
     // The same config building the server too: the build plugin, which gives the browser the originals as well.
     ...(include !== null && !pnp && expressWithVite(cwd, stack) && viteServerBuild(cwd) ? [wireConfig(cwd, 'vite')] : []),
+    // A build file the build script runs with Node that bundles the server with esbuild: its plugin, so the
+    // packages it bundles get probes (`probes instrument` reaches only node_modules).
+    ...(include !== null && !pnp && kind === undefined && !worker ? esbuildBuildFiles(cwd).map((file) => wireEsbuildFile(cwd, file)) : []),
     // Their documented deploy copies the build and makes a production install beside it, where no build runs
     // and their guards install no load-time hooks: the install instruments too.
     ...(include !== null && !pnp && INSTALL_TOO.has(stack) ? [wireInstallStep(cwd, include)] : []),
   ];
   return mergeWirings(parts);
+}
+
+const ESBUILD_PLUGIN = 'patchstackProbesEsbuild';
+
+/**
+ * The app's own files the build script runs with Node (`node ./build.mjs`) that bundle for Node with
+ * esbuild's API: they import esbuild and set `platform: 'node'`.
+ */
+function esbuildBuildFiles(cwd: string): string[] {
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  if (typeof scripts.build !== 'string') return [];
+  const files = new Set<string>();
+  for (const step of scriptChain(expandScripts(scripts.build, scripts)).steps) {
+    const file = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*node\s+(?:-\S+\s+)*([^\s"']+\.[cm]?js)\s*$/.exec(step.text)?.[1];
+    if (step.dir !== '.' || file === undefined) continue;
+    const rel = posix.normalize(file);
+    if (outside(rel) || !existsSync(join(cwd, rel))) continue;
+    const text = read(join(cwd, rel));
+    if (/\bfrom\s*["']esbuild["']|\brequire\(\s*["']esbuild["']\s*\)/.test(text) && /\bplatform\s*:\s*["']node["']/.test(text)) files.add(rel);
+  }
+  return [...files];
+}
+
+/**
+ * Add `patchstackProbesEsbuild()` last to the plugins of the one esbuild build for Node in `file` (an object
+ * literal with `bundle: true` and `platform: 'node'`), and its import. Any other shape is left for the hand,
+ * with the lines to add.
+ */
+function wireEsbuildFile(cwd: string, file: string): ProbeWiring {
+  const source = read(join(cwd, file));
+  if (source.includes(ESBUILD_PLUGIN)) return { changed: [], hint: null };
+  const manual = (why: string): ProbeWiring => {
+    const hint = `dormant probes: ${file} bundles the server with esbuild, and ${why}; add \`import { ${ESBUILD_PLUGIN} } from '${MODULE}';\` to it and \`${ESBUILD_PLUGIN}()\` last in the \`plugins\` of its build for Node, so the packages it bundles get probes`;
+    log(hint);
+    return { changed: [], hint, manual: [hint] };
+  };
+  const ts = sourceCompiler(cwd);
+  if (!ts) return manual('there is no TypeScript parser to read it with');
+  const tree = parsedSource(ts, file, source);
+  if (!tree) return manual('it does not parse');
+  const literal = (node: tsType.Expression | undefined, value: string | boolean): boolean =>
+    node !== undefined && (typeof value === 'boolean' ? node.kind === (value ? ts.SyntaxKind.TrueKeyword : ts.SyntaxKind.FalseKeyword) : ts.isStringLiteralLike(node) && node.text === value);
+  const builds: tsType.ObjectLiteralExpression[] = [];
+  const visit = (node: tsType.Node): void => {
+    if (ts.isObjectLiteralExpression(node)) {
+      const value = (key: string) => {
+        const prop = namedProperty(ts, node, key);
+        return prop ? prop.initializer : undefined;
+      };
+      if (literal(value('bundle'), true) && literal(value('platform'), 'node')) builds.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  if (builds.length !== 1) return manual(builds.length === 0 ? 'its build options are not written out as one object' : 'it has more than one build for Node');
+  const node = builds[0]!;
+  if (node.properties.some((p) => ts.isSpreadAssignment(p))) return manual('its build options spread in others');
+  const call = `${ESBUILD_PLUGIN}()`;
+  const commonjs = file.endsWith('.cjs') || !tree.statements.some((st) => ts.isImportDeclaration(st));
+  const plugins = namedProperty(ts, node, 'plugins');
+  let edit: Edit;
+  if (plugins === undefined) return manual('its `plugins` are not written out plainly');
+  if (plugins === null) edit = { at: node.getStart(tree) + 1, text: ` plugins: [${call}],` };
+  else {
+    const array = unwrap(ts, plugins.initializer);
+    if (!ts.isArrayLiteralExpression(array)) return manual('its `plugins` are not an array written out in it');
+    const last = array.elements[array.elements.length - 1];
+    edit = last ? { at: last.end, text: `, ${call}` } : { at: array.getStart(tree) + 1, text: call };
+  }
+  let out = source;
+  for (const one of [importEdit(ts, tree, ESBUILD_PLUGIN, commonjs), edit].sort((a, b) => b.at - a.at)) out = out.slice(0, one.at) + one.text + out.slice(one.at);
+  if (!parsedSource(ts, file, out)) return manual('the edit would not parse');
+  writeProjectFileSync(cwd, file, out);
+  log(`added ${call} to ${file}, so the packages esbuild bundles into the server get probes`);
+  return { changed: [file], hint: null };
 }
 
 /** Stacks whose deploy can be a fresh production install beside the copied build (`npm ci --omit dev`). */

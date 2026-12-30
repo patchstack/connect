@@ -1117,6 +1117,52 @@ describe('protect --probes: the Vite config Vite reads', () => {
     }
   });
 
+  it('add the esbuild plugin last to the one build for Node in a build file the build script runs, once', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const build = [
+      'import { build as esbuild } from "esbuild";',
+      'import pino from "esbuild-plugin-pino";',
+      '',
+      'await esbuild({',
+      '  entryPoints: ["src/index.ts"], platform: "node", bundle: true, format: "esm", outdir: "dist",',
+      '  plugins: [',
+      '    pino({ transports: ["pino-pretty"] })',
+      '  ],',
+      '});',
+      '',
+    ].join('\n');
+    const dir = app({ 'build.mjs': build, 'src/index.ts': 'import express from "express";\nexpress().listen(3000);\n' }, { express: '5', esbuild: '0.25' }, { build: 'node ./build.mjs', start: 'node dist/index.mjs' });
+    try {
+      const wired = wireProbes(dir, 'express');
+      expect(wired.changed).toContain('build.mjs');
+      expect(text(dir, 'build.mjs')).toContain("import pino from \"esbuild-plugin-pino\";\nimport { patchstackProbesEsbuild } from '@patchstack/connect/probes';\n");
+      expect(text(dir, 'build.mjs')).toContain('pino({ transports: ["pino-pretty"] }), patchstackProbesEsbuild()\n  ],');
+      expect(wireProbes(dir, 'express').changed).not.toContain('build.mjs');
+      // No `plugins` yet, in a CommonJS build file: both added.
+      writeFileSync(path.join(dir, 'build.cjs'), 'const esbuild = require("esbuild");\nesbuild.build({ bundle: true, platform: "node", entryPoints: ["src/index.ts"], outfile: "dist/index.cjs" });\n');
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5' }, scripts: { build: 'node build.cjs' } }));
+      wireProbes(dir, 'express');
+      expect(text(dir, 'build.cjs')).toBe("const { patchstackProbesEsbuild } = require('@patchstack/connect/probes');\nconst esbuild = require(\"esbuild\");\nesbuild.build({ plugins: [patchstackProbesEsbuild()], bundle: true, platform: \"node\", entryPoints: [\"src/index.ts\"], outfile: \"dist/index.cjs\" });\n");
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leave a build file with more than one build for Node to the hand, with the lines to add', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const build = 'import * as esbuild from "esbuild";\nfor (const entry of ["a", "b"]) await esbuild.build({ bundle: true, platform: "node", entryPoints: [entry] });\nawait esbuild.build({ bundle: true, platform: "node", entryPoints: ["c"] });\n';
+    const dir = app({ 'scripts/build.mjs': build }, { express: '5' }, { build: 'node scripts/build.mjs' });
+    try {
+      const wired = wireProbes(dir, 'express');
+      expect(text(dir, 'scripts/build.mjs')).toBe(build);
+      expect(wired.manual).toEqual(expect.arrayContaining([expect.stringContaining("scripts/build.mjs bundles the server with esbuild, and it has more than one build for Node; add `import { patchstackProbesEsbuild } from '@patchstack/connect/probes';`")]));
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('take the plugin out of every conventional config that carries it', () => {
     const wired = "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n";
     const dir = app({ 'vite.config.ts': wired, 'vite.config.js': wired, 'vite.config.mts': esm });
