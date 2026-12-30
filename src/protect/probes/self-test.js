@@ -82,8 +82,12 @@ export function probeSelfTest(fn = canaryFunction()) {
 
 /** Size from which a start entry outside node_modules is taken for a bundle of dependency code. */
 const BUNDLE_SIZE = 128 * 1024;
-/** Bundler notes on inlined dependency files: esbuild's `// node_modules/…`, webpack's `./node_modules/…` ids. */
-const BUNDLE_NOTES = /\/\/ node_modules\/|["'(\s]\.\/node_modules\//;
+/**
+ * Bundler notes on inlined dependency files: esbuild's `// node_modules/…`, webpack's quoted
+ * `./node_modules/….js` module ids. A path into a tool's cache folder is no module id: Next.js writes its
+ * config, with Connect's Turbopack stub alias in `node_modules/.cache`, into its standalone `server.js`.
+ */
+const BUNDLE_NOTES = /\/\/ node_modules\/|["'(\s]\.\/node_modules\/(?!\.cache\/)[^"'\s]+\.[cm]?js["']/;
 
 /**
  * The start entry (`node <file>`), where it is a bundle of dependency code that carries no probe: a file

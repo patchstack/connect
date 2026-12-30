@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
+import { uninstrumentedEntryBundle } from '../../src/protect/probes/self-test.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
 // The self-test where the server runs from a bundle of its dependencies. The canary loads from
@@ -102,4 +103,29 @@ describe.skipIf(!built)('the probe self-test where the server runs from a bundle
     instrumentOnDisk(dir);
     expect(selfTest(join(dir, 'server.mjs'))).toMatch(/probe self-test: working/);
   }, 120_000);
+});
+
+describe('the start entry taken for a bundle of dependency code', () => {
+  const entry = (text: string): string | null => {
+    const { dir, remove } = scratchDir('self-test-entry');
+    try {
+      const file = join(dir, 'server.js');
+      writeFileSync(file, text);
+      vi.spyOn(process, 'argv', 'get').mockReturnValue([process.execPath, file]);
+      return uninstrumentedEntryBundle();
+    } finally {
+      vi.restoreAllMocks();
+      remove();
+    }
+  };
+
+  it('is not a small server that names a cache folder under node_modules, as Next.js standalone server.js does', () => {
+    const next = `const nextConfig = {"turbopack":{"resolveAlias":{"@patchstack/connect/probes/turbopack-stub":"./node_modules/.cache/patchstack-probes/turbopack-stub-0123456789ab.mjs"}}};\nrequire('next');\n`;
+    expect(entry(next)).toBeNull();
+  });
+
+  it('is a file with webpack module ids or esbuild notes on inlined dependency files', () => {
+    expect(entry('var __webpack_modules__ = { "./node_modules/lodash/lodash.js": function () {} };\n')).not.toBeNull();
+    expect(entry('// node_modules/lodash/lodash.js\nvar x = 1;\n')).not.toBeNull();
+  });
 });
