@@ -205,8 +205,10 @@ export function bodyReadings(bytes, utf8Text, contentType) {
   let unreadCharset = null;
   const utf8 = utf8Text.charCodeAt(0) === 0xfeff ? utf8Text.slice(1) : utf8Text;
   const type = String(contentType ?? '');
-  // A multipart parser reads each part in its own charset and leaves a charset on the body's type unread.
-  const labels = MULTIPART.test(type) ? [] : declaredCharsets(contentType);
+  // A multipart parser reads each part in its own charset and leaves a charset on the body's type unread, so
+  // one with no decoder here is not refused; a parser taking any type still reads the body in it.
+  const multipart = MULTIPART.test(type);
+  const labels = declaredCharsets(contentType);
   for (const label of labels) {
     // An empty charset parameter is read as UTF-8, as the parsers read it.
     if (label.trim() === '' || isUtf8Charset(label)) {
@@ -214,8 +216,9 @@ export function bodyReadings(bytes, utf8Text, contentType) {
       continue;
     }
     const decoded = decodeInCharset(bytes, label);
-    if (decoded === null) unreadCharset ??= label;
-    else decoded.forEach(add);
+    if (decoded === null) {
+      if (!multipart) unreadCharset ??= label;
+    } else decoded.forEach(add);
   }
   add(utf8);
   if (URLENCODED.test(type)) {

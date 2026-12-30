@@ -236,6 +236,26 @@ describe('multipart fields in their part charset', () => {
     const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B; charset=Shift_JIS' }, body });
     expect(response.status).toBe(200);
   });
+  it('reads a part with many Content-Type headers in linear time', async () => {
+    const base = await app();
+    const headers = 'Content-Type: text/plain; charset=utf-16le\r\n'.repeat(6000);
+    const body = Buffer.from(`--B\r\nContent-Disposition: form-data; name="label"\r\n${headers}\r\n${'a'.repeat(256 * 1024)}\r\n--B--\r\n`);
+    const started = Date.now();
+    const response = await fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B' }, body });
+    expect(response.status).not.toBe(500);
+    expect(Date.now() - started).toBeLessThan(3000);
+  });
+  it('reads a multipart body in the charset on its type, for a parser that takes any type', async () => {
+    const protection = await createProtection({ rules, mode: 'block' });
+    const app = express5();
+    app.use(protection.node());
+    app.use(express5.text({ type: '*/*' }));
+    app.post('/', (req: any, res: any) => res.json({ got: got(req.body) }));
+    const base = await serve(app);
+    const post = (body: Buffer) => fetch(base, { method: 'POST', headers: { 'content-type': 'multipart/form-data; boundary=B; charset=utf-16le' }, body });
+    expect((await post(Buffer.from(TEXT_MARK, 'utf16le'))).status).toBe(403);
+    expect((await post(Buffer.from('ok', 'utf16le'))).status).toBe(200);
+  });
   it('reads a large multipart body full of header names in linear time', async () => {
     const base = await app();
     const body = Buffer.from('content-type:'.repeat(80000));

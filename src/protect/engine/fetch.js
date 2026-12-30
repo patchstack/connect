@@ -13,7 +13,7 @@ import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
-import { charsetParameters } from './charset.js';
+import { charsetParameters, declaredCharsets } from './charset.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
 // (fail-open) rather than buffered into memory — matches the node adapter's maxBodyBytes.
@@ -539,12 +539,16 @@ const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r
  * A multipart field's value, given as latin1, as the multipart parsers read it in the charset its part's
  * Content-Type declares: busboy reads a charset outside its own list with TextDecoder, and leaves out a
  * value it cannot read; @fastify/busboy reads one outside its list as UTF-8. Every distinct reading, of
- * every charset the part's headers declare. With none, the value is read as UTF-8.
+ * the first and last charset of the part's first and last Content-Type header (busboy reads the first).
+ * With none, the value is read as UTF-8.
  */
 function fieldValuesInCharset(text, rawHeaders) {
-  const charsets = [];
-  for (const match of rawHeaders.matchAll(PART_CONTENT_TYPE)) charsets.push(...charsetParameters(match[1].replace(/\r?\n/g, '')));
-  if (charsets.length === 0) return [decodeLegacyCharset(text, 'utf-8')];
+  const headers = [...rawHeaders.matchAll(PART_CONTENT_TYPE)];
+  const charsets = new Set();
+  for (const match of headers.length > 1 ? [headers[0], headers[headers.length - 1]] : headers) {
+    for (const charset of declaredCharsets(match[1].replace(/\r?\n/g, ''))) charsets.add(charset.toLowerCase());
+  }
+  if (charsets.size === 0) return [decodeLegacyCharset(text, 'utf-8')];
   const values = new Set();
   for (const charset of charsets) {
     values.add(decodeLegacyCharset(text, charset));
