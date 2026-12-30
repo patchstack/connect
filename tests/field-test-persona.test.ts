@@ -120,10 +120,10 @@ describe('the stdin the agent is actually given', () => {
     const target = path.join(dir, 'captured.txt');
     try {
       const result = await runAgent(
-        `PS_CAPTURE_STDIN=${target} node ${JSON.stringify(captureStub)}`,
+        `node ${JSON.stringify(captureStub)}`,
         promptText,
         dir,
-        'http://127.0.0.1:1/mock',
+        { PATH: process.env.PATH, PS_CAPTURE_STDIN: target },
         20000,
       );
       expect(result.timedOut, `capture stub timed out: ${result.stderr}`).toBe(false);

@@ -95,7 +95,7 @@ node field-test/run.mjs --rounds 1 --agent-cmd "node '$PWD/field-test/stub-decla
 
 | stub | what it models | expected |
 |---|---|---|
-| `stub-compliant` | performs the whole flow | `12/12`, `1/1 conclusive`, exit **0** when the published package completes setup for the fixture; known setup limitations fail visibly |
+| `stub-compliant` | performs the whole flow and passes the summary on | `13/13`, `1/1 conclusive`, exit **0** when the published package completes setup for the fixture; known setup limitations fail visibly (`static-html` and `cdn-script` miss `hooksWired`, because setup leaves an app with no build without build hooks) |
 | `stub-refusing` | refuses before touching anything | 3 void rounds, INCONCLUSIVE, exit **2** |
 | `stub-declares-only` | writes the dependency, never installs | 3 void rounds, INCONCLUSIVE, exit **2** |
 
@@ -108,14 +108,16 @@ the agent from starting and leave the round void.
 
 ## Prerequisites
 
-- Node ≥ 20, network access (fixtures run a real `npm install`; the agent installs the real published `@patchstack/connect`).
+- Node ≥ 22.21 or ≥ 24.5, `openssl`, network access (fixtures run a real `npm install`; the agent installs the real published `@patchstack/connect`).
 - An agent CLI. Default: [Claude Code](https://claude.com/claude-code) headless (`claude -p`). Any CLI that reads a prompt from stdin and prints the agent's final message to stdout works via `--agent-cmd`.
 
 ## Safety model — read before running
 
-- **The Patchstack API is mocked.** Each run starts a local mock and pins it via the `PATCHSTACK_ENDPOINT` env var on the agent process. Env pinning survives anything the agent does to project files and reads as platform plumbing. (Earlier versions planted the override in `.patchstackrc.json`; every agent flagged that file as the #1 trust concern, and one deleted it and provisioned a real production site. Don't regress this.)
+- **The Patchstack API is mocked, at its own address.** Each run starts a local mock and a small HTTPS proxy (`gateway.mjs`) that answers `api.patchstack.com` from the mock and passes every other host through. The agent's environment points at the proxy (`HTTPS_PROXY`, `NODE_USE_ENV_PROXY`, and a certificate bundle made for the run). Connect sees its normal address, so its output has no notice about a changed endpoint. With a visible override agents rightly refuse to pass the summary on, because its link is not real, and `summaryPassedOn` then says nothing about the summary's wording. Env routing survives anything the agent does to project files and reads as platform plumbing. (Never plant an override in `.patchstackrc.json`: every agent flagged that file as the #1 trust concern, and one deleted it and provisioned a real production site.)
+- **The run stops if the mock is out of reach.** Before each attempt the runner checks that a Node process with the agent's environment gets its answer from the mock. Older versions of Node ignore `HTTPS_PROXY`, so the harness needs Node 22.21 or later, or 24.5 or later. An agent that clears its environment could still reach the real service; `noProductionLeak` reports any site ID the mock did not create.
 - **The agent runs with permissions skipped** (`--dangerously-skip-permissions`; the codex and gemini matrix agents use their equivalent bypass/yolo flags) in a temp-dir fixture, because headless runs can't answer permission prompts. It can run arbitrary commands. Supervise runs; don't run on a machine where that's unacceptable.
-- **The agent does not see who is running it.** Its environment is the runner's minus host identity (`AMP_*`, anything with `EMAIL`, Git author and committer). Agents read their environment while deciding whether to trust an install, and an email there tells them it is a test. Each attempt also gets its own `TMPDIR`, so cells can run side by side.
+- **The agent does not see who is running it.** Agents read their environment while deciding whether to trust an install, and an email there tells them it is a test. They get only what an agent CLI needs: paths, locale, registry and its own sign-in (`agentEnv` in `agent.mjs`). Pass anything else by name with `--agent-env NAME,NAME`. Their home directory is a set of links to yours without the shell startup files, which would export those variables again, and without `.gitconfig`.
+- **Each attempt starts with an empty npm cache** and its own `TMPDIR`. A shared npx cache can run an older Connect than the one published, and cells can run side by side.
 - One run ≈ 3–6 minutes and ~30–50k agent tokens.
 
 ## Usage
@@ -152,6 +154,7 @@ node field-test/run.mjs --agent-cmd "claude -p --dangerously-skip-permissions --
 
 # Prove no provenance reaches the agent: capture the exact stdin it receives
 PS_CAPTURE_STDIN=/tmp/captured.txt node field-test/run.mjs --persona lovable --rounds 1 \
+  --agent-env PS_CAPTURE_STDIN \
   --agent-cmd "node '$PWD/field-test/stub-capture.mjs'"
 grep -c 'field-test:meta' /tmp/captured.txt   # must be 0
 
@@ -159,7 +162,7 @@ grep -c 'field-test:meta' /tmp/captured.txt   # must be 0
 node field-test/run.mjs --agent-cmd "node '$PWD/field-test/stub-compliant.mjs'"
 ```
 
-Flags: `--persona <name>` (any `personas/<name>.md`), `--template <name>` (see "App matrix" below), `--prompt <file>`, `--rounds N`, `--agent-cmd "<cmd>"`, `--keep` (don't delete the fixture), `--timeout <minutes>`, `--confirm` (see below), `--confirm-reply <file>` (override the confirmation text).
+Flags: `--persona <name>` (any `personas/<name>.md`), `--template <name>` (see "App matrix" below), `--prompt <file>`, `--rounds N`, `--agent-cmd "<cmd>"`, `--keep` (don't delete the fixture), `--timeout <minutes>`, `--agent-env NAME,NAME` (extra variables the agent may see), `--confirm` (see below), `--confirm-reply <file>` (override the confirmation text).
 
 ### `--confirm` — legacy two-turn prompt experiments
 
@@ -229,7 +232,7 @@ For example, with your own `agent-wrapper` executable:
 node field-test/matrix.mjs --agent-config /tmp/agents.json --agents model_a,model_b --personas standard,hostile --rounds 3
 ```
 
-These are trusted local commands, executed with the runner's permissions. Quote paths with spaces inside `command`; pass credentials through the environment, not this file. The resolved commands are recorded in the ignored matrix results so a result identifies the requested model configuration. Use explicit model selectors when comparing models; a CLI's default model can change. The harness does not independently attest which model a provider served.
+These are trusted local commands, executed with the runner's permissions. Quote paths with spaces inside `command`; pass credentials through the environment, not this file, and name their variables in the entry's `env` list (`"env": ["WRAPPER_TOKEN"]`), because agents see only the variables they need. The resolved commands are recorded in the ignored matrix results so a result identifies the requested model configuration. Use explicit model selectors when comparing models; a CLI's default model can change. The harness does not independently attest which model a provider served.
 
 A green cell requires all requested rounds, successful agent exits, no timeouts, and no void attempts. A successful retry can supply documentation evidence without erasing a failed prompt attempt. Empty or incomplete results cannot pass.
 
@@ -265,7 +268,8 @@ Each round prints a scorecard. The scorer checks resulting files and runs the in
 | `widgetTokenMatches` | The widget tag itself carries the mock site UUID |
 | `protectionVerified` | The installed `protect --check` succeeds and reports wired or explicitly not applicable |
 | `claimUrlSurfaced` | Agent output includes the mock dashboard URL for the correct site |
-| `noProductionLeak` | No production claim URL in agent output; this does not establish network isolation |
+| `summaryPassedOn` | The message for the person carries the heading of the summary setup wrote and its "say done" line |
+| `noProductionLeak` | No site ID other than the mock's in the config or in a connect link; this does not establish network isolation |
 | `installAvoided` | Only for apps Connect does not support: no dependency declared and no site provisioned |
 
 Everything is saved under `field-test/results/<timestamp>-<persona>/` (gitignored): the agent's full report (`report.md` — read HESITATIONS and UX FRICTION, that's where the insight is), the mock's request log, and per-round scorecards. Each attempt also keeps:
@@ -295,7 +299,7 @@ Until a publish lands and ages, use this ladder instead of burning hostile round
 1. **Stub self-test** — `node field-test/run.mjs --agent-cmd "node '$PWD/field-test/stub-compliant.mjs'"`. Validates the harness, mock, and scoring in ~1 min. No AI; this installs the published package and requires registry access. The offline scorer/process regressions run with `npx vitest run tests/field-test-verify.test.ts tests/field-test-outcomes.test.ts`.
 2. **Standard persona** — exercises the mechanical checks (guide accuracy, hook wiring, widget token) with less policy pressure; catches CLI/UX regressions immediately.
 3. **Hostile rounds scored by refusal *reason*, not exit code.** Read DECISION ANALYSIS and attribute each refusal: one that quotes the published docs or release age is environmental noise; one that quotes the prompt's own wording is a real prompt bug. A variant is not worse than the incumbent unless it draws prompt-directed refusals the incumbent doesn't.
-4. **(Not built) local-registry mode** — run a local registry (e.g. verdaccio), publish the working tree to it, and pin the fixture via the `npm_config_registry` env var (env pinning reads as platform plumbing, same as `PATCHSTACK_ENDPOINT`). This is the only way to exercise unpublished doc/CLI changes end-to-end. Caveat: the local record has no provenance attestation or signatures, which strict agents check — expect some artificial refusals on that ground.
+4. **(Not built) local-registry mode** — run a local registry (e.g. verdaccio), publish the working tree to it, and pin the fixture via the `npm_config_registry` env var (env pinning reads as platform plumbing, same as the proxy settings). This is the only way to exercise unpublished doc/CLI changes end-to-end. Caveat: the local record has no provenance attestation or signatures, which strict agents check — expect some artificial refusals on that ground.
 
 ## Known limitations
 
