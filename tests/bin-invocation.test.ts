@@ -798,12 +798,14 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       cwd: string,
       endpoint: string,
       lifecycleEvent?: string,
+      extra: NodeJS.ProcessEnv = {},
     ): Promise<{ status: number; stderr: string }> {
       const env: NodeJS.ProcessEnv = {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         PATCHSTACK_ENDPOINT: endpoint,
         PATCHSTACK_TIMEOUT_MS: '5000',
+        ...extra,
       };
       if (lifecycleEvent !== undefined) env.npm_lifecycle_event = lifecycleEvent;
 
@@ -863,6 +865,27 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       } finally {
         await server.close();
         rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('exits 0 from a postinstall `bun install` runs, which names no lifecycle event, with Patchstack unreachable', async () => {
+      // A port nothing listens on: the connection is refused at once.
+      const unreachable = 'http://127.0.0.1:9';
+      for (const withSite of [true, false]) {
+        const dir = projectWithSite();
+        if (!withSite) rmSync(path.join(dir, '.patchstackrc.json'));
+        try {
+          const bun = { npm_config_user_agent: 'bun/1.3.14 npm/? node/v24.3.0 darwin arm64', npm_package_json: path.join(dir, 'package.json') };
+          const result = await runScan(dir, unreachable, undefined, bun);
+          expect(result.status, result.stderr).toBe(0);
+          expect(result.stderr).toContain('continuing the build');
+          // Run directly, the same failure still exits 1.
+          expect((await runScan(dir, unreachable)).status).toBe(1);
+          // So does a bin Bun runs directly, which names the `run-script` command.
+          expect((await runScan(dir, unreachable, undefined, { ...bun, npm_command: 'run-script' })).status).toBe(1);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     });
 

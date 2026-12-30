@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type * as tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
+import { nodeRunsTypeScript } from './node-typescript.js';
 import { log } from './util.js';
 
 /**
@@ -40,7 +41,7 @@ export function tsProject(cwd: string): TsProject | null {
 
 export function allowJsonImports(cwd: string, project = tsProject(cwd)): string[] {
   if (!project) return [];
-  const { ts, options, file } = project;
+  const { ts, options } = project;
   try {
     // Set either way by the project (its own file or one it extends): its choice stands.
     if (options.resolveJsonModule !== undefined) return [];
@@ -51,6 +52,31 @@ export function allowJsonImports(cwd: string, project = tsProject(cwd)): string[
     const resolution = options.moduleResolution
       ?? (kind === ts.ModuleKind.CommonJS || kind >= ts.ModuleKind.Node16 ? ts.ModuleResolutionKind.Node10 : ts.ModuleResolutionKind.Classic);
     if (resolution === ts.ModuleResolutionKind.Classic) return [];
+    return addCompilerOption(cwd, project, 'resolveJsonModule', 'the TypeScript guard imports its rules from rules.json');
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Where Node runs the TypeScript itself, the entry imports the guard as `guard.ts`, which `tsc` refuses
+ * unless `allowImportingTsExtensions` (with `noEmit`) or `rewriteRelativeImportExtensions` (TypeScript 5.7
+ * and later, which emits it as `.js`) is on. One of them is turned on where the project sets neither.
+ */
+export function allowTsImports(cwd: string, project = tsProject(cwd)): string[] {
+  if (!project) return [];
+  const { ts, options } = project;
+  if (options.allowImportingTsExtensions !== undefined || options.rewriteRelativeImportExtensions !== undefined) return [];
+  const why = 'the entry imports the guard as guard.ts, which Node needs';
+  if (options.noEmit || options.emitDeclarationOnly) return addCompilerOption(cwd, project, 'allowImportingTsExtensions', why);
+  const [major = 0, minor = 0] = ts.versionMajorMinor.split('.').map(Number);
+  return major > 5 || (major === 5 && minor >= 7) ? addCompilerOption(cwd, project, 'rewriteRelativeImportExtensions', why) : [];
+}
+
+/** Turn one compiler option on in the project's `tsconfig.json`, edited as text. Returns the file changed, if any. */
+function addCompilerOption(cwd: string, project: TsProject, name: string, why: string): string[] {
+  const { ts, file } = project;
+  try {
     const text = readFileSync(file, 'utf8');
     const source = ts.parseJsonText(file, text);
     const root = source.statements[0]?.expression;
@@ -69,18 +95,18 @@ export function allowJsonImports(cwd: string, project = tsProject(cwd)): string[
         const lineStart = text.lastIndexOf('\n', at - 1) + 1;
         const indent = text.slice(lineStart, at);
         const gap = lineStart > object.getStart(source) && /^[ \t]*$/.test(indent) ? `\n${indent}` : ' ';
-        out = `${text.slice(0, at)}"resolveJsonModule": true,${gap}${text.slice(at)}`;
+        out = `${text.slice(0, at)}"${name}": true,${gap}${text.slice(at)}`;
       } else {
         const at = object.getStart(source) + 1;
-        out = `${text.slice(0, at)} "resolveJsonModule": true ${text.slice(at)}`;
+        out = `${text.slice(0, at)} "${name}": true ${text.slice(at)}`;
       }
     } else {
       const at = root.getStart(source) + 1;
       const rest = root.properties.length > 0 ? ',' : '';
-      out = `${text.slice(0, at)}\n  "compilerOptions": { "resolveJsonModule": true }${rest}${text.slice(at)}`;
+      out = `${text.slice(0, at)}\n  "compilerOptions": { "${name}": true }${rest}${text.slice(at)}`;
     }
     writeProjectFileSync(cwd, file, out, { encoding: 'utf8' });
-    log('turned on resolveJsonModule in tsconfig.json: the TypeScript guard imports its rules from rules.json');
+    log(`turned on ${name} in tsconfig.json: ${why}`);
     return ['tsconfig.json'];
   } catch {
     return [];
@@ -91,9 +117,11 @@ export function allowJsonImports(cwd: string, project = tsProject(cwd)): string[
  * How the TypeScript guard loads `./rules.json` in this project. An ES module package whose TypeScript
  * compiles with `module` Node16 or later needs more than a plain import, which Node refuses there: Node18
  * and later take `with { type: "json" }`; Node16 refuses that (TS2823), so the guard uses
- * `import ... = require("./rules.json")`, which `tsc` emits with rules.json beside it.
+ * `import ... = require("./rules.json")`, which `tsc` emits with rules.json beside it. Where Node runs the
+ * TypeScript itself, it needs the attribute whatever the project's compiler options say.
  */
-export function jsonImportStyle(cwd: string, project = tsProject(cwd)): JsonLoad {
+export function jsonImportStyle(cwd: string, project = tsProject(cwd), entryRel?: string): JsonLoad {
+  if (nodeRunsTypeScript(cwd, entryRel)) return 'attribute';
   if (!project) return 'import';
   try {
     if (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')).type !== 'module') return 'import';
@@ -104,4 +132,18 @@ export function jsonImportStyle(cwd: string, project = tsProject(cwd)): JsonLoad
   const kind = options.module;
   if (kind === undefined || kind < ts.ModuleKind.Node16 || kind > ts.ModuleKind.NodeNext) return 'import';
   return kind === ts.ModuleKind.Node16 ? 'require' : 'attribute';
+}
+
+/**
+ * Where Node runs the TypeScript itself, a guard whose rules import lacks `with { type: "json" }` stops the
+ * app at start. A check for that, or null where Node does not run the TypeScript.
+ */
+export function nodeLoadsRules(cwd: string, guardRel: string, entryRel?: string): { label: string; ok: boolean; hint: string } | null {
+  if (!nodeRunsTypeScript(cwd, entryRel) || !existsSync(join(cwd, guardRel))) return null;
+  const ok = /from\s*["']\.\/rules\.json["']\s*with\s*\{\s*type\s*:\s*["']json["']\s*\}/.test(readFileSync(join(cwd, guardRel), 'utf8'));
+  return {
+    label: 'the guard loads its rules where Node runs the TypeScript itself',
+    ok,
+    hint: ok ? 'nothing to do' : `${guardRel} imports rules.json without \`with { type: "json" }\`, which Node refuses at start — run \`patchstack-connect protect\` again`,
+  };
 }

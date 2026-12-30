@@ -6,9 +6,11 @@ import type { EnvLike } from './stack.js';
  * `install` and `build` come from `npm_lifecycle_event`, which npm, pnpm, Yarn and `bun run` set to the
  * running script's name. npm's `dependencies` script, which follows any change to the installed packages,
  * counts as an install. Anything else — a direct invocation, a `dev` script, a lifecycle name not listed
- * here — is `other`. Bun does not set the variable for install-time scripts, so a `postinstall` under
- * `bun install` reports `other`. The variable is inherited by child processes, so a command run from inside
- * a build's process tree reports `build`.
+ * here — is `other`. Bun does not set the variable for install-time scripts: a script `bun install` runs
+ * is told apart by Bun's user agent and the package.json it runs for, with no event and no command (`bun
+ * run` and `bunx` name their event, and a bin Bun runs directly names the `run-script` command), and reports
+ * `install`. The variable is inherited by child processes, so a command run from
+ * inside a build's process tree reports `build`.
  */
 export type ReportTrigger = 'install' | 'build' | 'other';
 
@@ -17,7 +19,12 @@ const BUILD_EVENTS: ReadonlySet<string> = new Set(['prebuild', 'build', 'postbui
 
 export function reportTrigger(env: EnvLike = typeof process !== 'undefined' ? process.env : {}): ReportTrigger {
   const event = env.npm_lifecycle_event;
-  if (event === undefined) return 'other';
+  if (event === undefined) {
+    // `bun install` runs a script with Bun's user agent and the package.json, and names no command; a bin
+    // run straight from Bun (`bun patchstack-connect scan`) names `run-script`.
+    const bunInstall = (env.npm_config_user_agent ?? '').startsWith('bun/') && (env.npm_package_json ?? '') !== '' && env.npm_command === undefined;
+    return bunInstall ? 'install' : 'other';
+  }
   if (INSTALL_EVENTS.has(event)) return 'install';
   if (BUILD_EVENTS.has(event)) return 'build';
   return 'other';
