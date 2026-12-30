@@ -3,7 +3,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, syml
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { repoRoot, scratchDir } from './helpers.js';
-import { defaultInclude, hooksInclude, importedPackages, instrumentStepInclude } from '../../src/probes/guard.js';
+import { defaultInclude, hooksInclude, importedFiles, importedPackages, instrumentStepInclude } from '../../src/probes/guard.js';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { loadTimeCacheDir } from '../../src/probes/plan-cache.js';
 
@@ -62,6 +62,12 @@ describe('what the guard\'s hooks instrument', () => {
     expect(importedPackages('import type { Request } from "express";\nimport type * as T from "zod";\nimport { shout } from "esm-lib";\nimport "@scope/pkg/sub";\nimport fs from "node:fs";\n'))
       .toEqual(['esm-lib', '@scope/pkg']);
   });
+
+  it('reads re-exports too, and the app\'s own files an entry imports', () => {
+    const source = 'import { a } from "./lib/a.js";\nexport { b } from "../b.mjs";\nexport * from "re-lib";\nexport type { T } from "./types.js";\nimport "#internal";\n';
+    expect(importedPackages(source)).toEqual(['re-lib']);
+    expect(importedFiles(source)).toEqual(['./lib/a.js', '../b.mjs']);
+  });
 });
 
 /** The registry's packages, the self-test and the preloaded line, as the started server logs them. */
@@ -102,11 +108,19 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     // Express required above the guard.
     writeFileSync(join(dir, 'late.cjs'), ['const express = require("express");', 'require("./patchstack/guard.cjs");', 'express();', REPORT].join('\n'));
     writeFileSync(join(dir, 'server.mjs'), ['import "./patchstack/guard.mjs";', 'import express from "express";', 'import { shout } from "esm-lib";', 'express(); shout("x");', REPORT].join('\n'));
+    // The ES module package imported one file below the entry, and a package whose code is all under dist/.
+    mkdirSync(join(dir, 'lib'));
+    writeFileSync(join(dir, 'lib', 'shout.mjs'), 'export { shout } from "esm-lib";\n');
+    writeFileSync(join(dir, 'chain.mjs'), ['import "./patchstack/guard.mjs";', 'import { shout } from "./lib/shout.mjs";', 'shout("x");', REPORT].join('\n'));
+    mkdirSync(join(dir, 'node_modules', 'dist-lib', 'dist'), { recursive: true });
+    writeFileSync(join(dir, 'node_modules', 'dist-lib', 'package.json'), JSON.stringify({ name: 'dist-lib', version: '1.0.0', type: 'module', exports: './dist/index.js' }));
+    writeFileSync(join(dir, 'node_modules', 'dist-lib', 'dist', 'index.js'), 'export function whisper(s) { return String(s).toLowerCase(); }\n');
+    writeFileSync(join(dir, 'dist.mjs'), ['import "./patchstack/guard.mjs";', 'import { whisper } from "dist-lib";', 'whisper("X");', REPORT].join('\n'));
   });
   afterAll(() => scratch.remove());
 
   function manifest(scripts: Record<string, string>): void {
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, dependencies: { express: '5', 'esm-lib': '1', 'plain-lib': '1', '@patchstack/connect': '*' }, scripts }));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'app', private: true, main: 'chain.mjs', dependencies: { express: '5', 'esm-lib': '1', 'plain-lib': '1', '@patchstack/connect': '*' }, scripts }));
   }
   const NOTHING = { packages: [], files: 0, preloaded: null };
 
@@ -150,6 +164,23 @@ describe.skipIf(!built)('a Node server whose guard installs the load-time hooks,
     expect(report.preloaded).toBeNull();
     expect(out).not.toMatch(/loaded before the guard/);
     expect(out).toMatch(/\[patchstack\] probe self-test: working/);
+  }, 120_000);
+
+  it('an ES module package imported through the app\'s own file below the entry is counted, started by file or as `node .`', () => {
+    for (const entry of ['chain.mjs', '.']) {
+      const { out, report } = start(entry, { PATCHSTACK_PROBES_INCLUDE: '*' });
+      expect(report.packages).not.toContain('esm-lib');
+      expect(report.preloaded).toBe(1);
+      expect(out).toMatch(/\[patchstack\] probes: 1 package loaded before the guard \(esm-lib\) has no probes/);
+      expect(out).toMatch(/\[patchstack\] probe self-test: partial \(/);
+    }
+  }, 120_000);
+
+  it('a package the include selects only by a file pattern, as a profile does, is counted', () => {
+    const { out, report } = start('dist.mjs', { PATCHSTACK_PROBES_INCLUDE: 'dist-lib/dist/**' });
+    expect(report.preloaded).toBe(1);
+    expect(out).toMatch(/\[patchstack\] probes: 1 package loaded before the guard \(dist-lib\) has no probes/);
+    expect(out).toMatch(/\[patchstack\] probe self-test: partial \(/);
   }, 120_000);
 
   it('a CommonJS entry that requires a framework above the guard: the self-test says partial, not working', () => {

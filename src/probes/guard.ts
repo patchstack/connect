@@ -27,6 +27,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { addProbePackages, includedName, installProbeHooks, loadedFiles, seenByProbeHooks, seenFiles, type ProbeHookOptions, type ProbeHookResult } from './node-hooks.js';
 import { packageFileOf } from './build.js';
+import { includedPackageNames } from './include.js';
 import { loadTimeCacheDir } from './plan-cache.js';
 import { writeWhole } from './write-whole.js';
 import { probeSettings } from './settings.js';
@@ -182,29 +183,86 @@ function freshCanary(): void {
   }
 }
 
-/** The packages the entry file (an ES module) imports by a static `import`, type-only imports left out. */
-function entryImports(): string[] {
+/** The entry file as Node resolved it: `node .` and `node server` name a folder or leave the extension out. */
+function entryFile(): string | null {
   const entry = process.argv[1];
-  if (typeof entry !== 'string' || !/\.(?:m?js|m?ts)$/.test(entry)) return [];
-  let source: string;
+  if (typeof entry !== 'string' || entry === '') return null;
   try {
-    source = readFileSync(entry, 'utf8');
+    return createRequire(join(process.cwd(), 'noop.js')).resolve(entry);
   } catch {
-    return [];
+    return entry;
   }
-  return importedPackages(source);
 }
 
-/** The packages `source` imports by a static `import`, type-only imports left out. */
+/** At most this many of the app's own files are read for the packages the entry imports. */
+const ENTRY_FILES = 200;
+
+/**
+ * The packages the entry file (an ES module) imports by a static `import` or `export … from`, directly or
+ * through the app's own files it imports the same way (Node links all of them before the guard runs),
+ * type-only imports left out. Each with the folder its specifier resolves from.
+ */
+function entryImports(): { name: string; from: string }[] {
+  const entry = entryFile();
+  if (entry === null || !/\.(?:m?js|m?ts)$/.test(entry)) return [];
+  const found = new Map<string, string>();
+  const seen = new Set<string>([entry]);
+  const queue = [entry];
+  while (queue.length > 0) {
+    const file = queue.shift()!;
+    let source: string;
+    try {
+      source = readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const name of importedPackages(source)) if (!found.has(name)) found.set(name, dirname(file));
+    for (const spec of importedFiles(source)) {
+      const next = ownFile(dirname(file), spec);
+      if (next === null || seen.has(next) || seen.size >= ENTRY_FILES) continue;
+      seen.add(next);
+      queue.push(next);
+    }
+  }
+  return [...found].map(([name, from]) => ({ name, from }));
+}
+
+/** The specifiers `source` imports or re-exports statically, type-only imports left out. */
+function staticSpecifiers(source: string): string[] {
+  const out: string[] = [];
+  const pattern = /^\s*(?:import\s+(?!type[\s{*])(?:[^'";]*?\sfrom\s*)?|export\s+(?!type[\s{*])[^'";]*?\sfrom\s*)["']([^"']+)["']/gm;
+  for (const found of source.matchAll(pattern)) out.push(found[1]!);
+  return out;
+}
+
+/** The packages `source` imports by a static `import` or `export … from`, type-only imports left out. */
 export function importedPackages(source: string): string[] {
   const names = new Set<string>();
-  for (const found of source.matchAll(/^\s*import\s+(?!type[\s{*])(?:[^'";]*?\sfrom\s*)?["']([^"'./][^"']*)["']/gm)) {
-    const spec = found[1]!;
-    if (spec.startsWith('node:')) continue;
+  for (const spec of staticSpecifiers(source)) {
+    if (/^(?:[./#]|node:)/.test(spec)) continue;
     const parts = spec.split('/');
     names.add(spec.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]!);
   }
   return [...names];
+}
+
+/** The relative specifiers `source` imports by a static `import` or `export … from`. */
+export function importedFiles(source: string): string[] {
+  return staticSpecifiers(source).filter((spec) => spec.startsWith('./') || spec.startsWith('../'));
+}
+
+/**
+ * The app's own ES module file `spec` names from `dir`, outside node_modules: as written, or as a TypeScript
+ * runner finds it (`.ts` for `.js`, or the extension left out).
+ */
+function ownFile(dir: string, spec: string): string | null {
+  const path = join(dir, spec.split(/[?#]/)[0]!);
+  const candidates = [path, path.replace(/\.(m?)js$/, '.$1ts'), ...['.ts', '.js', '/index.ts', '/index.js'].map((end) => path + end)];
+  for (const file of candidates) {
+    if (/[\\/]node_modules[\\/]/.test(file) || !/\.(?:m?js|m?ts)$/.test(file)) continue;
+    if (existsSync(file)) return file;
+  }
+  return null;
 }
 
 /** The folder of the dependency `file` belongs to, with the package's name. */
@@ -233,9 +291,10 @@ function packageDir(dir: string, name: string): string | null {
 /**
  * The packages `wanted` selects that loaded without probes, by folder (a nested copy of the same name is
  * another package): files in the CommonJS cache from a folder the hooks were handed no file of, and the
- * packages the entry imports statically. Their names.
+ * packages the entry imports statically, directly or through the app's own files, that `wanted` selects by
+ * their main file or `named` names. Their names.
  */
-function unprobedPackages(wanted: (file: string) => string | null): string[] {
+function unprobedPackages(wanted: (file: string) => string | null, named?: ReadonlySet<string>): string[] {
   const covered = new Set<string>();
   for (const file of seenFiles()) {
     const found = packageRoot(file);
@@ -255,12 +314,12 @@ function unprobedPackages(wanted: (file: string) => string | null): string[] {
     const found = packageRoot(file);
     if (found && !covered.has(found.root) && wanted(file) !== null) missed.set(found.root, found.name);
   }
-  const entry = process.argv[1];
-  for (const name of typeof entry === 'string' ? entryImports() : []) {
-    const dir = packageDir(dirname(entry!), name);
+  for (const { name, from } of entryImports()) {
+    const dir = packageDir(from, name);
     if (dir === null) continue;
     const root = `${dir.replace(/\\/g, '/')}/`;
-    if (!covered.has(root) && wanted(join(dir, 'index.js')) !== null) missed.set(root, name);
+    // Selected by its main file, or by name: a pattern such as a profile's `hono/dist/**` names no main file.
+    if (!covered.has(root) && (wanted(join(dir, 'index.js')) !== null || named?.has(name) === true)) missed.set(root, name);
   }
   return [...new Set(missed.values())].sort();
 }
@@ -271,7 +330,8 @@ function unprobedPackages(wanted: (file: string) => string | null): string[] {
  */
 function reportPreloaded(options: ProbeHookOptions): number {
   try {
-    const missed = unprobedPackages((file) => includedName(file, options));
+    const include = Array.isArray(options.include) ? options.include : [];
+    const missed = unprobedPackages((file) => includedName(file, options), new Set(includedPackageNames(include)));
     Object.defineProperty(globalThis, PRELOADED, { value: missed.length, configurable: true });
     if (missed.length === 0) return 0;
     const shown = missed.slice(0, 8).join(', ') + (missed.length > 8 ? ', …' : '');
