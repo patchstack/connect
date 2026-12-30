@@ -212,7 +212,7 @@ jobs:
         run: node scripts/compat-matrix.mjs --manager npm
 
   validate:
-    name: Validate on Node ${{ matrix.node-version }}
+    name: Validate on Node ${{ matrix.node-version }} (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     env:
       # The maintainer runtime floor is a claim like any other, and npm treats an `engines` mismatch as
@@ -237,6 +237,8 @@ jobs:
           - 22.x
           - 24.x
           - 26.x
+        # Each version runs the suite in two halves, side by side.
+        shard: [1, 2]
 
     steps:
       - name: Checkout
@@ -256,53 +258,57 @@ jobs:
 
       # Before the tests. Several of them only run once `dist/` exists — the edge export-resolution and
       # edge-safe checks among them — and in the other order they skip, which is indistinguishable from
-      # passing. Two dist-dependent checks are rerun explicitly below with a flag that refuses to skip;
-      # the rest rely on this ordering, so it is the ordering that has to be right.
+      # passing. Three files refuse to skip, by the flags on the test step; the rest rely on this ordering,
+      # so it is the ordering that has to be right.
       - name: Build
         run: npm run build
 
+      # Three files in the suite drive what the build made, and skip where it is missing. Each flag turns that
+      # skip into a failure, because a check that skips reads exactly like one that passed:
+      #
+      # - `PS_REQUIRE_BIN_CHECK`: npm installs a bin as a SYMLINK, so that invocation is the only shape that
+      #   catches an entry point which runs when called directly and does nothing when installed — silently,
+      #   with exit 0.
+      # - `PS_REQUIRE_CANARY`: the built engine blocks what its rule names and allows the control. Testing the source
+      #   would say nothing about the bundle, and the bundler is a real failure surface: an export dropped, a
+      #   branch shaken out, an edge build diverging.
+      # - `PS_REQUIRE_RUNTIME_CHECK`: the runtime traversal check works through the built CLI. The listener
+      #   reporter is COPIED into `dist/` rather than bundled, so a missed copy shows up only there.
       - name: Test
-        run: npm test
-
-      # The text matrix takes minutes, so `npm test` skips it: it runs here, on one Node version.
-      - name: Text matrix (every check on the text a body holds)
-        if: matrix.node-version == '24.x'
-        run: npx vitest run tests/probes/text-budget.test.ts
-        env:
-          PATCHSTACK_TEXT_MATRIX: '1'
-
-      # After the build, because it drives the built bin. npm installs a bin as a SYMLINK, so this is the
-      # only invocation shape that catches an entry point which runs when called directly and does nothing
-      # when installed — silently, with exit 0.
-      - name: Packaged bin runs when invoked through a symlink
-        run: npx vitest run tests/bin-invocation.test.ts
+        run: npm test -- --shard=${{ matrix.shard }}/2
         env:
           PS_REQUIRE_BIN_CHECK: '1'
-
-      # After the build, because it loads `dist/protect.js` — what an application actually loads. Testing
-      # the source would prove the source blocks the exploit and say nothing about the bundle, and the
-      # bundler is a real failure surface: an export dropped, a branch shaken out, an edge build diverging.
-      #
-      # `PS_REQUIRE_CANARY` turns a skipped run into a failure. A canary that skips reads exactly like one
-      # that passed, and this is the check that proves a generated rule blocks a real exploit.
-      - name: Canary — the built engine blocks the exploit and allows the control
-        run: npx vitest run tests/protect/canary-engine-proof.test.ts
-        env:
           PS_REQUIRE_CANARY: '1'
-
-      # After the build, because it drives the built CLI against a project that links the built package:
-      # the listener reporter is COPIED into `dist/` rather than bundled, so a rename or a missed copy
-      # step is invisible to every source test and shows up only here.
-      #
-      # `PS_REQUIRE_RUNTIME_CHECK` turns a skipped run into a failure, for the same reason as the canary:
-      # a verification check that skips reads exactly like one that passed.
-      - name: The runtime traversal check works through the built CLI
-        run: npx vitest run tests/protect/runtime-check-built.test.ts
-        env:
           PS_REQUIRE_RUNTIME_CHECK: '1'
 
       - name: Verify package contents
         run: npm pack --dry-run
+
+  # Every probe check on the text a 10 MiB body holds. It takes minutes, so `npm test` skips it: it runs here,
+  # on one Node version, in parts side by side. The test file says which part each check is in.
+  text-matrix:
+    name: Text matrix (${{ matrix.part }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Every check on the text a body holds
+        run: npx vitest run tests/probes/text-budget.test.ts
+        env:
+          PATCHSTACK_TEXT_MATRIX: ${{ matrix.part }}/4
 
   # Deno and Bun give async_hooks no resource that tells callbacks apart, so a probe block there follows its
   # own rules (docs/dormant-probes.md). The request-safety tests run each scenario under both; without the
@@ -596,11 +602,13 @@ jobs:
       - bundled-consumer
       - windows-smoke
       - validate
+      - text-matrix
       - probes-other-runtimes
       - production-audit
       - next-consumers
       - tanstack-consumer
       - fastify-startup
+      - setup-consumer
       - nuxt-consumer
       - vite-framework-consumers
     runs-on: ubuntu-latest
@@ -615,7 +623,7 @@ jobs:
           set -euo pipefail
 
           # A matrix job contributes ONE result under its job id, so `consumers` covers every manager and
-          # `validate` covers every Node version, including 24.
+          # `validate` covers every Node version, including 24, and both halves.
           # A floor on how many jobs this gate is standing on. Emptying the `needs` list above would
           # otherwise leave a green required check that verifies nothing at all — the one failure mode a
           # gate must not have, since it is indistinguishable from a working one.

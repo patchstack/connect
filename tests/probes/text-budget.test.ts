@@ -13,8 +13,13 @@ import { resetProbeGlobals } from './helpers.js';
 // for all of them, so the number of leaves never brings a body to the bound, nor does the shape a body
 // parses to, and the time a rule takes grows far slower than its number of leaves.
 //
-// The matrix takes minutes, so it runs only with PATCHSTACK_TEXT_MATRIX=1 (one CI job sets it).
-const MATRIX = process.env.PATCHSTACK_TEXT_MATRIX === '1';
+// The matrix takes minutes, so it runs only with PATCHSTACK_TEXT_MATRIX set: `1` for all of it, or one of its
+// parts, `1/4` to `4/4`, which CI runs side by side. The two body shapes that take longest have a part each,
+// every other shape is in the third, and everything else is in the fourth.
+const SETTING = process.env.PATCHSTACK_TEXT_MATRIX ?? '';
+if (!/^(?:|0|1|[1-4]\/4)$/.test(SETTING)) throw new Error(`PATCHSTACK_TEXT_MATRIX=${SETTING} names no part of the matrix: use 1, or 1/4 to 4/4`);
+const inPart = (part: number) => SETTING === '1' || SETTING === `${part}/4`;
+const shapePart = (shape: string) => (shape === 'deep nesting' ? 1 : shape === 'coordinate pairs' ? 2 : 3);
 
 const MiB = 1024 * 1024;
 const END = 'ZQXEND';
@@ -203,7 +208,7 @@ const rule = (op: Operator, on: string, n: number) => {
   return n === 1 ? leaves[0] : { any: leaves };
 };
 
-describe.runIf(MATRIX)('text a body holds, under every check', () => {
+describe.runIf(SETTING !== '' && SETTING !== '0')('text a body holds, under every check', () => {
   let events: any[];
   beforeAll(() => {
     const words = ['lorem ', 'ipsum, ', 'dolor ', 'sit. ', 'amet ', '42 ', 'tempor; ', 'magna\n', 'aliqua ', '-ut- '];
@@ -245,7 +250,7 @@ describe.runIf(MATRIX)('text a body holds, under every check', () => {
     configureProbes({ report: (e: any) => events.push(e), blockOutsideRequests: true });
   });
 
-  it('never stops benign text at a bound, under any operator, leaf count or target', () => {
+  it.runIf(inPart(4))('never stops benign text at a bound, under any operator, leaf count or target', () => {
     const blocked: string[] = [];
     const unsure = new Set<string>();
     let run = 0;
@@ -276,36 +281,34 @@ describe.runIf(MATRIX)('text a body holds, under every check', () => {
     expect(skipped).toBeLessThan(40);
   }, 600_000);
 
-  it('never stops a body of any shape at a bound, under any operator, leaf count or target', () => {
+  it.each(Object.keys(SHAPES).filter((shape) => inPart(shapePart(shape))))('never stops a body of any shape at a bound, under any operator, leaf count or target: %s', (shape) => {
     // Every operator alone, and every operator among two or nine others in one rule (the operators taken in
     // order, three or ten at a time): the leaves share the evaluation's budget and one walk. Blocked here only
     // where a leaf holds (a type the leaf does not allow, a depth past its maximum), never at a bound.
     const usable = (path: string) => OPERATORS.filter((op) => checkProblem(op.leaf(path, 0)) === null);
     const bound: string[] = [];
     let run = 0;
-    for (const [shape, make] of Object.entries(SHAPES)) {
-      const value = make();
-      for (const path of ['arg:0', 'arg:0.**'] as const) {
-        const ops = usable(path);
-        for (const n of LEAVES) {
-          for (let first = 0; first < ops.length; first += n) {
-            const leaves = ops.slice(first, first + n).map((op, i) => op.leaf(path, i));
-            const check = leaves.length === 1 ? leaves[0] : { any: leaves };
-            if (checkProblem(check) !== null) continue;
-            run++;
-            const seen = events.length;
-            call(check, value, request);
-            if (events.slice(seen).some((e) => e.blocked && e.inconclusive)) bound.push(`${ops.slice(first, first + n).map((op) => op.name).join(' + ')} ${path} ${shape}`);
-          }
+    const value = SHAPES[shape]();
+    for (const path of ['arg:0', 'arg:0.**'] as const) {
+      const ops = usable(path);
+      for (const n of LEAVES) {
+        for (let first = 0; first < ops.length; first += n) {
+          const leaves = ops.slice(first, first + n).map((op, i) => op.leaf(path, i));
+          const check = leaves.length === 1 ? leaves[0] : { any: leaves };
+          if (checkProblem(check) !== null) continue;
+          run++;
+          const seen = events.length;
+          call(check, value, request);
+          if (events.slice(seen).some((e) => e.blocked && e.inconclusive)) bound.push(`${ops.slice(first, first + n).map((op) => op.name).join(' + ')} ${path} ${shape}`);
         }
       }
     }
     expect(bound).toEqual([]);
-    expect(run).toBeGreaterThan(700);
-    // About 15 minutes alone; room for a machine running other suites beside it.
+    expect(run).toBeGreaterThan(140);
+    // Minutes alone; room for a machine running other suites beside it.
   }, 2_400_000);
 
-  it('still blocks a value that matches, past any length the text has', () => {
+  it.runIf(inPart(4))('still blocks a value that matches, past any length the text has', () => {
     const missed: string[] = [];
     for (const op of OPERATORS) {
       if (op.inert) continue;
@@ -323,7 +326,7 @@ describe.runIf(MATRIX)('text a body holds, under every check', () => {
     expect(missed).toEqual([]);
   }, 600_000);
 
-  it('stops, so a block rule blocks, on what no body parses to', () => {
+  it.runIf(inPart(4))('stops, so a block rule blocks, on what no body parses to', () => {
     // Seventeen million values, past the most a 10 MiB body holds (about 5.3 million) three times over.
     const many = Array.from({ length: 3400 }, () => new Array(5000).fill(0));
     // One text behind every item: 3 billion characters through 10,000 references, which a leaf reads once
@@ -357,7 +360,7 @@ describe.runIf(MATRIX)('text a body holds, under every check', () => {
   }, 600_000);
 });
 
-describe.runIf(MATRIX)('the time a rule takes, by its number of leaves', () => {
+describe.runIf(inPart(4))('the time a rule takes, by its number of leaves', () => {
   // Leaves of the kinds that read every value under `**`: text, keys, counts, prefixes, totals, sets.
   const KINDS: ((i: number) => Record<string, unknown>)[] = [
     (i) => ({ on: 'arg:0.**', type: 'regex', value: `/qz${i}w/` }),
