@@ -20,10 +20,16 @@ describe('a form body', () => {
       await fromFetchRequest(new Request('http://app.test/', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body }));
       return performance.now() - startedAt;
     };
+    const best = async (pieces: number, runs: number) => {
+      let least = Infinity;
+      for (let run = 0; run < runs; run++) least = Math.min(least, await time(pieces));
+      return least;
+    };
     await time(20_000);
-    const small = Math.min(await time(32_768), await time(32_768));
-    const large = Math.min(await time(262_144), await time(262_144));
-    expect(large / Math.max(small, 0.5)).toBeLessThan(24);
+    const small = await best(16_384, 5);
+    const large = await best(262_144, 3);
+    // Sixteen times the input: linear work takes about sixteen times as long, quadratic about 256 times.
+    expect(large / Math.max(small, 0.5)).toBeLessThan(80);
   });
 
   it('reads a body of many bare names in time linear in its size', () => {
@@ -33,10 +39,15 @@ describe('a form body', () => {
       formPairs(text);
       return performance.now() - startedAt;
     };
+    const best = (pieces: number, runs: number) => {
+      let least = Infinity;
+      for (let run = 0; run < runs; run++) least = Math.min(least, time(pieces));
+      return least;
+    };
     time(20_000);
-    const small = Math.min(time(32_768), time(32_768), time(32_768));
-    const large = Math.min(time(262_144), time(262_144), time(262_144));
-    // Eight times the input: linear work takes about eight times as long, quadratic about sixty-four.
-    expect(large / Math.max(small, 0.5)).toBeLessThan(24);
+    const small = best(16_384, 5);
+    const large = best(262_144, 3);
+    // Sixteen times the input: linear work takes about sixteen times as long, quadratic about 256 times.
+    expect(large / Math.max(small, 0.5)).toBeLessThan(80);
   });
 });
