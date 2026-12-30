@@ -480,6 +480,23 @@ export function splitToFit(events, maxBytes, wrap = (batch) => ({ detections: ba
 }
 
 /** A timer that cannot hold a process open: a pending retry must never be why a command does not exit. */
+/**
+ * Runs a function in the async context this is called in, where the runtime can capture one.
+ *
+ * A send started from a framework's render inherits that render's context: Next.js hands a fetch made
+ * inside a prerender (a cached page it regenerates) a promise that never settles. The reporter's sends run
+ * in the context it was created in instead, outside any one render.
+ */
+function creationContext() {
+  try {
+    const snapshot = globalThis.AsyncLocalStorage?.snapshot?.();
+    if (typeof snapshot === 'function') return snapshot;
+  } catch {
+    // Runs in the caller's context below.
+  }
+  return (fn) => fn();
+}
+
 function unattended(timer) {
   if (timer && typeof timer.unref === 'function') timer.unref();
 
@@ -582,6 +599,8 @@ export function createDetectionReporter(opts) {
   let capabilityFailed = 0;
   /** @type {string | null} */
   let lastCapabilityAckAt = null;
+
+  const outside = creationContext();
 
   /** @type {Array<Record<string, unknown>>} */
   let queue = [];
@@ -755,9 +774,17 @@ export function createDetectionReporter(opts) {
     // A hung request must look like a failure rather than holding the only send slot forever.
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     inFlight.controller = controller;
-    const timeout = controller
-      ? unattended(setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS))
-      : null;
+    // The timeout also settles the attempt itself: a transport that ignores the abort (a fetch a framework
+    // holds open) would otherwise keep the only send slot, and every later batch with it, for good.
+    let timedOut = null;
+    const expired = new Promise((_, reject) => {
+      timedOut = reject;
+    });
+    expired.catch(() => {});
+    const timeout = unattended(setTimeout(() => {
+      controller?.abort();
+      timedOut(new Error('timed out'));
+    }, ATTEMPT_TIMEOUT_MS));
     // Owned by the batch, so termination can cancel it. A transport that ignores an abort would otherwise
     // leave this scheduled past the shutdown that already reported itself finished.
     inFlight.timeout = timeout;
@@ -776,7 +803,8 @@ export function createDetectionReporter(opts) {
       return fetchImpl(url, init);
     };
     try {
-      const res = await post(body, inFlight.key, controller?.signal, counted);
+      const delivery = post(body, inFlight.key, controller?.signal, counted);
+      const res = await Promise.race([delivery, expired]);
       if (mine !== epoch) return; // the drain was terminated while this was open
       if (res && res.ok) {
         settle();
@@ -813,7 +841,7 @@ export function createDetectionReporter(opts) {
       retryTimer = unattended(
         setTimeout(() => {
           retryTimer = null;
-          void attempt();
+          void outside(attempt);
         }, delay),
       );
 
@@ -897,7 +925,7 @@ export function createDetectionReporter(opts) {
 
     sequence += 1;
     inFlight = { key: `${instanceId}-${sequence}`, events, dropped: droppedWith, state, attempts: 0 };
-    void attempt();
+    void outside(attempt);
   };
 
   /**
@@ -1208,7 +1236,7 @@ export function createDetectionReporter(opts) {
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
-        void attempt();
+        void outside(attempt);
 
         return drainPromise;
       }

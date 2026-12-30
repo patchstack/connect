@@ -1263,3 +1263,49 @@ describe('captured evidence cannot carry an event past the body bound', () => {
     r.stop();
   });
 });
+
+// A framework that renders inside an async context and hands a fetch made there a promise that never
+// settles, as Next.js does in a prerender (a cached page it regenerates): a detection recorded in that
+// render, and every one after it, still reaches the service.
+describe('a detection recorded inside a render that holds its fetches', () => {
+  it('is sent from the context the reporter was created in, and so is every later one', async () => {
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    vi.stubGlobal('AsyncLocalStorage', AsyncLocalStorage);
+    const render = new AsyncLocalStorage<{ type: string }>();
+    const delivered: string[] = [];
+    const impl = vi.fn((_url: string, init: { body?: string }) => {
+      if (render.getStore()?.type === 'prerender') return new Promise<Response>(() => {});
+      delivered.push(...JSON.parse(String(init.body)).detections.map((d: { route: string }) => d.route));
+      return Promise.resolve(new Response('{}', { status: 202 }));
+    });
+    const r = reporterFor(impl, { flushMs: 10 });
+    render.run({ type: 'prerender' }, () => one(r, '/cached'));
+    await vi.waitFor(() => expect(delivered).toEqual(['/cached']), { timeout: 2_000 });
+    one(r, '/live');
+    await vi.waitFor(() => expect(delivered).toEqual(['/cached', '/live']), { timeout: 2_000 });
+    r.stop();
+  });
+
+  it('gives up on a send whose transport ignores the abort, so the next batch still goes', async () => {
+    vi.useFakeTimers();
+    let first = true;
+    const delivered: string[] = [];
+    const impl = vi.fn((_url: string, init: { body?: string }) => {
+      if (first) {
+        first = false;
+        return new Promise<Response>(() => {});
+      }
+      delivered.push(...JSON.parse(String(init.body)).detections.map((d: { route: string }) => d.route));
+      return Promise.resolve(new Response('{}', { status: 202 }));
+    });
+    const r = reporterFor(impl);
+    one(r, '/held');
+    r.flush();
+    await runRetries();
+    one(r, '/next');
+    r.flush();
+    await runRetries();
+    expect(delivered).toEqual(expect.arrayContaining(['/held', '/next']));
+    r.stop();
+  });
+});
