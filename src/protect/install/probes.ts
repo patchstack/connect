@@ -484,8 +484,9 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     // wrangler bundles node_modules on every deploy: its own build command instruments them first.
     ...(worker && include !== null && deploysWorker(cwd) ? [wireWranglerBuild(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
-    // The same config building the server too: the build plugin, which gives the browser the originals as well.
-    ...(include !== null && !pnp && expressWithVite(cwd, stack) && viteServerBuild(cwd) ? [wireConfig(cwd, 'vite')] : []),
+    // The same config building the server too (Qwik City's always does): the build plugin, which gives the
+    // browser the originals as well.
+    ...(include !== null && !pnp && ((expressWithVite(cwd, stack) || hasDependency(cwd, QWIK_CITY)) && viteServerBuild(cwd)) ? [wireConfig(cwd, 'vite')] : []),
     // A build file the build script runs with Node that bundles the server with esbuild: its plugin, so the
     // packages it bundles get probes (`probes instrument` reaches only node_modules).
     ...(include !== null && !pnp && kind === undefined && !worker ? esbuildBuildFiles(cwd).map((file) => wireEsbuildFile(cwd, file)) : []),
@@ -607,15 +608,13 @@ function devServerOriginals(cwd: string, stack: string): boolean {
   return expressWithVite(cwd, stack) && !viteServerBuild(cwd);
 }
 
+/** Qwik City: its server build is a Vite build that bundles Qwik City itself, which `probes instrument` does not reach. */
+const QWIK_CITY = '@builder.io/qwik-city';
+
 function expressWithVite(cwd: string, stack: string): boolean {
   return stack === 'express' && conventionalViteConfigs(cwd).length > 0 && hasDependency(cwd, 'vite');
 }
 
-/**
- * Whether the build script also runs a Vite server build (`vite build --ssr …`): the Vite config then builds
- * the server too, which Connect's build plugin gives probes, where the plugin that only reads the originals
- * would leave the server bundle without any.
- */
 /** Whether the Vite config Vite reads has Connect's plugin that only reads the originals, and not the build plugin. */
 function viteConfigReadsOriginalsOnly(cwd: string): boolean {
   const file = conventionalViteConfigs(cwd)[0];
@@ -623,7 +622,14 @@ function viteConfigReadsOriginalsOnly(cwd: string): boolean {
   return text.includes(ORIGINALS_PLUGIN) && !/\bpatchstackProbes\b/.test(text);
 }
 
+/**
+ * Whether the Vite config also builds the server: the build script runs a Vite server build (`vite build
+ * --ssr …`), or the app is a Qwik City app, whose server build extends that config. Connect's build plugin
+ * then gives the server bundle probes, where the plugin that only reads the originals would leave it
+ * without any.
+ */
 function viteServerBuild(cwd: string): boolean {
+  if (hasDependency(cwd, QWIK_CITY)) return true;
   const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
   const build = scripts.build;
   return typeof build === 'string' && sequentialSteps(expandScripts(build, scripts).replace(/[()]/g, ' ')).some((step) => /\bvite\s+build\b[^&|;]*\s--ssr\b/.test(step));
@@ -692,6 +698,14 @@ const VITE_SUBCOMMANDS = new Set(['build', 'preview', 'optimize', 'serve', 'dev'
  * (`vite web`, `vite build web`, or one run after a `cd`): Vite reads a config there that the
  * conventional lookup does not find, so which file to change is left to the hand.
  */
+/** Whether the Vite config `file` imports `usual`, the conventional config, as Qwik City's adapter configs do. */
+function extendsConfig(cwd: string, file: string, usual: string | undefined): boolean {
+  if (usual === undefined || outside(posix.normalize(file)) || !existsSync(join(cwd, file))) return false;
+  const base = usual.replace(/\.[cm]?[jt]s$/, '');
+  return [...read(join(cwd, file)).matchAll(/\bfrom\s*["'](\.{1,2}\/[^"']+)["']/g)]
+    .some((m) => posix.join(posix.dirname(file), m[1]!).replace(/\.[cm]?[jt]s$/, '') === base);
+}
+
 function viteCommandsWithOwnConfig(cwd: string): string[] {
   const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
   const usual = conventionalViteConfigs(cwd)[0];
@@ -707,7 +721,9 @@ function viteCommandsWithOwnConfig(cwd: string): string[] {
       // A `--config` that names the file Vite reads without it is the conventional config.
       const at = args.findIndex((arg) => /^(?:--config|-c)(?:=|$)/.test(arg));
       const config = at < 0 ? null : args[at]!.includes('=') ? args[at]!.slice(args[at]!.indexOf('=') + 1) : (args[at + 1] ?? '');
-      const own = config !== null && config.replace(/^["']|["']$/g, '').replace(/^\.\//, '') !== usual;
+      const named = config?.replace(/^["']|["']$/g, '').replace(/^\.\//, '');
+      // Or one that imports the conventional config to extend it, so a plugin added there reaches it too.
+      const own = named != null && named !== usual && !extendsConfig(cwd, named, usual);
       if (step.dir !== '.') found.add(value.trim());
       else if (root || own) found.add(step.text.trim());
     }

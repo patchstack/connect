@@ -24,6 +24,31 @@ const require = createRequire(import.meta.url);
 const text = (dir: string, file: string) => readFileSync(path.join(dir, file), 'utf8');
 
 describe('protect --probes', () => {
+  it('wire a Qwik City Express app: the guard in its .tsx entry, the build plugin in the config its server build extends', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const base = "import { defineConfig, type UserConfig } from 'vite';\nimport { qwikVite } from '@builder.io/qwik/optimizer';\nimport { qwikCity } from '@builder.io/qwik-city/vite';\n\nexport default defineConfig(({ command, mode }): UserConfig => {\n  return {\n    plugins: [qwikCity(), qwikVite()],\n  };\n});\n";
+    const dir = app(
+      {
+        'vite.config.ts': base,
+        'adapters/express/vite.config.ts': "import { nodeServerAdapter } from '@builder.io/qwik-city/adapters/node-server/vite';\nimport { extendConfig } from '@builder.io/qwik-city/vite';\nimport baseConfig from '../../vite.config';\n\nexport default extendConfig(baseConfig, () => ({ build: { ssr: true }, plugins: [nodeServerAdapter({ name: 'express' })] }));\n",
+        'src/entry.express.tsx': "import { createQwikCity } from '@builder.io/qwik-city/middleware/node';\nimport express from 'express';\nconst { router, notFound } = createQwikCity({});\nconst app = express();\napp.use(router);\napp.use(notFound);\napp.listen(3000);\n",
+        'tsconfig.json': '{}\n',
+      },
+      { express: '4', '@builder.io/qwik': '1', '@builder.io/qwik-city': '1', vite: '7' },
+      { build: 'qwik build', 'build.server': 'vite build -c adapters/express/vite.config.ts', serve: 'node server/entry.express' },
+    );
+    try {
+      expect(runProtect(dir, { probes: true })).toMatchObject({ status: 'wired', adapter: 'express' });
+      expect(text(dir, 'src/entry.express.tsx')).toContain('app.use(patchstackMiddleware);');
+      expect(text(dir, 'vite.config.ts')).toContain('plugins: [qwikCity(), qwikVite(), patchstackProbes()]');
+      expect(text(dir, 'vite.config.ts')).not.toContain('patchstackProbeOriginals');
+      expect(text(dir, 'adapters/express/vite.config.ts')).not.toContain('patchstack');
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('append the Vite plugin to the plugins the config already has, once', () => {
     const source = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\n\nexport default defineConfig({\n  plugins: [react()],\n  server: { port: 3000 },\n});\n";
     const dir = app({ 'vite.config.ts': source });

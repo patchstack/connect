@@ -596,6 +596,7 @@ what skips them.
 | Next.js (webpack, or Turbopack from Next.js 15 with nested rules) | `withPatchstackProbes` in next.config | Next.js's own server and its external packages: the build script |
 | Next.js before 16 under `next build --turbopack` without nested rules | The build script, after the build | Everything |
 | Vite SSR: React Router, SvelteKit, TanStack Start | `patchstackProbes()` in vite.config | Dependencies the server build leaves external: the build script |
+| Qwik City with its Express adapter | As Express, with the guard in `src/entry.express.tsx`; `patchstackProbes()` in vite.config, which the adapter's server build (`vite build -c adapters/express/vite.config.ts`) extends, for Qwik City itself, which that build bundles | Dependencies the server build leaves external: the build script |
 | Vite SPA with a server package | The server package's own mechanism; the SPA gets `patchstackProbeOriginals()` | As the server |
 | Astro | `patchstackProbes()` in the `vite` key of astro.config, for the runtime Astro bundles into its server output | Dependencies the server build leaves external: the build script |
 | Nuxt, Nitro | `patchstackProbesNuxt()` in nuxt.config: it also instruments the dependencies Nitro copies beside its output | Nothing |
