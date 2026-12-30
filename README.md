@@ -1453,8 +1453,9 @@ response and ETag accordingly.
 `node()` and `createNodeMiddleware()` screen the body in its declared charset, as Express's parsers read it: a
 `charset` parameter on the Content-Type (`utf-16le`, `utf-16be`, `utf-16`, `utf-32`, `iso-8859-1`, `windows-1252` and
 the other single-byte charsets), and the charset of each multipart part. The body is screened as UTF-8 as well. A body
-in a charset the guard does not read (`utf-7`, the multi-byte East Asian charsets, or a name it does not know) is
-reported as a `body-charset` skip, and in block mode answered with 415 rather than passed on unscreened.
+in a charset the guard does not read (`utf-7`; the multi-byte East Asian charsets Shift_JIS, GBK, Big5, EUC-KR and
+EUC-JP; or a name it does not know) is reported as a `body-charset` skip, and in block mode answered with 415 rather than
+passed on unscreened. A Shift_JIS, GBK, Big5, EUC-KR or EUC-JP body therefore gets 415 in block mode.
 
 `node()` hands the body on in the request stream: a body parser or handler after it reads the bytes as they were sent.
 A body over the byte limit is read only up to the limit, and the rest is left in the request for the next reader, so a
