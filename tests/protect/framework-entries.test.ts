@@ -422,9 +422,9 @@ describe('the documented file-only route', () => {
   const doc = readFileSync(join(__dirname, '../../AGENT-INSTALL.md'), 'utf8').split('### File edits only: runtime protection from the build')[1]!.split('\n## ')[0]!;
   const build = (name: string) => new RegExp(`- ${name}: \`"build": "([^\`]+)"\``).exec(doc)![1]!;
 
-  it('names the dependency at this version', () => {
-    const version = (JSON.parse(readFileSync(join(__dirname, '../../package.json'), 'utf8')) as { version: string }).version;
-    expect(doc).toContain(`\`"@patchstack/connect": "^${version}"\``);
+  it('names the dependency by its dist-tag, so a release does not leave the doc behind', () => {
+    expect(doc).toContain('`"@patchstack/connect": "latest"`');
+    expect(doc).not.toMatch(/"@patchstack\/connect": "\^?\d/);
   });
 
   it.each([

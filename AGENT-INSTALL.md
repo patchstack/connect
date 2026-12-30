@@ -441,7 +441,8 @@ For an agent that can edit files and run no command, where the person has chosen
 protection only: no package check, no widget, no site in the dashboard. Two entries in `package.json`, and
 nothing else by hand:
 
-1. In `dependencies`, add `"@patchstack/connect": "^0.6.1"`.
+1. In `dependencies`, add `"@patchstack/connect": "latest"`. The builder's install resolves it to the
+   current release, and its lockfile, where it keeps one, pins that version.
 2. Put `(patchstack-connect protect || exit 0) && ` in front of the `build` script, keeping the rest:
    - TanStack Start: `"build": "(patchstack-connect protect || exit 0) && vite build"`
    - Next.js: `"build": "(patchstack-connect protect || exit 0) && next build"`
