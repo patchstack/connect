@@ -757,6 +757,10 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       expect(run.stdout).toContain("? the start script's entry release/server.js and the files it loads carry no probes and import none of the app's dependencies");
       expect(run.status).toBe(2);
       expect(probeVerifyPassed(verifyProbes(dir), 'working')).toBe(false);
+      // The same files from a compiler are the app's own.
+      withScripts(dir, { build: 'tsc', start: 'node release/server.js' });
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      withScripts(dir, { build: 'rollup -c', start: 'node release/server.js' });
       // One that leaves its dependencies in node_modules, or carries their probes, passes.
       chunk("import { shout } from 'tiny-dep';\nexport const app = () => shout('ok');\n");
       expect(cli(['probes', 'verify', dir]).status).toBe(0);

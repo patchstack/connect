@@ -460,7 +460,8 @@ the start script sets, else the environment's. One behind any other condition co
 the start script runs, as `bun build --compile` makes) and no probes is a `?`
 line: the result cannot be established, exit 2. So is an entry whose files carry no probes and import none
 of the dependencies package.json lists, as a small split build without notes does: probes in node_modules
-say nothing about it. The start script's file is read behind environment
+say nothing about it. That is asked only where package.json names a bundler (Vite only with `--ssr`): `tsc`
+output is the app's own files, which can load their routes by a computed name. The start script's file is read behind environment
 assignments and `cross-env` too (`NODE_ENV=production node dist/server.cjs`). A folder that does not
 exist, or holds no JavaScript, exits 1; an archive that inflates past 256 MB is a `?` line, unread. Zip archives under `dir` (zipped functions, such as
 `.netlify/functions/*.zip`) are read in memory, their JavaScript checked like files, and a rules file

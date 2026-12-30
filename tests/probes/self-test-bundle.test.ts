@@ -133,9 +133,9 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
   });
 
   it('is found in a small build whose files neither carry probes nor import a dependency', () => {
-    const manifest = JSON.stringify({ dependencies: { hono: '5', '@patchstack/connect': '1' } });
-    const dist = (app: string) => start({
-      'package.json': manifest,
+    const manifest = JSON.stringify({ dependencies: { hono: '5', '@patchstack/connect': '1' }, devDependencies: { rollup: '4' } });
+    const dist = (app: string, pkg = manifest) => start({
+      'package.json': pkg,
       'dist/server.js': "import{protectFetch}from'./patchstack/guard.js';const{start}=await import('./app-1.js');start(protectFetch);\n",
       'dist/patchstack/guard.js': "import { createProtection } from '@patchstack/connect/protect';\n",
       'dist/app-1.js': app,
@@ -146,6 +146,15 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     expect(dist(`/*! licence */import{Hono}from"hono";export const start=()=>{};\n`)).toBeNull();
     expect(dist("import { app } from '#app';\nexport const start = () => {};\n")).toBeNull();
     expect(dist(FLAG)).toBeNull();
+    // Without a bundler that builds servers the files are the app's own: its dependencies are the browser's,
+    // or load by a computed name, or in a worker.
+    const own = (fields: object) => JSON.stringify({ dependencies: { hono: '5' }, ...fields });
+    for (const app of ["import{createServer}from'node:http';export const start=()=>{};\n", 'export const start = (name) => import(`./${name}.js`);\n', "import { Worker } from 'node:worker_threads';\nexport const start = () => new Worker(new URL('./app.js', import.meta.url));\n"]) {
+      expect(dist(app, own({ scripts: { build: 'tsc' }, devDependencies: { typescript: '5' } }))).toBeNull();
+      expect(dist(app, own({ scripts: { build: 'vite build && tsc -p server' }, devDependencies: { vite: '7' } }))).toBeNull();
+      expect(dist(app, own({ scripts: { build: 'vite build && vite build --outDir dist --ssr src/server.ts' } }))).toBe('server.js');
+      expect(dist(app, own({ scripts: { build: 'node build.mjs' }, devDependencies: { tsup: '8' } }))).toBe('server.js');
+    }
     // Nor is a server that imports nothing, where it is plainly the app's own source.
     expect(start({ 'package.json': manifest, 'server.js': "require('node:http').createServer().listen(0);\n" })).toBeNull();
     expect(start({ 'package.json': '{"dependencies":{"@patchstack/connect":"1"}}', 'dist/server.js': "import 'node:http';\n" }, 'dist/server.js')).toBeNull();

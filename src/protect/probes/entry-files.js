@@ -53,7 +53,8 @@ const PACKAGE_SPECIFIER = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`]([^."'`\n]
 /** A line of a comment: bundlers keep those of the packages, whose examples import them. */
 const COMMENT_LINE = /^\s*(?:\*(?!\/)|\/\/|\/\*(?!.*\*\/)).*$/gm;
 const NOT_THE_APPS = ['@patchstack/connect', 'typescript'];
-const BUNDLERS = /\b(?:rollup|webpack|rspack|esbuild|tsup|tsdown|rolldown|vite|parcel|ncc|unbuild|bun build)\b/;
+/** What builds a server into files of its own. Vite only where it is told to: most apps build their browser code with it. */
+const BUNDLERS = /\b(?:rollup|webpack|rspack|esbuild|tsup|tsdown|rolldown|parcel|ncc|unbuild|pkgroll|microbundle|bun build|vite build\b[^"&|;]*--ssr)\b/;
 /** Where a server is written rather than built: the project's top folder, or one of these. */
 const SOURCE_ENTRY = /^(?:(?:src|server|app|api|lib|bin|backend)\/.*|[^/]+)$/;
 /** The most code a server that imports no package is taken to have written itself. */
@@ -63,14 +64,15 @@ const OWN_CODE = 64 * 1024;
  * Whether the files a start entry runs hold the app's dependencies or import them, where neither may show:
  * a minified bundle has no notes, and probes in node_modules say nothing about it. `add` takes each file of
  * `entryFiles`; `unseen` is then true where none imports a dependency and they are not plainly the app's own
- * code. `written` is true where the entry is the app's own source and imports one, however large it is: no
+ * code, in an app that has a bundler. `written` is true where the entry is the app's own source and imports one, however large it is: no
  * bundler's helper, nothing minified. `manifest` is the app's package.json, null where there is none, and `root` its folder.
  */
 export function dependencyImports(path, isBuiltin, root, manifest) {
   // Not the development ones: a server's bundle can import its bundler in a branch production never takes.
   const names = new Set(['dependencies', 'optionalDependencies', 'peerDependencies'].flatMap((field) => Object.keys(manifest?.[field] ?? {})).filter((name) => !NOT_THE_APPS.includes(name)));
-  // An app that lists none and runs no bundler has none to look for.
-  const some = manifest === null || names.size > 0 || BUNDLERS.test(JSON.stringify([manifest.scripts, manifest.devDependencies]));
+  // Without a bundler the files are as the app wrote them, whatever they load by a computed name. Where no
+  // package.json says, they were copied without node_modules, as a bundle is.
+  const bundles = manifest === null || BUNDLERS.test(JSON.stringify([manifest.scripts, manifest.dependencies, manifest.devDependencies]));
   let external = false;
   // A package package.json does not list: one another package brought, or an optional one a bundle asks for.
   let unlisted = false;
@@ -95,7 +97,7 @@ export function dependencyImports(path, isBuiltin, root, manifest) {
     },
     external: () => external,
     written: () => external && source && !minified && !bundled,
-    unseen: () => some && !external && files < MAX_FILES && !((source || unlisted) && !minified && size < OWN_CODE),
+    unseen: () => bundles && !external && files < MAX_FILES && !((source || unlisted) && !minified && size < OWN_CODE),
   };
 }
 
