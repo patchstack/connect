@@ -220,9 +220,10 @@ export interface ProbePlan {
  * calls `eval` or destructures a parameter: the probe could only see its arguments through `arguments`, or
  * a wrapper, which the framework's compiler refuses there;
  * `async-rest`, an async arrow that destructures a parameter and has a rest parameter: no form of it keeps
- * both the value passed and the promise's timing.
+ * both the value passed and the promise's timing; `async-types`, one in TypeScript with a type or a `?` on a
+ * parameter, which cannot move into the pattern that takes the arguments.
  */
-export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form' | 'own-arguments' | 'server-function' | 'async-rest';
+export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form' | 'own-arguments' | 'server-function' | 'async-rest' | 'async-types';
 
 export interface SkippedFunction {
   /** Named as a probe would be. */
@@ -230,7 +231,7 @@ export interface SkippedFunction {
   reason: SkipReason;
 }
 
-const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form', 'own-arguments', 'server-function', 'async-rest'] satisfies SkipReason[];
+const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form', 'own-arguments', 'server-function', 'async-rest', 'async-types'] satisfies SkipReason[];
 
 export type PreludeMode =
   /** Registers the probes; the build adds the registry stub once per output chunk. */
@@ -1489,14 +1490,15 @@ class Planner {
     const serverSkip = server && (opaque || /\b(?:arguments|eval)\b/.test(this.text.slice(body.pos, body.end)));
     const wrap = arrow && opaque ? this.arrowWrap(fn) : undefined;
     const asyncRest = wrap !== undefined && wrap.async && wrap.rest;
-    const trivial = asm || sourceRead || this.quiet > 0 || ownArguments || serverSkip || asyncRest || (!this.trivialFunctions && this.isTrivial(fn));
+    const asyncTypes = wrap !== undefined && wrap.async && fn.parameters.some((p) => p.type !== undefined || p.questionToken !== undefined);
+    const trivial = asm || sourceRead || this.quiet > 0 || ownArguments || serverSkip || asyncRest || asyncTypes || (!this.trivialFunctions && this.isTrivial(fn));
     const k = trivial ? -1 : this.probes.length;
     const frame: FnFrame = { k, arrow, derivedCtor, outer, usesArguments: false };
 
     this.frame = frame;
     this.names.push(base);
     if (trivial) {
-      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : ownArguments ? 'own-arguments' : serverSkip ? 'server-function' : asyncRest ? 'async-rest' : 'trivial' });
+      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : ownArguments ? 'own-arguments' : serverSkip ? 'server-function' : asyncRest ? 'async-rest' : asyncTypes ? 'async-types' : 'trivial' });
       // The functions inside one whose text is read are part of that text: they are named, so the names
       // after them stay the same, but get no probe either.
       if (sourceRead) this.quiet++;

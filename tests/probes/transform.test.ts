@@ -455,6 +455,31 @@ describe('dormant probe transform', () => {
       expect(await evaluate(out.code).f({ id: 1 }, 2, 3)).toEqual([1, [2, 3]]);
     });
 
+    it('leaves an async arrow with types on its parameters without a probe, and says so', () => {
+      // The destructuring moves into a pattern, which cannot hold a type or a `?`.
+      const ts = compiler();
+      const parses = (code: string, name: string) =>
+        (ts.createSourceFile(name, code, ts.ScriptTarget.Latest, false) as unknown as { parseDiagnostics: unknown[] }).parseDiagnostics.length === 0;
+      for (const [name, parameters, reason] of [
+        ['x.ts', '({ id }: { id: number })', 'async-types'],
+        ['x.ts', '({ id }: { id: number } = { id: 1 }, n?: number)', 'async-types'],
+        ['x.ts', '([id], n?)', 'async-types'],
+        ['x.mts', '<T extends object>({ id }: T): Promise<T>', 'async-types'],
+        ['x.cts', '({ id }: any, ...rest: unknown[])', 'async-rest'],
+        ['x.tsx', '<T,>({ id }: T)', 'async-types'],
+        // Types beside the list, or inside a default, stay where they are.
+        ['x.ts', '<T>({ id = 1 as number }): Promise<T>', null],
+        ['x.ts', '(id: number, n?: number): Promise<number>', null],
+      ] as const) {
+        const source = `export const f = async ${parameters} => go(id as any);\nexport const g = ({ id }: { id: number }) => go(id!);`;
+        const out = transformProbes(source, { file: `/app/node_modules/pkg/${name}`, package: pkg })!;
+        expect(parses(source, name), parameters).toBe(true);
+        expect(parses(out.code, name), parameters).toBe(true);
+        expect(out.plan.skipped, parameters).toEqual(reason ? [{ name: 'f', reason }] : []);
+        expect(out.plan.probes.map((p) => p.name), parameters).toEqual(reason ? ['g'] : ['f', 'g']);
+      }
+    });
+
     it('takes a wrapper back from a cache only as a fixed template', () => {
       const source = 'const f = ({ a }, b = 1) => a + b;';
       const plan = planProbes(source, { file, package: pkg, trivialFunctions: true })!;

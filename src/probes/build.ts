@@ -113,7 +113,7 @@ export interface ProbeMapModule {
   names: string[];
   /** The fingerprints, eight hex characters each, in probe order. */
   fingerprints: string;
-  /** The functions left without a probe, each with why (`trivial`, `asm`, `source-read`, `export-form`, `own-arguments`, `server-function` or `async-rest`). */
+  /** The functions left without a probe, each with why (`trivial`, `asm`, `source-read`, `export-form`, `own-arguments`, `server-function`, `async-rest` or `async-types`). */
   skipped: SkippedFunction[];
 }
 
