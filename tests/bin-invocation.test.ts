@@ -1840,7 +1840,7 @@ describe('the first thing a person sees', () => {
   const run = (args: string[], cwd = tmpdir()) => spawnSync(process.execPath, [bin, ...args], { cwd, encoding: 'utf8' });
 
   it.each([
-    ['a Flask app', { 'requirements.txt': 'flask', 'templates/index.html': '<html></html>' }, ['Python project (found requirements.txt)', '"Application" site', 'does not check Python packages']],
+    ['a Flask app', { 'requirements.txt': 'flask', 'templates/index.html': '<html></html>' }, ['Python project (found requirements.txt)', '"AI-built" site', 'does not check Python packages']],
     ['a WordPress site, which has an HTML page at its root', { 'wp-config.php': '<?php', 'readme.html': '<html></html>' }, ['WordPress site (found wp-config.php)', 'https://wordpress.org/plugins/patchstack/']],
     ['a Django app with a JavaScript front end', { 'manage.py': '', 'frontend/package.json': '{}' }, ['package.json in frontend/. To check those packages, run setup in that folder.']],
   ])('says what fits %s, and changes nothing', (_name, files, expected) => {
