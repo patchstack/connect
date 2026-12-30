@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import type { PackageManager } from './guide.js';
+import { PACKAGE_CHANGE_SCRIPT } from './own-scripts.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { collectProtectLog } from './protect/install/util.js';
 import type { ProtectResult, VerifyReport } from './protect/install/types.js';
@@ -54,8 +55,8 @@ export interface SetupProtectionResult {
  * best-effort result: an adapter can scaffold files but still need a manual merge
  * when an existing framework seam cannot safely be overwritten.
  */
-export function setupProtection(cwd: string): SetupProtectionResult {
-  const { result: install, lines: log } = collectProtectLog(() => runProtect(cwd));
+export function setupProtection(cwd: string, opts: { probes?: boolean } = {}): SetupProtectionResult {
+  const { result: install, lines: log } = collectProtectLog(() => runProtect(cwd, { probes: opts.probes !== false }));
   const verification = runVerify(cwd);
   return { install, verification, log };
 }
@@ -69,6 +70,17 @@ function appendHook(existing: string | undefined, command: string): string {
     return existing;
   }
   return `${existing} && ${command}`;
+}
+
+/**
+ * Report after every npm command that changes the installed packages. npm skips the project's `postinstall`
+ * when it adds, updates or removes a named package; `dependencies` is the script it does run then.
+ */
+function appendPackageChangeHook(existing: string | undefined): string {
+  if (existing?.includes(SCAN_COMMAND)) return existing;
+  return existing === undefined || existing.trim().length === 0
+    ? PACKAGE_CHANGE_SCRIPT
+    : `${existing} && ${PACKAGE_CHANGE_SCRIPT}`;
 }
 
 /** Put a cleanup command first in an `&&` lifecycle chain without duplicating it. */
@@ -140,8 +152,8 @@ function mapBeforeBundler(source: string): string | null {
 
 /**
  * Wire a scan after dependency installs and around the project's build without
- * invoking a shell. Only npm is assumed to run pre/post build hooks. Other managers
- * get a direct build chain, independent of their version and lifecycle settings. Existing
+ * invoking a shell. npm also gets a scan after each package change; other managers have no such script.
+ * Only npm is assumed to run pre/post build hooks. Other managers get a direct build chain, independent of their version and lifecycle settings. Existing
  * commands are preserved and the operation is idempotent.
  */
 export function wireBuildScripts(
@@ -153,17 +165,21 @@ export function wireBuildScripts(
   const pkg = JSON.parse(raw) as PackageJson;
   const scripts = pkg.scripts ?? {};
   const build = scripts.build;
-  const postinstall = appendHook(scripts.postinstall, SCAN_COMMAND);
+  const installScripts: Record<string, string> = {
+    postinstall: appendHook(scripts.postinstall, SCAN_COMMAND),
+    ...(packageManager === 'npm' ? { dependencies: appendPackageChangeHook(scripts.dependencies) } : {}),
+  };
+  const installWired = Object.entries(installScripts).every(([name, command]) => scripts[name] === command);
 
   if (build === undefined || build.trim().length === 0) {
-    if (postinstall === scripts.postinstall) {
+    if (installWired) {
       return {
         changed: false,
         strategy: 'postinstall-only',
         detail: 'dependency-install scan already wired; no build script to integrate.',
       };
     }
-    scripts.postinstall = postinstall;
+    Object.assign(scripts, installScripts);
   } else if (packageManager !== 'npm') {
     let nextBuild = prependHook(build, SCAN_COMMAND);
     const ordered = mapBeforeBundler(nextBuild);
@@ -175,14 +191,14 @@ export function wireBuildScripts(
     if (!nextBuild.includes(MARK_BUILD_COMMAND)) {
       nextBuild = `${nextBuild} && ${MARK_BUILD_COMMAND}`;
     }
-    if (nextBuild === build && postinstall === scripts.postinstall) {
+    if (nextBuild === build && installWired) {
       return {
         changed: false,
         strategy: 'build-chain',
         detail: 'dependency-install scan and build chain already wired.',
       };
     }
-    scripts.postinstall = postinstall;
+    Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
   } else {
     // The scan clears a previous map identity. It has to precede any existing prebuild command because
@@ -191,21 +207,22 @@ export function wireBuildScripts(
     const postbuild = appendHook(scripts.postbuild, MARK_BUILD_COMMAND);
     // npm's prebuild runs before an inline code generator. Re-map immediately before the known
     // bundler as well; the scan prefix makes this explicit build chain a binding lifecycle.
-    const nextBuild = splitAndChain(build).length > 1
+    // A `probes instrument` step the installer added does not make the build a chain of its own.
+    const nextBuild = splitAndChain(build).filter((part) => !/^\s*patchstack-connect probes instrument\b/.test(part)).length > 1
       ? mapBeforeBundler(prependHook(build, SCAN_COMMAND)) ?? build : build;
     if (
       prebuild === scripts.prebuild &&
       postbuild === scripts.postbuild &&
-      postinstall === scripts.postinstall
+      installWired
       && nextBuild === build
     ) {
       return {
         changed: false,
         strategy: 'lifecycle-hooks',
-        detail: 'dependency-install, prebuild, and postbuild hooks are already wired.',
+        detail: 'dependency-install, package-change, prebuild, and postbuild hooks are already wired.',
       };
     }
-    scripts.postinstall = postinstall;
+    Object.assign(scripts, installScripts);
     scripts.build = nextBuild;
     scripts.prebuild = prebuild;
     scripts.postbuild = postbuild;
@@ -234,6 +251,6 @@ export function wireBuildScripts(
     : {
         changed: true,
         strategy: 'lifecycle-hooks',
-        detail: 'added scans to postinstall/prebuild, map upload before bundling, and mark-build to postbuild.',
+        detail: 'added scans to postinstall/dependencies/prebuild, map upload before bundling, and mark-build to postbuild.',
       };
 }

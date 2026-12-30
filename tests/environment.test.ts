@@ -49,6 +49,26 @@ describe('inferEnvironment', () => {
     expect(inferEnvironment({ RAILWAY_ENVIRONMENT_NAME: 'staging' }).environment).toBe('sandbox');
   });
 
+  it("reads Spacefast's build target, ahead of a branch name and a hosted builder", () => {
+    expect(inferEnvironment({ SPACEFAST_BUILD_TARGET: 'production' })).toEqual({
+      environment: 'production',
+      evidence: ['spacefast: SPACEFAST_BUILD_TARGET=production'],
+      source: 'platform',
+    });
+    const preview = { SPACEFAST_BUILD_TARGET: 'preview', GITHUB_ACTIONS: 'true', GITHUB_REF_NAME: 'main' };
+    expect(inferEnvironment(preview, 'lovable')).toEqual({
+      environment: 'sandbox',
+      evidence: ['spacefast: SPACEFAST_BUILD_TARGET=preview'],
+      source: 'platform',
+    });
+  });
+
+  it('claims nothing from a Spacefast build target it does not know, or from its CLI settings', () => {
+    expect(inferEnvironment({ SPACEFAST_BUILD_TARGET: '' }).environment).toBe('local');
+    expect(inferEnvironment({ SPACEFAST_BUILD_TARGET: 'staging' }).environment).toBe('local');
+    expect(inferEnvironment({ SPACEFAST_GIT_BRANCH: 'main' }).environment).toBe('local');
+  });
+
   it('reads Vercel tiers without requiring a separate platform marker', () => {
     expect(inferEnvironment({ VERCEL_ENV: 'production' })).toEqual({
       environment: 'production',

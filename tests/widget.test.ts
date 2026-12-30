@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { collectGuideState, guideMissing } from '../src/guide.js';
 import {
   WIDGET_MARKER_ATTR,
   WIDGET_SCRIPT_URL,
@@ -11,6 +12,7 @@ import {
   ensureWidgetInHtml,
   findSourceShell,
   removeSourceWidget,
+  widgetApiBase,
 } from '../src/widget.js';
 
 const UUID_A = '550e8400-e29b-41d4-a716-446655440000';
@@ -87,6 +89,79 @@ describe('ensureWidgetInHtml', () => {
     const { html, action } = ensureWidgetInHtml(fragment, UUID_A);
     expect(action).toBe('no-body');
     expect(html).toBe(fragment);
+  });
+});
+
+describe('the API origin on the tag', () => {
+  const LOCAL = 'http://127.0.0.1:47123';
+  const STAGING = 'https://staging.example.com';
+  const endpoint = (url: string, endpointTrusted = true) => ({ endpoint: url, endpointTrusted });
+
+  it("names a non-default endpoint's origin, and nothing for Patchstack's own", () => {
+    expect(widgetApiBase(endpoint(`${LOCAL}/monitor/pulse/manifest`))).toBe(LOCAL);
+    expect(widgetApiBase(endpoint('https://api.patchstack.com/monitor/pulse/manifest/'))).toBeNull();
+    expect(widgetApiBase(endpoint(STAGING, false))).toBeUndefined();
+  });
+
+  it('leaves the default tag exactly as it was', () => {
+    const plain = `<script src="${WIDGET_SCRIPT_URL}" data-site-uuid="${UUID_A}" defer ${WIDGET_MARKER_ATTR}="true"></script>`;
+    expect(buildWidgetTag(UUID_A)).toBe(plain);
+    expect(buildWidgetTag(UUID_A, null)).toBe(plain);
+  });
+
+  it('escapes the value and takes only http and https origins', () => {
+    expect(buildWidgetTag(UUID_A, `${LOCAL}/path?q=1`)).toContain(`data-api-base="${LOCAL}"`);
+    expect(buildWidgetTag(UUID_A, 'https://a"b.example')).not.toContain('a"b');
+    expect(buildWidgetTag(UUID_A, 'javascript:alert(1)')).not.toContain('data-api-base');
+    expect(buildWidgetTag(UUID_A, 'data:text/html,x')).not.toContain('data-api-base');
+  });
+
+  it('adds, changes and removes it on an installed tag, keeping other attributes', () => {
+    const installed = ensureWidgetInHtml(SHELL, UUID_A).html.replace(' defer ', ' data-position="bottom-left" defer ');
+
+    const local = ensureWidgetInHtml(installed, UUID_A, LOCAL);
+    expect(local.action).toBe('updated');
+    expect(local.html).toContain(`data-api-base="${LOCAL}"`);
+    expect(local.html).toContain('data-position="bottom-left"');
+    expect(ensureWidgetInHtml(local.html, UUID_A, LOCAL).action).toBe('unchanged');
+
+    const staging = ensureWidgetInHtml(local.html, UUID_A, STAGING);
+    expect(staging.html).toContain(`data-api-base="${STAGING}"`);
+    expect(staging.html).not.toContain(LOCAL);
+
+    expect(ensureWidgetInHtml(staging.html, UUID_A, null)).toEqual({ html: installed, action: 'updated' });
+    expect(ensureWidgetInHtml(staging.html, UUID_A)).toEqual({ html: staging.html, action: 'unchanged' });
+  });
+
+  it('writes it into a JSX root', () => {
+    mkdirSync(path.join(cwd, 'app'));
+    writeFileSync(path.join(cwd, 'app/layout.tsx'), 'export default () => <html><body></body></html>;\n');
+
+    ensureSourceWidget(cwd, UUID_A, 'app/layout.tsx', LOCAL);
+
+    expect(readFileSync(path.join(cwd, 'app/layout.tsx'), 'utf8')).toContain(`data-api-base="${LOCAL}"`);
+  });
+
+  it('is in the tag the setup checklist prints', async () => {
+    writeFileSync(path.join(cwd, 'package.json'), '{}');
+    writeFileSync(
+      path.join(cwd, '.patchstackrc.json'),
+      JSON.stringify({ siteUuid: UUID_A }),
+    );
+    vi.stubEnv('PATCHSTACK_ENDPOINT', `${LOCAL}/monitor/pulse/manifest`);
+
+    const missing = guideMissing(await collectGuideState(cwd));
+
+    expect(missing.flatMap((item) => item.hint ?? []).join('\n')).toContain(`data-api-base="${LOCAL}"`);
+  });
+
+  let cwd: string;
+  beforeEach(() => {
+    cwd = mkdtempSync(path.join(tmpdir(), 'ps-api-base-'));
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(cwd, { recursive: true, force: true });
   });
 });
 

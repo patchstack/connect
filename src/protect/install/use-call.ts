@@ -4,9 +4,9 @@
 import type tsType from 'typescript';
 import { parsedSource, type Compiler } from './syntax.js';
 
-const PARSER_NAMES = new Set(['json', 'urlencoded']);
+const PARSER_NAMES = new Set(['json', 'urlencoded', 'text', 'raw']);
 
-/** `express.json(...)`, `bodyParser.urlencoded(...)`, or a destructured `json(...)`. */
+/** `express.json(...)`, `bodyParser.urlencoded(...)`, `express.text(...)`, `express.raw(...)`, or a destructured `json(...)`. */
 function isBodyParserCall(ts: Compiler, node: tsType.Expression): boolean {
   if (!ts.isCallExpression(node)) return false;
   const callee = node.expression;

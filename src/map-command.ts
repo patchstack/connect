@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { classifyArchitecture } from './architecture.js';
 import { buildInputMap } from './map/index.js';
 import { resolveConfig } from './config.js';
 import { postInputMap } from './client.js';
@@ -152,6 +153,8 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
       cliEndpoint: getStringFlag(flags, 'endpoint'),
     });
     if (options.isCurrent && !options.isCurrent()) return { code: 0, error: 'Source changed before binding; waiting for a stable map.' };
+    // With no request path there is no guard to bind to, so an unbound map is nothing to report.
+    const warnUnbound = classifyArchitecture(cwd).requestPath === 'none' && flags.get('verbose') !== true ? () => {} : log;
     // Setup prepares the next startup; a prebuild upload prepares the next bundle. Both write the
     // identity of THIS map into the imported rules file. A standalone manual map remains unbound.
     let buildId: string | null = null;
@@ -166,7 +169,7 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
       }
       const stamp = candidate === null ? null : applyBuildStamp(cwd, candidate);
       if (candidate === null || stamp === null) {
-        log(
+        warnUnbound(
           `patchstack: could not bind this map to the runtime guard — ${identityError}. ` +
             'Rules generated from these coordinates will detect only, not block.',
         );
@@ -175,7 +178,7 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
         detail(`patchstack: bound this map to ${stamp.file} (${candidate.slice(0, 12)}).`);
       } else {
         const reason = stamp.kind === 'skipped' ? stamp.reason : 'the rules file did not retain the map identity';
-        log(
+        warnUnbound(
           `patchstack: could not bind this map to the runtime guard — ${reason}. ` +
             'Rules generated from these coordinates will detect only, not block.',
         );
@@ -188,7 +191,7 @@ export async function runMapDetailed(flags: Flags, options: MapOptions = {}): Pr
         if (!(err instanceof NonCanonicalInputMap)) throw err;
       }
     } else {
-      log(
+      warnUnbound(
         'patchstack: no runtime binding recorded — run `map --upload` in a prebuild hook before the bundler, ' +
           'so rules generated from these coordinates can be tied to the runtime guard. Until then they detect only, not block.',
       );

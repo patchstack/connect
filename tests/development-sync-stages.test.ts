@@ -65,3 +65,54 @@ it('does not acknowledge a partially successful snapshot superseded during uploa
     expect(mocks.sync.mock.calls[1]![2].mapOptions.previousBuildId).toBeUndefined();
   } finally { coordinator.stop(); }
 });
+
+it('reports a changed package list without waiting for the map interval, one attempt per change', async () => {
+  let packages = 'one';
+  let snapshot = 'one';
+  mocks.manifest.mockResolvedValue(undefined);
+  mocks.sync.mockResolvedValue(accepted);
+  const coordinator = startDevelopmentSync('.', {
+    ...coordinatorOptions, snapshot: () => snapshot, packages: () => packages, minIntervalMs: 10_000, packageIntervalMs: 200,
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(50);
+    expect(mocks.manifest).toHaveBeenCalledTimes(1);
+    packages = snapshot = 'two';
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mocks.manifest).toHaveBeenCalledTimes(2);
+    packages = snapshot = 'three';
+    await vi.advanceTimersByTimeAsync(100);
+    expect(mocks.manifest).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.manifest).toHaveBeenCalledTimes(3);
+    expect(mocks.sync).toHaveBeenCalledTimes(1);
+  } finally { coordinator.stop(); }
+});
+
+it('leaves a failed package report to the next full synchronization', async () => {
+  let current = 'one';
+  mocks.manifest.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('offline')).mockResolvedValue(undefined);
+  mocks.sync.mockResolvedValue(accepted);
+  const coordinator = startDevelopmentSync('.', {
+    ...coordinatorOptions, snapshot: () => current, packages: () => current, minIntervalMs: 1000, packageIntervalMs: 10,
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(50);
+    current = 'two';
+    await vi.advanceTimersByTimeAsync(900);
+    expect(mocks.manifest).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(mocks.manifest).toHaveBeenCalledTimes(3);
+  } finally { coordinator.stop(); }
+});
+
+it('still reports packages when the source tree cannot be watched', async () => {
+  mocks.manifest.mockResolvedValue(undefined);
+  const coordinator = startDevelopmentSync('.', {
+    ...coordinatorOptions, snapshot: () => { throw new Error('too large'); }, packages: () => 'one', minIntervalMs: 1000,
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.manifest).toHaveBeenCalledTimes(1);
+  } finally { coordinator.stop(); }
+});

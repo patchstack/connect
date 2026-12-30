@@ -103,9 +103,11 @@ export function buildEndpointUrl(base: string, siteUuid?: string | null): string
  * True in a hosted builder's project. The person there has never been shown the key, so they have
  * nothing to paste into the builder's secrets, and the builder's workspace may not keep the git-ignored
  * file the key lives in. A deploy platform that identified itself is the exception, even for a project a
- * builder generated: its own environment is where the key belongs.
+ * builder generated: its own environment is where the key belongs. A builder that is itself the platform,
+ * as Replit is, still counts as the builder (see inHostedBuilder in go-live.ts).
  */
 export function restoresKeyWithLogin(config: Config): boolean {
+  if (config.inHostedBuilder === true) return true;
   return typeof config.hostedBuilder === 'string' && config.environmentSource !== 'platform';
 }
 
@@ -156,7 +158,34 @@ export function authFailureMessage(status: number, config: Config): string | nul
   return null;
 }
 
-/** Build the live Patchstack for JavaScript rules URL corresponding to a manifest endpoint override. */
+/**
+ * What a copy of the app is told when its website was re-connected from another copy. The old site ID is
+ * named because a runtime guard keeps the one it was written with: `protect` does not overwrite it.
+ */
+export function reconnectedElsewhereLines(siteUuid: string): string[] {
+  return [
+    'This website was re-connected from another copy of the app, so this copy no longer reports.',
+    'If you still deploy this copy, connect it as its own website: remove "siteUuid" from .patchstackrc.json, ' +
+      'delete .patchstackrc.local.json, then run npx @patchstack/connect setup. If the connect page offers to ' +
+      're-connect, choose "Connect it as a new website".',
+    `Then replace ${siteUuid} with the new siteUuid wherever it is still written (such as patchstack/guard.js), ` +
+      'update PATCHSTACK_SITE_UUID and PATCHSTACK_API_KEY wherever you set them, and publish again.',
+    'If this is the same app, use the .patchstackrc.json of the re-connected copy instead, then run npx @patchstack/connect login.',
+  ];
+}
+
+export function reconnectedElsewhereMessage(config: Config): string {
+  return reconnectedElsewhereLines(config.siteUuid ?? '').join(' ');
+}
+
+/**
+ * Whether a 401 is down to the website having been re-connected from another copy. A refused key cannot
+ * say so, so the public site lookup is asked.
+ */
+async function reconnectedElsewhere(status: number, config: Config): Promise<boolean> {
+  return status === 401 && (await fetchSiteStatus(config)) === 'reconnected';
+}
+
 /** Where a site's own credential reads when its app last fetched rules, beside the rules endpoint. */
 export function buildSyncStatusUrl(manifestEndpoint: string, siteUuid: string): string {
   const url = new URL(buildRulesUrl(manifestEndpoint, siteUuid));
@@ -164,6 +193,14 @@ export function buildSyncStatusUrl(manifestEndpoint: string, siteUuid: string): 
   return url.toString();
 }
 
+/** Where a site's own key reads the packages Patchstack found vulnerable, beside the rules endpoint. */
+export function buildFindingsUrl(manifestEndpoint: string, siteUuid: string): string {
+  const url = new URL(buildRulesUrl(manifestEndpoint, siteUuid));
+  url.pathname = url.pathname.replace(/\/rules\/([^/]+)$/, '/findings/$1');
+  return url.toString();
+}
+
+/** Build the live Patchstack for JavaScript rules URL corresponding to a manifest endpoint override. */
 export function buildRulesUrl(manifestEndpoint: string, siteUuid: string): string {
   const url = new URL(manifestEndpoint);
   const path = url.pathname.replace(/\/$/, '');
@@ -323,6 +360,7 @@ export async function postInputMap(
   }
 
   const url = buildInputMapUrl(config.endpoint, config.siteUuid);
+  let answered: number | undefined;
   try {
     const canonical = canonicalBuildId(buildId);
     const response = await pulseFetch(config, url, {
@@ -345,6 +383,7 @@ export async function postInputMap(
       body: JSON.stringify(canonical === null ? map : { ...map, build_id: canonical }),
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    answered = response.status;
     markRunLogged();
     if (response.status === 404) {
       return { result: 'failed', message: 'Site not found — the configured site UUID is unknown to Patchstack.' };
@@ -353,6 +392,9 @@ export async function postInputMap(
       // The server implements a different map schema than this client emits. Say so plainly: it means
       // one side is out of date, and guessing at compatibility is how a consumer misreads a document.
       return { result: 'failed', message: `Patchstack does not accept this map schema (version ${map.version}). Update @patchstack/connect.` };
+    }
+    if (await reconnectedElsewhere(response.status, config)) {
+      return { result: 'failed', message: reconnectedElsewhereMessage(config) };
     }
     const refused = authFailureMessage(response.status, config);
     if (refused !== null) {
@@ -368,10 +410,21 @@ export async function postInputMap(
     if ((body.result === 'stored' || body.result === 'unchanged') && Number.isInteger(revision) && revision > 0) {
       return { result: body.result, revision };
     }
-    return { result: 'failed', message: 'Patchstack returned an unexpected response.' };
-  } catch {
-    return { result: 'failed', message: `Could not reach Patchstack at ${url}.` };
+    return { result: 'failed', message: noAnswerMessage(response.status) };
+  } catch (err) {
+    if (err instanceof PatchstackError) return { result: 'failed', message: err.message };
+    return { result: 'failed', message: answered === undefined ? `Could not reach Patchstack at ${url}.` : noAnswerMessage(answered) };
   }
+}
+
+/**
+ * Why a request to Patchstack gave nothing usable. `status` is the HTTP status of the answer, and is
+ * absent when nothing answered: only then is the network worth checking.
+ */
+export function noAnswerMessage(status?: number): string {
+  if (status === undefined) return 'Could not reach Patchstack. Check your connection and try again.';
+  if (status === 429 || status >= 500) return 'Patchstack could not handle the request right now. Try again in a few minutes.';
+  return 'Patchstack answered, but not in a way this version of Connect understands. Try again later or update Connect.';
 }
 
 /**
@@ -399,6 +452,7 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
   }
 
   const url = buildPackageRemovedUrl(config.endpoint, config.siteUuid);
+  let answered: number | undefined;
   try {
     const response = await pulseFetch(config, url, {
       method: 'POST',
@@ -408,6 +462,7 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
       },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    answered = response.status;
     if (response.status === 404) {
       return { result: 'gone', message: null };
     }
@@ -416,7 +471,7 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
     // an auth failure would tell someone to re-run `login` over a site that no longer exists, so the
     // question is put to the endpoint that can still answer it — widget settings, which needs no
     // credential and 404s for a removed site.
-    if (response.status === 401 && (await fetchSiteStatus(config)) === 'removed') {
+    if (response.status === 401 && ['removed', 'reconnected'].includes(await fetchSiteStatus(config))) {
       return { result: 'gone', message: null };
     }
     const refused = authFailureMessage(response.status, config);
@@ -430,9 +485,10 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
     if (body.status === 'deleted' || body.status === 'flagged') {
       return { result: body.status, message: safeDisplayString(body.message) };
     }
-    return { result: 'failed', message: 'Patchstack returned an unexpected response.' };
-  } catch {
-    return { result: 'failed', message: `Could not reach Patchstack at ${url}.` };
+    return { result: 'failed', message: noAnswerMessage(response.status) };
+  } catch (err) {
+    if (err instanceof PatchstackError) return { result: 'failed', message: err.message };
+    return { result: 'failed', message: answered === undefined ? `Could not reach Patchstack at ${url}.` : noAnswerMessage(answered) };
   }
 }
 
@@ -442,11 +498,13 @@ export async function postPackageRemoved(config: Config): Promise<PackageRemoved
  * record — the local integration files stay in the project — so this is the
  * signal that distinguishes "removed from Patchstack" from "still active".
  */
-export type SiteStatus = 'active' | 'removed' | 'unknown';
+export type SiteStatus = 'active' | 'removed' | 'reconnected' | 'unknown';
 
 /**
  * Check the remote site status via the public widget-settings endpoint:
- * 200 means the site record exists, 404 means it was removed. Any other
+ * 200 means the site record exists, 404 means it was removed, and a 404 whose
+ * body says `reason: "reconnected"` means the website lives on under another
+ * copy of the app. Any other
  * response or a network failure is 'unknown' — never throws. The endpoint's
  * 200 responses are cacheable for an hour, so a cache-busting query param
  * keeps intermediaries from reporting a just-removed site as active.
@@ -468,7 +526,10 @@ export async function fetchSiteStatus(config: Config): Promise<SiteStatus> {
       },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
-    if (response.status === 404) return 'removed';
+    if (response.status === 404) {
+      const body = (await readBoundedJson(response).catch(() => null)) as { reason?: unknown } | null;
+      return body?.reason === 'reconnected' ? 'reconnected' : 'removed';
+    }
     if (response.ok) return 'active';
     return 'unknown';
   } catch {
@@ -500,7 +561,13 @@ export interface PackageSummary {
   vulnerable: number;
   outdated: number;
   total: number;
+  /** Patchstack's priority of each vulnerable package: high is highly exploitable, medium exploitable, low no impact. */
   severity: { high: number; medium: number; low: number; unknown: number };
+  /**
+   * Vulnerabilities by the same priority, counted as the dashboard counts them: one package can have
+   * several. Absent when the API does not send them; the per-package counts stand in then.
+   */
+  priority?: PriorityTotals;
   /**
    * False when Patchstack could not finish checking the packages for vulnerabilities, so the counts
    * above are not a result: zero then means "not checked", never "nothing found". An API that does
@@ -509,10 +576,20 @@ export interface PackageSummary {
   checkComplete: boolean;
 }
 
+export interface PriorityTotals {
+  highlyExploitable: number;
+  exploitable: number;
+  noImpact: number;
+  /** In packages only build and development tools use; not part of the three counts above. */
+  buildToolsOnly: number;
+}
+
 export interface ClaimPreview {
   state: ClaimState;
   /** Present only for a site nobody owns yet; the claim page says nothing about an owned site. */
   summary: PackageSummary | null;
+  /** On `unknown`, the HTTP status of the answer that could not be used; absent when nothing answered. */
+  status?: number;
 }
 
 /** The claim state plus the package summary the same public lookup returns for an unclaimed site. */
@@ -523,6 +600,7 @@ export async function fetchClaimPreview(config: Config): Promise<ClaimPreview> {
   const url = new URL('/monitor/claim/preview', new URL(config.endpoint).origin);
   url.searchParams.set('site', config.siteUuid);
 
+  let status: number | undefined;
   try {
     assertConnectableEndpoint(config, url.toString());
     const response = await fetch(url.toString(), {
@@ -537,22 +615,36 @@ export async function fetchClaimPreview(config: Config): Promise<ClaimPreview> {
       },
       signal: AbortSignal.timeout(config.timeoutMs),
     });
+    status = response.status;
     // The activity log records this check only for a run without the key that is not a build.
     if (!hasSiteCredential(config) && reportTrigger() !== 'build') markRunLogged();
-    if (!response.ok) return unknown;
+    if (!response.ok) return { ...unknown, status };
     const body = (await readBoundedJson(response)) as { state?: unknown; package_summary?: unknown } | null;
     if (body?.state === 'claimable') return { state: 'unclaimed', summary: readPackageSummary(body.package_summary) };
     if (body?.state === 'owned-by-other' || body?.state === 'owned-by-you') return { state: 'claimed', summary: null };
-    return unknown;
+    return { ...unknown, status };
   } catch {
-    return unknown;
+    return { ...unknown, status };
   }
+}
+
+const count = (raw: unknown): number | null =>
+  typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null;
+
+/** The dashboard's counts, only when all four are there. */
+function readPriorityTotals(value: unknown): PriorityTotals | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const highlyExploitable = count(raw.highly_exploitable);
+  const exploitable = count(raw.exploitable);
+  const noImpact = count(raw.no_impact);
+  const buildToolsOnly = count(raw.build_tools_only);
+  if (highlyExploitable === null || exploitable === null || noImpact === null || buildToolsOnly === null) return null;
+  return { highlyExploitable, exploitable, noImpact, buildToolsOnly };
 }
 
 /** A summary only when every count is a non-negative integer; anything else is no summary at all. */
 function readPackageSummary(value: unknown): PackageSummary | null {
-  const count = (raw: unknown): number | null =>
-    typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null;
   if (typeof value !== 'object' || value === null) return null;
   const raw = value as Record<string, unknown>;
   const severity = (typeof raw.severity === 'object' && raw.severity !== null ? raw.severity : {}) as Record<string, unknown>;
@@ -566,12 +658,115 @@ function readPackageSummary(value: unknown): PackageSummary | null {
     unknown: count(severity.unknown),
   };
   if (Object.values(fields).some((field) => field === null)) return null;
+  const priority = readPriorityTotals(raw.priority_totals);
   return {
     vulnerable: fields.vulnerable!,
     outdated: fields.outdated!,
     total: fields.total!,
     severity: { high: fields.high!, medium: fields.medium!, low: fields.low!, unknown: fields.unknown! },
+    ...(priority !== null ? { priority } : {}),
     checkComplete: raw.vulnerability_check_complete !== false,
+  };
+}
+
+/** One vulnerable package at one installed version, and what fixes it. */
+export interface VulnerablePackage {
+  name: string;
+  /** Null when only the live build still installs an affected version. */
+  version: string | null;
+  priority: 'highly_exploitable' | 'exploitable' | 'no_impact';
+  vulnerabilities: number;
+  /** The version that fixes every vulnerability that has a fix; null when none has. */
+  fixedIn: string | null;
+  /** How many of the vulnerabilities have no fix yet. */
+  withoutFix: number;
+  /** How many of the vulnerabilities Patchstack blocks attacks on. */
+  mitigated: number;
+  buildToolsOnly: boolean;
+}
+
+export interface SiteFindings {
+  /** Vulnerable package versions Patchstack knows of, which can be more than it lists. */
+  packagesTotal: number;
+  packages: VulnerablePackage[];
+  /** Packages Patchstack counts as vulnerable, which can be known before the packages can be listed. */
+  vulnerable: number;
+  total: number;
+  outdated: number;
+  priority: PriorityTotals | null;
+  checkComplete: boolean;
+}
+
+/** What `fetchSiteFindings` learned. `status` is the HTTP status of an unusable answer, absent when nothing answered. */
+export type SiteFindingsResult =
+  | { state: 'found'; findings: SiteFindings }
+  | { state: 'refused' }
+  | { state: 'failed'; status?: number };
+
+/**
+ * The vulnerable packages of a connected site, by name, with the version that fixes each. Sent with the
+ * site's own key: a copy of the project without one has no way to read them. Never throws.
+ */
+export async function fetchSiteFindings(config: Config): Promise<SiteFindingsResult> {
+  if (config.siteUuid === null) return { state: 'failed' };
+  let status: number | undefined;
+  try {
+    const response = await pulseFetch(config, buildFindingsUrl(config.endpoint, config.siteUuid), {
+      method: 'GET',
+      headers: { Accept: 'application/json', 'Cache-Control': 'no-cache', ...connectHeaders() },
+      signal: AbortSignal.timeout(config.timeoutMs),
+    });
+    status = response.status;
+    if (status === 401 || status === 403) return { state: 'refused' };
+    if (!response.ok) return { state: 'failed', status };
+    const findings = readSiteFindings(await readBoundedJson(response));
+    return findings !== null ? { state: 'found', findings } : { state: 'failed', status };
+  } catch {
+    return { state: 'failed', ...(status !== undefined ? { status } : {}) };
+  }
+}
+
+// Printed to a terminal and read by assistants, so a name or version is only ever the characters npm allows.
+const PACKAGE_NAME = /^(?:@[\w.~-]+\/)?[\w.~-]{1,214}$/;
+const PACKAGE_VERSION = /^[\w.+-]{1,128}$/;
+
+function readSiteFindings(value: unknown): SiteFindings | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const body = value as Record<string, unknown>;
+  const summary = (typeof body.package_summary === 'object' && body.package_summary !== null ? body.package_summary : {}) as Record<string, unknown>;
+  const total = count(summary.total);
+  const outdated = count(summary.outdated);
+  const packagesTotal = count(body.packages_total);
+  if (total === null || outdated === null || packagesTotal === null || !Array.isArray(body.packages)) return null;
+
+  return {
+    packagesTotal,
+    packages: body.packages.map(readVulnerablePackage).filter((entry): entry is VulnerablePackage => entry !== null),
+    vulnerable: count(summary.vulnerable) ?? packagesTotal,
+    total,
+    outdated,
+    priority: readPriorityTotals(summary.priority_totals),
+    checkComplete: summary.vulnerability_check_complete !== false,
+  };
+}
+
+function readVulnerablePackage(value: unknown): VulnerablePackage | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const raw = value as Record<string, unknown>;
+  const version = (field: unknown): string | null => (typeof field === 'string' && PACKAGE_VERSION.test(field) ? field : null);
+  const vulnerabilities = count(raw.vulnerabilities);
+  const { name, priority } = raw;
+  if (typeof name !== 'string' || !PACKAGE_NAME.test(name) || vulnerabilities === null) return null;
+  if (priority !== 'highly_exploitable' && priority !== 'exploitable' && priority !== 'no_impact') return null;
+  return {
+    name,
+    version: version(raw.version),
+    priority,
+    vulnerabilities,
+    fixedIn: version(raw.fixed_in),
+    withoutFix: count(raw.without_fix) ?? 0,
+    mitigated: count(raw.mitigated) ?? 0,
+    buildToolsOnly: raw.build_tools_only === true,
   };
 }
 
@@ -929,6 +1124,7 @@ export async function postManifest(
     });
     markRunLogged();
   } catch (cause) {
+    if (cause instanceof PatchstackError) throw cause;
     if (isTimeoutError(cause)) {
       throw new PatchstackError(
         `Patchstack request to ${url} timed out after ${timeoutMs}ms. Override with PATCHSTACK_TIMEOUT_MS.`,
@@ -968,6 +1164,10 @@ export async function postManifest(
     );
     refused.fields = validationFields(parsed);
     throw refused;
+  }
+
+  if (await reconnectedElsewhere(response.status, config)) {
+    throw new PatchstackError(reconnectedElsewhereMessage(config), 'SITE_RECONNECTED');
   }
 
   const refused = authFailureMessage(response.status, config);

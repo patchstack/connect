@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { withScreeningLookup, installEgressGuard } from '../../src/protect/egress.js';
+import { installEgressGuard } from '../../src/protect/egress.js';
+import { withScreeningLookup } from '../../src/protect/egress-node.js';
 
 /**
  * The resolver the node egress path puts on a request, and what it does with each answer.

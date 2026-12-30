@@ -11,6 +11,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { findRulesFile } from '../../build-stamp.js';
 import { reportingState, explainReportingState } from '../reporting-state.js';
 import type { VerifyCheck } from './types.js';
 import { read, hasResolvableCredential, envFileNamingCredential, isSiteUuid, findSiteUuidUp } from './util.js';
@@ -56,6 +57,19 @@ function siteIdentity(
   return { uuid: null, found: anything };
 }
 
+/** Whether the guard's rules file carries the site's read-only rules credential. */
+export function bundledRulesReader(cwd: string): boolean {
+  try {
+    const found = findRulesFile(cwd);
+    if (found.kind !== 'one') return false;
+    const reader = (JSON.parse(read(found.path)) as { _patchstack?: { rules_reader?: unknown } })._patchstack?.rules_reader;
+
+    return typeof reader === 'string' && /^rr_[0-9a-f]{48}-\d+$/.test(reader);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The reporting section of `protect --check`.
  *
@@ -66,7 +80,8 @@ function siteIdentity(
  * `on` is never asserted from here — the honest answer is that it depends on something not yet known.
  *
  * @param env the environment to judge, defaulting to this process's. A deployment's is not this one.
- * @param options `hasGuard: false` for a project with no request path: there is no running guard to read delivery counters from, so that line is left out.
+ * @param options `hasGuard: false` for a project with no request path. There is no guard to detect or
+ * deliver anything, so only enrolment is reported.
  */
 export function reportingChecks(
   cwd: string,
@@ -74,26 +89,34 @@ export function reportingChecks(
   options: { hasGuard?: boolean } = {},
 ): VerifyCheck[] {
   const { uuid: siteUuid, found: identityFound } = siteIdentity(cwd, env);
-  const hasCredential = hasResolvableCredential(cwd, env);
+  const hasGuard = options.hasGuard !== false;
 
-  // Asked with the most favourable rule origin, so that anything OTHER than `on` came from a check
-  // `reportingState` makes before the origin is consulted — which is to say, from something readable
-  // here. `on` under that assumption means the real state is either `on` or `no-managed-rules`, and
-  // this machine cannot tell which.
-  const { state } = reportingState({ siteUuid, hasCredential, ruleOrigin: 'api', env });
-
+  const unusableIdentity = 'a site identity is recorded but is not a usable UUID — check `siteUuid` in .patchstackrc.json, or PATCHSTACK_SITE_UUID.';
+  const noIdentity = 'no site identity — run `npx @patchstack/connect scan` to provision one, or set PATCHSTACK_SITE_UUID';
   const checks: VerifyCheck[] = [
     {
       group: 'reporting',
       label: 'this app is enrolled (a site identity is recorded)',
       ok: siteUuid !== null,
       hint: identityFound
-        ? 'a site identity is recorded but is not a usable UUID — check `siteUuid` in .patchstackrc.json, or PATCHSTACK_SITE_UUID. The guard protects the app and reports nothing, because there is nothing to attribute a detection to.'
-        : 'no site identity — run `npx @patchstack/connect scan` to provision one, or set PATCHSTACK_SITE_UUID in the deployment. Without it the guard protects the app but reports nothing.',
+        ? `${unusableIdentity} ${hasGuard ? 'The guard protects the app and reports nothing, because there is nothing to attribute a detection to.' : 'There is no site to report this project to.'}`
+        : `${noIdentity}${hasGuard ? ' in the deployment. Without it the guard protects the app but reports nothing.' : '. Without it there is no site to report this project to.'}`,
     },
   ];
 
-  if (state === 'on') {
+  if (!hasGuard) return checks;
+
+  const hasCredential = hasResolvableCredential(cwd, env);
+
+  // Asked with the most favourable rule origin, so that anything OTHER than `on` or `on-unverified`
+  // came from a check `reportingState` makes before the origin is consulted — which is to say, from
+  // something readable here. `on` under that assumption means the real state is either `on` or `no-managed-rules`, and
+  // this machine cannot tell which.
+  const { state } = reportingState({
+    siteUuid, hasCredential, readerCredential: bundledRulesReader(cwd), ruleOrigin: 'api', env,
+  });
+
+  if (state === 'on' || state === 'on-unverified') {
     checks.push({
       group: 'reporting',
       label: 'detection reporting is switched on for this environment',
@@ -129,8 +152,6 @@ export function reportingChecks(
       hint: `${explainReportingState(state)} Judged from this environment only; a deployment's is not this one.`,
     });
   }
-
-  if (options.hasGuard === false) return checks;
 
   checks.push({
     group: 'reporting',

@@ -4,17 +4,18 @@ import type { EnvLike } from './stack.js';
  * What prompted a manifest report, as the package manager names it.
  *
  * `install` and `build` come from `npm_lifecycle_event`, which npm, pnpm, Yarn and `bun run` set to the
- * running script's name. Anything else — a direct invocation, a `dev` script, a lifecycle name not listed
+ * running script's name. npm's `dependencies` script, which follows any change to the installed packages,
+ * counts as an install. Anything else — a direct invocation, a `dev` script, a lifecycle name not listed
  * here — is `other`. Bun does not set the variable for install-time scripts, so a `postinstall` under
  * `bun install` reports `other`. The variable is inherited by child processes, so a command run from inside
  * a build's process tree reports `build`.
  */
 export type ReportTrigger = 'install' | 'build' | 'other';
 
-const INSTALL_EVENTS: ReadonlySet<string> = new Set(['preinstall', 'install', 'postinstall', 'prepare']);
+const INSTALL_EVENTS: ReadonlySet<string> = new Set(['preinstall', 'install', 'postinstall', 'prepare', 'dependencies']);
 const BUILD_EVENTS: ReadonlySet<string> = new Set(['prebuild', 'build', 'postbuild']);
 
-export function reportTrigger(env: EnvLike = process.env): ReportTrigger {
+export function reportTrigger(env: EnvLike = typeof process !== 'undefined' ? process.env : {}): ReportTrigger {
   const event = env.npm_lifecycle_event;
   if (event === undefined) return 'other';
   if (INSTALL_EVENTS.has(event)) return 'install';
@@ -33,7 +34,7 @@ export type CodingAgent = 'amp' | 'claude' | 'codex' | 'copilot' | 'cursor' | 'g
  * before Claude Code. A child process inherits these variables, so this says an agent started the
  * process tree, not that nobody is watching.
  */
-export function codingAgent(env: EnvLike = process.env): CodingAgent | null {
+export function codingAgent(env: EnvLike = typeof process !== 'undefined' ? process.env : {}): CodingAgent | null {
   const set = (name: string): boolean => {
     const value = env[name];
     return value !== undefined && value !== '' && value !== '0' && value.toLowerCase() !== 'false';
@@ -61,7 +62,7 @@ export function setRunCommand(command: string | null): void {
  * command (an install, a build, or something else) and the coding agent running it, when one is
  * recognised. Names only — never arguments or values.
  */
-export function connectHeaders(env: EnvLike = process.env): Record<string, string> {
+export function connectHeaders(env: EnvLike = typeof process !== 'undefined' ? process.env : {}): Record<string, string> {
   const agent = codingAgent(env);
   return {
     'User-Agent': '@patchstack/connect',

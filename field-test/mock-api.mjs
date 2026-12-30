@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
  * - POST /monitor/pulse/manifest/<uuid>     → re-scan:   { uuid, stored: false, reason: 'duplicate' }
  * - POST /monitor/pulse/build/<uuid>        → keyless build report: { result: 'reported' }
  * - GET  /monitor/pulse/rules/<uuid>        → the site's rules: `firewall`, empty unless given
+ * - GET  /monitor/claim/preview             → the site has no owner yet; no findings, so none are made up
  * - anything else                           → a placeholder claim page
  * Every request is appended to `requests` as { method, url, body }; `onManifest(url, body)` sees each
  * manifest and build-report post in full.
@@ -59,8 +60,13 @@ export function startMockApi({ port = 0, uuid = randomUUID(), onManifest = null,
         res.end(JSON.stringify({ uuid, stored: false, reason: 'duplicate' }));
         return;
       }
+      if (req.method === 'GET' && req.url?.startsWith('/monitor/claim/preview')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ state: 'claimable' }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'text/html' });
-      res.end('<html><body>Patchstack claim page (mock)</body></html>');
+      res.end('<html><body>Connect this site to your Patchstack account</body></html>');
     });
   });
 

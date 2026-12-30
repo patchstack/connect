@@ -3,7 +3,8 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
-import { workspacePackageDirs, workspaceRootWithSite } from '../../src/protect/install/workspaces.js';
+import { isPnpmWorkspaceRoot, workspacePackageDirs, workspaceRootWithSite } from '../../src/protect/install/workspaces.js';
+import { isWorkspaceMember } from '../../src/workspace-patterns.js';
 import { resolveWidgetShellDir } from '../../src/guide.js';
 import { ensureSourceWidget, WIDGET_MARKER_ATTR } from '../../src/widget.js';
 
@@ -18,13 +19,15 @@ const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
 /** A workspace repo with a React Router app in `apps/web` and a site UUID provisioned at the root. */
-function makeMonorepo(opts: { rc?: boolean } = {}): string {
+function makeMonorepo(opts: { rc?: boolean; pnpm?: boolean } = {}): string {
   const root = mkdtempSync(path.join(tmpdir(), 'ps-mono-'));
   dirs.push(root);
   writeFileSync(path.join(root, 'package.json'), JSON.stringify({
-    name: 'monorepo-ssr', private: true, type: 'module', workspaces: ['apps/*'],
+    name: 'monorepo-ssr', private: true, type: 'module', ...(opts.pnpm ? {} : { workspaces: ['apps/*'] }),
     devDependencies: { '@patchstack/connect': '^0.5.57' },
   }));
+  // pnpm declares its workspace in pnpm-workspace.yaml alone.
+  if (opts.pnpm) writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n");
   if (opts.rc !== false) writeFileSync(path.join(root, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID }));
   mkdirSync(path.join(root, 'apps/web/app'), { recursive: true });
   writeFileSync(path.join(root, 'apps/web/package.json'), JSON.stringify({
@@ -80,6 +83,13 @@ describe('protect in a workspace monorepo', () => {
     writeFileSync(path.join(root, 'apps/web/.patchstackrc.json'), JSON.stringify({ siteUuid: own }));
     runProtect(root);
     expect(read(root, 'apps/web/app/patchstack/guard.server.ts')).toContain(`"${own}"`);
+  });
+
+  it('wires the app of a workspace that only pnpm-workspace.yaml declares', () => {
+    const root = makeMonorepo({ pnpm: true });
+    expect(runProtect(root).status).toBe('wired');
+    expect(existsSync(path.join(root, 'apps/web/app/patchstack/guard.server.ts'))).toBe(true);
+    expect(read(root, 'apps/web/app/root.tsx')).toContain('patchstackRootMiddleware');
   });
 
   it('reports the workspace app as wired from the root (protect --check)', () => {
@@ -298,8 +308,104 @@ describe('workspacePackageDirs', () => {
     expect(workspacePackageDirs(root).map((d) => path.relative(root, d))).toEqual(['apps/web']);
   });
 
+  it('reads pnpm-workspace.yaml alone, and together with package.json workspaces', () => {
+    const root = makeRoot(undefined, ['apps/web', 'tools/cli', 'libs/a/b', 'libs/c', 'other']);
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n  - tools/cli\n  - 'libs/**'\n  - '!other'\n  - '../outside'\n");
+    const rel = () => workspacePackageDirs(root).map((d) => path.relative(root, d)).sort();
+    expect(rel()).toEqual(['apps/web', 'libs/a/b', 'libs/c', 'tools/cli']);
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root', workspaces: ['other'] }));
+    expect(rel()).toEqual(['apps/web', 'libs/a/b', 'libs/c', 'other', 'tools/cli']);
+  });
+
+  it('takes out what a negation matches, in the file that declares it', () => {
+    const root = makeRoot(undefined, ['apps/web', 'apps/legacy', 'libs/a', 'libs/a/test/fixture', 'libs/b']);
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'apps/*'\n  - 'libs/**'\n  - '!apps/legacy'\n  - '!**/test/**'\n");
+    const rel = () => workspacePackageDirs(root).map((d) => path.relative(root, d).split(path.sep).join('/')).sort();
+    expect(rel()).toEqual(['apps/web', 'libs/a', 'libs/b']);
+    // package.json's own negations apply to its own patterns.
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), '');
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root', workspaces: ['apps/*', '!apps/web'] }));
+    expect(rel()).toEqual(['apps/legacy']);
+  });
+
   it('returns nothing for a project with no workspaces', () => {
     const root = makeRoot(undefined, []);
     expect(workspacePackageDirs(root)).toEqual([]);
+  });
+
+  it('reads `@` in a directory name as itself, in a pattern and in an exclusion', () => {
+    const root = makeRoot(['packages/@scope/*', '!packages/@scope/x', 'apps/@web'], ['packages/@scope/a', 'packages/@scope/x', 'packages/other', 'apps/@web']);
+    const rel = () => workspacePackageDirs(root).map((d) => path.relative(root, d).split(path.sep).join('/')).sort();
+    expect(rel()).toEqual(['apps/@web', 'packages/@scope/a']);
+    // The same in pnpm-workspace.yaml.
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'root' }));
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/@scope/*'\n  - '!packages/@scope/x'\n");
+    expect(rel()).toEqual(['packages/@scope/a']);
+  });
+});
+
+describe('isWorkspaceMember', () => {
+  it('matches a scoped directory layout, and its exclusions', () => {
+    const patterns = ['packages/@scope/*', '!packages/@scope/x'];
+    expect(isWorkspaceMember(patterns, 'packages/@scope/a')).toBe(true);
+    expect(isWorkspaceMember(patterns, 'packages/@scope/x')).toBe(false);
+    expect(isWorkspaceMember(patterns, 'packages/other')).toBe(false);
+    expect(isWorkspaceMember(['packages/a+b', 'tools/!x'], 'packages/a+b')).toBe(true);
+    expect(isWorkspaceMember(['packages/a+b', 'tools/!x'], 'tools/!x')).toBe(true);
+  });
+
+  it('matches nothing for glob syntax it does not read', () => {
+    for (const pattern of ['packages/@(a|b)', 'packages/+(a)', 'packages/!(b)', 'packages/{a,b}', 'packages/[ab]', 'packages/?'])
+      expect(isWorkspaceMember([pattern], 'packages/a'), pattern).toBe(false);
+    // An exclusion it cannot read takes nothing out.
+    expect(isWorkspaceMember(['packages/*', '!packages/@(a|b)'], 'packages/a')).toBe(true);
+  });
+});
+
+describe('a pnpm workspace', () => {
+  /** A root with a pnpm-workspace.yaml and one package in each of `members`. */
+  function makePnpmWorkspace(yaml: string, members: string[]): string {
+    const root = mkdtempSync(path.join(tmpdir(), 'ps-pnpm-'));
+    dirs.push(root);
+    writeFileSync(path.join(root, 'package.json'), JSON.stringify({ name: 'mono', private: true }));
+    writeFileSync(path.join(root, 'pnpm-workspace.yaml'), yaml);
+    for (const member of members) {
+      mkdirSync(path.join(root, member), { recursive: true });
+      writeFileSync(path.join(root, member, 'package.json'), JSON.stringify({ name: path.basename(member) }));
+    }
+    return root;
+  }
+  const members = (root: string) =>
+    workspacePackageDirs(root).map((dir) => path.relative(root, dir).split(path.sep).join('/')).sort();
+
+  it('reads the packages from pnpm-workspace.yaml, leaving out `!` patterns', () => {
+    const root = makePnpmWorkspace(
+      'packages:\n  - "apps/*"\n  - \'libs/**\' # nested\n  - tools\n  - "!apps/legacy"\n  - "!**/test/**"\nallowBuilds:\n  esbuild: true\n',
+      ['apps/web', 'apps/legacy', 'libs/a', 'libs/group/b', 'libs/a/test/fixture', 'libs/a/node_modules/dep', 'tools', 'other'],
+    );
+
+    expect(members(root)).toEqual(['apps/web', 'libs/a', 'libs/group/b', 'tools']);
+  });
+
+  it('has no packages when the file holds only settings', () => {
+    const root = makePnpmWorkspace('onlyBuiltDependencies:\n  - esbuild\n', ['apps/web']);
+
+    expect(members(root)).toEqual([]);
+    expect(isPnpmWorkspaceRoot(root)).toBe(false);
+  });
+
+  it('puts the widget in the app package, as in an npm workspace', () => {
+    const root = makePnpmWorkspace('packages: ["apps/*"]\n', ['apps/web']);
+    writeFileSync(path.join(root, 'apps/web/index.html'), '<html><body></body></html>');
+
+    expect(resolveWidgetShellDir(root, null)).toBe(path.join(root, 'apps/web'));
+    expect(isPnpmWorkspaceRoot(root)).toBe(true);
+  });
+
+  it('adopts the root site from inside a package', () => {
+    const root = makePnpmWorkspace('packages:\n- apps/*\n', ['apps/web']);
+    writeFileSync(path.join(root, '.patchstackrc.json'), JSON.stringify({ siteUuid: UUID }));
+
+    expect(workspaceRootWithSite(path.join(root, 'apps/web'))).toBe(root);
   });
 });

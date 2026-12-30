@@ -11,8 +11,13 @@
 //
 // `rule-contract.json` is the published form. `tests/protect/rule-contract.test.ts` reads the engine's own
 // source and asserts these descriptions match what it implements.
+//
+// From 2.15 the published contract also carries the probe rule schema, under `probes`. Its source is
+// `src/protect/probes/probe-contract.json`; the version is this contract's, and a guard with probes on
+// advertises it in `X-Patchstack-Probes`. `published-contract.js` adds it: every guard loads this module,
+// and the probe schema is read only with the probe runtime.
 
-export const CONTRACT_VERSION = '2.14';
+export const CONTRACT_VERSION = '2.15';
 
 /**
  * Every parameter source, and what it accepts after the dot.
@@ -905,7 +910,10 @@ export function actionProblem(action, rule) {
   return null;
 }
 
-/** The whole contract, for publishing and for a consumer to load. */
+/**
+ * The request rule contract. `publishedRuleContract` in `published-contract.js` is the whole published
+ * contract: this, with the probe rule schema under `probes`.
+ */
 export function ruleContract() {
   const sources = Object.fromEntries(
     Object.entries(SOURCES).map(([name, spec]) => [name, {

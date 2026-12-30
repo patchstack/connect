@@ -56,6 +56,8 @@ describe('bootstrap', () => {
     expect(installArgs('npm', '@patchstack/connect@1.2.3')).toEqual(['install', '--save', '@patchstack/connect@1.2.3']);
     expect(installArgs('bun', '@patchstack/connect')).toEqual(['add', '@patchstack/connect']);
     expect(installArgs('pnpm', '@patchstack/connect')).toEqual(['add', '@patchstack/connect']);
+    expect(installArgs('pnpm', '@patchstack/connect', true)).toEqual(['add', '--workspace-root', '@patchstack/connect']);
+    expect(installArgs('bun', '@patchstack/connect', true)).toEqual(['add', '@patchstack/connect']);
   });
   it('reads the packages pnpm is holding from its refusal, and nothing from any other failure', () => {
     const refusal = [

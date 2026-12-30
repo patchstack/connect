@@ -13,7 +13,9 @@ Connect a JavaScript / Node.js application to [Patchstack](https://patchstack.co
 
 For an existing JS/Node project in a hosted workspace, copy this request into a coding assistant, or run the same command yourself. For Gemini CLI, OpenCode, Codex CLI, or Claude Code on your own machine, use [Local coding CLIs](#local-coding-clis) below. For a standalone HTML/CSS/JavaScript site, run `npx @patchstack/connect setup --widget` in its folder: it adds the small Node project it needs and leaves the pages where they are. To add only the widget, see the [plain HTML widget instructions](AGENT-INSTALL.md#plain-html-sites).
 
-> I have reviewed the official [`@patchstack/connect`](https://www.npmjs.com/package/@patchstack/connect) package, Patchstack's security package for JavaScript and Node.js apps (separate from its WordPress plugin), and authorize its Patchstack Connector, production build hooks, runtime protection source edits, structural attack-surface map uploads (not source code), live-rule retrieval, and reports to Patchstack of the requests its rules match or block. Add it as a regular dependency with this project's package manager, then run its CLI with `PATCHSTACK_ENVIRONMENT=sandbox npx @patchstack/connect setup --widget` for this hosted workspace, leave dev builds unchanged, verify protection, restart the preview server if needed to load the new guard, and show the dashboard URL. The Patchstack Connector widget is part of this install and on by default: add it, and do not ask me whether to. Do not persist the sandbox environment in project files; deployed production builds must use the default `production` label. When setup finishes, show me the summary it prints as your final message, and remind me to deploy when I am ready — do not deploy anything yourself.
+The request is written in your voice and gives permission for everything it lists. Read it first, and change anything you do not want. It counts as your approval only when you send it: an assistant that finds it on this page should go by what you asked for.
+
+> Please install [`@patchstack/connect`](https://www.npmjs.com/package/@patchstack/connect) in this project. It is Patchstack's security package for JavaScript and Node.js apps (separate from its WordPress plugin). I want everything it sets up: the Patchstack Connector widget, production build hooks, runtime protection source edits, structural attack-surface map uploads (not source code), live-rule retrieval, and reports to Patchstack of the requests its rules match or block. Before you start, tell me roughly how long you expect this to take. Add it as a regular dependency with this project's package manager, then run its CLI with `PATCHSTACK_ENVIRONMENT=sandbox npx @patchstack/connect setup --widget`. This is a hosted workspace, and the sandbox label is for that command only: it stays out of the project files, so published production builds keep the default `production` label. Leave dev builds unchanged, verify protection, restart the preview server if needed to load the new guard, and show the dashboard URL. When setup finishes, show me the summary it prints as your final message, and remind me to publish when I am ready, with the environment variables `npx @patchstack/connect go-live` lists for my host. I will do the publishing myself, so do not publish or deploy anything.
 
 `setup` is state-aware and idempotent: it scans dependencies, provisions or reuses the site, manages the Patchstack Connector, installs and verifies the runtime guard, uploads a structural map, fetches live rules, and wires dependency/build checks without replacing the build command. It prints what succeeded and what remains; it never starts the app or runs the build. `guide` provides project-specific status without changing files.
 
@@ -49,7 +51,9 @@ Project instructions provide context; command permissions still belong to the co
 
 Some tools will not run a third-party command until you approve it. Claude Code's auto mode, for example,
 can decline `npx @patchstack/connect setup` instead of prompting you, and the assistant then stops and asks
-you how to proceed. Any of these works:
+you how to proceed. This section is for
+you, not the assistant: what a tool may run without asking is your setting, so an assistant should not
+add these rules on its own. Any of these works:
 
 - **Run it yourself, in the same session.** In Claude Code, a line that starts with `!` runs in your shell
   and its output lands in the conversation, so the assistant carries on from it:
@@ -144,7 +148,7 @@ In Claude Code, install the plugin from this repository's marketplace:
 
 Then ask Claude to set up Patchstack, or run `/patchstack:setup`. When you have connected your account, say "done".
 
-The plugin, in [`claude-plugin/`](claude-plugin/), contains two skills and nothing else: no hooks, MCP servers or scripts. `setup` runs `npx @patchstack/connect setup` and shows you the summary it prints; `next` runs `next`, `go-live`, `vulns` or `summary` for what you ask afterwards. These commands do what the [CLI](#cli) section says. The skills pre-approve nothing, so Claude Code asks you before it runs each one.
+The plugin, in [`claude-plugin/`](claude-plugin/), contains two skills and nothing else: no hooks, MCP servers or scripts. `setup` runs `npx @patchstack/connect setup` and shows you the summary it prints; `next` runs `next`, `go-live`, `vulns` or `summary` for what you ask afterwards. Each pre-approves only the exact Connect command lines it runs (`setup` and `setup --widget`; or `next`, `vulns`, `summary`, and `go-live --host <name>` for each host `go-live` knows), so Claude does not ask before running those; they do what the [CLI](#cli) section says. Anything else Claude runs asks you first, including those commands with any other option.
 
 ## Quick start (zero configuration)
 
@@ -162,9 +166,9 @@ That's it. `setup` adds `@patchstack/connect` to the project when it is missing 
 2. POSTs the package list to Patchstack with **no** UUID.
 3. Patchstack provisions a fresh site and returns its UUID.
 4. Connect writes the UUID to `.patchstackrc.json` so the next `scan` targets the same site.
-5. With `--widget` (the install prompt passes it), Connect adds the Patchstack Connector's `<script>` tag to your root HTML shell (see *The Patchstack Connector* below) so the widget shows up on the next preview reload. Without it, a new project gets no widget and `npx @patchstack/connect widget` adds it later. On a server-rendered root Connect also adds the production marker, which is how Patchstack recognises your live build.
+5. With `--widget` (the install prompt passes it), Connect adds the Patchstack Connector's `<script>` tag to your root HTML shell (see *The Patchstack Connector* below) so the widget shows up on the next preview reload. Without it, a new project gets no widget: the summary offers it, and `npx @patchstack/connect widget` adds it later. On a server-rendered root Connect also adds the production marker, which is how Patchstack recognises your live build.
 6. Installs the runtime guard after provisioning, bakes the site UUID into it, and verifies the framework seam. Known server stacks are auto-wired; unmatched or conflicting layouts get a generic scaffold and exact manual checks.
-7. Adds `postinstall: patchstack-connect scan`, preserving any existing command, so dependencies added during a sandbox session and build-less production installs are reported immediately.
+7. Adds `postinstall: patchstack-connect scan`, preserving any existing command, so installs and build-less production installs are reported immediately. npm skips `postinstall` when it adds, updates or removes one named package, so npm projects also get `dependencies: (patchstack-connect scan || exit 0)`, npm's script for changes to the installed packages. It never fails the npm command. pnpm has no such script: after `pnpm add <package>`, the report waits for the next full install or build, or for the development wrapper below. In a sandbox (`PATCHSTACK_ENVIRONMENT=sandbox`), setup wires that wrapper into a pnpm project's `dev` script by itself.
 8. Uploads a structural attack-surface map (routes, input names, package attribution, relative file:line locations and coverage notes; no source text or environment values), stamps its identity into the guard for the next startup/build, and fetches live request/response rules. Map acceptance, pending rule generation, ready-but-empty policy, and fetch failures are reported separately. Setup waits briefly for explicitly pending generation; the running guard continues refreshing afterward.
 9. Wires `scan` followed by `map --upload` before builds and `mark-build` after builds, preserving existing commands. npm uses lifecycle hooks; Yarn, pnpm and Bun use explicit build chains independent of lifecycle settings.
 10. Prints a dashboard link — open it in a browser to attach the new site to your Patchstack account. You can re-display it any time with `npx @patchstack/connect status`.
@@ -177,9 +181,9 @@ Every rules request names the rule contract the guard runs (`X-Patchstack-Rule-C
 
 The authenticated rules response may include `X-Patchstack-Map-Rules: pending | ready` alongside `X-Patchstack-Build-Match` and `X-Patchstack-Build-ID`, including on a `304`. Readiness applies only when the response confirms the exact map identity requested. An absent or unrecognized readiness value means **unknown**, not ready. The ETag identifies the delivered policy, not map-generation completion. Broad and hardening rules remain usable while map-specific rules are pending.
 
-For continuous preview mapping, opt in once with `patchstack-connect setup --dev-sync`; in a Lovable or Replit project setup does this by itself. Setup wraps recognizable single-command `dev` scripts (Vite/TanStack, Next.js, Astro, Nuxt, tsx watch, Node watch, and nodemon); it preserves custom shell scripts and reports the manual integration instead. Then use your ordinary package-manager dev command. Alternatively, run `patchstack-connect dev -- vite` or `patchstack-connect dev -- next dev` explicitly. Setup never starts or restarts a server itself.
+For continuous preview mapping, opt in once with `patchstack-connect setup --dev-sync`; in a Lovable or Replit project, and in a pnpm project set up with `PATCHSTACK_ENVIRONMENT=sandbox`, setup does this by itself. Setup wraps recognizable single-command `dev` scripts (Vite/TanStack, Next.js, Astro, Nuxt, tsx watch, Node watch, and nodemon); it preserves custom shell scripts and reports the manual integration instead. Then use your ordinary package-manager dev command. Alternatively, run `patchstack-connect dev -- vite` or `patchstack-connect dev -- next dev` explicitly. Setup never starts or restarts a server itself.
 
-The wrapper polls source/config/lockfile metadata, debounces edits, and coalesces uploads to at most one attempt every three minutes. It skips dependency directories, hidden files, build output, and symlinks, discards superseded analysis, and retries offline work without stopping the app. Each successful cycle reports packages, uploads changed structural maps, and refreshes the local rule cache. The running guard still performs its own rule retrieval; a cache update does not replace a loaded guard's identity.
+The wrapper polls source/config/lockfile metadata, debounces edits, and coalesces uploads to at most one attempt every three minutes. A change to `package.json` or a lockfile is the exception: the package list is reported within seconds, at most once every ten seconds. It skips dependency directories, hidden files, build output, and symlinks, discards superseded analysis, and retries offline work without stopping the app. Each successful cycle reports packages, uploads changed structural maps, and refreshes the local rule cache. The running guard still performs its own rule retrieval; a cache update does not replace a loaded guard's identity.
 
 During this hot-reload session, **map-specific rules detect only**: a changed file and the handler loaded by the framework are not an atomic pair. Broad and hardening rules retain their normal modes. To prove exact-match blocking, build and run the production artifact with its bundled map identity. The wrapper's `PATCHSTACK_DEV_SYNC=1` applies only to its child process; do not persist it in deployment configuration. Separate apps/environments with different dependency inventories need separate site identities.
 
@@ -189,7 +193,7 @@ Then **deploy**. These are source changes, so your live site keeps serving its p
 
 ## Quick start (existing site)
 
-If you already created an "Application" site in the Patchstack dashboard, pre-seed the UUID:
+If you already created an "AI-built" site in the Patchstack dashboard, pre-seed the UUID:
 
 ```bash
 npm install --save @patchstack/connect
@@ -217,12 +221,15 @@ patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstac
 patchstack-connect status [options]                Show current configuration
 patchstack-connect doctor [--url <live app>]       Check that everything Patchstack needs works and
                                                    say how to fix each problem
-patchstack-connect vulns                           Show vulnerabilities by severity and outdated
-                                                   packages, with the link to the details
+patchstack-connect vulns                           Show vulnerabilities by how exploitable they are and
+                                                   outdated packages, with the link to the details;
+                                                   once connected, also each vulnerable package and
+                                                   the version that fixes it
 patchstack-connect go-live [--host <name>]         Show how to deploy on your host (Vercel, Netlify,
                                                    Cloudflare, Render, Railway, Fly.io, Heroku,
                                                    Amplify, Replit, Bolt, Lovable). A hosted builder
                                                    needs no key; elsewhere adding it is optional.
+                                                   Says when PATCHSTACK_ENVIRONMENT is needed too.
                                                    On Vercel it adds .patchstackrc.local.json to
                                                    .vercelignore
 patchstack-connect widget [--remove]               Add the Patchstack widget to your page, or
@@ -865,9 +872,9 @@ Precedence (highest wins):
 Environment variables:
 
 - `PATCHSTACK_SITE_UUID` — the site UUID from your Patchstack dashboard
-- `PATCHSTACK_ENDPOINT` — override the API endpoint (default `https://api.patchstack.com/monitor/pulse/manifest`)
+- `PATCHSTACK_ENDPOINT` — override the API endpoint (default `https://api.patchstack.com/monitor/pulse/manifest`). The widget tag Connect writes then names that endpoint's origin in `data-api-base`
 - `PATCHSTACK_TIMEOUT_MS` — request timeout in milliseconds (default `30000`)
-- `PATCHSTACK_ENVIRONMENT` — manifest label: `production`, `sandbox` or `local`. Unset, the label comes from the build platform's own variables. Where the platform names the tier (Vercel, Netlify, Render, Railway, GitLab CI), production reports `production` and a preview `sandbox`. Vercel reads `VERCEL_TARGET_ENV` before `VERCEL_ENV`; custom targets report `sandbox`. Netlify Preview Servers report `sandbox`; Netlify Dev reports `local`, even with production settings. Vercel or Netlify with a platform marker but no tier reports `local`, without falling back to a CI branch or hosted builder. Where it names only the branch (Cloudflare Pages and Workers Builds, Coolify, AWS Amplify, GitHub Actions, GitLab CI without a tier), a branch named `main`, `master`, `production`, `prod`, `release` or `live` reports `production` and any other branch or a pull request `sandbox`. A Replit Deployment reports `production`, the Replit workspace `sandbox`. Failing all of that, a project a hosted builder generated and builds for itself (Lovable, Replit) reports `production`, because on those platforms the edit preview is a dev server and a build only happens when the owner publishes. Anything else — a developer machine, a CI runner this does not know (`CI=true` alone), a platform this does not know — reports `local`
+- `PATCHSTACK_ENVIRONMENT` — manifest label: `production`, `sandbox` or `local`. Unset, the label comes from the build platform's own variables. Where the platform names the tier (Vercel, Netlify, Render, Railway, Spacefast, GitLab CI), production reports `production` and a preview `sandbox`. Vercel reads `VERCEL_TARGET_ENV` before `VERCEL_ENV`; custom targets report `sandbox`. Netlify Preview Servers report `sandbox`; Netlify Dev reports `local`, even with production settings. Vercel or Netlify with a platform marker but no tier reports `local`, without falling back to a CI branch or hosted builder. Where it names only the branch (Cloudflare Pages and Workers Builds, Coolify, AWS Amplify, GitHub Actions, GitLab CI without a tier), a branch named `main`, `master`, `production`, `prod`, `release` or `live` reports `production` and any other branch or a pull request `sandbox`. A Replit Deployment reports `production`, the Replit workspace `sandbox`. Failing all of that, a project a hosted builder generated and builds for itself (Lovable, Replit) reports `production`, because on those platforms the edit preview is a dev server and a build only happens when the owner publishes. Anything else — a developer machine, a CI runner this does not know (`CI=true` alone), a platform this does not know — reports `local`
 - `PATCHSTACK_CLAIM_TOKEN` — connect the site straight to your account (see *Connecting straight to your account*)
 
 Two files, because one value is public and the other is not.
@@ -918,11 +925,11 @@ The token names your account, not the project: it is never written to `.patchsta
 
 ### Sandbox and production manifests
 
-Every `scan` sends an environment label with its dependency manifest. When nothing sets one, the label comes from the build platform's own variables. Platforms that name the tier answer directly: Vercel's `VERCEL_TARGET_ENV` (falling back to `VERCEL_ENV`), Netlify's `CONTEXT`, Render's pull-request flag, Railway's environment name, GitLab's `CI_ENVIRONMENT_TIER`. Production reports `production`; a preview those platforms name as such reports `sandbox`. Platforms that name only the branch — Cloudflare Pages and Workers Builds, Coolify, AWS Amplify, GitHub Actions, GitLab CI without a tier — are decided by the branch name: `main`, `master`, `production`, `prod`, `release` and `live` report `production`, any other branch reports `sandbox`, and a pull-request build reports `sandbox` whatever the branch. That is an assumption about naming, so the line `scan` prints says the decision rests on the branch name; set `PATCHSTACK_ENVIRONMENT` where the live branch is called something else. A Replit Deployment reports `production` and the Replit workspace `sandbox`. Where no platform answers, the project itself gets the last word: one a hosted builder generated and builds for itself — Lovable, Replit — reports `production`, because the edit preview there is a dev server, so a build running at all is the owner publishing. Everything else reports `local` — a developer's machine, a CI runner this does not know (`CI=true` alone proves automation, not deployment), and a platform whose build environment carries no such signal. A local manifest is inventory — it tells Patchstack what the app is built from — and never counts as contact with a live site, so an app that has only been set up on a laptop shows in the dashboard as **Configured locally**, not as connected or deployed. The label also decides whether `mark-build` stamps the live-site marker, so a deployment that reads `local` ships its pages without one: set `PATCHSTACK_ENVIRONMENT=production` where builds run on a platform this list does not know. Sandboxed builders should set `PATCHSTACK_ENVIRONMENT=sandbox` in the sandbox process only. Patchstack stores and deduplicates manifests per environment, so an iterative workspace scan does not replace the last production manifest.
+Every `scan` sends an environment label with its dependency manifest. When nothing sets one, the label comes from the build platform's own variables. Platforms that name the tier answer directly: Vercel's `VERCEL_TARGET_ENV` (falling back to `VERCEL_ENV`), Netlify's `CONTEXT`, Render's pull-request flag, Railway's environment name, Spacefast's `SPACEFAST_BUILD_TARGET`, GitLab's `CI_ENVIRONMENT_TIER`. Production reports `production`; a preview those platforms name as such reports `sandbox`. Platforms that name only the branch — Cloudflare Pages and Workers Builds, Coolify, AWS Amplify, GitHub Actions, GitLab CI without a tier — are decided by the branch name: `main`, `master`, `production`, `prod`, `release` and `live` report `production`, any other branch reports `sandbox`, and a pull-request build reports `sandbox` whatever the branch. That is an assumption about naming, so the line `scan` prints says the decision rests on the branch name; set `PATCHSTACK_ENVIRONMENT` where the live branch is called something else. A Replit Deployment reports `production` and the Replit workspace `sandbox`. Where no platform answers, the project itself gets the last word: one a hosted builder generated and builds for itself — Lovable, Replit — reports `production`, because the edit preview there is a dev server, so a build running at all is the owner publishing. Everything else reports `local` — a developer's machine, a CI runner this does not know (`CI=true` alone proves automation, not deployment), and a platform whose build environment carries no such signal. A local manifest is inventory — it tells Patchstack what the app is built from — and never counts as contact with a live site, so an app that has only been set up on a laptop shows in the dashboard as **Configured locally**, not as connected or deployed. The label also decides whether `mark-build` stamps the live-site marker, so a deployment that reads `local` ships its pages without one: set `PATCHSTACK_ENVIRONMENT=production` where builds run on a platform this list does not know. Sandboxed builders should set `PATCHSTACK_ENVIRONMENT=sandbox` in the sandbox process only. Patchstack stores and deduplicates manifests per environment, so an iterative workspace scan does not replace the last production manifest.
 
 The environment is re-evaluated on every scan and `mark-build` run; setup does not persist an inferred tier. Hosting signals take precedence over CI branch guesses and hosted-builder dependencies. A Vercel or Netlify marker without its tier stays `local`; `scan --verbose` explains the missing signal. Vercel's target variable also works without the separate `VERCEL` marker, and custom targets report `sandbox`. Netlify's `NETLIFY_PREVIEW_SERVER=true` reports `sandbox` even if `CONTEXT` says production. Outside a hosted Preview Server, `NETLIFY_DEV=true` reports `local` even when Netlify Dev loads production settings. See the [Vercel system variables](https://vercel.com/docs/environment-variables/system-environment-variables) and [Netlify build variables](https://docs.netlify.com/build/configure-builds/environment-variables/), and [Netlify Dev implementation](https://github.com/netlify/cli/blob/main/src/commands/dev/dev.ts).
 
-For DigitalOcean App Platform or Droplets, set the tier explicitly in the environment of the process that builds the app:
+For Heroku, Fly.io, DigitalOcean App Platform or Droplets, set the tier explicitly in the environment of the process that builds the app:
 
 | Deployment | Build setting |
 |---|---|
@@ -971,7 +978,7 @@ A guard that sent no `build_id` is done on any 2xx without `"retry": true`. "Lat
 
 ### `scan` as a build hook
 
-`setup` wires `scan` into `postinstall`, npm's `prebuild`, or an explicit `build` chain for Yarn, pnpm and Bun. Run from one of those, a report Patchstack cannot accept — no credential in the build environment, a rejected credential, a site that no longer exists, an outage — is printed on stderr and `scan` exits 0, so the install or build it is attached to carries on. Patchstack keeps the last manifest it accepted for the site until a scan that can report. Run directly (`npx @patchstack/connect scan`), the same failure exits 1.
+`setup` wires `scan` into `postinstall`, npm's `dependencies` and `prebuild`, or an explicit `build` chain for Yarn, pnpm and Bun. Run from one of those, a report Patchstack cannot accept — no credential in the build environment, a rejected credential, a site that no longer exists, an outage — is printed on stderr and `scan` exits 0, so the install or build it is attached to carries on. Patchstack keeps the last manifest it accepted for the site until a scan that can report. Run directly (`npx @patchstack/connect scan`), the same failure exits 1.
 
 A deploy never has `.patchstackrc.local.json`, so the usual cause is a missing `PATCHSTACK_API_KEY` in the platform's environment (see *Configuration*). The hook is recognised through `npm_lifecycle_event`, which npm, pnpm, Yarn and `bun run` set to the running script's name. `bun install` does not set it, so a `postinstall` scan under Bun still fails the install when it cannot report.
 
@@ -1000,7 +1007,7 @@ Use `--url http://localhost:PORT/api/tasks` when the app does not use the defaul
 
 The Patchstack Connector is a floating control whose form follows the site's claim state: a "Connect this website" panel while the site is unclaimed, then your vulnerability overview in the pre-production version of your app. Visitors to your live site do not see it. Connect manages its install so the UUID never has to be copied by hand:
 
-- **`scan`** (after a successful post) adds this managed tag to the first root HTML shell it finds — `index.html`, `public/index.html`, or `src/app.html` — immediately before `</body>`:
+- **`scan`** (after a successful post) adds this managed tag to the first root HTML shell it finds — `index.html`, `public/index.html`, or `src/app.html` (in an Eleventy project, the layout the home page names, or the only template with a `</body>`) — immediately before `</body>`:
 
   ```html
   <script src="https://cdn.patchstack.com/patchstack-widget.js" data-site-uuid="<SITE_UUID>" defer data-patchstack-connect-widget="true"></script>
@@ -1018,7 +1025,7 @@ The Patchstack Connector is a floating control whose form follows the site's cla
 ## Protect credentials on outbound redirects
 
 When Connect follows a Fetch redirect, a change in scheme, hostname or port strips
-`Authorization`, `Cookie`, `Proxy-Authorization` and any caller-set `Host` from the next
+`Authorization`, `Cookie`, `Proxy-Authorization`, `X-API-Key` and any caller-set `Host` from the next
 request. Declare
 any additional credential headers as part of the egress policy.
 
@@ -1027,7 +1034,7 @@ import { createProtection } from '@patchstack/connect/protect';
 
 const protection = await createProtection({
   egress: true,
-  redirectSensitiveHeaders: ['X-API-Key', 'X-Service-Token'],
+  redirectSensitiveHeaders: ['X-Service-Token', 'X-Workspace-Key'],
 });
 ```
 
@@ -1037,9 +1044,126 @@ the Fetch guard first, the configured names and the Host drop are not applied, a
 once when names are configured. The setting
 also needs `egress: true`; without it the guard warns once and the setting has no effect. The initial request
 and same-origin redirects retain their headers. Once stripped, credentials stay out of
-later hops in that chain. This applies when the Fetch guard follows the redirect. Code
-that selects the next request itself, including SDKs with their own redirect handler,
-must apply its own credential policy at that point.
+later hops in that chain. This applies when the Fetch guard follows the redirect.
+
+Clients built on `node:http` that follow redirects themselves from their response listener, at once or
+after an `await` or a timer it sets (node-fetch 2, follow-redirects and so axios, needle, superagent, got)
+are covered too, with the guard on `node:http`. Before Node 24, which keeps no async context for free, a
+request made after an `await` or a timer is taken as the redirect followed when it goes to the URL the
+`Location` names (its fragment aside) within two seconds, wherever it is made. got takes `Authorization` and `Cookie` off another host
+itself; other credential headers (`X-API-Key` and the names configured) are taken off by the guard. A
+client that follows a redirect from anywhere else is not covered. The `undici` package's `fetch`
+and redirect handler (`maxRedirections`, the redirect interceptor), and a `fetch` saved before the guard
+wrapped the global one, follow a redirect inside undici: the guard reads those requests on undici's
+diagnostics channels (undici 5.x to 8.x, and Node's own) and takes the same credentials off a request
+undici's redirect handler makes as it reads the redirect's end. A request fetch's redirect step makes,
+which it tells by the step's function name, has every credential header taken off, on a redirect to the
+same origin too: no diagnostics channel says which redirect fetch follows. A bundle that renames undici's
+functions (minified without esbuild's `keepNames` or terser's `keep_fnames`) is not covered for fetch:
+there nothing else tells fetch's redirect step from the application's own request after
+`redirect: 'manual'`, which the guard must leave alone. Keep the names, or leave `undici` out of the
+bundle. Node's own `fetch` is covered either way. A
+request the application makes itself, after `redirect: 'manual'` say, is left as it is. The Location is read as each client's parser reads it, the WHATWG URL parser and the legacy
+`url.resolve` alike (`HTTP:host/x`, with no slashes, is another host to the second), and where it cannot be
+read, any request made in the listeners is judged by where it goes. A redirect answer is any 3xx with a Location: follow-redirects, and so axios, follows them all, 304 included, and undici follows every one but 304. While a redirect answer to a request that carried a credential is handed to the
+client's listeners, the first request they make, at once or later from what they run, to the Location's origin that sends one of those
+credential headers again is the redirect followed, whether the header is given in the request's options
+or set on it with `setHeader`, `setHeaders` or `appendHeader` before it is sent. A credential is taken
+off by name, whatever its value; a cookie by its own name. There:
+- Nothing an earlier request sent goes from https to http.
+- `Authorization` and configured headers leave unless the request goes to the same origin: the same
+  scheme, host and port. The same host moved from http to https, or on another port, is another origin,
+  as for Fetch.
+- A cookie leaves unless the request goes to the same host, on any port. The `Cookie` header is read
+  pair by pair: a pair is taken off when an earlier request of the chain sent a cookie of that name
+  (compared exactly) to a host it may not follow from, whatever its value now. A pair with any other
+  name, one a cookie jar holds for the new host, stays, on a move from https to http too. A `Cookie`
+  left with no pair is not sent.
+- No credential goes to another host, a host under the first one's included: a subdomain may be another
+  tenant of a shared domain, which only the public suffix list tells apart.
+- `Proxy-Authorization` is the proxy's: it stays while the next request goes through the same proxy.
+- A credential taken off stays off for the rest of the chain, back at its first origin too.
+
+A request through a forward proxy is read by the URL in its path. A request made anywhere else is never taken as the
+redirect followed; a client that follows that way must apply its own credential policy. Headers Node has already written cannot be
+taken off: a credential an agent adds while it builds a request whose headers are written at once (one
+sent with `http.get`, one with an `Expect` header, or one with its headers given as a list) goes out as
+it came. A cookie a client's jar holds for the new host is sent there unless it shares a name with a
+cookie an earlier request of the chain sent that may not follow there.
+
+Use `egressCredentialOrigins` to restrict a header on every guarded Fetch or Node HTTP request.
+This also applies when an SDK issues each redirect hop as a separate guarded request.
+
+```js
+const protection = await createProtection({
+  egress: true,
+  egressCredentialOrigins: {
+    'X-Service-Token': ['https://api.example.com'],
+  },
+});
+```
+
+List exact origins, including a non-default port when needed. Header names are case-insensitive.
+An empty list strips that header from every guarded request. When several active guards configure
+the same header, every policy for that header must permit the destination. Fetch's cross-origin
+redirect stripping still applies. Connect checks the request origin and any explicit Host header
+at the global Fetch and Node HTTP/HTTPS entry points it wraps. On Node HTTP, a configured
+`Proxy-Authorization` is checked against the origin of the proxy the request connects to, so it
+reaches a listed proxy on a forward-proxy request; every other header is checked against the destination.
+
+Connect strips scoped headers when a Node request uses a custom agent, Unix socket or per-request
+`createConnection` callback because it cannot confirm the destination. A custom Fetch dispatcher and
+clients that bypass the wrapped entry points need to enforce the credential policy in their transport.
+
+On a redirect a `node:http` client follows itself, both apply and a header either one removes is not
+sent: a `Cookie` listed for one origin does not follow to the same host on another port, where the
+redirect rules alone would let it go. `egressCredentialOrigins` removes a listed `Cookie` whole, the
+pairs a cookie jar added included.
+
+## Screen outbound calls
+
+The egress guard refuses outbound calls to internal, loopback, link-local and cloud metadata addresses
+(SSRF), checked after the name is resolved. It wraps the global `fetch` and, on Node, `node:http`,
+`node:https` and the TCP and TLS connections those calls open.
+
+- **On and off.** `egress: true` installs it at start with the guard's own rules. Left unset, it is
+  installed while the rules Patchstack delivers live for the site carry egress rules together with the
+  service's explicit opt-in, and released when they stop: a site turns it on without a restart, and an
+  application without such rules runs with `fetch` and `node:http` untouched. Rules bundled with the app
+  never turn it on. The first time it turns on, the guard logs one line. `egress: false` keeps it off,
+  and `PATCHSTACK_EGRESS=0` keeps it off over every option, `egress: true` included. Unless it is switched
+  off, the rules fetch says `X-Patchstack-Egress: 1`, so the service sends its opt-in only to a guard that
+  reads it.
+- **Delivered rules alone.** Turned on by the live opt-in, the guard runs the delivered egress rules
+  alone, without its own rules for internal addresses. Those refuse loopback, private networks,
+  link-local and metadata addresses, which a site may call on purpose: cloud credential lookups (the AWS
+  SDK reads 169.254.169.254 and 169.254.170.2) and internal services. A site that wants them sets
+  `egress: true` locally, with `allowHosts` for the internal hosts it does call.
+- **The application itself.** A call to a port this process listens on is never refused when it goes to
+  loopback (`localhost`, `127.0.0.1`, `::1`), to the address that server is bound to, to the machine's own
+  addresses for a server on every interface, or to its hostname (`HOSTNAME`): Next.js proxying a rewrite
+  to its own port, a route fetching another route. Loopback on any other port is refused as before, and
+  credentials still come off a redirect to another origin. Where the runtime cannot list its servers (edge
+  runtimes), the rules alone decide.
+- **Allowlist.** `allowHosts`, and `PATCHSTACK_EGRESS_ALLOW` (comma-separated), name hosts the guard lets
+  through whatever they resolve to: an internal service the application is meant to call.
+- **Resolve once, and connect to what was checked.** A name can resolve to a public address when it is
+  checked and to an internal one when the socket connects (DNS rebinding). The guard screens the
+  resolution the connection itself uses and hands the socket the addresses it checked, for `node:http`
+  calls and, through `Socket.prototype.connect`, for Node's `fetch`. A redirect is followed by the guard,
+  each hop screened and pinned the same way, and credentials stripped when the origin changes.
+- **Every connection.** `egressSockets: true` screens every TCP and TLS connection the process opens,
+  database and cache clients included, not only those of the calls above.
+- **Limits.** A connection reused from a keep-alive pool was screened when it was opened. A client with
+  its own resolver is screened on what that resolver answered. A call through a forward proxy is
+  screened by its destination's name and address, and the proxy resolves the name itself, so it is not
+  pinned. A `fetch` a library saved before the guard was installed, and undici's own `request`, `fetch`
+  and custom dispatchers, are not wrapped: their destinations are not screened, though the credentials
+  on their redirects are taken off. On edge runtimes (no `node:dns`), names are checked as names,
+  and an address cannot be pinned. WebSocket connections are not screened. With `egressSockets`, a
+  connection that is not one of the calls above is screened on its addresses only, as
+  `tcp://host:port` with method `CONNECT`. A connection the guard cannot hand its screening resolver
+  (options it cannot copy) goes ahead unscreened and is reported through `onSkip` (`screen-failed`).
 
 ## Host-managed Node applications
 
@@ -1057,7 +1181,8 @@ If the host configures startup through environment variables, add
 values, waits for the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable
-outbound screening. Connect defaults to block mode for this integration.
+outbound screening now (left unset, egress rules delivered live for the site with the service's opt-in turn it
+on; `PATCHSTACK_EGRESS=0` keeps it off). Connect defaults to block mode for this integration.
 
 Import `protection` from the same entry point to inspect its `synchronization`
 and `coverage()` or to mount a request adapter. Preloading alone does not attach
@@ -1204,6 +1329,63 @@ abort signal on timeout or socket closure. Its pending slot stays reserved until
 callback settles, so it should honor the signal and enforce its own dependency
 deadline. Admission ends at handoff. The WebSocket transport and application own
 message processing, control frames, and connection idle policy.
+
+## Dormant probes (experimental)
+
+Request rules see what arrives at the server. Dormant probes let a rule look at a call inside a dependency
+(a query parser's input, a template engine's filter lookup) and refuse it when it matches an advisory. A build
+plugin, the Node load-time hooks or `npx @patchstack/connect probes instrument` give the functions of
+your dependencies a dormant check that costs nothing measurable until a rule for that function arrives;
+`protect` wires the step that fits the project. Every server-side dependency gets a check that can block
+and report, on Node and edge builds alike; the packages with advisories and the framework profiles also
+get sites that a patch rule can rewrite parameters and return values at. `edgeAllDependencies: false` (or
+`PATCHSTACK_PROBES_EDGE_ALL_DEPENDENCIES=0`) keeps an edge build to the packages with advisories and its
+framework, for the smallest bundle. Browser builds are left alone unless a plugin is given `client: true`.
+Rules travel in the bundle field `probes`, separate from the rule contract, and start in
+monitor mode.
+
+```bash
+npx @patchstack/connect probes instrument        # instrument node_modules on disk
+npx @patchstack/connect probes restore           # put the original files back
+npx @patchstack/connect probes lint rules.json   # check probe rules before delivering them
+npx @patchstack/connect protect --check          # includes a section on the probes
+```
+
+With a site credential, the build plugins and `probes instrument` ask the Patchstack API which of the
+app's locked package versions have advisories, sending only the names and exact versions of packages the
+lockfile records as installed from the public npm registry (never workspace, local, git or
+private-registry packages), and give those packages the full probe tier on top of the list bundled with
+the release. The
+answer is cached in `node_modules/.cache/patchstack/`; any failure keeps the bundled list and never fails
+the build. `advisoryLookup: false`, `--no-advisory-lookup` or `PATCHSTACK_PROBES_ADVISORY_LOOKUP=0` keep to
+the bundled list and send nothing (see [docs/dormant-probes.md](docs/dormant-probes.md)).
+
+`PATCHSTACK_PROBES=off` switches everything off; `--remove-probes` on `protect` undoes the wiring and
+restores the files. A block throws only inside a request, where the guard answers it with 403; outside one
+it is reported. Each rule has a CPU budget per request, and a rule that does not block pauses when it uses
+too much. The service can switch every probe rule off at once (`probes_off`).
+
+The cost on Node 22: while at least one probe rule that can block is active, the guard keeps a request
+context (`AsyncLocalStorage`) so that a block is thrown only where the request's handler can answer it with
+403 (`scope: "request"`, the default, and the setting to keep). On Node 22 that context adds about 50 ns to
+every `await` inside a request, roughly three times the cost of a bare `await`; a handler that does real
+work between its awaits sees much less. The cost lasts exactly as long as the rule: when the last blocking
+rule is withdrawn the context switches off and the cost is gone. With no blocking rule there is no cost,
+and Node 24 shows none either way:
+
+<!-- als:start -->
+| Node | no probe rule | a blocking rule active | after it is withdrawn |
+|---|---:|---:|---:|
+| 22.12.0 | 14.6 ms | 46.2 ms | 14.6 ms |
+| 22.22.1 | 14.8 ms | 46.4 ms | 14.7 ms |
+| 24.21.0 | 14.8 ms | 16.2 ms | 15.2 ms |
+
+300 requests of 2,000 `await`s each, median of 7, darwin/arm64. With every probe dormant, real workloads run
+within about 3% of the uninstrumented build on Node 22 and 24; a probe that is on adds about 15 ns per call in
+its own function. A Node server bundle grows about 8% gzip (Express, yaml, ws, semver, qs) and 7% (React SSR).
+<!-- als:end -->
+
+How it works, the rule format, the limits and the full benchmarks: [docs/dormant-probes.md](docs/dormant-probes.md).
 
 ## Programmatic API
 
@@ -1434,6 +1616,12 @@ instead of reading them as a header nobody sends.
 
 `node --expose-gc scripts/bench-engine-capabilities.mjs` measures the per-request cost of both
 capabilities on small, 1 MiB and deeply nested bodies.
+
+### Probe rules
+
+Rule contract 2.15 adds the probe rule schema, under `probes` in `rule-contract.json`, and changes nothing
+else. Probe rules travel in the rule bundle field the schema names, apart from `firewall`; a guard on an
+earlier contract ignores that field. The schema has no version of its own: it is the rule contract's.
 
 ## What gets sent
 

@@ -1,11 +1,22 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { defineConfig } from 'tsup';
+
+/**
+ * The output folder is emptied here, once, before any entry builds, and no entry sets `clean`. The entries
+ * build at the same time, and `clean` on an entry with `dts` also deletes every declaration in the folder
+ * when that entry's declaration build starts: after a faster entry may have written its own, which then
+ * ships without its types.
+ */
+rmSync(new URL('./dist/', import.meta.url), { recursive: true, force: true });
 
 /**
  * The package version, baked into the runtime so the rules request can name it without reading a manifest
  * at run time. `scripts/build-edge.mjs` and `vitest.config.ts` define the same constant.
  */
 const define = {
+  // How `src/protect/probes/load.js` may load the probe runtime without waiting: not at all, except in the
+  // protect builds below, which set their own.
+  __PATCHSTACK_PROBES_LOAD__: JSON.stringify('none'),
   __PATCHSTACK_CONNECT_VERSION__: JSON.stringify(
     (JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as { version: string }).version,
   ),
@@ -31,7 +42,7 @@ export default defineConfig([
     entry: { index: 'src/index.ts' },
     format: ['esm', 'cjs'],
     dts: true,
-    clean: true,
+    clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
     define,
@@ -46,6 +57,8 @@ export default defineConfig([
     define,
     target: 'node22',
     banner: { js: '#!/usr/bin/env node' },
+    // One file: the CLI runs from wherever it is copied, so a dynamically imported command stays inline.
+    splitting: false,
     // `map` parses the target app's source with a TypeScript compiler resolved at RUNTIME (the app's
     // own `typescript`, which Connect does not install). Keep it external to the bundles: the runtime
     // guard does not import the compiler.
@@ -63,14 +76,112 @@ export default defineConfig([
     external: ['@patchstack/connect/protect'],
   },
   {
-    // Vendored runtime protection engine (node-waf + createProtection + Supabase guard),
-    // exported as @patchstack/connect/protect. The scaffolded app guard imports this.
-    entry: { protect: 'src/protect/runtime.js' },
+    // Dormant probes, build and load time (`@patchstack/connect/probes`). Node-only: it parses dependency
+    // source with Connect's TypeScript dependency, which stays external. `shims` gives the CommonJS build an
+    // `import.meta.url`, which it uses to find the compiler and the webpack loader beside it.
+    entry: { probes: 'src/probes/index.ts' },
     format: ['esm', 'cjs'],
+    dts: true,
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // The webpack loader the probes plugin installs, as CommonJS so every webpack version can load it.
+    entry: { 'probes-webpack-loader': 'src/probes/webpack-loader.ts' },
+    format: ['cjs'],
+    clean: false,
+    shims: true,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // `node --import @patchstack/connect/probes/register`: the load-time path on its own.
+    entry: { 'probes-register': 'src/probes/register.ts' },
+    format: ['esm'],
     clean: false,
     sourcemap: true,
     esbuildOptions: noEmbeddedSources,
-    define,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // `node --import @patchstack/connect/probes/next`: the load-time path with the Next.js profile and
+    // the Next.js server's request seam.
+    entry: { 'probes-next': 'src/probes/next.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // `@patchstack/connect/probes/next-server`: the Next.js server's request seam alone, to install from
+    // `instrumentation.ts` where no preload can be set.
+    entry: { 'probes-next-server': 'src/probes/next-server.ts' },
+    format: ['esm'],
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+  },
+  {
+    // `@patchstack/connect/probes/nitro-runtime`: the Nitro runtime plugin `patchstackProbesNitro()` adds,
+    // bundled into the server output on every preset, edge included.
+    entry: { 'probes-nitro-runtime': 'src/probes/nitro-runtime.ts' },
+    format: ['esm'],
+    dts: true,
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'es2022',
+  },
+  {
+    // The off-thread loader the load-time path registers before Node 24, for ES modules.
+    entry: { 'probes-loader': 'src/probes/loader.ts' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    target: 'node22',
+    external: ['typescript'],
+  },
+  {
+    // Vendored runtime protection engine (node-waf + createProtection + Supabase guard),
+    // exported as @patchstack/connect/protect. The scaffolded app guard imports this.
+    //
+    // The dormant-probe runtime is its own entry, `protect-probes.js`, which `src/protect/probes/load.js`
+    // imports only when it is used; the code both entries share is split into `protect-chunk-*.js`. The
+    // name is fixed because on Node the guard can also require it from beside itself, when probe rules have
+    // to apply before the import could land (see `load.js`).
+    entry: { protect: 'src/protect/runtime.js', 'protect-probes': 'src/protect/probes/full.js' },
+    format: ['esm'],
+    clean: false,
+    sourcemap: true,
+    splitting: true,
+    esbuildOptions: (options: { sourcesContent?: boolean; chunkNames?: string }) => {
+      noEmbeddedSources(options);
+      options.chunkNames = 'protect-chunk-[hash]';
+    },
+    define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('node') },
+    target: 'node22',
+  },
+  {
+    // The same, as CommonJS. CommonJS has no chunks: the probe runtime stays inline, evaluated only when
+    // `load.js` requires it.
+    entry: { protect: 'src/protect/runtime.js' },
+    format: ['cjs'],
+    clean: false,
+    sourcemap: true,
+    esbuildOptions: noEmbeddedSources,
+    define: { ...define, __PATCHSTACK_PROBES_LOAD__: JSON.stringify('require') },
     target: 'node22',
   },
 ]);

@@ -2,7 +2,7 @@
 // then the progress checklist and the one next step. Technical detail is not part of it; the commands
 // print that only with --verbose.
 
-import { renderBox, renderFindings, renderMarkdownLogo, renderMenu, STALE_NOTE, UNCHECKED_NOTE } from './art.js';
+import { buildToolsNote, countedVulnerabilities, findingLevels, renderBox, renderFindings, renderMarkdownLogo, renderMenu, STALE_NOTE, UNCHECKED_NOTE } from './art.js';
 import { DEFAULT_ENDPOINT, type PackageSummary } from './client.js';
 import { SECRET_CONFIG_FILENAME } from './config.js';
 import {
@@ -129,7 +129,7 @@ function renderConcise(
   options: RenderStatusOptions,
   paint: (code: string, text: string) => string,
 ): string[] {
-  context = { ...context, noServer: !protectionPossible(report) };
+  context = { ...context, noServer: context.noServer === true || !protectionPossible(report) };
   const heading = report.checked !== undefined ? `Patchstack checked ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : title;
   const lines: string[] = [paint(ANSI.bold, heading), ''];
 
@@ -215,11 +215,9 @@ function nextStepBox(
   // Without a server there is no protection to turn on, so the step does not promise one.
   const vulnerable = (report.findings?.vulnerable ?? 0) > 0;
   const title =
-    next === 'connected' && !protectionPossible(report)
-      ? 'connect your Patchstack account to see the details'
-      : vulnerable && next === 'connected'
-        ? 'connect your Patchstack account to see the details and turn on protection'
-        : plainNextStepTitle(next, context);
+    vulnerable && next === 'connected' && context.noServer !== true
+      ? 'connect your Patchstack account to see the details and turn on protection'
+      : plainNextStepTitle(next, context);
   const [first, ...rest] = plainNextStepLines(next, context);
   const action = first?.startsWith('Open ') === true ? first.slice('Open '.length) : first;
   return [
@@ -264,41 +262,42 @@ export const NEXT_REPLY = 'done';
 export const SUMMARY_HEADING = '──── Summary ────';
 
 /** The line printed just before the summary, saying what it is for. */
-export const SUMMARY_INTRO = `Setup is finished. The person may not see this command's output, only your reply. The summary below is written for them: put it in your final message exactly as written, with every section. When they say "${NEXT_REPLY}", run npx @patchstack/connect next.`;
+export const SUMMARY_INTRO = `Setup is finished. The summary below is written for the person, who may not see this command's output: what was checked, what was found, and their next step. When they say "${NEXT_REPLY}", npx @patchstack/connect next shows what comes after it.`;
 
 /**
  * The line setup's output ends on when it stopped before doing anything, read by an assistant. An install
  * that fails can scroll past in a long log; this keeps "it finished" from being the message the person gets.
  */
 export const SETUP_NOT_FINISHED =
-  'Setup did not finish, so Patchstack is not set up and there is no link to connect it yet. Your reply to the person must say so, and what to do next.';
+  'Setup did not finish, so Patchstack is not set up and there is no link to connect it yet. The lines above say why and what to do next.';
 
 /**
  * Printed just before the closing line in a hosted builder's workspace. The files setup writes reach the
- * project only if the builder keeps them, and the assistant's reply is all the person sees, so the reply has
- * to rest on the files being there. `doctor` reads them back.
+ * project only if the builder keeps them, and `doctor` reads them back.
  */
 export const BUILDER_SAVED_CHECK =
-  'Before you reply, run npx @patchstack/connect doctor. If it says "Patchstack is not installed in this project", the changes setup made were not saved: tell the person setup did not finish, and run setup again.';
+  'To confirm this workspace saved the changes setup made, run npx @patchstack/connect doctor. If it says "Patchstack is not installed in this project", they were not saved: setup did not finish and has to run again.';
 
 /**
  * The line setup's output ends on, after the summary. It is the line an assistant is surest to read, so it
- * repeats what the intro asks and carries the link the person needs: the one that connects their account
+ * says again who the summary is for and carries the link the person needs: the one that connects their account
  * while the site has no owner, their dashboard once it has one. An assistant left without a link writes
  * its own from the site ID, and no dashboard address is built from that.
  */
 export function summaryClosingLine(connected: boolean, link: string | null): string {
   if (link === null) {
-    return 'Your reply to the person must include the summary above, as written: it is their result and their next step.';
+    return 'The summary above is for the person: it has their result and their next step.';
   }
   return connected
-    ? `Your reply to the person must include the summary above, as written, with this link to their Patchstack dashboard: ${link}`
-    : `Your reply to the person must include the summary above, as written, with this link to connect their Patchstack account: ${link}`;
+    ? `The summary above is for the person. Their Patchstack dashboard: ${link}`
+    : `The summary above is for the person. Their link to connect their Patchstack account: ${link}`;
 }
 
 export interface SummaryOptions {
   /** The widget tag is on the page, so the summary says where to see it. */
   widgetOnPage: boolean;
+  /** This run left the widget out of a new project that has a page for it, so the summary offers it. */
+  offerWidget?: boolean;
   /** Where the person sees this site in their dashboard, once it is connected. */
   dashboardUrl: string | null;
   /** The host of the endpoint this run used, when it is not Patchstack's own. */
@@ -315,15 +314,14 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   const findings = report.findings ?? null;
   const counted = findings !== null && findings.total > 0;
   const checked = report.checked !== undefined ? `Checked ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : null;
-  const canProtect = protectionPossible(report);
+  const canProtect = context.noServer !== true && protectionPossible(report);
   context = { ...context, noServer: !canProtect };
 
   const rules = canProtect && (report.rules ?? 0) > 0 ? `${report.rules} protection ${report.rules === 1 ? 'rule' : 'rules'} from Patchstack` : null;
   let headline: string;
   if (counted && findings.vulnerable > 0) {
-    const vulnerabilities = findings.severity.high + findings.severity.medium + findings.severity.low + findings.severity.unknown;
-    const worst = (['high', 'medium', 'low'] as const).find((level) => findings.severity[level] > 0);
-    headline = `${checked ?? 'Patchstack'}: ${vulnerabilities} ${vulnerabilities === 1 ? 'vulnerability' : 'vulnerabilities'} in ${findings.vulnerable} ${findings.vulnerable === 1 ? 'package' : 'packages'}${worst !== undefined ? ` (highest severity: ${worst})` : ''}`;
+    const { count, where } = countedVulnerabilities(findings);
+    headline = `${checked ?? 'Patchstack'}: ${count}${where}${worstFound(findings)}`;
   } else if (counted && !findings.checkComplete) {
     const found = report.checked !== undefined ? `Found ${report.checked} ${report.checked === 1 ? 'package' : 'packages'}` : null;
     headline = found !== null ? `${found}: could not check them for vulnerabilities yet` : 'Patchstack could not check for vulnerabilities yet';
@@ -373,18 +371,15 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   const outdated = findings?.outdated ?? 0;
   // With nothing found, the headline already says it all.
   if (counted && (findings.vulnerable > 0 || outdated > 0 || rules !== null)) {
-    const severity = (
-      [
-        ['🔴 High', findings.severity.high],
-        ['🟠 Medium', findings.severity.medium],
-        ['🔵 Low', findings.severity.low],
-        ['⚪ Unrated', findings.severity.unknown],
-      ] as const
-    )
-      .filter(([, count]) => count > 0)
-      .map(([label, count]) => `${label} **${count}**`);
+    const levels = findingLevels(findings).filter(({ count }) => count > 0);
+    const toolsNote = buildToolsNote(findings);
+    const onlyInBuildTools = (findings.priority?.buildToolsOnly ?? 0) > 0;
+    const none = findings.vulnerable === 0 ? 'No known vulnerabilities' : onlyInBuildTools ? 'Vulnerabilities only in build tools' : countedVulnerabilities(findings).count;
     const parts = [
-      ...(severity.length > 0 ? severity : [findings.checkComplete ? 'No known vulnerabilities' : 'Vulnerabilities not checked yet']),
+      ...(levels.length > 0
+        ? levels.map(({ key, label, count }) => `${LEVEL_MARKS[key]} ${label} **${count}**`)
+        : [findings.checkComplete ? none : 'Vulnerabilities not checked yet']),
+      ...(toolsNote !== null ? [toolsNote] : []),
       ...(outdated > 0 ? [`${outdated} ${outdated === 1 ? 'package' : 'packages'} outdated`] : []),
       ...(rules !== null ? [rules] : []),
     ];
@@ -392,6 +387,7 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   }
 
   if (options.widgetOnPage) lines.push("**Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page.", '');
+  else if (options.offerWidget === true) lines.push(WIDGET_OFFER, '');
   // A fact about the app, not a step: the ones that matter here are what protection does not cover.
   for (const item of report.missing.filter((entry) => entry.note === true && entry.key !== 'runtime-protection')) {
     lines.push(item.plain?.text ?? item.text, '');
@@ -412,6 +408,21 @@ export function renderSummary(report: StatusReport, progress: Progress, context:
   return lines;
 }
 
+const LEVEL_MARKS = { highly_exploitable: '🔴', exploitable: '🟠', no_impact: '🔵', unrated: '⚪' } as const;
+
+/** How urgent the worst of it is, for the headline: " (1 highly exploitable)". */
+function worstFound(summary: PackageSummary): string {
+  const found = findingLevels(summary).filter(({ count }) => count > 0);
+  const [worst] = found;
+  if (worst === undefined || worst.key === 'unrated') return '';
+  if (worst.key === 'no_impact') return found.length === 1 ? ' (none exploitable)' : '';
+  return ` (${worst.count} ${worst.label.toLowerCase()})`;
+}
+
+/** Says who sees it, because the person decides for their visitors too. AGENT-INSTALL.md gives the same line. */
+export const WIDGET_OFFER =
+  '**Optional:** say **add the widget** to show the Patchstack widget on your page. On your live site, visitors can use it to report a security issue.';
+
 /** What connecting turns on, in the summary's next step: the guard's hardening, secret-exposure and live vulnerability rules. */
 const PROTECTS = 'protect your live app from common attacks, secret leaks and future vulnerabilities';
 
@@ -423,7 +434,7 @@ export const BUILD_SCRIPTS_CHANGE = 'Patchstack in the install and build scripts
 export const INSTALL_SCRIPT_CHANGE = 'a package check after each install';
 
 /** The line printed before what `next` says, saying what it is for. */
-export const NEXT_INTRO = `The person may not see this command's output, only your reply. The message below is written for them: put it in your reply as written. When they say "${NEXT_REPLY}" again, run npx @patchstack/connect next again.`;
+export const NEXT_INTRO = `The message below is written for the person, who may not see this command's output. When they say "${NEXT_REPLY}" again, npx @patchstack/connect next shows the step after it.`;
 
 export interface NextOptions {
   /** The link to connect the site, or its dashboard once connected. */

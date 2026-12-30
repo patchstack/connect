@@ -26,6 +26,16 @@ describe('findBlockingCsp', () => {
     `<html><head>${head}</head><body><script src="https://cdn.patchstack.com/patchstack-widget.js" data-site-uuid="x"></script></body></html>`;
   const allowing = "script-src 'self' https://cdn.patchstack.com; connect-src 'self' https://api.patchstack.com";
 
+  it('asks for the API origin the tag names, and accepts a policy that lists it', () => {
+    const origin = 'http://127.0.0.1:47123';
+    expect(widgetCspHint({ source: 'index.html', helmet: false }, origin).join('\n')).toContain(`connect-src 'self' ${origin}`);
+
+    const policy = (api: string) => `<meta http-equiv="Content-Security-Policy" content="script-src https://cdn.patchstack.com; connect-src ${api}">`;
+    const dir = app({ 'index.html': page(policy(origin)) });
+    expect(findBlockingCsp(dir, 'index.html', origin)).toBeNull();
+    expect(findBlockingCsp(app({ 'index.html': page(policy('https://api.patchstack.com')) }), 'index.html', origin)).not.toBeNull();
+  });
+
   it('finds helmet among the dependencies', () => {
     const dir = app({
       'package.json': JSON.stringify({ dependencies: { express: '^5.0.0', helmet: '^8.0.0' } }),

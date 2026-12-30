@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { installEgressGuard, screenResolved } from '../../src/protect/egress.js';
+import { installEgressGuard } from '../../src/protect/egress.js';
+import { screenResolved } from '../../src/protect/egress-node.js';
 
 // A hostname that passes the name check but resolves to an internal/metadata IP must be blocked
 // (DNS rebinding). We inject a fake resolver so the tests are deterministic — no real DNS.

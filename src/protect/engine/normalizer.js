@@ -220,7 +220,8 @@ export function decodeQueryPlus(target) {
 }
 
 export function htmlEntityDecode(value) {
-    if (typeof value !== 'string') {
+    // Every reference starts with `&`: without one there is nothing to decode.
+    if (typeof value !== 'string' || !value.includes('&')) {
         return value;
     }
 

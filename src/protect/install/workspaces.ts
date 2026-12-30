@@ -2,38 +2,34 @@
 // framework app lives in a package (e.g. `apps/web`), while the prompt — and so the setup — runs at the
 // root. The root is not the app, so no adapter matches there; the guard has to be wired where the app is.
 //
-// This resolves the workspace package directories declared in the root `package.json`, so the orchestrator
-// can look for an app in each. Dependency-free and best-effort: a repo it cannot read simply has none.
+// This resolves the workspace package directories a root declares (its `package.json` and its
+// pnpm-workspace.yaml), so the orchestrator can look for an app in each. Best-effort: a repo it cannot read
+// simply has none.
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
+
+import { isWorkspaceMember, pnpmPackages, workspacePatterns } from '../../workspace-patterns.js';
 
 /**
- * The directories of the packages a root `package.json` declares as workspaces.
+ * The directories of the packages a workspace root `cwd` declares: those its `package.json` lists in
+ * `workspaces` (a bare array, or `{ workspaces: { packages: [...] } }`) and those its pnpm-workspace.yaml
+ * lists under `packages:`. This is the one list of members: setup, wiring and removing the guard and
+ * probes, the workspace reconcile and installer cleanup all read it, so they always see the same packages.
  *
- * Handles the two shapes npm/yarn/pnpm-via-package.json use — a bare `workspaces` array and the
- * `{ workspaces: { packages: [...] } }` object — and the patterns that actually appear in builder output:
- * an exact path (`apps/web`) and a single trailing wildcard (`apps/*`, `packages/*`). A deeper glob
- * (`packages/**`) is skipped rather than mis-expanded; it does not occur in the shapes this targets, and
- * guessing at it would wire the wrong directory.
- *
- * Only directories that themselves contain a `package.json` are returned — an empty or stray folder under
- * `apps/` is not a package.
+ * Patterns are matched as the lockfile reader matches them (`*` within a segment, `**` across segments,
+ * never into `node_modules` or a dot folder), and each source keeps its own `!` exclusions: a negation in
+ * pnpm-workspace.yaml does not take out what package.json lists. Only directories that themselves contain
+ * a `package.json` are returned — an empty or stray folder under `apps/` is not a package.
  */
 export function workspacePackageDirs(cwd: string): string[] {
-  let patterns: unknown;
-  try {
-    const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as {
-      workspaces?: unknown;
-    };
-    patterns = Array.isArray(pkg.workspaces)
-      ? pkg.workspaces
-      : (pkg.workspaces as { packages?: unknown } | undefined)?.packages;
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(patterns)) return [];
+  const dirs = new Set<string>();
+  for (const patterns of [manifestPatterns(cwd), pnpmPatterns(cwd)]) for (const dir of declaredDirs(cwd, patterns)) dirs.add(dir);
+  return [...dirs];
+}
 
+/** The folders one list of workspace patterns declares under `cwd`. */
+function declaredDirs(cwd: string, patterns: string[]): string[] {
   const isPackageDir = (dir: string): boolean => {
     try {
       return lstatSync(dir).isDirectory() && existsSync(join(dir, 'package.json'));
@@ -44,28 +40,64 @@ export function workspacePackageDirs(cwd: string): string[] {
 
   const dirs = new Set<string>();
   for (const pattern of patterns) {
-    if (typeof pattern !== 'string' || pattern === '') continue;
-
-    if (pattern.endsWith('/*')) {
-      const base = join(cwd, pattern.slice(0, -2));
-      let entries: string[];
-      try {
-        entries = readdirSync(base);
-      } catch {
-        continue;
-      }
-      for (const name of entries) {
-        if (name.startsWith('.')) continue;
-        const dir = join(base, name);
-        if (isPackageDir(dir)) dirs.add(dir);
-      }
-    } else if (!pattern.includes('*')) {
-      const dir = join(cwd, pattern);
-      if (isPackageDir(dir)) dirs.add(dir);
+    if (pattern.startsWith('!')) continue;
+    const parts = pattern.split(/[\\/]/).filter((part) => part !== '' && part !== '.');
+    if (parts.includes('..')) continue;
+    for (const dir of candidateDirs(cwd, parts)) {
+      const member = relative(cwd, dir).replace(/\\/g, '/');
+      if (isWorkspaceMember(patterns, member) && isPackageDir(dir)) dirs.add(dir);
     }
   }
 
   return [...dirs];
+}
+
+/** The `workspaces` patterns of the `package.json` in `cwd`, in either shape. */
+function manifestPatterns(cwd: string): string[] {
+  try {
+    const pkg = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { workspaces?: unknown };
+    const list = Array.isArray(pkg.workspaces) ? pkg.workspaces : (pkg.workspaces as { packages?: unknown } | undefined)?.packages;
+    return Array.isArray(list) ? list.filter((item): item is string => typeof item === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** The `packages:` patterns of the pnpm-workspace.yaml in `cwd`. */
+function pnpmPatterns(cwd: string): string[] {
+  try {
+    return pnpmPackages(readFileSync(join(cwd, 'pnpm-workspace.yaml'), 'utf8'));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The directories a pattern could name: every child for a segment with `*`, any depth (bounded) for `**`.
+ * Installed packages and hidden directories are never searched.
+ */
+function candidateDirs(base: string, parts: string[], depth = 0): string[] {
+  const [part, ...rest] = parts;
+  if (part === undefined) return [base];
+  if (!part.includes('*')) return candidateDirs(join(base, part), rest, depth);
+
+  let children: string[] = [];
+  try {
+    children = readdirSync(base, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules')
+      .map((entry) => join(base, entry.name));
+  } catch {
+    // Not a directory that can be listed: nothing below it matches.
+  }
+  if (part !== '**') return children.flatMap((child) => candidateDirs(child, rest, depth));
+
+  const deeper = depth < 8 ? children.flatMap((child) => candidateDirs(child, parts, depth + 1)) : [];
+  return [...candidateDirs(base, rest, depth), ...deeper];
+}
+
+/** Whether `cwd` is the root of a pnpm workspace, where `pnpm add` needs `--workspace-root`. */
+export function isPnpmWorkspaceRoot(cwd: string): boolean {
+  return existsSync(join(cwd, 'pnpm-workspace.yaml')) && (workspacePatterns(cwd)?.length ?? 0) > 0;
 }
 
 /**

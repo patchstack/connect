@@ -11,8 +11,9 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { fetchSiteStatus, reconnectedElsewhereMessage } from './client.js';
 import { pulseFetch } from './pulse-token.js';
-import type { Config } from './types.js';
+import { PatchstackError, type Config } from './types.js';
 import { readBoundedJson } from './bounded-response.js';
 import { assertConnectableEndpoint, isCredential, safeDisplayString, safeRemoteUrl } from './endpoint-policy.js';
 
@@ -204,13 +205,14 @@ export async function requestDeviceCode(
       },
       fetchImpl,
     );
-  } catch {
-    return { status: 'failed', message: 'Could not start the request.' };
+  } catch (err) {
+    return { status: 'failed', message: err instanceof PatchstackError ? err.message : 'Could not start the request.' };
   }
 
   if (started.status === 409) return { status: 'conflict', message: conflictMessage };
   if (started.status === 404) {
-    return { status: 'not-found', message: 'Patchstack does not recognise this site UUID.' };
+    const reconnected = (await fetchSiteStatus(config)) === 'reconnected';
+    return { status: 'not-found', message: reconnected ? reconnectedElsewhereMessage(config) : 'Patchstack does not recognise this site UUID.' };
   }
   if (!started.ok) {
     return { status: 'failed', message: `Could not start the request (HTTP ${started.status}).` };

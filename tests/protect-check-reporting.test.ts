@@ -194,16 +194,51 @@ describe('what it refuses to answer', () => {
     expect(checks.some((c) => c.label.includes('enrolled'))).toBe(true);
   });
 
-  it('leaves delivery health out of `protect --check` on a static site, and keeps it on a server app', () => {
+  it('leaves detection reporting and delivery health out on a static site, and keeps them on a server app', () => {
     const staticDir = project({ siteUuid: UUID });
     writeFileSync(join(staticDir, 'package.json'), JSON.stringify({ name: 'app', devDependencies: { '@11ty/eleventy': '^3.0.0' } }));
     const staticReport = runVerify(staticDir);
     expect(staticReport.applicable).toBe(false);
     expect(staticReport.checks.some((c) => c.label.includes('delivery health'))).toBe(false);
+    expect(staticReport.checks.some((c) => c.label.startsWith('detection reporting'))).toBe(false);
 
     const serverDir = project({ siteUuid: UUID });
     writeFileSync(join(serverDir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '^4.19.0' } }));
-    expect(runVerify(serverDir).checks.some((c) => c.label.includes('delivery health'))).toBe(true);
+    const serverChecks = runVerify(serverDir).checks;
+    expect(serverChecks.some((c) => c.label.includes('delivery health'))).toBe(true);
+    expect(serverChecks.some((c) => c.label.startsWith('detection reporting'))).toBe(true);
+  });
+
+  it('says nothing about detection reporting on an app with no server, whatever the environment holds', () => {
+    const envs: Array<Record<string, string>> = [
+      {},
+      withCredential,
+      { ...withCredential, PATCHSTACK_REPORT_DETECTIONS: '0' },
+    ];
+    const dir = project({ siteUuid: UUID });
+    writeFileSync(join(dir, '.env'), 'PATCHSTACK_API_KEY=example-not-a-key\n');
+
+    for (const env of envs) {
+      const checks = reportingChecks(dir, env, { hasGuard: false });
+      expect(checks.map((c) => c.label)).toEqual(['this app is enrolled (a site identity is recorded)']);
+    }
+  });
+
+  it('does not describe a guard when an app with no server is not enrolled', () => {
+    for (const dir of [project(), project({ siteUuid: 'nope' })]) {
+      const enrolled = find(reportingChecks(dir, {}, { hasGuard: false }), 'enrolled');
+      expect(enrolled.ok).toBe(false);
+      expect(enrolled.hint).not.toContain('guard');
+      expect(find(reportingChecks(dir, {}), 'enrolled').hint).toContain('guard');
+    }
+  });
+
+  it('keeps detection reporting on an app whose server cannot be ruled out', () => {
+    const dir = project({ siteUuid: UUID });
+    const report = runVerify(dir);
+
+    expect(report.applicable).toBe(true);
+    expect(report.checks.some((c) => c.label.startsWith('detection reporting'))).toBe(true);
   });
 
   it('marks every question it cannot answer, rather than omitting it', () => {

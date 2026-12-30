@@ -1,5 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,11 +17,18 @@ it.each([ts.ModuleResolutionKind.Node10, ts.ModuleResolutionKind.Bundler])(
     for (const [specifier, declaration] of [
       ['@patchstack/connect/protect', 'protect.d.ts'],
       ['@patchstack/connect', 'index.d.ts'],
+      // The installer writes imports of these into an app (Next.js's instrumentation.ts, Nitro's plugins).
+      ['@patchstack/connect/probes/next-server', 'probes-next-server.d.ts'],
+      ['@patchstack/connect/probes/nitro-runtime', 'probes-nitro-runtime.d.ts'],
     ]) {
+      // The resolution's own trace goes into the failure message, with whether the declaration was there.
+      const trace: string[] = [];
       const found = ts.resolveModuleName(specifier!, join(dir, 'consumer.ts'), {
-        module: ts.ModuleKind.ESNext, moduleResolution: resolution,
-      }, ts.sys).resolvedModule;
-      expect(found?.resolvedFileName.replace(/\\/g, '/')).toMatch(new RegExp(`/dist/${declaration!.replaceAll('.', '\\.')}$`));
+        module: ts.ModuleKind.ESNext, moduleResolution: resolution, traceResolution: true,
+      }, { ...ts.sys, trace: (line: string) => trace.push(line) }).resolvedModule;
+      const expected = fileURLToPath(new URL(`../../dist/${declaration}`, import.meta.url));
+      expect(found?.resolvedFileName.replace(/\\/g, '/'), `${specifier}: ${expected} ${existsSync(expected) ? 'exists' : 'is missing'}\n${trace.join('\n')}`)
+        .toMatch(new RegExp(`/dist/${declaration!.replaceAll('.', '\\.')}$`));
     }
   },
 );
@@ -172,5 +179,25 @@ it('typechecks the redirect policy and output projection through both package ex
     noEmit: true,
   });
   const diagnostics = ts.getPreEmitDiagnostics(program);
+  expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'))).toEqual([]);
+});
+
+it('declares the protection types without errors, with library checking on', () => {
+  // The consumer tests above skip library checking; a consumer that does not reads every declaration in
+  // protect.d.ts, so a name exported twice or a module with no types fails its build.
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const file = join(root, 'src', 'protect', 'protect.d.ts');
+  const program = ts.createProgram([file], {
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    target: ts.ScriptTarget.ES2022,
+    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+    types: ['node'],
+    typeRoots: [join(root, 'node_modules', '@types')],
+    strict: true,
+    noEmit: true,
+  });
+  const source = program.getSourceFile(file)!;
+  const diagnostics = [...program.getSyntacticDiagnostics(source), ...program.getSemanticDiagnostics(source)];
   expect(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n'))).toEqual([]);
 });

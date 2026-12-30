@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeAll } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { describe, it, expect, beforeAll, vi } from 'vitest';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
 
 // A REAL edge build test. The source-level "no static node import" check (edge-safe.test.ts) is
@@ -37,11 +37,22 @@ describe('edge bundle', () => {
     expect(ok).toBe(true);
   }, 60_000);
 
-  it('contains no Node builtin import at all (static or dynamic)', () => {
-    const src = readFileSync(EDGE, 'utf8');
+  it('contains no Node builtin import at all (static or dynamic), in the artifact or its chunks', () => {
+    const chunks = readdirSync(root + 'dist').filter((f) => /^protect-edge-chunk-[^.]+\.js$/.test(f));
+    // The probe runtime is in a chunk of its own, imported only when it is used.
+    expect(chunks.length).toBeGreaterThan(0);
+    const src = [EDGE, ...chunks.map((f) => root + 'dist/' + f)].map((f) => readFileSync(f, 'utf8')).join('\n');
     const refs = src.match(/(?:^|[\s(])(?:import|require)\s*\(?\s*["'](?:node:)?(?:fs|fs\/promises|path|os|dns|net|crypto|child_process|worker_threads|module|zlib)["']/gm);
     expect(refs ?? []).toEqual([]);
     expect(src).not.toMatch(/process\.(?:cwd|platform)\b/);
+  });
+
+  it('leaves the egress guard\'s Node surfaces out of the edge build', () => {
+    // Defined only by `egress-node.js`, which patches node:http, node:https and node:net: the edge build
+    // stubs it, in the artifact and in every chunk.
+    const MARK = 'function patchHttpModule(';
+    const files = ['protect.edge.js', ...readdirSync(root + 'dist').filter((f) => /^protect-edge-chunk-[^.]+\.js$/.test(f))];
+    for (const file of files) expect(readFileSync(root + 'dist/' + file, 'utf8')).not.toContain(MARK);
   });
 
   it('reads globals Next.js does not list for its Edge Runtime off globalThis, not as free identifiers', () => {
@@ -130,6 +141,43 @@ describe('edge bundle', () => {
       new Request('https://app.test/x', { method: 'POST', headers: { 'content-type': 'application/json' }, body });
     expect((await p.fetch(() => new Response('ok'))(post('{"__proto__":{"x":1}}'))).status).toBe(403);
     expect((await p.fetch(() => new Response('ok'))(post('{"a":1}'))).status).toBe(200);
+  }, 60_000);
+
+  it('starts where there is no process global, as on a Worker without nodejs_compat', () => {
+    const script = `
+      const exit = process.exit.bind(process);
+      const target = process.argv[1];
+      delete globalThis.process;
+      globalThis.fetch = async () => new Response('{}', { status: 503 });
+      const { createProtection } = await import(target);
+      const p = await createProtection({ siteUuid: '00000000-0000-4000-8000-000000000000', apiKey: 'k', reportManifest: false, refreshMs: 0, onError: () => {} });
+      const res = await p.fetch(() => new Response('ok'))(new Request('https://app.test/'));
+      console.log('status ' + res.status);
+      exit(0);
+    `;
+    const env = { ...process.env };
+    for (const name of Object.keys(env)) if (name.startsWith('PATCHSTACK_')) delete env[name];
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script, EDGE], { encoding: 'utf8', env, timeout: 30_000 });
+    expect(run.stderr).not.toMatch(/process is not defined/);
+    expect(run.stdout.trim()).toBe('status 200');
+  }, 60_000);
+
+  it('starts with a cacheDir where every Node-only import is an empty module, as esbuild before 0.28.2 bundles it', async () => {
+    // Such a bundler throws only on the first import of a module that throws, and hands back an empty module
+    // after: the stand-in exports nothing on every import, and each import site checks for what it needs.
+    expect(Object.keys(await import('../../src/protect/node-only.edge.js'))).toEqual(['available']);
+    vi.stubGlobal('fetch', async () => new Response('{}', { status: 503 }));
+    try {
+      const { createProtection } = await import(EDGE);
+      const p: any = await createProtection({
+        siteUuid: '00000000-0000-4000-8000-000000000000', apiKey: 'k', cacheDir: '/tmp/ignored-on-edge',
+        reportManifest: false, refreshMs: 0, onError: () => {},
+      });
+      expect((await p.fetch(() => new Response('ok'))(new Request('https://app.test/'))).status).toBe(200);
+      await p.stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   }, 60_000);
 
   it('leaves the Node server integrations out and says so when one is used', async () => {

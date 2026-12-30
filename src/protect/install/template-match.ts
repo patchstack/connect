@@ -40,6 +40,16 @@ function canonical(ts: Compiler, file: string, source: string): string | null {
           ts.factory.createStringLiteral('__PATCHSTACK_SITE_UUID__'));
       }
       if (ts.isStringLiteral(node)) return ts.factory.createStringLiteral(node.text);
+      // The rules are loaded as the project needs (`installTemplate`): with an import attribute, or as
+      // `import x = require("...")`, both compared as the plain import.
+      if (ts.isImportDeclaration(node) && node.attributes) {
+        return ts.visitEachChild(ts.factory.updateImportDeclaration(node, node.modifiers, node.importClause, node.moduleSpecifier, undefined), visit, context);
+      }
+      if (ts.isImportEqualsDeclaration(node) && !node.isTypeOnly && ts.isExternalModuleReference(node.moduleReference)
+        && ts.isStringLiteral(node.moduleReference.expression)) {
+        return ts.factory.createImportDeclaration(undefined, ts.factory.createImportClause(false, node.name, undefined),
+          ts.factory.createStringLiteral(node.moduleReference.expression.text));
+      }
       if (ts.isObjectLiteralExpression(node)) {
         const kept = node.properties.filter((property) => !isReportingOptOut(ts, property));
         const next = kept.length === node.properties.length ? node : ts.factory.updateObjectLiteralExpression(node, kept);

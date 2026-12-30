@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, normalize, relative } from 'node:path';
 import { stripComments } from '../protect/install/source-scope.js';
+import { PACKAGE_CHANGE_SCRIPT } from '../own-scripts.js';
 import { SITE_BUILD_SCRIPT } from '../site-build.js';
 import type { DeploymentShape, ServerSurface, SurfaceSignal, TsModule } from './types.js';
 
@@ -97,6 +98,12 @@ const PLAIN_SITE_PACKAGES = /^(?:@patchstack\/connect|typescript|@types\/.+)$/;
 /** A script that runs only this package's own commands, as `setup` wires them. */
 const OWN_SCRIPT = /^\s*(?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;&|]*(?:(?:&&|;)\s*(?:npx\s+)?(?:patchstack-connect|@patchstack\/connect)\b[^;&|]*)*$/;
 
+/** Whether `setup` wrote this whole script, alone or chained with this package's other commands. */
+function isOwnScript(script: string): boolean {
+  // These two have shell syntax `OWN_SCRIPT` does not read, so each stands in as one plain command.
+  return OWN_SCRIPT.test(script.replace(SITE_BUILD_SCRIPT, 'patchstack-connect').replace(PACKAGE_CHANGE_SCRIPT, 'patchstack-connect'));
+}
+
 /** Platform configs that can declare a server runtime for a folder of files. */
 const RUNTIME_CONFIGS = ['sf.json', 'sf.jsonc'];
 
@@ -121,12 +128,14 @@ interface SourceReadOptions {
   buildOutput?: string;
   /** Project-relative files whose comments are not read: helpers this package writes, with example calls in them. */
   commentsIgnoredIn?: string[];
+  /** Project-relative directories deployed apart from this build, on a runtime of their own: not walked. */
+  separate?: string[];
 }
 
 /**
- * Whether every script file in the project was read and none of them serves. Only `node_modules`, `.git`
- * and a named build output are not walked; a file too large to read, a tree too large to finish, or an
- * unreadable entry answers no.
+ * Whether every script file in the project was read and none of them serves. Only `node_modules`, `.git`,
+ * a named build output and the directories named `separate` are not walked; a file too large to read, a
+ * tree too large to finish, or an unreadable entry answers no.
  */
 function noSourceServes(cwd: string, options: SourceReadOptions = {}): boolean {
   const pending = [cwd];
@@ -145,6 +154,7 @@ function noSourceServes(cwd: string, options: SourceReadOptions = {}): boolean {
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
       if (dir === cwd && entry.name === options.buildOutput) continue;
       const full = join(dir, entry.name);
+      if (entry.isDirectory() && options.separate?.includes(relative(cwd, full).replace(/\\/g, '/'))) continue;
       if (entry.isSymbolicLink()) return false;
       if (entry.isDirectory()) {
         if (options.refuseName?.test(entry.name)) return false;
@@ -186,7 +196,7 @@ export function plainHtmlSite(cwd: string): boolean {
     const deps = Object.keys({ ...manifest.dependencies, ...manifest.devDependencies });
     if (!deps.every((dep) => PLAIN_SITE_PACKAGES.test(dep))) return false;
     const scripts = Object.values(manifest.scripts ?? {});
-    if (!scripts.every((script) => script === SITE_BUILD_SCRIPT || OWN_SCRIPT.test(script))) return false;
+    if (!scripts.every(isOwnScript)) return false;
   }
 
   return noSourceServes(cwd);
@@ -244,7 +254,7 @@ const SERVER_NAME = /(?:^|[._-])server(?:[._-]|$)/i;
  * server frameworks built on the same bundler do not have one. Reading every script file is the other
  * half, as it is for a hand-written site. A project that fails either is not called static here.
  */
-export function clientOnlyBundle(cwd: string): string | null {
+export function clientOnlyBundle(cwd: string, options: { separate?: string[] } = {}): string | null {
   if (RUNTIME_CONFIGS.some((file) => existsSync(join(cwd, file)))) return null;
 
   const manifest = readManifest(cwd);
@@ -266,7 +276,7 @@ export function clientOnlyBundle(cwd: string): string | null {
 
   // `dist/` is the bundle built from the files read here, once it holds the built copy of the shell.
   const built = existsSync(join(cwd, 'dist', 'index.html')) ? 'dist' : undefined;
-  const read = { alsoRefuse: RENDERS_ON_SERVER, refuseName: SERVER_NAME, buildOutput: built, commentsIgnoredIn: GUARD_HELPERS };
+  const read = { alsoRefuse: RENDERS_ON_SERVER, refuseName: SERVER_NAME, buildOutput: built, commentsIgnoredIn: GUARD_HELPERS, separate: options.separate };
   if (!noSourceServes(cwd, read)) return null;
 
   return `${bundler.label} single-page app (index.html entry, no server code)`;

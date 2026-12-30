@@ -61,3 +61,22 @@ describe('vocabulary added in contract 2.14', () => {
     }
   });
 });
+
+/**
+ * Contract 2.15 adopts the probe rule schema, under `probes`, and changes nothing else: a 2.14 guard reads
+ * every request rule the same way, and ignores the probe rule bundle field it does not know.
+ */
+const v214 = JSON.parse(readFileSync(new URL('./fixtures/rule-contract-2.14.json', import.meta.url), 'utf8'));
+
+describe('contract 2.15', () => {
+  it('is the 2.14 contract with the probe rule schema added', () => {
+    const current = JSON.parse(readFileSync(new URL('../../rule-contract.json', import.meta.url), 'utf8'));
+    expect(v214.version).toBe('2.14');
+    expect(current.version).toBe('2.15');
+    expect(v214).not.toHaveProperty('probes');
+    const { version: _current, probes, ...rest } = current;
+    const { version: _previous, ...previousRest } = v214;
+    expect(rest).toEqual(previousRest);
+    expect(probes.kind).toBe('probe');
+  });
+});

@@ -13,8 +13,10 @@
  *           lookup?: Function }} opts
  * @returns {Promise<() => void>} uninstall (removes this screen; the last one out restores the patched surfaces)
  */
+import { noteUnscreened } from './unscreened-fetch.js';
 import { notify } from './notify.js';
 import { HEADER_NAME } from './rules/contract.js';
+import { originWithHost, parseCredentialOrigins, restrictedCredentials } from './credential-origins.js';
 
 // fetch and node:http(s) are process-wide, so the guard on them is too: one wrapper per surface, shared
 // by every protection in the process (including another copy of this package), each registering its own
@@ -30,7 +32,10 @@ function egressRegistry() {
   return created;
 }
 
-const refusal = (host) => new Error(`Patchstack blocked an outbound request to a disallowed address: ${host}`);
+export const refusal = (host) => new Error(`Patchstack blocked an outbound request to a disallowed address: ${host}`);
+// Named through a variable, like the other builtins here, so an edge bundle never has to resolve it.
+const OS_MODULE = 'node:os';
+const NET_MODULE = 'node:net';
 
 // The destination of a fetch call whose arguments `Request` would not accept, when one can be read: a
 // URL string, a URL object, or an object carrying `url`/`href`. Null when there is no parseable URL.
@@ -66,7 +71,7 @@ function bodyCanBeSentAgain(input, init) {
 }
 
 // Asks every screen, so each one reports its own refusal, then answers whether any refused.
-function anyRefuses(screens, url, host, method) {
+export function anyRefuses(screens, url, host, method) {
   let refused = false;
   for (const screen of screens) {
     if (screen.block(url, host, method)) refused = true;
@@ -284,7 +289,9 @@ function requestCopyKeepsReferrer() {
   return copyKeepsReferrer;
 }
 
-const DEFAULT_REDIRECT_CREDENTIALS = ['authorization', 'cookie', 'proxy-authorization'];
+// The credential headers taken off a redirect to another origin with none configured: Fetch's own, and
+// `x-api-key`, the API key header most services read.
+export const DEFAULT_REDIRECT_CREDENTIALS = ['authorization', 'cookie', 'proxy-authorization', 'x-api-key'];
 // Fetch's request-body-header names, plus content-length, dropped when a redirect turns the request into a GET.
 const REQUEST_BODY_HEADERS = [
   'content-encoding',
@@ -306,14 +313,49 @@ function credentialHeaderNames(names = []) {
   return headers;
 }
 
+// The guard's Node surfaces (`egress-node.js`), loaded once where the runtime has a module they patch.
+let nodeSurfaces = null;
+function loadNodeSurfaces() {
+  nodeSurfaces ??= import('./egress-node-kit.js').then((kit) => {
+    // An edge build's stand-in for the kit has no exports.
+    if (!kit.nodeKit) throw new Error('no Node surfaces');
+    return kit.nodeKit;
+  }).catch((error) => {
+    nodeSurfaces = null;
+    throw error;
+  });
+  return nodeSurfaces;
+}
+
 export async function installEgressGuard({
   shouldBlock, onBlock, onSkip, onWarning, dnsScreen = true, lookup, allowHosts, redirectSensitiveHeaders,
+  egressCredentialOrigins, sockets = false,
 } = {}) {
   if (typeof shouldBlock !== 'function') return () => {};
   const sensitiveHeaders = credentialHeaderNames(redirectSensitiveHeaders);
+  const credentialOrigins = parseCredentialOrigins(egressCredentialOrigins);
   const exempt = new Set((allowHosts ?? []).map((h) => String(h).toLowerCase()));
+  // A runtime that says it is Node has the modules the Node surfaces patch: they load beside the builtins
+  // awaited below rather than after them. Elsewhere they load only once one of those modules has.
+  if (typeof globalThis.process?.versions?.node === 'string') loadNodeSurfaces().catch(() => {});
 
+  // Calls to the application's own server are never refused (see selfCallTest). Credentials are still
+  // taken off a redirect that leaves for another origin: that happens wherever the call goes.
+  let isSelfCall = null;
+  try {
+    const os = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ OS_MODULE);
+    let net = null;
+    try {
+      net = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ NET_MODULE);
+    } catch {
+      net = null;
+    }
+    isSelfCall = (await loadNodeSurfaces()).selfCallTest(os, net);
+  } catch {
+    isSelfCall = null;
+  }
   const block = (url, host, method) => {
+    if (isSelfCall !== null && isSelfCall(url, host)) return false;
     if (!shouldBlock(url, host, method)) return false;
     // Reported AFTER the decision and contained, because this call sits between deciding to block and
     // saying so. An escaping throw would replace a controlled block with the callback's exception, which
@@ -371,9 +413,13 @@ export async function installEgressGuard({
       try {
         screen.lookup(host, { all: true }, (err, addresses) => {
           if (err || !Array.isArray(addresses)) { skip('resolver-failed', { host }); return resolve(false); }
+          const record = outboundRecord(registry);
           for (const a of addresses) {
             const ip = a && typeof a === 'object' ? a.address : a;
             if (ip && block(url, ip, method)) return resolve(true);
+            // Only an address that passed, and only for the name it was resolved for: the record may be
+            // shared by the calls in flight, and a refused address must never count as checked.
+            if (ip && record) record.addresses.add(checkedKey(host, ip));
           }
           resolve(false);
         });
@@ -384,11 +430,22 @@ export async function installEgressGuard({
     });
 
   const registry = egressRegistry();
-  const own = { block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders };
+  const own = {
+    block, prescreen: resolvesToDisallowed, dns: screen, skip, sensitiveHeaders, credentialOrigins, sockets: sockets === true,
+  };
   registry.screens.add(own);
+
+  // The outbound calls this guard makes (fetch, node:http/https) run in a context the socket screen below
+  // recognises, so the connection a call opens is screened, and pinned, where the client resolves the name
+  // itself: Node's fetch connects without consulting the pre-screen's resolution, so without this a name
+  // could resolve to a public address for the screen and to an internal one for the socket.
+  if (registry.context === undefined) registry.context = await outboundContext();
 
   // 1. global fetch — synchronous install, so it's active the instant this returns (no startup race).
   const originalFetch = globalThis.fetch;
+  if (credentialOrigins.size && originalFetch?.__patchstackGuarded && !originalFetch.__patchstackCredentialOrigins) {
+    notify(onWarning, '[patchstack] An earlier Connect Fetch guard does not apply egressCredentialOrigins. Use one Connect version throughout the process.', 'onWarning');
+  }
   if (
     sensitiveHeaders.size > 0 &&
     typeof originalFetch === 'function' &&
@@ -463,9 +520,13 @@ export async function installEgressGuard({
       };
     };
 
+    // Not awaited: a framework's fetch beneath (Next.js caching a GET) can hand back one branch of a teed
+    // body, and cancelling one branch settles only once the other is cancelled or read to its end, which
+    // may wait on this very call.
     const discardResponseBody = async (response) => {
       try {
-        await response?.body?.cancel?.();
+        const cancelled = response?.body?.cancel?.();
+        if (typeof cancelled?.catch === 'function') cancelled.catch(() => {});
       } catch {
         // A redirect body is not returned to the caller, so cleanup failure does not change the hop.
       }
@@ -477,6 +538,8 @@ export async function installEgressGuard({
       let host = null;
       try {
         host = new URL(u).hostname;
+        const record = outboundRecord(registry);
+        if (record && host) record.hosts.add(normalizeHost(host));
       } catch {
         host = null;
       }
@@ -486,17 +549,53 @@ export async function installEgressGuard({
       if (resolved.includes(true)) throw refusal(host ?? u);
     };
 
-    const guarded = async (input, init) => {
+    // The call runs with its own outbound record: the hosts it goes to (every redirect hop added as it
+    // is screened) and the addresses the pre-screen checked for them.
+    // Before Node 24 a context would slow every await in the process from the first call on, so the calls in
+    // flight share one record instead, kept while any of them runs.
+    const guarded = (input, init) => {
+      if (registry.context) return registry.context.run({ [OUTBOUND]: { hosts: new Set(), addresses: new Set() } }, () => guardedFetch(input, init));
+      const shared = (registry.shared ??= { hosts: new Set(), addresses: new Set(), calls: 0 });
+      shared.calls++;
+      const done = () => {
+        if (--shared.calls === 0) {
+          shared.hosts.clear();
+          shared.addresses.clear();
+        }
+      };
+      let result;
+      try {
+        result = guardedFetch(input, init);
+      } catch (error) {
+        done();
+        throw error;
+      }
+      return Promise.resolve(result).finally(done);
+    };
+    const guardedFetch = async (input, init) => {
       const callerRedirect = (init && init.redirect) || (input && input.redirect) || 'follow';
+      const policies = activeCredentialPolicies(registry.screens);
 
-      // Caller manages redirects itself (manual/error) → screen once, and the call goes on exactly as it
-      // came. The destination is read off the arguments rather than off a Request built from them:
-      // building one takes the body of a caller's Request, and that Request is the one to send.
+      const scopeHeaders = (url, values) => {
+        if (!policies.length || values === undefined) return undefined;
+        const headers = new Headers(values);
+        const origin = originWithHost(url ? new URL(url).origin : null, headers.get('host'));
+        return stripScopedHeaders(headers, policies, origin) ? headers : undefined;
+      };
+
+      const sendOriginal = (url) => {
+        if (!policies.length) return originalFetch(input, init);
+        const headers = scopeHeaders(url, init?.headers === undefined ? input?.headers : init.headers);
+        return originalFetch(input, headers ? { ...init, headers } : init);
+      };
+
+      // Caller-managed redirects need one destination check. Read the destination from the arguments:
+      // constructing a new Request can consume the body of the Request the caller needs to send.
       if (callerRedirect !== 'follow') {
         const destination = readableDestination(input, init);
         if (destination) {
           await screenUrl(destination.url, destination.method);
-          return originalFetch(input, init);
+          return sendOriginal(destination.url);
         }
       }
 
@@ -514,14 +613,14 @@ export async function installEgressGuard({
         const destination = readableDestination(input, init);
         if (destination) await screenUrl(destination.url, destination.method);
         else for (const each of registry.screens) each.skip('unrecognised-request', {});
-        return originalFetch(input, init);
+        return sendOriginal(destination?.url);
       }
       let url = cur.url;
       let method = cur.method;
       await screenUrl(url, method);
 
       // A caller managing redirects whose destination could only be read through a Request.
-      if (callerRedirect !== 'follow') return originalFetch(input, init);
+      if (callerRedirect !== 'follow') return sendOriginal(url);
 
       // Otherwise follow redirects ourselves so EVERY hop is screened. Native `follow` re-resolves
       // internally and would let a 3xx to an internal address slip past the initial check — SSRF via
@@ -534,6 +633,8 @@ export async function installEgressGuard({
       // alongside the first request: most calls never redirect, so their first byte must not wait for a
       // complete request body.
       const headers = new Headers(cur.headers);
+      const firstHeaders = policies.length && stripScopedHeaders(headers, policies,
+        originWithHost(new URL(url).origin, headers.get('host'))) ? { headers } : {};
       // A guard present at dispatch keeps its credential policy for this entire redirect chain.
       const credentials = new Set(DEFAULT_REDIRECT_CREDENTIALS);
       for (const screen of registry.screens) {
@@ -612,8 +713,8 @@ export async function installEgressGuard({
                   signal,
                 })
               : sendAsItCame
-                ? await originalFetch(input, { ...(init || {}), ...referrerOptions, ...noIntegrity, redirect: 'manual' })
-                : await originalFetch(cur, { ...callerOptions, ...referrerOptions, ...noIntegrity, redirect: 'manual' });
+                ? await originalFetch(input, { ...(init || {}), ...referrerOptions, ...noIntegrity, ...firstHeaders, redirect: 'manual' })
+                : await originalFetch(cur, { ...callerOptions, ...referrerOptions, ...noIntegrity, ...firstHeaders, redirect: 'manual' });
         } catch (error) {
           replay.cancel();
           throw error;
@@ -661,6 +762,7 @@ export async function installEgressGuard({
           // drops it; the next hop then carries the Host of its own URL.
           headers.delete('host');
         }
+        if (policies.length) stripScopedHeaders(headers, policies, originWithHost(new URL(next).origin, headers.get('host')));
         // Every policy the request may now carry, kept along the chain; the next hop sends the least
         // any of them sends.
         referrerPolicies = referrerPoliciesAfterRedirect(referrerPolicies, resp.headers.get('referrer-policy'));
@@ -671,9 +773,11 @@ export async function installEgressGuard({
       }
     };
     guarded.__patchstackGuarded = true;
+    noteUnscreened(guarded, originalFetch);
     // Marks a wrapper that applies each registered screen's `sensitiveHeaders`. A wrapper installed by
     // an earlier copy of this package without it strips only its own fixed credential headers.
     guarded.__patchstackRedirectCredentials = true;
+    guarded.__patchstackCredentialOrigins = true;
     // Next.js 14 patches the global fetch again unless that fetch carries its mark, and reads its
     // request store off the same function. Both are answered from the fetch beneath, so a framework
     // that has already patched leaves this guard on top, and a call goes through the framework's fetch
@@ -711,9 +815,15 @@ export async function installEgressGuard({
   let patchedAny = false;
   for (const moduleName of ['node:http', 'node:https']) {
     try {
-      const mod = await import(moduleName);
+      const mod = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ moduleName);
+      // Loaded before the surface is checked, so nothing waits between the check and the patch.
+      const { patchHttpModule } = await loadNodeSurfaces();
+      const http = mod.default ?? mod;
+      if (credentialOrigins.size && http.__patchstackGuarded && !http.request?.__patchstackCredentialOrigins) {
+        notify(onWarning, '[patchstack] An earlier Connect HTTP guard does not apply egressCredentialOrigins. Use one Connect version throughout the process.', 'onWarning');
+      }
       if (registry.surfaces.has(moduleName)) continue;
-      const release = patchHttpModule(mod.default ?? mod, registry);
+      const release = patchHttpModule(http, registry, moduleName === 'node:https' ? 'https:' : 'http:');
       if (release) {
         patchedAny = true;
         registry.surfaces.set(moduleName, {
@@ -730,6 +840,27 @@ export async function installEgressGuard({
   }
   if (patchedAny) syncBuiltins();
 
+  // node:net — every TCP and TLS connection goes through `Socket.prototype.connect`. A connection opened
+  // by a call the guard screened is screened at connect too, through a resolver that hands the socket the
+  // addresses it checked; with `sockets`, every connection the process opens is.
+  if (!registry.surfaces.has('node:net')) {
+    try {
+      const net = await import('node:net');
+      const { patchSocketConnect } = await loadNodeSurfaces();
+      const release = patchSocketConnect(net.default ?? net, registry);
+      if (release) registry.surfaces.set('node:net', { release });
+    } catch {
+      /* no node:net on this runtime */
+    }
+  }
+
+  // undici's own redirects: the `undici` package's fetch and redirect handler, and a fetch saved before
+  // the guard, which follow a redirect themselves.
+  if (!registry.surfaces.has('undici:request')) {
+    const release = await subscribeUndiciRedirects(registry);
+    if (release) registry.surfaces.set('undici:request', { release });
+  }
+
   // WebSocket egress is intentionally NOT screened. The WebSocket constructor is synchronous, so
   // the only check possible inline is a textual hostname match — which cannot screen what a name
   // resolves to (a name that resolves to an internal address would pass). The fetch path screens the
@@ -741,6 +872,7 @@ export async function installEgressGuard({
   // Removes this screen only. The last screen to leave releases the surfaces it can; one that is no
   // longer the outermost wrapper stays registered, screening nothing until a screen registers again.
   return () => {
+    isSelfCall?.release?.();
     registry.screens.delete(own);
     if (registry.screens.size > 0) return;
     for (const [name, surface] of registry.surfaces) {
@@ -778,138 +910,54 @@ function markRedirected(response, crossOrigin) {
   return response;
 }
 
-// Wrap http(s).request/get — and, on node:http, the ClientRequest constructor they build — so a
-// blocked destination throws before the socket opens.
-function patchHttpModule(http, registry) {
-  if (!http || typeof http.request !== 'function' || http.__patchstackGuarded) return null;
-  const originalRequest = http.request;
-  const originalGet = http.get;
-  const OriginalClientRequest = typeof http.ClientRequest === 'function' ? http.ClientRequest : null;
-
-  // The arguments to hand on, after screening them. Throws when the destination is refused.
-  const guardArgs = (args) => {
-    const target = extractHttpTarget(args);
-    if (!target) return args;
-    const screens = [...registry.screens];
-    if (anyRefuses(screens, target.url, target.host, target.method)) throw refusal(target.host ?? target.url);
-    // DNS screen: only for real hostnames (a literal IP was already covered by the check above), and
-    // not for a screen that allowlists this host (the operator trusts it — don't second-guess its DNS).
-    // One resolution serves every screen that wants one, so the connection is pinned to addresses that
-    // all of them checked; it goes through the resolver of the earliest of those screens.
-    const resolving = target.host
-      ? screens.filter((each) => each.dns && each.dns.isIP(target.host) === 0 && !each.dns.isExempt(target.host))
-      : [];
-    if (resolving.length > 0) {
-      const block = (url, host, method) => anyRefuses(resolving, url, host, method);
-      const skip = (reason, detail) => {
-        for (const each of resolving) each.skip(reason, detail);
-      };
-      try {
-        return withScreeningLookup(args, target, block, resolving[0].dns.lookup, skip);
-      } catch {
-        // The call goes on with the arguments it came with. Nothing is counted as a fail-open bypass:
-        // the only thing here that can throw is reading the caller's options, and Node copies that
-        // object itself before doing anything — so options this cannot read are options Node refuses
-        // too, and no traffic was served unscreened to report.
-      }
-    }
-
-    return args;
-  };
-
-  const wrap = (original) =>
-    function (...args) {
-      return original.apply(this, guardArgs(args));
-    };
-
-  const guardedRequest = wrap(originalRequest);
-  http.request = guardedRequest;
-  let guardedGet;
-  if (typeof originalGet === 'function') {
-    guardedGet = wrap(originalGet);
-    http.get = guardedGet;
+/**
+ * Subscribes the undici redirect guard (./egress-undici.js) to undici's request channels, where the
+ * runtime has them. Returns the release, or null.
+ */
+async function subscribeUndiciRedirects(registry) {
+  let dc;
+  let createUndiciRedirectTracker;
+  try {
+    // Named through a variable: a bundler for an edge target (Next.js middleware, say) refuses a builtin it
+    // does not know when the name is written out, and this runs only where the runtime has it.
+    const name = 'node:diagnostics_channel';
+    const channels = globalThis.process?.getBuiltinModule?.(name) ?? (await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ name));
+    dc = channels.default ?? channels;
+    ({ createUndiciRedirectTracker } = await import('./egress-undici.js'));
+  } catch {
+    return null;
   }
-
-  // `request` and `get` build their ClientRequest from Node's own internal reference, so wrapping the
-  // exported constructor screens only a request an application constructs itself — never one twice.
-  // It shares the original's prototype, so `instanceof http.ClientRequest` still holds for every
-  // request, and a subclass still gets its own prototype through `new.target`.
-  let GuardedClientRequest;
-  if (OriginalClientRequest) {
-    GuardedClientRequest = function ClientRequest(...args) {
-      const screened = guardArgs(args);
-
-      return new.target
-        ? Reflect.construct(OriginalClientRequest, screened, new.target)
-        : Reflect.construct(OriginalClientRequest, screened);
-    };
-    GuardedClientRequest.prototype = OriginalClientRequest.prototype;
-    Object.setPrototypeOf(GuardedClientRequest, OriginalClientRequest);
-    http.ClientRequest = GuardedClientRequest;
-  }
-  http.__patchstackGuarded = true;
-
-  // Released only when every wrapper is still the module's own export — don't clobber a wrapper another
-  // library (an APM agent, etc.) layered on top of us after install. Otherwise nothing is restored and
-  // the module keeps calling through ours, so it is never left half-guarded.
+  if (typeof dc?.channel !== 'function' || typeof createUndiciRedirectTracker !== 'function') return null;
+  const tracker = createUndiciRedirectTracker(registry);
+  const create = dc.channel('undici:request:create');
+  const headers = dc.channel('undici:request:headers');
+  create.subscribe(tracker.create);
+  headers.subscribe(tracker.answered);
   return () => {
-    if (http.request !== guardedRequest) return false;
-    if (guardedGet && http.get !== guardedGet) return false;
-    if (GuardedClientRequest && http.ClientRequest !== GuardedClientRequest) return false;
-    http.request = originalRequest;
-    if (guardedGet) http.get = originalGet;
-    if (GuardedClientRequest) http.ClientRequest = OriginalClientRequest;
-    delete http.__patchstackGuarded;
+    create.unsubscribe(tracker.create);
+    headers.unsubscribe(tracker.answered);
     return true;
   };
 }
 
-/**
- * The destination a `request(url[, options][, cb])` / `request(options[, cb])` call connects to.
- *
- * Resolved the way Node resolves it: the URL's fields first, then every field the options object
- * carries on top — so an `options.hostname` or `port` beats the URL's. `hostname` beats `host`, and an
- * absent host is `localhost`.
- */
-function extractHttpTarget(args) {
-  const first = args[0];
-  try {
-    if (typeof first === 'string' || first instanceof URL) {
-      const url = new URL(String(first));
-      const opts = args.find((a) => a && typeof a === 'object' && !(a instanceof URL));
+export function activeCredentialPolicies(screens) {
+  return Array.from(screens, (screen) => screen.credentialOrigins).filter((policy) => policy?.size);
+}
 
-      return targetOf({ ...optionsFromUrl(url), ...(opts ?? {}) });
-    }
-    if (first && typeof first === 'object') return targetOf(first);
-  } catch {
-    /* fall through */
+function stripScopedHeaders(headers, policies, origin) {
+  let changed = false;
+  for (const name of restrictedCredentials(policies, origin)) {
+    if (!headers.has(name)) continue;
+    headers.delete(name);
+    changed = true;
   }
-  return null;
-}
-
-/** A URL's fields as the options Node derives from it. */
-function optionsFromUrl(url) {
-  const hostname = url.hostname.startsWith('[') ? url.hostname.slice(1, -1) : url.hostname;
-  const options = { protocol: url.protocol, hostname, path: `${url.pathname || '/'}${url.search}` };
-  if (url.port !== '') options.port = Number(url.port);
-
-  return options;
-}
-
-function targetOf(options) {
-  const host = normalizeHost(options.hostname || options.host) || 'localhost';
-  const protocol = options.protocol || 'http:';
-  const port = options.port ? `:${options.port}` : '';
-  const path = options.path || '/';
-  const authority = host.includes(':') ? `[${host}]` : host;
-
-  return { url: `${protocol}//${authority}${port}${path}`, host, method: options.method || 'GET' };
+  return changed;
 }
 
 // Extract the bare host from a node http(s) options `host`/`hostname`, WITHOUT mangling IPv6.
 // `[::1]:8080` → `::1`, bare `::1`/`fe80::1` → unchanged, `example.com:443` → `example.com`.
 // (isInternalHost strips brackets and matches ::1 / fe80: / fc / fd, so this must not corrupt them.)
-function normalizeHost(raw) {
+export function normalizeHost(raw) {
   const host = String(raw || '').trim();
   const bracketed = /^\[([^\]]+)\]/.exec(host);
   if (bracketed) return bracketed[1];
@@ -917,118 +965,39 @@ function normalizeHost(raw) {
   return host.split(':')[0];
 }
 
-// Given the addresses a hostname resolved to, return the first one the policy blocks (else null).
-// Reuses the same `block` predicate as the hostname check, so egress rules + allowlist apply to
-// the resolved IP too. Exported for tests.
-export function screenResolved(addresses, target, block) {
-  for (const a of addresses || []) {
-    const ip = a && typeof a === 'object' ? a.address : a;
-    if (ip && block(target.url, ip, target.method)) return ip;
-  }
-  return null;
+// What the guard's own fetch calls carry in their context: the hosts the call goes to and the addresses
+// already screened for them. Shared by name, so every copy of this module reads every copy's record.
+const OUTBOUND = Symbol.for('patchstack.connect.outbound');
+
+/** The outbound record of the fetch call this code runs in, or null. */
+/** An address the pre-screen passed for a name, as the outbound record keeps it. */
+export function checkedKey(host, address) {
+  return `${normalizeHost(host)}\u0000${normalizeHost(String(address))}`;
 }
 
-// Build a DNS `lookup` that screens every resolved address before the socket connects, then hands
-// back the vetted addresses (pinning the connection to what we checked). A blocked address errors the
-// connection.
-//
-// Screening COMPOSES with a resolver on the caller's OPTIONS: a `lookup` there is the one this resolves
-// through, so an app that brought its own keeps it and what gets screened is what that resolver
-// answered. Replacing it would screen a resolution the app never asked for, and connect to an address
-// its own resolver never returned.
-//
-// An AGENT is not reached from here, and cannot be: it can own resolution, or the whole connection, in
-// ways a `lookup` on the request does not reach. Whether a given call resolved through this resolver is
-// therefore not something this function knows, and nothing above claims it does.
-//
-// An error from that resolution is handed on as it arrived, so nothing connects and no coverage skip is
-// owed — a skip is for a destination that WAS reached without its address being checked. A failure of
-// OURS hands over the addresses that resolution already produced, so screening cannot be the thing that
-// breaks a request that would otherwise have worked, and cannot be the thing that resolves a second
-// time either.
-export function withScreeningLookup(args, target, block, lookup, skip) {
-  const own = callerLookup(args);
-  const resolve = typeof own === 'function' ? own : lookup;
-  const screeningLookup = (hostname, options, callback) => {
-    let opts = options;
-    let cb = callback;
-    if (typeof opts === 'function') {
-      cb = opts;
-      opts = {};
-    }
-    if (!opts || typeof opts !== 'object') opts = {};
-
-    // What the resolver answered, in the shape the caller asked for.
-    const handOver = (list) => {
-      if (opts.all) return cb(null, list);
-      const first = list[0];
-      if (!first) return cb(new Error(`Patchstack: could not resolve ${hostname}`));
-
-      return cb(null, first.address, first.family);
-    };
-
-    // Whether the resolver has answered yet. A throw after it answered belongs to whatever ran next —
-    // including the caller's own callback — and translating that into a resolver error would call the
-    // caller back a second time.
-    let answered = false;
-    try {
-      resolve(hostname, { ...opts, all: true }, (err, addresses) => {
-        answered = true;
-        if (err) return cb(err);
-        const list = Array.isArray(addresses) ? addresses : [];
-        let blocked;
-        try {
-          blocked = screenResolved(list, target, block);
-        } catch {
-          // OURS is the only failure this falls open for, and it falls open onto the addresses already
-          // in hand — never onto a second resolution, which is how an address the screen would have
-          // refused could end up being the one that connects.
-          skip('screen-failed', { host: hostname });
-
-          return handOver(list);
-        }
-        if (blocked) {
-          return cb(new Error(`Patchstack blocked an outbound request to a disallowed address: ${target.host} resolved to ${blocked}`));
-        }
-
-        return handOver(list);
-      });
-    } catch (err) {
-      // The resolver threw instead of answering: its failure either way, so it is forwarded exactly as
-      // a callback error is. Retrying it unscreened would ask a resolver that just refused to list
-      // addresses for a single one, and connect to whatever it then said.
-      if (answered) throw err;
-
-      return cb(err);
-    }
-  };
-  return injectLookupOption(args, screeningLookup);
+export function outboundRecord(registry) {
+  try {
+    const store = registry.context?.getStore();
+    const record = store && typeof store === 'object' ? store[OUTBOUND] : null;
+    if (record && record.hosts instanceof Set && record.addresses instanceof Set) return record;
+    const shared = registry.shared;
+    return shared && shared.calls > 0 ? shared : null;
+  } catch {
+    return null;
+  }
 }
 
-/** The resolver this call already carried on its options, if it carried one. */
-function callerLookup(args) {
-  for (const arg of args) {
-    if (arg && typeof arg === 'object' && !(arg instanceof URL) && typeof arg.lookup === 'function') return arg.lookup;
+/**
+ * An AsyncLocalStorage for the outbound context: on Node 24 and later, where it costs a promise nothing.
+ * Null before that, and where the runtime has none: the calls in flight then share one record.
+ */
+async function outboundContext() {
+  try {
+    const major = Number(String(globalThis.process?.versions?.node ?? '').split('.')[0]);
+    if (!(major >= 24)) return null;
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    return typeof AsyncLocalStorage === 'function' ? new AsyncLocalStorage() : null;
+  } catch {
+    return null;
   }
-
-  return undefined;
-}
-
-// Return a new args array for http(s).request with our `lookup` set on the options object (cloned,
-// never mutating the caller's object), inserting an options object when the call didn't pass one.
-function injectLookupOption(args, lookup) {
-  const first = args[0];
-  if (first && typeof first === 'object' && !(first instanceof URL)) {
-    return [{ ...first, lookup }, ...args.slice(1)];
-  }
-  const rest = args.slice(1);
-  const optIdx = rest.findIndex((a) => a && typeof a === 'object' && !(a instanceof URL));
-  if (optIdx !== -1) {
-    const next = [...rest];
-    next[optIdx] = { ...rest[optIdx], lookup };
-    return [first, ...next];
-  }
-  const cbIdx = rest.findIndex((a) => typeof a === 'function');
-  if (cbIdx === -1) return [first, { lookup }, ...rest];
-  return [first, ...rest.slice(0, cbIdx), { lookup }, ...rest.slice(cbIdx)];
 }

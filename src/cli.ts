@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { BuildMarker, Config, Environment } from './types.js';
 import type { GuideState } from './guide.js';
 import type { PackageSummary } from './client.js';
+import type { AppProbeSettings } from './probes/disk.js';
 import { createRequire } from 'node:module';
 import { ensureProjectDirectorySync, writeProjectFileSync } from './safe-file.js';
 
@@ -16,8 +17,10 @@ import {
   DEFAULT_ENDPOINT,
   buildClaimUrl,
   fetchClaimPreview,
-  fetchClaimState,
+  fetchSiteFindings,
+  noAnswerMessage,
   fetchSiteStatus,
+  reconnectedElsewhereLines,
   postManifest,
   postManifestWithEnvironmentFallback,
   canRetryManifestPost,
@@ -27,7 +30,7 @@ import {
   postRunNotice,
   restoresKeyWithLogin,
 } from './client.js';
-import { runWasLogged } from './report-context.js';
+import { runWasLogged, markRunLogged } from './report-context.js';
 import { detectHostedBuilder } from './environment.js';
 import {
   assertDemoDependency,
@@ -56,8 +59,10 @@ import {
   persistWidgetChoice,
   hasWidgetChoice,
 } from './config.js';
-import { painter, renderBox, renderFindings, renderLogo } from './art.js';
-import { detectHost, HOST_NAMES, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
+import { painter, renderBox, renderFindings, renderLogo, renderVulnerablePackages } from './art.js';
+import { detectHost, HOST_NAMES, inHostedBuilder, liveWidgetLines, parseHost, renderGoLive, stepsReadKeyFile } from './go-live.js';
+import { productionSiteUrl } from './site-url.js';
+import { detectOtherProject, otherProjectLines } from './project-kind.js';
 import { createSiteProject, heldBuildsMessage, installedCli, installFailureLines, installSelf, isPlainHtmlSite, lockfileRestoreMessage, pnpmHeldBuilds, restoreLockfileAfterFailedAdd, runInstalledSetup, snapshotBeforeAdd } from './bootstrap.js';
 import {
   buildInjectionSnippet,
@@ -69,7 +74,6 @@ import {
   injectMarker,
   removeHandMarkers,
   productionGate,
-  resolveBuildDir,
   buildDirCandidates,
   marksPublishedBuild,
   staleBuildAge,
@@ -86,7 +90,9 @@ import {
   renderGuideChecklist,
   resolveWidgetFileHint,
   resolveWidgetShellDir,
+  resolveMarkBuildTarget,
 } from './guide.js';
+import { classifyArchitecture, serverFound } from './architecture.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import {
   BUILD_SCRIPTS_CHANGE,
@@ -116,7 +122,7 @@ import {
   type ClaimResult,
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
-import { workspaceRootWithSite } from './protect/install/workspaces.js';
+import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
 import { formatRuntimeCheck, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
@@ -133,7 +139,14 @@ import { isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } fr
 import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
-import { buildWidgetTag, ensureSourceWidget, ensureWidgetInHtml, removeSourceWidget } from './widget.js';
+import {
+  buildWidgetTag,
+  ensureSourceWidget,
+  ensureWidgetInHtml,
+  removeSourceWidget,
+  widgetApiBase,
+} from './widget.js';
+import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { cspSourceLabel, findBlockingCsp, widgetCspHint, type BlockingCsp } from './csp.js';
 
 /** What `npx @patchstack/connect` shows with no command: where to start, and the few commands that follow. */
@@ -181,6 +194,8 @@ Usage:
                                                      manage the widget, install + verify runtime
                                                      protection, upload the attack-surface map, pull
                                                      live rules, and wire dependency/build scans.
+                                                     Adds dormant probes as protect does
+                                                     (--no-probes leaves them out).
                                                      Never runs the project build
   patchstack-connect map    [--dir <p>] [--out <f>] [--upload]
                                                      Map the app's attack surface: entry points, the
@@ -199,6 +214,44 @@ Usage:
                                                      (or --url), using the deployment metadata.
                                                      --timeout <seconds> defaults to 60. --require-block
                                                      also requires blocking mode
+  patchstack-connect probes instrument [dir]         Experimental: write dormant probes into dir's
+                                                     node_modules (default: here), for runtimes with no
+                                                     build plugin or load-time hooks. Safe to run again.
+                                                     --include a,b  --exclude a,b  --return-probes
+                                                     (--no-return-probes: none, not even the
+                                                     advisory defaults)
+                                                     --check: instrument nothing; exit 1 where no
+                                                     usable TypeScript compiler is found
+                                                     --patch-sites a,b|*|0 (default: every package
+                                                     when every dependency is instrumented; with a
+                                                     narrower --include, packages with advisories
+                                                     and the framework profiles, the rest block and
+                                                     report only)
+                                                     --dry-run. Entries: package names, file
+                                                     patterns (next/dist/server/**), profiles:
+                                                     profile:advisories, nextjs, express, fastify,
+                                                     hono, nitro, astro, sveltekit, react-router,
+                                                     realtime. --best-effort: warn and exit 0
+                                                     where it cannot instrument (what the installer
+                                                     writes, so it never fails a build or install)
+                                                     With a site credential it asks the API which
+                                                     locked package versions have advisories (names
+                                                     and versions of public npm registry packages
+                                                     only) and gives them the advisory tier;
+                                                     --no-advisory-lookup keeps to the bundled list
+                                                     and sends nothing
+  patchstack-connect probes restore [dir]            Put back every file probes instrument changed
+                                                     --best-effort: warn and exit 0 where it cannot
+                                                     (what the installer writes before a build)
+  patchstack-connect probes start-line <bin> [-- a] For a server that is itself an installed package:
+                                                     print the start line that runs its bin with the
+                                                     preload (node --import), no wrapper process
+  patchstack-connect probes lint <rules.json>        Check probe rules: what the runtime would reject,
+                                                     targets that break with the next release (a
+                                                     hashed chunk named in probe.file), and rules not
+                                                     to deliver as they are (a patch on nearly every
+                                                     call, in_place, a fixed return; --allow-risky
+                                                     after a review)
   patchstack-connect init   <site-uuid>              Optional: pre-seed .patchstackrc.json
                                                      with an existing site UUID
   patchstack-connect status [options]                Show current configuration and whether the
@@ -223,14 +276,18 @@ Usage:
                                                      one test attack. Writes nothing.
                                                      Exits 1 when it finds a problem
   patchstack-connect vulns                           Show what Patchstack found in this project's
-                                                     packages: vulnerabilities by severity and
-                                                     outdated packages, with the link to the
-                                                     details. Sends the site UUID to the public
-                                                     claim page; writes nothing
+                                                     packages: vulnerabilities by how exploitable
+                                                     they are and outdated packages, with the link
+                                                     to the details. Once connected, also each
+                                                     vulnerable package and the version that fixes
+                                                     it. Sends the site UUID to the public claim
+                                                     page and, once connected, reads the packages
+                                                     with the site's API key; writes nothing
   patchstack-connect go-live [--host <name>]         Show how to deploy on the project's host. A
                                                      hosted builder (Lovable, Replit, Bolt) needs no
                                                      key; elsewhere adding the project's API key is
-                                                     an optional first step. The host is found from
+                                                     an optional first step. Says when the host also
+                                                     needs PATCHSTACK_ENVIRONMENT. The host is found from
                                                      project files (vercel.json, netlify.toml,
                                                      fly.toml, ...) or named with --host. Never
                                                      prints the key. Sends nothing. On Vercel it adds
@@ -263,6 +320,12 @@ Usage:
                                                      generic guard + prints a wiring plan.
                                                      --demo seeds a broad sample rule set (for
                                                      demonstrations, not production).
+                                                     It also adds dormant probes to the app's
+                                                     build, with nothing to set at start-up: a
+                                                     build plugin, or 'probes instrument' in the
+                                                     build or postinstall script; for Next.js also
+                                                     instrumentation.ts. --no-probes leaves them
+                                                     out; --remove-probes undoes them.
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
@@ -383,7 +446,7 @@ Examples:
   npx @patchstack/connect demo-guide node-serialize
 `;
 
-const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url']);
+const VALUE_FLAGS = new Set(['site-uuid', 'endpoint', 'dir', 'url', 'out', 'timeout', 'claim-token', 'host', 'runtime-url', 'include', 'exclude', 'patch-sites']);
 
 /** Set from `--verbose`. The default output is a plain status report; this adds the technical lines. */
 let verbose = false;
@@ -391,6 +454,11 @@ let verbose = false;
 /** Terminal width for the concise report's box, when stdout is a terminal. */
 function terminalColumns(): number | undefined {
   return process.stdout.isTTY ? process.stdout.columns : undefined;
+}
+
+/** Whether the project has a page or layout the widget could go on; an API on its own has none. */
+function hasPageForWidget(cwd: string, state: GuideState): boolean {
+  return resolveWidgetFileHint(resolveWidgetShellDir(cwd, state.framework), state.framework) !== null || (state.widgetLayoutCandidates ?? []).length > 0;
 }
 
 /** The follow-up commands the concise report ends on: details always, the widget only when it is not there. */
@@ -424,6 +492,11 @@ function parseArgs(argv: string[]): ParsedArgs {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    // Everything after `--` is passed on as it is (`probes start-line <bin> -- --port 8080`).
+    if (arg === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
     if (!arg.startsWith('--')) {
       positional.push(arg);
       continue;
@@ -452,8 +525,8 @@ function parseArgs(argv: string[]): ParsedArgs {
 
 /**
  * The site and endpoint overrides every command accepts, resolved against the current directory. The
- * first time a run resolves to an endpoint other than Patchstack's own, this says so on stderr, ahead of
- * any request, and `main` says it again when the command returns. Both lines print at every verbosity.
+ * first time a run resolves to an endpoint other than Patchstack's own, this says so on stderr, ahead of any
+ * request and at every verbosity. Setup's summary names the endpoint too, for the person it is passed on to.
  */
 async function resolveCliConfig(
   args: ParsedArgs,
@@ -466,15 +539,15 @@ async function resolveCliConfig(
     cliEndpoint,
     ...extra,
   });
-  if (endpointNotice === null && config.endpoint !== DEFAULT_ENDPOINT) {
+  if (!endpointNamed && config.endpoint !== DEFAULT_ENDPOINT) {
     const source = cliEndpoint !== undefined ? '--endpoint' : process.env.PATCHSTACK_ENDPOINT ? 'PATCHSTACK_ENDPOINT' : '.patchstackrc.json';
-    endpointNotice = `patchstack: this run uses ${new URL(config.endpoint).host} (set by ${source}) instead of Patchstack's own ${new URL(DEFAULT_ENDPOINT).host}.`;
-    console.error(endpointNotice);
+    endpointNamed = true;
+    console.error(`patchstack: this run uses ${new URL(config.endpoint).host} (set by ${source}) instead of Patchstack's own ${new URL(DEFAULT_ENDPOINT).host}.`);
   }
   return config;
 }
 
-let endpointNotice: string | null = null;
+let endpointNamed = false;
 
 /**
  * Whether a build agent is running this. `CI=false` is how a platform says "not a CI build", so it
@@ -651,7 +724,11 @@ async function runLogin(args: ParsedArgs): Promise<number> {
   // CI has no browser and no human; build agents must not print credentials
   // into logs. Deploys use PATCHSTACK_API_KEY from the platform's secrets.
   if (runningInCi()) {
-    console.error('`login` is interactive and cannot run in CI. Set PATCHSTACK_API_KEY instead.');
+    console.error(
+      inHostedBuilder(process.cwd())
+        ? "`login` is interactive and cannot run in CI. Run it in the builder's workspace instead. Do not add a key as a secret; publishing needs none."
+        : '`login` is interactive and cannot run in CI. Set PATCHSTACK_API_KEY instead.',
+    );
     return 1;
   }
 
@@ -1069,7 +1146,8 @@ async function runScan(
   if (claim !== null && claim.connected) {
     report.done.push(claim.dashboardUrl !== null ? `${claim.summary}: ${claim.dashboardUrl}` : claim.summary);
   } else if (claim !== null) {
-    report.missing.push(notConnectedItem([`${claim.summary}.`, ...claim.hint]));
+    const noServer = classifyArchitecture(process.cwd()).requestPath === 'none';
+    report.missing.push(notConnectedItem([`${claim.summary}.`, ...claim.hint], noServer));
   }
 
   // With a UUID in hand (existing or freshly provisioned), ensure the Patchstack widget's managed tag in
@@ -1077,7 +1155,7 @@ async function runScan(
   // this point, and --dry-run returned above.
   const effectiveUuid = config.siteUuid ?? response.uuid ?? null;
   if (config.widget && effectiveUuid !== null && effectiveUuid.length > 0) {
-    reportSourceWidget(effectiveUuid, shellFramework, report, options.checkWidgetCsp === true);
+    reportSourceWidget(effectiveUuid, widgetApiBase(config), shellFramework, report, options.checkWidgetCsp === true);
   }
 
   const { connected, findings } = await resolveConnected(config, effectiveUuid, tokenConnected);
@@ -1205,11 +1283,17 @@ async function printScanReport(
  * widget management is a convenience layered on top of a successful scan and
  * must not turn one into a failure.
  */
-function reportSourceWidget(siteUuid: string, framework: string | null, report: StatusReport, checkCsp: boolean): void {
+function reportSourceWidget(
+  siteUuid: string,
+  apiBase: string | null | undefined,
+  framework: string | null,
+  report: StatusReport,
+  checkCsp: boolean,
+): void {
   const handAdd = (why: string): void => {
     report.missing.push({
       text: 'The Patchstack widget is not on your page yet',
-      hint: [why, `  ${buildWidgetTag(siteUuid)}`],
+      hint: [why, `  ${buildWidgetTag(siteUuid, apiBase)}`],
     });
   };
   try {
@@ -1225,7 +1309,7 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
     const hint = hasEditableShell(framework) ? resolveWidgetFileHint(appDir, framework) : null;
     const jsxShell = hint !== null && !hint.toLowerCase().endsWith('.html') ? hint : null;
 
-    const result = ensureSourceWidget(appDir, siteUuid, jsxShell);
+    const result = ensureSourceWidget(appDir, siteUuid, jsxShell, apiBase);
     const shellPath = atRepo(result.shell);
     switch (result.action) {
       case 'added':
@@ -1246,12 +1330,12 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
         handAdd(`${shellPath} has no </body>. Add this to your main page layout, just before </body>:`);
         break;
       case 'no-shell':
-        handAdd('Add this to your main page layout, just before </body>:');
+        handAdd(handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRepo(file)!)));
         break;
     }
     if (checkCsp && result.action !== 'no-body' && result.action !== 'no-shell') {
-      const csp = findBlockingCsp(appDir, result.shell);
-      if (csp !== null) report.missing.push(widgetCspItem(csp, csp.helmet ? null : atRepo(csp.source)));
+      const csp = findBlockingCsp(appDir, result.shell, apiBase);
+      if (csp !== null) report.missing.push(widgetCspItem(csp, csp.helmet ? null : atRepo(csp.source), apiBase));
     }
   } catch (err) {
     handAdd('Add this to your main page layout, just before </body>:');
@@ -1260,10 +1344,10 @@ function reportSourceWidget(siteUuid: string, framework: string | null, report: 
 }
 
 /** The report line for a Content-Security-Policy that does not list the widget's origins yet. */
-function widgetCspItem(csp: BlockingCsp, file: string | null): MissingItem {
+function widgetCspItem(csp: BlockingCsp, file: string | null, apiBase: string | null | undefined): MissingItem {
   const hint = [
     'Browsers block the widget until the policy allows it. Add these sources, keeping the ones already there:',
-    ...widgetCspHint(csp),
+    ...widgetCspHint(csp, apiBase),
   ];
   return {
     key: 'widget-csp',
@@ -1302,7 +1386,7 @@ function reportSourceMarker(framework: string | null, checksum: string | null, r
     // root `scan` runs in. Resolve the app directory, then report its files by the path from the root.
     const appDir = resolveWidgetShellDir(process.cwd(), framework);
     const shell = resolveWidgetFileHint(appDir, framework);
-    if (shell === null || shell.toLowerCase().endsWith('.html')) {
+    if (shell === null || isHtmlTemplate(shell)) {
       // An HTML shell needs nothing here: mark-build stamps the built copy.
       return;
     }
@@ -1359,8 +1443,8 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       // Three states, not two. A check this machine cannot answer is marked `?` and always prints its
       // note: shown as a tick it would claim something nobody established, and as a cross it would fail a
       // correctly configured deployment.
-      const mark = c.unverifiable ? '?' : c.ok ? '✓' : c.optional ? '!' : '✗';
-      const note = c.unverifiable || !c.ok ? c.hint : undefined;
+      const mark = c.unverifiable ? '?' : c.info ? '-' : c.ok ? '✓' : c.optional ? '!' : '✗';
+      const note = c.unverifiable || c.info || !c.ok ? c.hint : undefined;
       console.log(`  ${mark} ${c.label}${note ? ` — ${note}` : ''}`);
     };
 
@@ -1379,6 +1463,13 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     if (reporting.length > 0) {
       console.log('reporting to Patchstack (does not affect the verdict above):');
       for (const c of reporting) line(c);
+    }
+    // Dormant probes: what makes probe rules able to apply. Printed apart; none decides the verdict.
+    if (report.applicable) {
+      const { probeChecks } = await import('./protect/install/probes.js');
+      const { instrumentedOnDisk } = await import('./probes/disk.js');
+      console.log('dormant probes (does not affect the verdict above):');
+      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1402,10 +1493,42 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
 
     return runtimeExitCode(runtimeReport);
   }
+  if (args.flags.get('remove-probes') === true) {
+    const { probeWiringDirs, unwireProbes } = await import('./protect/install/probes.js');
+    const result = unwireProbes(process.cwd());
+    if (result.changed.length === 0 && !result.hint) console.log('No dormant probe wiring found.');
+    // What `probes instrument` changed in node_modules goes back too: the probes would otherwise stay in
+    // the files until the next install. Wherever it works for every directory unwired here: the app's,
+    // each workspace package's own, and, in a workspace, the root's, where hoisted dependencies live, each
+    // once. Where other workspace packages still run the step there, what they need is instrumented again.
+    const { reconcileAfterRemoval } = await import('./probes/workspace.js');
+    const restored = reconcileAfterRemoval(probeWiringDirs(process.cwd()));
+    if (restored.restored > 0) console.log(`Put back ${restored.restored} file${restored.restored === 1 ? '' : 's'} \`probes instrument\` changed in node_modules.`);
+    if (restored.reinstrumented > 0) console.log(`Instrumented again ${restored.reinstrumented} file${restored.reinstrumented === 1 ? '' : 's'} the workspace packages that still run \`probes instrument\` need (${restored.apps.map((app) => path.relative(process.cwd(), app) || '.').join(', ')}).`);
+    if (restored.reinstrumentFailed.length > 0) console.warn(`patchstack protect --remove-probes: ${restored.reinstrumentFailed.length} file(s) could not be instrumented again; the next build of the packages that still run \`probes instrument\` does it.`);
+    if (restored.errors.length > 0 || restored.failed.length > 0) {
+      // The wiring is gone; the files are not all back yet.
+      const what = [...restored.errors, ...(restored.failed.length > 0 ? [`${restored.failed.length} file(s) could not be put back, first: ${restored.failed[0]}`] : [])];
+      console.error(`patchstack protect --remove-probes: node_modules not put back: ${what.join('; ')}. Run \`npx @patchstack/connect probes restore\` once that is resolved, or reinstall.`);
+      return 1;
+    }
+    return 0;
+  }
   // Best-effort: like mark-build, this runs during builds and must never fail one.
   const demo = args.flags.get('demo') === true;
+  // On by default; `--probes` is still accepted and changes nothing.
+  const probes = args.flags.get('no-probes') !== true;
   try {
-    runProtect(process.cwd(), { demo });
+    const result = runProtect(process.cwd(), { demo, probes });
+    if (probes && (result.status === 'wired' || result.status === 'scaffolded')) {
+      for (const step of result.manual ?? []) console.log(`dormant probes, to do by hand: ${step.replace(/^dormant probes: /, '')}`);
+    }
+    // Where dormant probes stand, and what is still to happen for probe rules to apply.
+    if (probes && result.status !== 'not-applicable' && result.status !== 'unsupported') {
+      const { probeSetupLines } = await import('./protect/install/probes.js');
+      const { instrumentedOnDisk } = await import('./probes/disk.js');
+      for (const line of probeSetupLines(process.cwd(), instrumentedOnDisk(process.cwd()))) console.log(line);
+    }
   } catch (err) {
     console.warn(`patchstack protect: skipped (${(err as Error).message}).`);
   }
@@ -1546,11 +1669,29 @@ async function runGuide(args: ParsedArgs): Promise<number> {
  * What setup did about runtime protection, as Done or Missing lines. The working tree covers "not wired".
  * Returns true when no server was found, so the caller leaves out what only a server could use.
  */
+/** Dormant-probe wiring the installer could not finish (a config it could not edit): each a step still owed. */
+function reportProbesManual(manual: string[] | undefined, report: StatusReport): void {
+  for (const [index, said] of (manual ?? []).entries()) {
+    const step = said.replace(/^dormant probes: /, '');
+    report.missing.push({
+      key: `probes-manual-${index}`,
+      text: 'Dormant probes need one more change by hand',
+      hint: [step],
+      plain: { text: 'One file needs a small change by hand for full protection', hint: [step] },
+    });
+  }
+}
+
 function reportProtection(protection: ReturnType<typeof setupProtection>, report: StatusReport): boolean {
   for (const line of protection.log) detail(`patchstack protect: ${line}`);
 
   if (protection.install.status === 'not-applicable') {
-    report.done.push('Runtime protection is not needed: this project has no server');
+    const separate = protection.install.separate ?? [];
+    report.done.push(
+      separate.length > 0
+        ? `Runtime protection is not added: this project's build has no server, and the functions in ${separate.join(', ')} run on Deno, apart from it`
+        : 'Runtime protection is not needed: this project has no server',
+    );
     if (protection.install.leftovers.length > 0) {
       report.missing.push({
         text: 'Files from an earlier Patchstack protection setup are not used here',
@@ -1560,21 +1701,26 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
     // No server, so nothing to block requests in: a fact about the app, not a step left undone.
     report.missing.push({
       key: 'runtime-protection',
-      text: 'Runtime protection: this project has no server',
+      text: separate.length > 0 ? `Runtime protection: not wired into the functions in ${separate.join(', ')}` : 'Runtime protection: this project has no server',
       hint: [],
       note: true,
       plain: {
-        text: 'This project has no server, so Patchstack checks its packages. Blocking attacks needs a server.',
+        text: separate.length > 0
+          ? `This app's own build has no server, so Patchstack checks its packages. Its functions in ${separate.join(', ')} run on Deno, where this setup does not add protection.`
+          : 'This project has no server, so Patchstack checks its packages. Blocking attacks needs a server.',
         hint: [],
       },
     });
     return true;
   }
+  // The installer looks for a server entry by a shorter list of names than detection does.
   const scaffoldedWithoutServer =
-    protection.install.status === 'scaffolded' && protection.install.plan.includes('Could not locate a server entry');
+    protection.install.status === 'scaffolded' && protection.install.plan.includes('Could not locate a server entry') &&
+    !serverFound(process.cwd());
   if (protection.install.status === 'wired' || protection.install.status === 'scaffolded') {
     const what = scaffoldedWithoutServer ? 'protection files, for when your app has a server' : 'Patchstack protection';
     for (const file of protection.install.changed) recordChange(report, file, what);
+    reportProbesManual(protection.install.manual, report);
   }
   if (protection.verification.wired) {
     const changed = protection.install.status === 'wired' && protection.install.changed.length > 0;
@@ -1651,6 +1797,14 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   const cwd = process.cwd();
   // One command does it all: a plain HTML folder gets the small Node project Connect needs, and a project
   // without Connect gets it installed, so the person approves setup once instead of a chain of commands.
+  // Before the HTML check: other projects keep pages at their root too (WordPress ships a readme.html), and
+  // the build step a plain HTML site gets would copy their source into dist/.
+  const otherProject = detectOtherProject(cwd);
+  if (otherProject !== null) {
+    for (const line of otherProjectLines(otherProject)) console.error(line);
+    console.error('Setup changed nothing.');
+    return 1;
+  }
   const ignoredBefore = readIgnoreLines(cwd);
   const createdProject = isPlainHtmlSite(cwd);
   if (createdProject) {
@@ -1659,7 +1813,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   }
   let before = await collectGuideState(cwd);
   if (!before.hasPackageJson) {
-    console.error('No package.json or HTML page here. Run setup from your project folder.');
+    console.error('No package.json or HTML page here. Patchstack Connect checks JavaScript packages, so run setup in the folder that has your app\'s package.json.');
     return 1;
   }
   const addedSelf = before.installed === null;
@@ -1681,6 +1835,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       const cli = installed.ok && before.installed !== null && before.installed.version !== running ? installedCli(cwd) : null;
       if (cli !== null) {
         console.log(`This project accepts @patchstack/connect ${before.installed!.version}, not ${running}, so setup continues with ${before.installed!.version}.`);
+        // The installed CLI is the whole run, notices included, so this one has none of its own to send.
+        markRunLogged();
         return runInstalledSetup(cli, process.argv.slice(2), cwd);
       }
       if (!installed.ok && heldBuilds === null && installed.output !== null) {
@@ -1692,7 +1848,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
       console.error(
         heldBuilds !== null
           ? heldBuildsMessage(heldBuilds)
-          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}`,
+          : `Could not add Patchstack to this project, so setup did not finish. Run this, then run setup again:\n  ${installCommand(before.packageManager)}${before.packageManager === 'pnpm' && isPnpmWorkspaceRoot(cwd) ? ' --workspace-root' : ''}`,
       );
       if (lockfileNote !== null) console.error(lockfileNote);
       if (quiet) console.log(SETUP_NOT_FINISHED);
@@ -1725,7 +1881,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     return scanCode;
   }
 
-  const noServer = reportProtection(setupProtection(process.cwd()), report);
+  const noServer = reportProtection(setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true }), report);
 
   const wired = wireBuildScripts(process.cwd(), before.packageManager);
   report.done.push(buildStepsLine(wired));
@@ -1737,20 +1893,23 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   // A hosted builder publishes without the key, so its publish cannot upload the map. The workspace has
   // the key: syncing there uploads each map the publish will carry, under the same identity.
   const builder = detectHostedBuilder(process.cwd());
-  if (args.flags.get('dev-sync') === true || builder !== null) {
+  // pnpm runs none of the project's scripts for `pnpm add <package>`, so in a sandbox the wrapper is what
+  // reports an added package. Elsewhere the dev script is the team's to change, so it stays opt-in.
+  const pnpmSandbox = before.packageManager === 'pnpm' && before.environment === 'sandbox';
+  if (args.flags.get('dev-sync') === true || builder !== null || pnpmSandbox) {
     const development = wireDevelopmentScript(process.cwd());
     if (development.wired) {
       report.done.push('Development map synchronization wired (starts with your dev command)');
       if (development.changed) recordChange(report, 'package.json', 'the dev script also keeps Patchstack\'s map of the app up to date');
-    } else if (builder === null) {
+    } else if (args.flags.get('dev-sync') === true && builder === null) {
       report.missing.push({ key: 'development-sync', text: 'Development command needs manual sync integration', hint: ['The existing dev script was preserved. Run: patchstack-connect dev -- <server-command> [arguments]'] });
     } else {
-      detail(`Development map synchronization not wired: the ${builder} dev script was not one setup recognises, so it was left unchanged.`);
+      detail(`Development map synchronization not wired: the ${builder ?? 'pnpm'} dev script was not one setup recognises, so it was left unchanged.`);
     }
   }
 
   const config = await resolveCliConfig(args);
-  const synced = await syncSetupProtection(process.cwd(), config);
+  const synced = await syncSetupProtection(process.cwd(), config, { probes: args.flags.get('no-probes') !== true });
   for (const line of synced.notices) detail(line);
   for (const [index, warning] of synced.warnings.entries()) {
     report.missing.push({ key: `setup-sync-${index}`, text: warning });
@@ -1816,6 +1975,8 @@ async function runSetup(args: ParsedArgs): Promise<number> {
     const link = progress.connected ? (dashboardUrl ?? context.claimUrl) : context.claimUrl;
     const summary = renderSummary({ ...report, missing }, progress, context, {
       widgetOnPage: after.widgetInstalled,
+      // Only while setting up a new project: a later run would repeat the offer to someone who declined it.
+      offerWidget: before.siteUuid === null && after.widgetOptOut && !after.widgetInstalled && hasPageForWidget(cwd, after),
       dashboardUrl: progress.connected ? link : null,
       ...(config.endpoint !== DEFAULT_ENDPOINT ? { endpointHost: new URL(config.endpoint).host } : {}),
     });
@@ -1916,19 +2077,19 @@ async function runNext(args: ParsedArgs): Promise<number> {
   if (!connected) {
     const preview = await fetchClaimPreview(config);
     if (preview.state === 'unknown') {
-      console.error('Could not reach Patchstack. Check your connection and try again.');
+      console.error(noAnswerMessage(preview.status));
       return 1;
     }
     connected = preview.state === 'claimed';
     await recordClaimState(config, config.siteUuid, connected);
   }
   const link = config.endpointTrusted !== false ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
-  const context = { ...guideNextStepContext(state), noServer: !state.protectionApplicable };
+  const context = guideNextStepContext(state);
   const host = detectHost(cwd);
   const widget = state.widgetInstalled ? { url: await liveSiteUrl(cwd) } : undefined;
   const lines = renderNext(guideProgress(state, { connected }), context, {
     link,
-    goLive: host !== null ? renderGoLive(host, { useColor: false, widget }) : null,
+    goLive: host !== null ? renderGoLive(host, { useColor: false, widget, noServer: context.noServer }) : null,
     liveWidget: widget !== undefined ? liveWidgetLines(widget.url) : undefined,
     hosts: Object.values(HOST_NAMES).filter((name) => name !== HOST_NAMES['cloudflare-workers']),
   });
@@ -1939,7 +2100,8 @@ async function runNext(args: ParsedArgs): Promise<number> {
 
 /**
  * What Patchstack found in this project. The public claim page publishes counts only, so an unconnected
- * project gets the counts and the link that shows the packages; a connected one gets its dashboard link.
+ * project gets the counts and the link that shows the packages. A connected one gets the packages and
+ * their fixes, read with the site's key, and its dashboard link either way.
  */
 async function runVulns(args: ParsedArgs): Promise<number> {
   const config = await resolveCliConfig(args);
@@ -1954,7 +2116,7 @@ async function runVulns(args: ParsedArgs): Promise<number> {
   const preview = await fetchClaimPreview(config);
 
   if (preview.state === 'unknown') {
-    console.error('Could not reach Patchstack. Check your connection and try again.');
+    console.error(noAnswerMessage(preview.status));
     return 1;
   }
 
@@ -1965,7 +2127,7 @@ async function runVulns(args: ParsedArgs): Promise<number> {
     lines.push(...(findings.length > 0 ? findings : ['   Patchstack is still checking this project. Try again in a minute.']), '');
     title = (preview.summary?.vulnerable ?? 0) > 0 ? '➜ See which packages they are and how to fix them' : '➜ Connect this project to your Patchstack account';
   } else {
-    lines.push('   This project is connected. The full list is in your Patchstack dashboard.', '');
+    lines.push(...(await connectedFindings(config, color)), '');
     title = '➜ Open your Patchstack dashboard';
   }
   if (link !== null) {
@@ -1976,6 +2138,37 @@ async function runVulns(args: ParsedArgs): Promise<number> {
   }
   for (const line of lines) console.log(line);
   return 0;
+}
+
+/** The findings of a connected project, or why this copy cannot list them. */
+async function connectedFindings(config: Config, color: boolean): Promise<string[]> {
+  const elsewhere = 'The full list is in your Patchstack dashboard.';
+  if (!hasSiteCredential(config)) {
+    return [
+      `   This project is connected. ${elsewhere}`,
+      '   This copy has no API key, so it cannot list the packages here. To get one, run: npx @patchstack/connect login',
+    ];
+  }
+  const result = await fetchSiteFindings(config);
+  if (result.state === 'refused') {
+    return [`   Patchstack did not accept this project's API key, so the packages cannot be listed here. ${elsewhere}`, '   To replace the key, run: npx @patchstack/connect login'];
+  }
+  if (result.state === 'failed') return [`   ${noAnswerMessage(result.status)}`, `   ${elsewhere}`];
+
+  const { findings } = result;
+  const summary: PackageSummary = {
+    vulnerable: findings.packagesTotal > 0 ? findings.packagesTotal : findings.vulnerable,
+    outdated: findings.outdated,
+    total: findings.total,
+    severity: { high: 0, medium: 0, low: 0, unknown: 0 },
+    ...(findings.priority !== null ? { priority: findings.priority } : {}),
+    checkComplete: findings.checkComplete,
+  };
+  // Without the totals the counts would read as zero, so the packages are listed alone.
+  const counts = findings.priority !== null || findings.packagesTotal === 0 ? renderFindings(summary, { useColor: color }) : [];
+  const packages = renderVulnerablePackages(findings, { useColor: color });
+  const lines = [...counts, ...(counts.length > 0 && packages.length > 0 ? [''] : []), ...packages];
+  return lines.length > 0 ? lines : ['   Patchstack is still checking this project. Try again in a minute.'];
 }
 
 /**
@@ -2022,7 +2215,8 @@ async function runWidget(args: ParsedArgs): Promise<number> {
     return 1;
   }
   await persistWidgetChoice(cwd, true);
-  const placed = ensureSourceWidget(appDir, state.siteUuid, jsxShell);
+  const apiBase = widgetApiBase(await resolveCliConfig(args));
+  const placed = ensureSourceWidget(appDir, state.siteUuid, jsxShell, apiBase);
   const result = atRoot(placed);
   switch (result.action) {
     case 'added':
@@ -2039,13 +2233,13 @@ async function runWidget(args: ParsedArgs): Promise<number> {
       break;
     case 'no-body':
     case 'no-shell':
-      console.log(` ${paint('yellow', '✘')} Add this to your main page layout, just before </body>:`);
-      console.log(`   ${buildWidgetTag(state.siteUuid)}`);
+      console.log(` ${paint('yellow', '✘')} ${handAddLine((findEleventyLayouts(appDir)?.candidates ?? []).map((file) => atRoot({ shell: file }).shell!))}`);
+      console.log(`   ${buildWidgetTag(state.siteUuid, apiBase)}`);
       break;
   }
-  const csp = placed.action === 'no-body' || placed.action === 'no-shell' ? null : findBlockingCsp(appDir, placed.shell);
+  const csp = placed.action === 'no-body' || placed.action === 'no-shell' ? null : findBlockingCsp(appDir, placed.shell, apiBase);
   if (csp !== null) {
-    const item = widgetCspItem(csp, csp.helmet ? null : atRoot({ shell: csp.source }).shell);
+    const item = widgetCspItem(csp, csp.helmet ? null : atRoot({ shell: csp.source }).shell, apiBase);
     console.log(` ${paint('yellow', '✘')} ${item.text}`);
     for (const line of item.hint ?? []) console.log(`   ${line}`);
   }
@@ -2056,7 +2250,7 @@ async function runWidget(args: ParsedArgs): Promise<number> {
 /** The site's public address when the project or its build environment states one; null otherwise. */
 async function liveSiteUrl(cwd: string): Promise<string | null> {
   try {
-    return (await resolveConfig({ cwd, detectSiteIdentity: true })).siteUrl ?? null;
+    return (await resolveConfig({ cwd, detectSiteIdentity: true })).siteUrl ?? productionSiteUrl();
   } catch {
     return null;
   }
@@ -2083,8 +2277,9 @@ async function runGoLive(args: ParsedArgs): Promise<number> {
     return 1;
   }
   const vercelIgnore = host === 'vercel' ? await ensureVercelIgnored(process.cwd()) : undefined;
-  const widget = (await collectGuideState(process.cwd())).widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
-  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget })) console.log(line);
+  const state = await collectGuideState(process.cwd());
+  const widget = state.widgetInstalled ? { url: await liveSiteUrl(process.cwd()) } : undefined;
+  for (const line of renderGoLive(host, { useColor: useColor(), vercelIgnore, widget, noServer: !state.protectionApplicable })) console.log(line);
   return 0;
 }
 
@@ -2098,14 +2293,15 @@ async function runStatus(args: ParsedArgs): Promise<number> {
   const describesThisMachine = config.environment !== 'production';
   console.log(`Environment: ${config.environment}${describesThisMachine ? ' (where this command runs, not your live app)' : ''}`);
   if (config.siteUuid !== null) {
-    const [claimState, siteStatus] = await Promise.all([fetchClaimState(config), fetchSiteStatus(config)]);
+    const [preview, siteStatus] = await Promise.all([fetchClaimPreview(config), fetchSiteStatus(config)]);
+    const claimState = preview.state;
     if (claimState !== 'unknown') await recordClaimState(config, config.siteUuid, claimState === 'claimed');
     const siteLink =
-      config.endpointTrusted !== false && siteStatus !== 'removed' ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
+      config.endpointTrusted !== false && (siteStatus === 'active' || siteStatus === 'unknown') ? buildClaimUrl(config.endpoint, config.siteUuid) : null;
     if (claimState === 'claimed') {
       if (siteLink !== null) console.log(`Dashboard link: ${siteLink}`);
       console.log('Connected:     yes, to a Patchstack account');
-    } else {
+    } else if (siteStatus !== 'reconnected') {
       if (siteLink !== null) console.log(`Connect link:  ${siteLink}`);
       if (claimState === 'unclaimed') {
         console.log(
@@ -2115,6 +2311,7 @@ async function runStatus(args: ParsedArgs): Promise<number> {
         );
       } else {
         console.log(`Connected:     could not be verified.${siteLink !== null ? ' Not connected yet? Open the link above.' : ''}`);
+        console.log(`  ${noAnswerMessage(preview.status)}`);
       }
     }
 
@@ -2126,8 +2323,12 @@ async function runStatus(args: ParsedArgs): Promise<number> {
         console.log('Site status:   removed from Patchstack');
         console.log('  The local files are still here. See "Uninstalling" in AGENT-INSTALL.md to remove them.');
         break;
+      case 'reconnected':
+        console.log('Site status:   re-connected from another copy of the app');
+        for (const line of reconnectedElsewhereLines(config.siteUuid)) console.log(`  ${line}`);
+        break;
       case 'unknown':
-        console.log('Site status:   could not be verified (Patchstack unreachable)');
+        console.log('Site status:   could not be verified');
         break;
     }
   }
@@ -2180,7 +2381,7 @@ function describeStack(stack: StackDescriptor): string | null {
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
-/** The project's `build` script, so `mark-build` can honour an output directory it names. Best-effort. */
+/** The project's `build` script, which shows how `mark-build` was wired into it. Best-effort. */
 function readBuildScript(cwd: string): string | undefined {
   try {
     const pkg = JSON.parse(readFileSync(path.join(cwd, 'package.json'), 'utf8')) as {
@@ -2274,6 +2475,7 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     config = await resolveConfig({
       cwd,
       cliSiteUuid: getStringFlag(args.flags, 'site-uuid'),
+      cliEndpoint: getStringFlag(args.flags, 'endpoint'),
     });
     if (config.widget) {
       widgetUuid = config.siteUuid;
@@ -2304,9 +2506,8 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
       ? { ...config, environment: 'production', environmentSource: 'override' }
       : config;
 
-  const buildDirOptions = { framework: stack?.framework ?? null, buildScript: readBuildScript(cwd) };
-  const dir = resolveBuildDir(cwd, getStringFlag(args.flags, 'dir'), buildDirOptions);
-  if (dir === null && stack?.framework === 'next' && existsSync(path.join(cwd, '.next'))) {
+  const { appDir, dir, options } = resolveMarkBuildTarget(cwd, stack?.framework ?? null, getStringFlag(args.flags, 'dir'));
+  if (dir === null && options.framework === 'next' && existsSync(path.join(appDir, '.next'))) {
     // A Next.js build that is not a static export writes `.next/`, which holds no page files to mark:
     // its documents are produced per request. Said as that, not as a directory that could not be found.
     console.warn('mark-build: found .next/, a server-rendered Next.js build with no HTML files to mark.');
@@ -2319,12 +2520,17 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // Loud, and specific: this runs as a postbuild hook whose output scrolls past, and a build that
     // finished with nothing stamped is exactly what a published site with no production marker looks
     // like. Naming the directories actually tried is what lets the reader fix it in one edit.
-    const tried = buildDirCandidates(buildDirOptions).map((candidate) => `${candidate}/`).join(', ');
+    const tried = buildDirCandidates(options).map((candidate) => `${candidate}/`).join(', ');
+    const inApp = appDir === cwd ? '' : ` in ${path.relative(cwd, appDir).replace(/\\/g, '/')}`;
     console.warn(
-      `mark-build: no build output directory found (looked for ${tried}). Nothing to mark.`,
+      `mark-build: no build output directory found${inApp} (looked for ${tried}). Nothing to mark.`,
     );
+    // Setup chains the command inside `build` for every package manager but npm.
+    const chained = /\bmark-build\b/.test(readBuildScript(cwd) ?? '');
     console.warn(
-      'mark-build: if the build writes elsewhere, set it once in package.json → "postbuild": "patchstack-connect mark-build --dir <path>".',
+      chained
+        ? 'mark-build: if the build writes elsewhere, add --dir <path> to "patchstack-connect mark-build" in package.json → "build".'
+        : 'mark-build: if the build writes elsewhere, set it once in package.json → "postbuild": "patchstack-connect mark-build --dir <path>".',
     );
     await reportBuildStamp(reported, wirePayload, 'no-output');
     return 0;
@@ -2375,7 +2581,7 @@ async function runMarkBuild(args: ParsedArgs): Promise<number> {
     // managed tag; this covers output whose source shell we couldn't edit.
     // Manual installs are adopted (left untouched), same as in scan.
     if (widgetUuid !== null) {
-      const ensured = ensureWidgetInHtml(after, widgetUuid);
+      const ensured = ensureWidgetInHtml(after, widgetUuid, config === null ? undefined : widgetApiBase(config));
       if (ensured.action === 'added' || ensured.action === 'updated') {
         widgetTouched += 1;
       }
@@ -2522,6 +2728,7 @@ async function main(): Promise<number> {
     }
     return prepareDeploy(out);
   }
+  if (args.command === 'probes') return runProbesCommand(args);
   if (args.command === 'verify-deploy') {
     const url = getStringFlag(args.flags, 'url');
     const rawTimeout = getStringFlag(args.flags, 'timeout');
@@ -2541,11 +2748,244 @@ async function main(): Promise<number> {
   let code = 1;
   try {
     code = await runCommand(args);
-    if (endpointNotice !== null) console.error(endpointNotice);
     return code;
   } finally {
     await noticeUnloggedRun(args, code);
   }
+}
+
+/** Whether `dir`, or the project above it, installs with Yarn Plug'n'Play (a `.pnp.cjs` beside its package.json). */
+function yarnPnp(dir: string): boolean {
+  for (let at = path.resolve(dir), i = 0; i < 8; at = path.dirname(at), i++) {
+    if (existsSync(path.join(at, '.pnp.cjs')) || existsSync(path.join(at, '.pnp.js'))) return true;
+    if (at === path.dirname(at)) break;
+  }
+  return false;
+}
+
+/**
+ * `probes instrument|restore [dir]`: dormant probes on disk. It reads and writes the dependency folder;
+ * with a site credential, `instrument` sends the API the names and versions of the packages the lockfile
+ * records as installed from the public npm registry, for the advisory list (see probes/advisory-list.ts),
+ * unless `--no-advisory-lookup`. `probes lint <file>` checks a probe rule file.
+ */
+async function runProbesCommand(args: ParsedArgs): Promise<number> {
+  const [action, given = '.'] = args.positional;
+  // Absolute from here on: every folder this works out (the lockfile above an application, a workspace
+  // root, the record of each application) is found by walking up from it, which a relative `.` cannot do.
+  const dir = path.resolve(given);
+  const list = (name: string) => {
+    const value = getStringFlag(args.flags, name);
+    return value ? value.split(',').map((s) => s.trim()).filter(Boolean) : undefined;
+  };
+  const { instrumentTargets } = await import('./probes/disk.js');
+  const { reconcileTargets, reconcileWorkspace } = await import('./probes/workspace.js');
+  if (action === 'instrument') {
+    // From a build or install script the installer wrote: a problem is said, and never fails the script.
+    const bestEffort = args.flags.has('best-effort');
+    const failed = (message: string) => {
+      if (bestEffort) {
+        console.warn(`patchstack probes instrument: ${message}; nothing instrumented, and the script goes on (--best-effort).`);
+        return 0;
+      }
+      console.error(message);
+      return 1;
+    };
+    const { includeEntryProblem } = await import('./probes/include.js');
+    // A step written by a newer installer may name a profile this version does not know: with
+    // `--best-effort` that entry is left out and the rest is instrumented.
+    const usable = (name: string, exclude: boolean): string[] | undefined | null => {
+      const entries = list(name);
+      if (entries === undefined) return undefined;
+      const kept: string[] = [];
+      for (const entry of entries) {
+        const problem = includeEntryProblem(entry, { exclude });
+        if (problem === null) kept.push(entry);
+        else if (bestEffort) console.warn(`patchstack probes instrument: --${name}: ${problem} (left out).`);
+        else {
+          console.error(`--include / --exclude: ${problem}`);
+          return null;
+        }
+      }
+      return kept;
+    };
+    const include = args.flags.has('all') ? undefined : usable('include', false);
+    const flagExclude = usable('exclude', true);
+    if (include === null || flagExclude === null) return 1;
+    // Probes read dependency code with a TypeScript compiler: without a usable one nothing is instrumented.
+    // `--check` only says whether there is one, and exits 1 where there is not.
+    const { compiler, NO_COMPILER } = await import('./probes/transform.js');
+    if (args.flags.has('check')) {
+      const ts = compiler();
+      if (!ts) {
+        console.error(`patchstack probes instrument --check: ${NO_COMPILER}`);
+        return 1;
+      }
+      console.log(`patchstack probes instrument --check: probes can be added (TypeScript ${ts.version}).`);
+      return 0;
+    }
+    // Switched off where it runs: nothing is instrumented, and the build or install goes on.
+    const { probesSwitchedOffByEnvironment } = await import('./protect/probes/switch.js');
+    if (probesSwitchedOffByEnvironment()) {
+      console.log('patchstack probes instrument: PATCHSTACK_PROBES is off; nothing instrumented.');
+      return 0;
+    }
+    if (!compiler()) return failed(NO_COMPILER);
+    // Which files get patch sites: the flag, else the project's settings, else the default set.
+    const { patchSitesSetting, probeSettings } = await import('./probes/settings.js');
+    // What never to instrument: the flag's, and the project's (PATCHSTACK_PROBES_EXCLUDE, else the
+    // `probes.exclude` of .patchstackrc.json), together.
+    const configured = probeSettings(process.env, dir);
+    for (const problem of configured.problems) if (problem.startsWith('exclude')) console.warn(`patchstack probes instrument: ${problem}.`);
+    const exclude = flagExclude === undefined && configured.exclude === undefined ? undefined : [...(flagExclude ?? []), ...(configured.exclude ?? [])];
+    const patchProblems: string[] = [];
+    const patchFlag = getStringFlag(args.flags, 'patch-sites');
+    let patchSites;
+    if (patchFlag !== undefined) {
+      patchSites = patchSitesSetting(patchFlag, patchProblems);
+    } else {
+      const settings = probeSettings(process.env, dir);
+      patchSites = settings.patchSites;
+      for (const problem of settings.problems) if (problem.startsWith('patchSites')) patchProblems.push(problem);
+    }
+    for (const problem of patchProblems) console.warn(`patchstack probes instrument: patch sites: ${problem.replace(/^patchSites: /, '')}.`);
+    if (include !== undefined && include.length === 0) return failed('--include: no usable entry');
+    // The packages the API reports advisories for in the app's locked versions, once for every target.
+    const { resolveAdvisoryList } = await import('./probes/advisory-list.js');
+    const advisoryList = await resolveAdvisoryList({ cwd: dir, ...(args.flags.has('no-advisory-lookup') ? { advisoryLookup: false } : {}) });
+    // In a workspace package, the root's node_modules too, where the package manager hoists dependencies.
+    const targets = instrumentTargets(dir);
+    // What this run asks for.
+    const own: AppProbeSettings = {
+      ...(args.flags.has('all') ? { include: '*' as const } : include !== undefined ? { include } : {}),
+      ...(exclude !== undefined ? { exclude } : {}),
+      // Unset keeps the default: return probes for the packages whose fixes need them.
+      ...(args.flags.has('return-probes') ? { returnProbes: true } : args.flags.has('no-return-probes') ? { returnProbes: false } : {}),
+      ...(patchSites !== undefined ? { patchSites } : {}),
+    };
+    let code = 0;
+    let totalInstrumented = 0;
+    for (const target of targets) {
+      if (target !== dir) console.log(`Workspace: instrumenting the root's node_modules too, in ${path.resolve(target)}.`);
+      // At a workspace root, for every application whose scripts run this step there, this one and the
+      // root's own among them: the default set is their production dependencies, so a build of one keeps
+      // what the others need. Where their steps differ, with the project's defaults.
+      let result;
+      try {
+        const reconciled = reconcileWorkspace(target, { run: { app: dir, settings: own, advisoryList }, dryRun: args.flags.has('dry-run') });
+        result = reconciled.result!;
+      } catch (error) {
+        code = Math.max(code, failed(error instanceof Error ? error.message : String(error)));
+        continue;
+      }
+      if (result.roots.length === 0) {
+        // Yarn Plug'n'Play keeps packages in zip archives, which this cannot change: say what can.
+        code = Math.max(code, failed(yarnPnp(target)
+          ? `No node_modules folder in ${target}: Yarn Plug'n'Play keeps packages in zip archives, which probes instrument cannot change. Start the server with \`node --import @patchstack/connect/probes/register\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml.`
+          : `No node_modules folder in ${target}.`));
+        continue;
+      }
+      totalInstrumented += args.flags.has('dry-run') ? 0 : result.instrumented;
+      const verb = args.flags.has('dry-run') ? 'Would instrument' : 'Instrumented';
+      console.log(`${verb} ${result.instrumented} files (${result.probes} probes); ${result.already} already carried probes.`);
+      if (result.repaired > 0) {
+        console.log(`${args.flags.has('dry-run') ? 'Would update' : 'Updated'} ${result.repaired} files instrumented by an earlier version of Connect.`);
+      }
+      if (result.raised.length > 0) {
+        const named = `${result.raised.slice(0, 5).join(', ')}${result.raised.length > 5 ? ', …' : ''}`;
+        console.log(`${args.flags.has('dry-run') ? 'Would re-instrument' : 'Re-instrumented'} the files of ${named}, which now get a higher tier.`);
+      }
+      if (result.settingsChanged) {
+        console.warn('patchstack probes instrument: the files instrumented earlier used other settings and keep the probes they had; run `npx @patchstack/connect probes restore`, then this again, for the new settings to apply to them.');
+      }
+      if (result.patchSitesMissing.length > 0) {
+        console.warn(`patchstack probes instrument: patch sites named for packages not installed here: ${result.patchSitesMissing.slice(0, 5).join(', ')}${result.patchSitesMissing.length > 5 ? ', …' : ''}.`);
+      }
+      if (result.failed.length > 0) code = Math.max(code, failed(`Could not write ${result.failed.length} files, first: ${result.failed[0]}`));
+    }
+    // Said where it matters: something was instrumented, and the project has a build a bundler may run.
+    if (totalInstrumented > 0 && existsSync(path.join(dir, 'package.json')) && /"build"\s*:/.test(readFileSync(path.join(dir, 'package.json'), 'utf8'))) {
+      console.log('A bundler that reads these files for the browser carries the probes, unless it uses the Connect build plugin: run this after the build, and `probes restore` before it.');
+    }
+    return code;
+  }
+  if (action === 'restore') {
+    // From a build script the installer wrote (`--best-effort`): a problem is said, and never fails the build.
+    const bestEffort = args.flags.has('best-effort');
+    const failed = (message: string) => {
+      if (bestEffort) {
+        console.warn(`patchstack probes restore: ${message}; the script goes on (--best-effort).`);
+        return 0;
+      }
+      console.error(message);
+      return 1;
+    };
+    // Wherever `instrument` works for `dir`: in a workspace package, the root's node_modules too. The
+    // originals only: the build that runs next reads them, and its own step instruments again after it.
+    const done = reconcileTargets(dir, { restore: true, instrument: false });
+    const result = { restored: 0, failed: [] as string[] };
+    for (const one of done.results) {
+      result.restored += one.restored?.restored ?? 0;
+      result.failed.push(...(one.restored?.failed ?? []));
+    }
+    console.log(`Restored ${result.restored} files.`);
+    let code = done.errors.length > 0 ? failed(done.errors.join('; ')) : 0;
+    if (result.failed.length > 0) code = Math.max(code, failed(`Could not restore ${result.failed.length} files, first: ${result.failed[0]}`));
+    return code;
+  }
+  if (action === 'start-line') {
+    // A server that is itself a package: the start line that runs its bin with the preload.
+    const { serverStartLine } = await import('./probes/start-line.js');
+    const [, bin = '', ...rest] = args.positional;
+    const result = serverStartLine(process.cwd(), bin, rest);
+    if ('problem' in result) {
+      console.error(`patchstack probes start-line: ${result.problem}.`);
+      return 1;
+    }
+    console.log(result.line);
+    console.error('Put this in the start script, with PATCHSTACK_SITE_UUID, PATCHSTACK_API_KEY and PATCHSTACK_PROBES=1 in the environment.');
+    return 0;
+  }
+  if (action === 'lint') {
+    // A probe rule file: a list of rules, a rule bundle carrying them in `probes`, or one rule.
+    const { readFileSync } = await import('node:fs');
+    const { probeRuleLintProblems, probeRuleWarnings, validateProbeRules } = await import('./protect/probes/rules.js');
+    let rules: unknown;
+    try {
+      const parsed = JSON.parse(readFileSync(args.positional[1] ?? '', 'utf8')) as unknown;
+      const one = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        && ('probe' in parsed || (parsed as { kind?: unknown }).kind === 'probe');
+      rules = Array.isArray(parsed) ? parsed : one ? [parsed] : (parsed as { probes?: unknown } | null)?.probes;
+    } catch (error) {
+      console.error(`Could not read probe rules: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+    if (!Array.isArray(rules)) {
+      console.error('No probe rules found: expected a list of rules, a bundle with `probes`, or one rule.');
+      return 1;
+    }
+    const { accepted, rejected } = validateProbeRules(rules);
+    for (const entry of rejected) console.error(`rejected ${entry.id}: ${entry.reason}`);
+    let warnings = 0;
+    let errors = 0;
+    const allowRisky = args.flags.has('allow-risky');
+    for (const rule of accepted) {
+      const id = String((rule as { id: unknown }).id);
+      const lint = probeRuleLintProblems(rule, { allowRisky, rules: accepted });
+      for (const error of lint.errors) {
+        errors++;
+        console.error(`error ${id}: ${error}`);
+      }
+      for (const warning of [...probeRuleWarnings(rule), ...lint.warnings]) {
+        warnings++;
+        console.warn(`warning ${id}: ${warning}`);
+      }
+    }
+    console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
+    return rejected.length > 0 || errors > 0 ? 1 : 0;
+  }
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] [--best-effort] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
+  return 1;
 }
 
 /** Commands `runCommand` dispatches; anything else is an unknown command and sends no notice. */

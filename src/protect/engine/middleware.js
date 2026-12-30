@@ -97,7 +97,7 @@ export function createLogger() {
 }
 
 export async function protect(options = {}) {
-  const token = options.token ?? process.env.PATCHSTACK_WAF_TOKEN;
+  const token = options.token ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_WAF_TOKEN : undefined);
 
   if (!token) {
     console.warn('[patchstack] No WAF token provided. WAF protection disabled.');

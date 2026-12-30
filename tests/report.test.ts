@@ -13,8 +13,12 @@ import {
   renderSummary,
   SUMMARY_AGAIN,
   SUMMARY_HEADING,
+  BUILDER_SAVED_CHECK,
+  NEXT_INTRO,
+  SETUP_NOT_FINISHED,
   SUMMARY_INTRO,
   summaryClosingLine,
+  WIDGET_OFFER,
   type StatusReport,
 } from '../src/report.js';
 import type { NextStepContext, Progress } from '../src/progress.js';
@@ -85,9 +89,9 @@ describe('renderStatus concise', () => {
       '',
       ' ⚠ 5 vulnerabilities in 3 packages',
       '',
-      '   High     ███████░░░░░░░░░░░░░  1',
-      '   Medium   ████████████████████  3',
-      '   Low      ███████░░░░░░░░░░░░░  1',
+      '   Highly exploitable  ███████░░░░░░░░░░░░░  1',
+      '   Exploitable         ████████████████████  3',
+      '   No impact           ███████░░░░░░░░░░░░░  1',
       '',
       '   12 packages are outdated',
       '   12 protection rules from Patchstack',
@@ -191,7 +195,7 @@ describe('renderSummary', () => {
 
     expect(lines).toEqual([
       ...LOGO,
-      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (highest severity: high)',
+      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (1 highly exploitable)',
       '',
       '#### 👉 Connect your Patchstack account to see the details and protect your live app from common attacks, secret leaks and future vulnerabilities',
       '',
@@ -200,7 +204,7 @@ describe('renderSummary', () => {
       `When you've connected, say **done**, and we'll get your live app protected.`,
       '',
       '#### What Patchstack found',
-      '🔴 High **1** · 🟠 Medium **3** · 🔵 Low **1** · 12 packages outdated · 12 protection rules from Patchstack',
+      '🔴 Highly exploitable **1** · 🟠 Exploitable **3** · 🔵 No impact **1** · 12 packages outdated · 12 protection rules from Patchstack',
       '',
       "**Reload your app's preview page.** The Patchstack widget appears in a bottom corner of the page.",
     ]);
@@ -234,6 +238,21 @@ describe('renderSummary', () => {
       '',
       `_Patchstack is now part of your install and build. Your API key is in \`${SECRET_CONFIG_FILENAME}\`: git ignores it, so never share it._`,
     ]);
+  });
+
+  it('offers the widget in one line only when setup left it out', () => {
+    const offered = renderSummary(report(), notConnected, context, { widgetOnPage: false, offerWidget: true, dashboardUrl: null });
+    expect(offered.filter((line) => line === WIDGET_OFFER)).toHaveLength(1);
+    expect(renderSummary(report(), notConnected, context, { widgetOnPage: false, dashboardUrl: null })).not.toContain(WIDGET_OFFER);
+    expect(renderSummary(report(), notConnected, context, { widgetOnPage: true, offerWidget: true, dashboardUrl: null })).not.toContain(WIDGET_OFFER);
+  });
+
+  it('says a package is vulnerable when no vulnerability counts came with it', () => {
+    const uncounted = summary({ vulnerable: 1, outdated: 2, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
+    const lines = renderSummary(report({ checked: 89, findings: uncounted, rules: 0 }), notConnected, context, { widgetOnPage: false, dashboardUrl: null });
+
+    expect(lines).toContain('### 🛡️ Checked 89 packages: 1 vulnerable package');
+    expect(lines).toContain('1 vulnerable package · 2 packages outdated');
   });
 
   it('never reports no known vulnerabilities when the check did not finish', () => {
@@ -294,7 +313,7 @@ describe('renderSummary', () => {
     const lines = renderSummary(report({ missing: [] }), { ...notConnected, connected: true }, context, { widgetOnPage: false, dashboardUrl });
 
     expect(lines.slice(LOGO.length, LOGO.length + 4)).toEqual([
-      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (highest severity: high)',
+      '### 🛡️ Checked 89 packages: 5 vulnerabilities in 3 packages (1 highly exploitable)',
       '',
       `See what Patchstack found in your dashboard: ${dashboardUrl}`,
       '',
@@ -320,7 +339,7 @@ describe('renderSummary', () => {
 
   it('ends on the word AGENT-INSTALL.md maps to next, and the doc still maps the summary for later', () => {
     const doc = readFileSync(new URL('../AGENT-INSTALL.md', import.meta.url), 'utf8');
-    const table = doc.slice(doc.indexOf('### Commands for later'), doc.indexOf('Say only what the output says.')).split('\n');
+    const table = doc.slice(doc.indexOf('### Commands for later'), doc.indexOf('**The project\'s credential.**')).split('\n');
     expect(table.some((row) => row.includes(`"${NEXT_REPLY}"`) && row.includes('`npx @patchstack/connect next`'))).toBe(true);
     expect(table.some((row) => row.includes(`"${SUMMARY_AGAIN}"`) && row.includes('`npx @patchstack/connect summary`'))).toBe(true);
     expect(SUMMARY_INTRO).toContain(`"${NEXT_REPLY}"`);
@@ -382,13 +401,13 @@ describe('renderNext', () => {
 describe('summaryClosingLine', () => {
   it('carries the link to connect until the site has an owner, then the link to its dashboard', () => {
     expect(summaryClosingLine(false, context.claimUrl)).toBe(
-      `Your reply to the person must include the summary above, as written, with this link to connect their Patchstack account: ${context.claimUrl}`,
+      `The summary above is for the person. Their link to connect their Patchstack account: ${context.claimUrl}`,
     );
     expect(summaryClosingLine(true, 'https://app.example.com/site/7/monitoring')).toBe(
-      'Your reply to the person must include the summary above, as written, with this link to their Patchstack dashboard: https://app.example.com/site/7/monitoring',
+      'The summary above is for the person. Their Patchstack dashboard: https://app.example.com/site/7/monitoring',
     );
     expect(summaryClosingLine(true, null)).toBe(
-      'Your reply to the person must include the summary above, as written: it is their result and their next step.',
+      'The summary above is for the person: it has their result and their next step.',
     );
   });
 });
@@ -400,6 +419,14 @@ describe('the summary heading', () => {
     const plainHtml = doc.slice(doc.indexOf('#### Creating a Node project for a plain HTML site'), doc.indexOf('### JS/Node applications — the usual path'));
     for (const section of [doc.slice(0, doc.indexOf('## Choose the project path first')), usualPath, plainHtml]) {
       expect(section).toContain(`\`${SUMMARY_HEADING}\``);
+    }
+  });
+});
+
+describe('the lines setup and next print for an assistant', () => {
+  it('say what the message is and who it is for, not what the assistant has to reply', () => {
+    for (const line of [SUMMARY_INTRO, NEXT_INTRO, SETUP_NOT_FINISHED, BUILDER_SAVED_CHECK, summaryClosingLine(false, 'l'), summaryClosingLine(true, 'l'), summaryClosingLine(false, null)]) {
+      expect(line).not.toMatch(/your (final )?(reply|message)|as written|you must|must include/i);
     }
   });
 });

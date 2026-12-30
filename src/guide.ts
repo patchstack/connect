@@ -10,21 +10,25 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+import { serverFound } from './architecture.js';
 import { DEFAULT_ENDPOINT, buildClaimUrl } from './client.js';
 import { resolveConfig } from './config.js';
+import { detectOtherProject, otherProjectLines, type OtherProject } from './project-kind.js';
 import { runVerify } from './protect/install/index.js';
 import type { VerifyCheck } from './protect/install/types.js';
 import { workspacePackageDirs } from './protect/install/workspaces.js';
-import {
+import { findHtmlFiles, resolveBuildDir, type ResolveBuildDirOptions,
   buildSourceMarkerSnippet,
   hasEditableShell,
   productionGate,
 } from './mark-build.js';
 import { detectStack } from './stack.js';
-import { buildWidgetTag } from './widget.js';
+import { buildWidgetTag, findSourceShell, widgetApiBase } from './widget.js';
+import { findEleventyLayouts, handAddLine, isHtmlTemplate } from './eleventy.js';
 import { type NextStepContext, type Progress } from './progress.js';
 import { renderStatus, type MissingItem } from './report.js';
 import type { Environment, EnvironmentSource } from './types.js';
+import { PACKAGE_CHANGE_SCRIPT } from './own-scripts.js';
 
 /** Global the widget reads to decide it is running on a published build. */
 const PROD_MARKER_NEEDLE = '__PATCHSTACK_PROD__';
@@ -38,6 +42,8 @@ export interface GuideState {
   /** package.json `name`, when readable. */
   projectName: string | null;
   hasPackageJson: boolean;
+  /** The non-JavaScript project in this folder, when it has no package.json. */
+  otherProject: OtherProject | null;
   packageManager: PackageManager;
   /** Version + section when @patchstack/connect is declared, else null. */
   installed: { version: string; section: 'devDependencies' | 'dependencies' } | null;
@@ -47,6 +53,8 @@ export interface GuideState {
   claimed: boolean;
   /** Non-default API endpoint in effect (rc file, env, or flag), else null. */
   endpointOverride: string | null;
+  /** The API origin the widget tag names, when it is not Patchstack's own. */
+  widgetApiBase?: string | null;
   /** Where a scan from here reports from, and what decided it. Null when the config is unreadable. */
   environment: Environment | null;
   environmentSource: EnvironmentSource | null;
@@ -65,6 +73,8 @@ export interface GuideState {
   framework: string | null;
   /** Existing file the widget snippet belongs in, best-effort. */
   widgetFileHint: string | null;
+  /** Eleventy layouts to choose between when no file is hinted. */
+  widgetLayoutCandidates?: string[];
   /**
    * True when the root shell already sets `__PATCHSTACK_PROD__`. Only meaningful
    * for code shells: HTML shells get the marker stamped by `mark-build` instead.
@@ -79,6 +89,8 @@ export interface GuideState {
    * `protectionWired: false` is not a step anyone owes — see `VerifyReport.applicable`.
    */
   protectionApplicable: boolean;
+  /** A server was positively found in the project, whether or not an adapter can wire it. */
+  serverFound: boolean;
 }
 
 const INSTALL_COMMANDS: Record<PackageManager, string> = {
@@ -143,6 +155,7 @@ const SKIPPED_DIRS = new Set([
   '.netlify',
   'coverage',
   'vendor',
+  '_site',
 ]);
 
 /** Source extensions that can carry the widget <script> tags. */
@@ -160,6 +173,8 @@ const WIDGET_EXTENSIONS = new Set([
   '.astro',
   '.ejs',
   '.hbs',
+  '.njk',
+  '.liquid',
 ]);
 
 const WIDGET_SCAN_MAX_FILES = 4000;
@@ -321,6 +336,7 @@ function findProductionMarker(cwd: string, widgetFileHint: string | null): boole
 }
 
 export function resolveWidgetFileHint(cwd: string, framework: string | null): string | null {
+  if (findEleventyLayouts(cwd) !== null) return findSourceShell(cwd);
   const candidates = [
     ...(framework !== null ? WIDGET_FILE_CANDIDATES[framework] ?? [] : []),
     ...GENERIC_WIDGET_FILES,
@@ -342,13 +358,44 @@ export function resolveWidgetFileHint(cwd: string, framework: string | null): st
  * wired into the workspace app, so the widget lands in the same place.
  */
 export function resolveWidgetShellDir(cwd: string, framework: string | null): string {
-  if (resolveWidgetFileHint(cwd, framework) !== null) return cwd;
+  // Eleventy templates count even when no single layout can be picked from them.
+  const hasPage = (dir: string, name: string | null): boolean =>
+    resolveWidgetFileHint(dir, name) !== null || (findEleventyLayouts(dir)?.files.length ?? 0) > 0;
+  if (hasPage(cwd, framework)) return cwd;
   for (const dir of workspacePackageDirs(cwd)) {
     // The root of a workspace repo usually declares no framework; the app's shell is named by its own.
-    if (resolveWidgetFileHint(dir, framework ?? frameworkOf(dir)) !== null) return dir;
+    if (hasPage(dir, framework ?? frameworkOf(dir))) return dir;
   }
 
   return cwd;
+}
+
+export interface MarkBuildTarget {
+  /** The directory whose build is marked: `cwd`, or the workspace package that holds the app. */
+  appDir: string;
+  /** Its built pages, or null when no output directory exists. */
+  dir: string | null;
+  options: ResolveBuildDirOptions;
+}
+
+/**
+ * The build output `mark-build` marks. The project's own, or, where that has no pages, that of the
+ * workspace package holding the page shell, which is the package setup adds the widget to. A directory
+ * named with `--dir` is used as given.
+ */
+export function resolveMarkBuildTarget(cwd: string, framework: string | null, override?: string): MarkBuildTarget {
+  const target = (appDir: string, appFramework: string | null): MarkBuildTarget => {
+    const options = { framework: appFramework, buildScript: readPackageJson(appDir)?.scripts?.build };
+    return { appDir, dir: resolveBuildDir(appDir, override, options), options };
+  };
+
+  const own = target(cwd, framework);
+  if (override || (own.dir !== null && findHtmlFiles(own.dir).length > 0)) return own;
+  const appDir = resolveWidgetShellDir(cwd, frameworkOf(cwd));
+  if (appDir === cwd) return own;
+  const app = target(appDir, frameworkOf(appDir));
+
+  return app.dir !== null || own.dir === null ? app : own;
 }
 
 /** The framework a package declares, read from its package.json like the checklist does. */
@@ -411,6 +458,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
   let claimUrl: string | null = null;
   let claimed = false;
   let endpointOverride: string | null = null;
+  let apiBase: string | null | undefined;
   let widgetOptOut = false;
   let environment: Environment | null = null;
   let environmentSource: EnvironmentSource | null = null;
@@ -426,6 +474,7 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     if (config.endpoint !== DEFAULT_ENDPOINT) {
       endpointOverride = config.endpoint;
     }
+    apiBase = widgetApiBase(config);
     widgetOptOut = !config.widget;
   } catch {
     // invalid config — the checklist just shows the site as not provisioned
@@ -446,12 +495,14 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
   return {
     projectName: pkg?.name ?? null,
     hasPackageJson: pkg !== null,
+    otherProject: detectOtherProject(cwd),
     packageManager,
     installed,
     siteUuid,
     claimUrl,
     claimed,
     endpointOverride,
+    widgetApiBase: apiBase,
     environment,
     environmentSource,
     hasBuildScript: Boolean(pkg?.scripts?.build?.trim()),
@@ -470,11 +521,13 @@ export async function collectGuideState(cwd: string): Promise<GuideState> {
     widgetOptOut,
     framework: stack.framework,
     widgetFileHint: widgetFileHint,
+    widgetLayoutCandidates: findEleventyLayouts(cwd)?.candidates,
     productionMarkerWired: findProductionMarker(cwd, widgetFileHint),
     protectionWired: protection.wired,
     protectionStack: protection.stack,
     protectionChecks: protection.checks,
     protectionApplicable: protection.applicable,
+    serverFound: serverFound(cwd),
   };
 }
 
@@ -496,7 +549,7 @@ export function needsSourceProductionMarker(state: GuideState): boolean {
   if (state.siteUuid === null || state.widgetFileHint === null) {
     return false;
   }
-  return !state.widgetFileHint.toLowerCase().endsWith('.html');
+  return !isHtmlTemplate(state.widgetFileHint);
 }
 
 /**
@@ -548,6 +601,7 @@ export function guideNextStepContext(state: GuideState): NextStepContext {
     claimUrl: state.claimUrl,
     environment: state.environment,
     environmentSource: state.environmentSource,
+    noServer: !state.protectionApplicable,
   };
 }
 
@@ -555,18 +609,21 @@ export function guideNextStepContext(state: GuideState): NextStepContext {
  * An unconnected project can be connected by whoever loads it first, so the warning goes wherever the
  * project is shown as not connected. `why` leads when a claim token was tried and did not connect it.
  */
-export function notConnectedItem(why: string[] = []): MissingItem {
+export function notConnectedItem(why: string[] = [], noServer = false): MissingItem {
   return {
     key: 'not-connected',
     text: 'Not connected to your Patchstack account',
-    hint: [...why, 'Connect it to see the details and turn on protection.'],
+    hint: [...why, noServer ? 'Connect it to see the details.' : 'Connect it to see the details and turn on protection.'],
   };
 }
 
 /** The build-script lines `setup` adds, for someone adding them by hand. */
 function buildScriptLines(state: GuideState): string[] {
   const lines: string[] = [];
-  if (!state.installScanWired) lines.push('"postinstall": "patchstack-connect scan"');
+  if (!state.installScanWired) {
+    lines.push('"postinstall": "patchstack-connect scan"');
+    if (state.packageManager === 'npm') lines.push(`"dependencies": "${PACKAGE_CHANGE_SCRIPT}"`);
+  }
   if (state.hasBuildScript && !(state.prebuildWired && state.postbuildWired)) {
     if (state.packageManager !== 'npm') {
       lines.push('"build": "patchstack-connect scan && patchstack-connect map --upload && <existing build command> && patchstack-connect mark-build"');
@@ -615,8 +672,8 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
       hint: [
         state.widgetFileHint !== null
           ? `Add this to ${state.widgetFileHint}, just before </body>:`
-          : 'Add this to your main page layout, just before </body>:',
-        `  ${buildWidgetTag(state.siteUuid)}`,
+          : handAddLine(state.widgetLayoutCandidates ?? []),
+        `  ${buildWidgetTag(state.siteUuid, state.widgetApiBase)}`,
       ],
     });
   }
@@ -626,12 +683,17 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
     const generic = state.protectionStack === 'generic';
     missing.push({
       key: 'runtime-protection',
-      plain: {
-        text: generic ? 'Blocking attacks needs a server' : 'Finish adding protection to your server',
-        hint: generic
-          ? ['If your app has one, run: npx @patchstack/connect protect. An app that runs only in the browser has nothing to add.']
-          : ['Run: npx @patchstack/connect protect'],
-      },
+      plain: !generic
+        ? { text: 'Finish adding protection to your server', hint: ['Run: npx @patchstack/connect protect'] }
+        : state.serverFound
+          ? {
+              text: 'Protection is not wired into your server yet',
+              hint: ['Run: npx @patchstack/connect protect. It prints the code to add to your server.'],
+            }
+          : {
+              text: 'Blocking attacks needs a server',
+              hint: ['If your app has one, run: npx @patchstack/connect protect. An app that runs only in the browser has nothing to add.'],
+            },
       text: generic
         ? 'Runtime protection: not added to your server yet'
         : `Runtime protection: not finished for ${state.protectionStack}`,
@@ -675,7 +737,7 @@ export function guideMissing(state: GuideState, known: Partial<Progress> = {}): 
     );
   }
 
-  if ((known.connected ?? state.claimed) !== true) missing.push(notConnectedItem());
+  if ((known.connected ?? state.claimed) !== true) missing.push(notConnectedItem([], !state.protectionApplicable));
 
   return missing;
 }
@@ -694,6 +756,10 @@ export function renderGuideChecklist(
     useColor ? `${code}${text}${ANSI.reset}` : text;
   const name = state.projectName ?? path.basename(process.cwd());
   const title = `Patchstack status for ${name}`;
+
+  if (state.otherProject !== null) {
+    return [paint(ANSI.bold, title), '', ...otherProjectLines(state.otherProject)].join('\n');
+  }
 
   if (!state.hasPackageJson) {
     return [

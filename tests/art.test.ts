@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import { renderBox, renderFindings, renderMenu, renderLogo } from '../src/art.js';
-import type { PackageSummary } from '../src/client.js';
+import { renderBox, renderFindings, renderMenu, renderLogo, renderVulnerablePackages } from '../src/art.js';
+import type { PackageSummary, VulnerablePackage } from '../src/client.js';
 
 const summary = (overrides: Partial<PackageSummary> = {}): PackageSummary => ({
   vulnerable: 3,
@@ -37,16 +37,21 @@ describe('renderBox', () => {
 });
 
 describe('renderFindings', () => {
-  it('heads with vulnerabilities and packages, then one bar per severity scaled to the largest', () => {
+  it('heads with vulnerabilities and packages, then one bar per priority scaled to the largest', () => {
     expect(renderFindings(summary(), { useColor: false })).toEqual([
       ' ⚠ 5 vulnerabilities in 3 packages',
       '',
-      '   High     ███████░░░░░░░░░░░░░  1',
-      '   Medium   ████████████████████  3',
-      '   Low      ███████░░░░░░░░░░░░░  1',
+      '   Highly exploitable  ███████░░░░░░░░░░░░░  1',
+      '   Exploitable         ████████████████████  3',
+      '   No impact           ███████░░░░░░░░░░░░░  1',
       '',
       '   12 packages are outdated',
     ]);
+  });
+
+  it('counts the vulnerable packages when no vulnerability counts came with them', () => {
+    const uncounted = summary({ vulnerable: 1, outdated: 0, severity: { high: 0, medium: 0, low: 0, unknown: 0 } });
+    expect(renderFindings(uncounted, { useColor: false })).toEqual([' ⚠ 1 vulnerable package']);
   });
 
   it('shows unrated vulnerabilities only when there are some, and an empty bar for a zero count', () => {
@@ -55,8 +60,8 @@ describe('renderFindings', () => {
       { useColor: false },
     );
     expect(lines[0]).toBe(' ⚠ 2 vulnerabilities in 1 package');
-    expect(lines).toContain('   High     ░░░░░░░░░░░░░░░░░░░░  0');
-    expect(lines).toContain('   Unrated  ████████████████████  2');
+    expect(lines).toContain('   Highly exploitable  ░░░░░░░░░░░░░░░░░░░░  0');
+    expect(lines).toContain('   Unrated             ████████████████████  2');
   });
 
   it('says a project with nothing vulnerable is clear', () => {
@@ -83,6 +88,57 @@ describe('renderFindings', () => {
   it('says nothing when there is no summary or it has not counted any packages yet', () => {
     expect(renderFindings(null, { useColor: false })).toEqual([]);
     expect(renderFindings(summary({ vulnerable: 0, outdated: 0, total: 0 }), { useColor: false })).toEqual([]);
+  });
+});
+
+describe('renderFindings with the dashboard counts', () => {
+  const priority = { highlyExploitable: 0, exploitable: 1, noImpact: 7, buildToolsOnly: 0 };
+
+  it('counts vulnerabilities as the dashboard does, not vulnerable packages', () => {
+    expect(renderFindings(summary({ vulnerable: 2, outdated: 0, priority }), { useColor: false })).toEqual([
+      ' ⚠ 8 vulnerabilities in 2 packages',
+      '',
+      '   Highly exploitable  ░░░░░░░░░░░░░░░░░░░░  0',
+      '   Exploitable         ███░░░░░░░░░░░░░░░░░  1',
+      '   No impact           ████████████████████  7',
+    ]);
+  });
+
+  it('keeps vulnerabilities only in build tools apart', () => {
+    const lines = renderFindings(summary({ outdated: 0, priority: { ...priority, buildToolsOnly: 2 } }), { useColor: false });
+    expect(lines[0]).toBe(' ⚠ 8 vulnerabilities');
+    expect(lines.slice(-2)).toEqual(['', '   2 more only in build tools']);
+    expect(
+      renderFindings(summary({ outdated: 0, priority: { highlyExploitable: 0, exploitable: 0, noImpact: 0, buildToolsOnly: 2 } }), { useColor: false }),
+    ).toEqual([' ⚠ 2 vulnerabilities, only in build tools']);
+  });
+});
+
+describe('renderVulnerablePackages', () => {
+  const entry = (overrides: Partial<VulnerablePackage> = {}): VulnerablePackage => ({
+    name: 'axios', version: '0.21.0', priority: 'exploitable', vulnerabilities: 1, fixedIn: '0.30.0', withoutFix: 0, mitigated: 0, buildToolsOnly: false,
+    ...overrides,
+  });
+
+  it('lines up each package with its priority and the version that fixes it', () => {
+    const packages = [
+      entry({ priority: 'highly_exploitable', vulnerabilities: 3, withoutFix: 1, mitigated: 2 }),
+      entry({ name: 'left-pad', version: '1.0.0', fixedIn: null, withoutFix: 1, priority: 'no_impact' }),
+      entry({ name: 'lodash', version: null, fixedIn: '4.17.12', mitigated: 1 }),
+      entry({ name: 'esbuild', version: '0.1.0', buildToolsOnly: true }),
+    ];
+    expect(renderVulnerablePackages({ packages, packagesTotal: 6 }, { useColor: false })).toEqual([
+      ' Vulnerable packages',
+      '   axios 0.21.0            Highly exploitable  3 vulnerabilities  update to 0.30.0 (1 without a fix yet); Patchstack blocks attacks on 2 of 3',
+      '   left-pad 1.0.0          No impact           1 vulnerability    no fix yet',
+      '   lodash (live app only)  Exploitable         1 vulnerability    fixed in 4.17.12; Patchstack blocks attacks on it',
+      '   esbuild 0.1.0           Build tools only    1 vulnerability    update to 0.30.0',
+      '   2 more in your dashboard',
+    ]);
+  });
+
+  it('prints nothing for no packages', () => {
+    expect(renderVulnerablePackages({ packages: [], packagesTotal: 0 }, { useColor: false })).toEqual([]);
   });
 });
 

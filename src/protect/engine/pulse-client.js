@@ -5,6 +5,8 @@ import { readBoundedJson } from './response-json.js';
 import { ruleRequestHeaders, ruleVariant, monotonicNow } from './rule-request.js';
 
 const DEFAULT_BASE_URL = 'https://api.patchstack.com/monitor/pulse';
+// Said once per process: where there is no `process`, the rule endpoint cannot come from the environment.
+let warnedNoEnv = false;
 const DEFAULT_CACHE_TTL = 300_000;
 const BUILD_VERDICT_HEADER = 'X-Patchstack-Build-Match';
 const BUILD_IDENTITY_HEADER = 'X-Patchstack-Build-ID';
@@ -13,6 +15,12 @@ const REQUEST_PATH_HEADER = 'X-Patchstack-Request-Path';
 const RESPONSE_BODY_FRAMING_HEADER = 'X-Patchstack-Response-Body-Framing';
 const DEEP_KEY_HEADER = 'X-Patchstack-Deep-Key';
 const RAW_REQUEST_HEADER = 'X-Patchstack-Raw-Request';
+// This guard runs the egress rules the service delivers with its `egress_enabled` opt-in.
+const EGRESS_HEADER = 'X-Patchstack-Egress';
+// Experimental dormant probes: the probe rule format this guard reads, and which probe rules took effect.
+const PROBES_HEADER = 'X-Patchstack-Probes';
+const PROBE_RULES_HEADER = 'X-Patchstack-Probe-Rules';
+const PROBE_COVERAGE_HEADER = 'X-Patchstack-Probe-Coverage';
 // Randomly shorten the effective TTL by up to this fraction so many long-lived clients don't all
 // revalidate on the same tick (spreads load / avoids a thundering herd against the rules API).
 const JITTER_FRACTION = 0.1;
@@ -45,14 +53,20 @@ export class PulseRuleClient {
   #detectionState;
   #buildId;
   #etagVariant;
+  #egress;
+  #probes;
 
-  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl } = {}) {
+  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl, probes, egress } = {}) {
     // Bounded so app STARTUP can't hang on a slow API: hosted platforms fail a deploy whose health
     // check is slow, and we always have a cache/bundled fallback to boot from.
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
-    this.#siteUuid = siteUuid ?? process.env.PATCHSTACK_SITE_UUID;
+    this.#siteUuid = siteUuid ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_SITE_UUID : undefined);
     // Rules are executed policy — refuse a plaintext remote override (see safe-origin.js).
-    this.#baseUrl = safeBaseUrl(baseUrl ?? process.env.PATCHSTACK_PULSE_RULES_URL, DEFAULT_BASE_URL, 'rule endpoint');
+    this.#baseUrl = safeBaseUrl(baseUrl ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_PULSE_RULES_URL : undefined), DEFAULT_BASE_URL, 'rule endpoint');
+    if (baseUrl == null && typeof process === 'undefined' && !warnedNoEnv) {
+      warnedNoEnv = true;
+      console.warn(`[patchstack] no process.env here (a Worker without nodejs_compat?): PATCHSTACK_PULSE_RULES_URL is not read, and rules come from ${DEFAULT_BASE_URL}; pass pulseRulesUrl to use another endpoint`);
+    }
     this.#cacheTtl = Number.isFinite(cacheTtl) && cacheTtl > 0 ? cacheTtl : DEFAULT_CACHE_TTL;
     this.#etag = etag ?? null;
     // The rule variant `etag` was served for (see `ruleVariant`). Left undefined, the etag is sent as given;
@@ -78,6 +92,10 @@ export class PulseRuleClient {
     // `buildVerdictOf`), and only an explicit confirmation lets a build-scoped rule enforce. A guard
     // that read its own claim as an answer would enforce a coordinate from a build it is not.
     this.#buildId = canonicalBuildId(buildId);
+    // Whether this guard reads the service's egress opt-in: not where egress is switched off.
+    this.#egress = egress === true;
+    // Dormant probes, unless switched off: `{ capability, coverage, state }`, each a header value or null.
+    this.#probes = probes && typeof probes === 'object' ? probes : null;
     if (!this.#siteUuid) {
       throw new Error('Patchstack site UUID is required. Pass { siteUuid } or set PATCHSTACK_SITE_UUID.');
     }
@@ -167,6 +185,15 @@ export class PulseRuleClient {
       headers[RESPONSE_BODY_FRAMING_HEADER] = '1';
       headers[DEEP_KEY_HEADER] = '1';
       headers[RAW_REQUEST_HEADER] = '1';
+      if (this.#egress) headers[EGRESS_HEADER] = '1';
+      // Claimed unless probes are switched off: the capability names the probe rule format alone, and
+      // the coverage (which instrumented code is loaded, or why none is) and the state of the rules
+      // travel beside it, so the service can tell a guard that needs a rebuild from one that is current.
+      if (typeof this.#probes?.capability === 'string') {
+        headers[PROBES_HEADER] = this.#probes.capability;
+        if (typeof this.#probes.coverage === 'string') headers[PROBE_COVERAGE_HEADER] = this.#probes.coverage;
+        if (typeof this.#probes.state === 'string') headers[PROBE_RULES_HEADER] = this.#probes.state;
+      }
     }
     // Which rules this request asks for. A bundle is only revalidated against the same variant: a 304
     // answers "unchanged since the bundle you hold", and a bundle served for other capabilities or another
@@ -223,6 +250,13 @@ export class PulseRuleClient {
       whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
       whitelist_keys: data.whitelist_keys ?? {},
       ...enforcementField(data),
+      // Experimental probe rules, carried only when the API sends them; validated with the bundle.
+      ...(data.probes !== undefined ? { probes: data.probes } : {}),
+      ...(data.site !== undefined ? { site: data.site } : {}),
+      // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
+      ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
+      // The switch that turns every probe rule off, carried only when it is on.
+      ...(data.probes_off === true ? { probes_off: true } : {}),
       // Carried through so the caller can decide what a build-scoped rule may do. Response metadata,
       // rather than bundle content, because it varies with the build asking and is also present on 304.
       build: buildVerdictOf(response.headers),

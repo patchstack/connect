@@ -16,7 +16,9 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('map upload', () => {
   it('says which environment the map describes, outside the map itself', async () => {
-    const fetchMock = vi.fn(async () => new Response('{"result":"stored","revision":1}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    const fetchMock = vi.fn(async (url: unknown) =>
+      new Response(String(url).endsWith('/token') ? '{"access_token":"tok"}' : '{"result":"stored","revision":1}'),
+    );
     vi.stubGlobal('fetch', fetchMock);
 
     await postInputMap(config('sandbox'), { version: 3, endpoints: [] });

@@ -25,8 +25,8 @@ export class PatchstackRuleClient {
   constructor({ token, baseUrl, cacheTtl, etag, etagVariant, timeoutMs } = {}) {
     // Bounded so app STARTUP can't hang on a slow API (see the boot budget in rules/source.js).
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
-    this.#token = token ?? process.env.PATCHSTACK_WAF_TOKEN;
-    this.#baseUrl = safeBaseUrl(baseUrl ?? process.env.PATCHSTACK_WAF_API_URL, DEFAULT_BASE_URL, 'rule endpoint');
+    this.#token = token ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_WAF_TOKEN : undefined);
+    this.#baseUrl = safeBaseUrl(baseUrl ?? (typeof process !== 'undefined' ? process.env?.PATCHSTACK_WAF_API_URL : undefined), DEFAULT_BASE_URL, 'rule endpoint');
     this.#cacheTtl = Number.isFinite(cacheTtl) && cacheTtl > 0 ? cacheTtl : DEFAULT_CACHE_TTL;
     this.#etag = etag ?? null;
     // As in PulseRuleClient: the etag is sent only for the rule variant it was served for.
@@ -101,7 +101,14 @@ export class PatchstackRuleClient {
         variant,
         firewall: data.firewall,
         whitelists: Array.isArray(data.whitelists) ? data.whitelists : [],
-        whitelist_keys: data.whitelist_keys ?? {}
+        whitelist_keys: data.whitelist_keys ?? {},
+        // Experimental probe rules, carried only when the API sends them; validated with the bundle.
+        ...(data.probes !== undefined ? { probes: data.probes } : {}),
+        ...(data.site !== undefined ? { site: data.site } : {}),
+        // The service's opt-in to screening outbound calls with its egress rules, carried only when it is on.
+        ...(data.egress_enabled === true ? { egress_enabled: true } : {}),
+        // The switch that turns every probe rule off, carried only when it is on.
+        ...(data.probes_off === true ? { probes_off: true } : {})
       };
 
       this.#cache = result;

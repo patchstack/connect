@@ -1,6 +1,9 @@
 ---
 name: setup
 description: Set up Patchstack in the current JS/Node project — check its packages for known vulnerabilities, add runtime protection, and give the person one link to connect their Patchstack account. Use when the person asks to set up, install or add Patchstack, or to check their app's packages for vulnerabilities with Patchstack.
+allowed-tools:
+  - Bash(npx @patchstack/connect setup)
+  - Bash(npx @patchstack/connect setup --widget)
 ---
 
 # Set up Patchstack
@@ -15,7 +18,7 @@ Run from the project's root, `npx @patchstack/connect setup`:
 - adds `@patchstack/connect` as a dependency and a package check to the install and build scripts in `package.json`;
 - saves the site ID in `.patchstackrc.json` and an API key in `.patchstackrc.local.json`, which it adds to `.gitignore` and `.vercelignore`;
 - when the project has a server, adds Patchstack's runtime protection to it (a `patchstack/` folder, and one line where requests enter the server), uploads a structural map of the server's routes and input names (never source code), and fetches protection rules;
-- adds the Patchstack widget to the page with `--widget`.
+- adds the Patchstack widget to the page with `--widget`; without it, a new project gets no widget and the summary offers it.
 
 It never starts, builds or deploys the app.
 
@@ -37,4 +40,4 @@ It never starts, builds or deploys the app.
 
 The summary is the whole message: what was checked, the one thing for the person to do, and the word to say when it is done. If you did something beyond `setup`, add one line about it after the summary. The full list of changed files is in the `Changed` block of the output; give it if the person asks.
 
-When the person later says "done", "next" or "what now?", use the `next` skill.
+When the person later says "done", "next" or "what now?", use the `next` skill. When they say "add the widget", run `npx @patchstack/connect setup --widget`.

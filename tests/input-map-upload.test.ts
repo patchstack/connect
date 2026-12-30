@@ -115,10 +115,15 @@ describe('postInputMap', () => {
     expect((outcome as { message: string }).message).toMatch(/Could not reach Patchstack/);
   });
 
-  it('never throws when the server returns nonsense', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('not json', { status: 200 })));
+  it('never throws when the server returns nonsense, and does not blame the network for it', async () => {
+    for (const body of ['not json', 'null', '{"result":"something-else"}']) {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status: 200 })));
 
-    await expect(postInputMap(config(), map)).resolves.toMatchObject({ result: 'failed' });
+      const outcome = await postInputMap(config(), map);
+
+      expect(outcome.result).toBe('failed');
+      expect((outcome as { message: string }).message).toMatch(/^Patchstack answered, but not in a way/);
+    }
   });
 
   it('rejects a "stored" result with no usable revision instead of reporting revision 0', async () => {

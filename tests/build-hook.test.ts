@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { isInstallOrBuildHook, isPreBundleBuildHook, keylessBuilderPublish, undeliveredReportLines } from '../src/build-hook.js';
+import { authFailureMessage } from '../src/client.js';
+import { resolveConfig } from '../src/config.js';
 import { PatchstackError, type Config } from '../src/types.js';
 
 /**
@@ -15,7 +17,7 @@ import { PatchstackError, type Config } from '../src/types.js';
  */
 describe('isInstallOrBuildHook', () => {
   it('recognises the install and build lifecycle names', () => {
-    for (const event of ['preinstall', 'install', 'postinstall', 'prepare', 'prebuild', 'build', 'postbuild']) {
+    for (const event of ['preinstall', 'install', 'postinstall', 'prepare', 'dependencies', 'prebuild', 'build', 'postbuild']) {
       expect(isInstallOrBuildHook({ npm_lifecycle_event: event })).toBe(true);
     }
   });
@@ -151,6 +153,28 @@ describe('undeliveredReportLines', () => {
 
       expect(lines.length).toBeGreaterThan(1);
       expect(lines.join('\n')).toContain('.patchstackrc.local.json');
+    });
+
+    it("points Replit's workspace and Bolt at login, never at a secret", async () => {
+      // Through the resolved config, because Replit and Bolt can leave no dependency that names them.
+      // A CI runner names itself as a platform outside the builder, so its variables are cleared.
+      const clean = () => { for (const name of ['PATCHSTACK_API_KEY', 'GITHUB_ACTIONS', 'GITLAB_CI']) vi.stubEnv(name, undefined); };
+      clean();
+      for (const [marker, env] of [['.replit', { REPL_ID: 'r' }], ['.bolt', {}]] as const) {
+        for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+        const dir = project(marker);
+        const resolved = await resolveConfig({ cwd: dir });
+        const said = [
+          authFailureMessage(401, resolved),
+          ...(marker === '.replit' ? undeliveredReportLines(refusal, resolved, dir, env) : []),
+        ].join('\n');
+
+        expect(said, marker).toContain('npx @patchstack/connect login');
+        expect(said, marker).not.toMatch(/[Ss]et PATCHSTACK_API_KEY/);
+        vi.unstubAllEnvs();
+        clean();
+      }
+      vi.unstubAllEnvs();
     });
 
     it('keeps the full lines when a key is held and refused, or the failure is not about the key', () => {

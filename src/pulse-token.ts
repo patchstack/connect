@@ -1,4 +1,4 @@
-import type { Config } from './types.js';
+import { PatchstackError, type Config } from './types.js';
 import { isSafeOrigin } from './protect/safe-origin.js';
 import { assertConnectableEndpoint, isHeaderValue } from './endpoint-policy.js';
 import { readBoundedJson } from './bounded-response.js';
@@ -13,6 +13,8 @@ import { connectHeaders } from './report-context.js';
  */
 
 const TOKEN_SKEW_MS = 60_000;
+/** The longest `Retry-After` worth sitting through. These requests run inside builds. */
+const MAX_RETRY_WAIT_MS = 5_000;
 
 /** Build the Patchstack for JavaScript token URL corresponding to a manifest endpoint override. */
 export function buildTokenUrl(manifestEndpoint: string): string {
@@ -64,16 +66,39 @@ export function clearPulseToken(config?: Config): void {
 /**
  * Resolve a bearer token for `config.pulseAuth`, exchanging one if needed.
  *
- * Returns null whenever a token cannot be obtained — no credential, a rejected
- * exchange, a network failure. Callers then send the request unauthenticated,
- * and every site-addressed Patchstack for JavaScript endpoint refuses it: only a first-time
- * provisioning call is anonymous. Returning null rather than throwing keeps that
- * refusal on the caller's own error path, where it can fall back or report.
+ * Returns null whenever a token cannot be obtained, for whatever reason, and never throws.
  */
 export async function getPulseToken(
   config: Config,
   fetchImpl: typeof fetch = fetch,
 ): Promise<string | null> {
+  return exchangeToken(config, fetchImpl).catch(() => null);
+}
+
+/** How long a 429 asks us to wait, or null when it does not say. */
+function retryAfterMs(response: Response): number | null {
+  const header = response.headers.get('Retry-After')?.trim();
+  if (!header) return null;
+  const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : null;
+}
+
+function rateLimited(waitMs: number | null): PatchstackError {
+  const when = waitMs === null || waitMs === 0 ? 'in a minute' : `in ${Math.ceil(waitMs / 1000)} seconds`;
+  return new PatchstackError(
+    `Patchstack is busy and could not handle the request right now, so nothing was sent. Your API key is not the problem. Try again ${when}.`,
+    'RATE_LIMITED',
+  );
+}
+
+/**
+ * The token, or null when there is none to be had: no usable credential, or one Patchstack refused
+ * (401 or 403). A request sent without it is then refused on the caller's own error path.
+ *
+ * Throws when the exchange did not answer that question — rate limited, a server error, no answer —
+ * because a request sent without a token would be refused as if the key were wrong.
+ */
+async function exchangeToken(config: Config, fetchImpl: typeof fetch): Promise<string | null> {
   // Not `=== null`: Config is public, so callers can hand us an object that
   // predates this field, and an unusable credential must never throw here.
   if (typeof config.pulseAuth !== 'string' || config.pulseAuth.length === 0) return null;
@@ -101,8 +126,8 @@ export async function getPulseToken(
 
   let exchange!: Promise<string | null>;
   exchange = (async () => {
-    try {
-      const response = await fetchImpl(tokenUrl, {
+    const request = () =>
+      fetchImpl(tokenUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -117,18 +142,33 @@ export async function getPulseToken(
         signal: AbortSignal.timeout(config.timeoutMs),
       });
 
-      if (!response.ok) return null;
+    try {
+      let response = await request();
+      if (response.status === 429) {
+        const waitMs = retryAfterMs(response);
+        if (waitMs === null || waitMs > MAX_RETRY_WAIT_MS) throw rateLimited(waitMs);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        response = await request();
+        if (response.status === 429) throw rateLimited(retryAfterMs(response));
+      }
 
-      const body = (await readBoundedJson(response)) as { access_token?: unknown; expires_in?: unknown };
-      if (!isHeaderValue(body.access_token)) return null;
+      if (response.status === 401 || response.status === 403) return null;
 
-      const expiresIn = Number(body.expires_in);
+      const body = response.ok
+        ? ((await readBoundedJson(response).catch(() => null)) as { access_token?: unknown; expires_in?: unknown } | null)
+        : null;
+      if (!isHeaderValue(body?.access_token)) {
+        throw new PatchstackError(
+          `Patchstack could not handle the request right now (HTTP ${response.status}), so nothing was sent. Try again in a few minutes.`,
+          'SERVER_ERROR',
+        );
+      }
+
+      const expiresIn = Number(body?.expires_in);
       const ttlMs = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn * 1000 : 3600_000;
-      cached.set(key, { token: body.access_token, expiresAt: Date.now() + ttlMs });
+      cached.set(key, { token: body!.access_token as string, expiresAt: Date.now() + ttlMs });
 
-      return body.access_token;
-    } catch {
-      return null;
+      return body!.access_token as string;
     } finally {
       if (inflight.get(key) === exchange) inflight.delete(key);
     }
@@ -161,6 +201,9 @@ export async function pulseAuthHeader(
  *
  * Only 401 retries: a 403 is a scope or site mismatch, which a fresh token
  * would not fix.
+ *
+ * Nothing is sent, and the exchange's error is thrown, when the exchange was
+ * rate limited, failed or went unanswered.
  */
 export async function pulseFetch(
   config: Config,
@@ -171,7 +214,8 @@ export async function pulseFetch(
   assertConnectableEndpoint(config, url);
 
   const send = async () => {
-    const auth = await pulseAuthHeader(config, fetchImpl);
+    const token = await exchangeToken(config, fetchImpl);
+    const auth: Record<string, string> = token === null ? {} : { Authorization: `Bearer ${token}` };
     const response = await fetchImpl(url, {
       ...init,
       headers: { ...(init.headers as Record<string, string> | undefined), ...auth },
