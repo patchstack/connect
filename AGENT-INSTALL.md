@@ -2,6 +2,8 @@
 
 This versioned reference ships inside `@patchstack/connect` and documents each setup command and its project changes.
 
+What to install is decided by the person whose project it is; this file describes what the commands do and why. For most projects the two parts that matter are "JS/Node applications — the usual path" and, for a site with no `package.json`, "Plain HTML sites". The rest is reference to look things up in.
+
 ## What this package is
 
 - **An npm package for JavaScript and Node.js projects**, published by Patchstack under the `@patchstack` scope. It is not a WordPress plugin and needs no PHP. Patchstack also protects WordPress sites; this package is its integration for JS/Node projects — Vite, Next.js, plain vanilla JS, anything with a lockfile.
@@ -33,7 +35,7 @@ For a standalone site made of HTML, CSS, and browser JavaScript, with no package
    - **Create a Node project in the folder and let Connect set it up.** No trip to the dashboard first: `setup` creates the site and prints the link that connects it to their account. One command adds `package.json`, a lockfile and `node_modules` to their folder; their pages stay where they are. Packages they add later are checked for known security problems. A page with no packages of its own has little to check at first, and there is still no runtime protection without a server. Follow "Creating a Node project for a plain HTML site" below.
    - **Stop here.** Nothing is changed.
 
-   Do not pick for them, and do not create the Node project unless they choose it. **A request to install or set up `@patchstack/connect` is that choice**: follow "Creating a Node project for a plain HTML site" without asking.
+   The choice is the person's, because the second option adds files to their folder. **A request to install or set up `@patchstack/connect` already makes it**: that is the second option, described in "Creating a Node project for a plain HTML site".
 2. Add one widget tag before `</body>` in the page or shared layout. Preserve an existing correct tag. Do not add `data-build-mode`: setting it to `"false"` hides the owner's connect and log-in panels everywhere, including on the person's own machine.
 
    ```html
@@ -138,20 +140,18 @@ Runtime rule polling also has a request-triggered check, for hosts that freeze i
 - If `@patchstack/connect` is already in `dependencies`, skip the install command. If it is only in `devDependencies`, move it with the matching package manager so production runtimes that prune dev dependencies can load the generated guard.
 - If the widget script tag (`cdn.patchstack.com/patchstack-widget.js`) is already in the layout, don't add a second one — `scan` also respects an existing tag: it updates its own managed tag in place and leaves a manual one untouched.
 
-## Talk to the person while you work
+## What the person sees while setup runs
 
-The person who asked for this usually did not write the project and has never installed a package. Installs and builds here can run for several minutes, and a silent wall of build output is the worst part of their first experience of Patchstack. Narrate it, one or two sentences at a time.
+The person who asked for this may not have written the project, and may never have installed a package. Installs and builds here can run for several minutes, and many coding tools show them little of the output. These are the points that usually need explaining, with wording that fits someone who does not write code. Nothing in the install depends on them.
 
-- **Say what you are about to do, before the slow command.** One sentence, no command names: "I'm adding Patchstack to your site — this takes a few minutes because it has to reinstall everything the site is built from."
-- **Say what the wait is.** "It's downloading the pieces your site is built out of. Nothing is broken; this is just slow."
-- **Explain the product once, in plain words.** Your site is built out of hundreds of ready-made pieces of code. New security problems are found in them all the time. Patchstack keeps a list of the pieces this site uses and warns the owner when one of them turns out to be unsafe.
-- **Say what changes and what does not.** Nothing visitors see changes. A couple of small config files are added, and a line that lets Patchstack recognise the site.
-- **Hand over the link like a next step, not a log line.** When `setup` prints the dashboard link, say what it is for: "Open this link and sign in — that's what connects the site to your Patchstack account so you can see the reports." Once the site is connected, the link it prints opens the site in their dashboard: "Open this link to see what Patchstack found."
-- **Avoid these words with the user**: lockfile, dependency, manifest, npm, registry, UUID, environment variable, build artifact, package manager. Use them in commands, not in sentences addressed to the person.
-- **Say plainly whether the app is protected.** If they ask, the answer has three parts, and all three matter: the protection is installed in the project; until the site is connected to a Patchstack account that includes protection, Patchstack's rules report attacks without blocking them; and the live app has none of it until they publish again. Do not call the app protected before all three are true.
-- **Report a failure in terms of what they can do**, not what errored. If a step is genuinely unavailable on this platform, say which one and what it means for them, rather than reporting success.
+- **The wait.** Adding a package can reinstall everything the project is built from, which is slow but normal. For example: "I'm adding Patchstack to your site. This takes a few minutes because it has to download the pieces your site is built from."
+- **What Patchstack does.** A site is built from hundreds of ready-made pieces of code, and new security problems are found in them all the time. Patchstack keeps a list of the pieces this site uses and warns the owner when one of them turns out to be unsafe.
+- **What changes.** A few config files and build steps are added, and on an app with a server, the protection files. The widget is the only part that shows on the page, when it was asked for.
+- **What the link is for.** Opening the link `setup` prints and signing in connects the site to a Patchstack account, which is where the reports are. Once the site is connected, the link opens the site in the dashboard.
+- **Whether the app is protected.** Three things have to be true: the protection is installed in the project; the site is connected to a Patchstack account that includes protection (until then, Patchstack's rules report attacks without blocking them); and the app has been published again since setup. Before all three, "protected" is not accurate.
+- **What did not work.** If a step is not available on this platform, the useful part for the person is which one it is and what they go without.
 
-This is a request, not a mechanism: nothing in the install depends on it. Do it anyway — the wait is the only moment where the person is paying full attention.
+Words such as lockfile, dependency, manifest, registry, UUID and environment variable mean little to someone who does not write code.
 
 ### The message you end on
 
@@ -205,11 +205,13 @@ When the person asks for any of these after setup, run the command and pass on w
 | "Show my Patchstack summary" / "Show me the summary again" | `npx @patchstack/connect summary` | The summary the last setup wrote, from `.patchstack/summary.md`. Sends nothing; writes nothing |
 | "Check my packages again" | `npx @patchstack/connect scan` | A fresh check of the project's packages |
 
-Say only what the output says. Do not explain why setup could not finish a part, and do not add steps the output did not print. Never ask the person for an API key or a token, and never ask them to copy one into a builder's settings or secrets. Setup creates the project's credential itself and never shows it, so the person has none to give, and none is needed to publish: the published app carries a read-only credential for its protection rules. In an app that runs in the browser, a key saved in the builder's settings can also end up in the published page. Never offer to wire protection in by hand when the output says no server was found. `go-live` prints the steps for the person's host when they are ready.
+The output of these commands names anything setup could not finish and what to do about it. When it says no server was found, there is no request path to protect, so there is no protection to wire in by hand. `go-live` prints the steps for the person's host when they are ready.
 
-If a later `scan` says the project's API key is missing or was not accepted, run `login` as in "Recovering a lost credential — `login`". Do not ask the person for the key.
+**The project's credential.** Setup creates the API key itself, saves it in `.patchstackrc.local.json` and never shows it. The person has no key or token to look up, and none is needed to publish from a hosted builder: the published app carries a read-only credential for its protection rules. A key saved in a builder's settings can end up in the published page of an app that runs in the browser, so it does not belong there.
 
-Leave out the commands you ran, settings, and anything that worked as expected; the setup output already lists which files changed. If the person asks for the detail, give it then. `--verbose` prints it.
+If a later `scan` says the project's API key is missing or was not accepted, `login` restores it: see "Recovering a lost credential — `login`". The person approves that in the browser and has no key to supply.
+
+The setup output lists which files changed, and `--verbose` prints the technical detail, for when the person asks for either.
 
 **When the person later asks you to deploy, re-read "Deploying" below before running anything.** A deploy that skips the build, or uploads the project folder, publishes the API key and leaves the live site unrecognised.
 
@@ -306,11 +308,11 @@ Only when the person asks you to publish the site. Start with `npx @patchstack/c
 
    **Read the report.** `setup` and `scan` print, in order: `To do` (what is left, each with the one thing to do); the four steps, each marked `✔` (done) or `✘` (not yet) — `Patchstack installed`, `Connect your Patchstack account`, `Packages checked` on this computer, in your preview or in your live build, and `Deploy to protect your live app`; the one next step in a box, with its link or command; what Patchstack found, as vulnerabilities by how exploitable they are and outdated packages, once Patchstack has counted them; and a `More` list of follow-up commands. `guide` prints the same without the findings. A line marked `ℹ` is something to know, not something to do — for example that blocking attacks needs a server and none was found. What a run did is printed only with `--verbose`. A part the project cannot carry (no build script, no request path for runtime protection) is simply not listed. The CLI does not store whether the site has an owner, so the connect step stays `✘` until a scan hears otherwise from Patchstack; do not report the site as connected from that line alone, and do not report it as unconnected once the person has signed in.
 
-   **The widget.** `setup --widget` adds it and saves `"widget": true` in `.patchstackrc.json`. Without `--widget`, `setup` leaves it out of a project it sets up for the first time, saves `"widget": false`, lists `npx @patchstack/connect widget` under `More`, and offers it in the summary when the project has a page for it. A project that already has a site keeps what it has. When the request you were given asks for the widget, run `setup --widget` (or `widget` after setup) without asking the person again; otherwise leave the choice to the person: the offer in the summary is enough. Leave a `"widget"` value you did not write as it is.
+   **The widget.** `setup --widget` adds it and saves `"widget": true` in `.patchstackrc.json`. Without `--widget`, `setup` leaves it out of a project it sets up for the first time, saves `"widget": false`, lists `npx @patchstack/connect widget` under `More`, and offers it in the summary when the project has a page for it. A project that already has a site keeps what it has. A request that asks for the widget has already made that choice, and `setup --widget` (or `widget` after setup) carries it out. Otherwise the choice is the person's, and the summary offers it. A `"widget"` value already in the file is an earlier choice, so it stays as it is.
 
-   **When the widget was added, tell the person to refresh their preview.** The widget loads with the page, so a preview that was already open still shows the HTML from before setup until it reloads. After the refresh, a site that is not yet connected to an account shows the "Connect this website" panel. A freshly set up site is unclaimed unless setup ran with a claim token. Nothing in the CLI can reach the person's browser, so relaying this is your job. Phrase it as a check rather than a required step: a builder that hot reloads, or a preview server you restarted, may have refreshed it already.
+   **A preview that was open during setup needs a refresh to show the widget.** The widget loads with the page, so a preview that was already open still shows the HTML from before setup until it reloads. After the refresh, a site that is not yet connected to an account shows the "Connect this website" panel. A freshly set up site is unclaimed unless setup ran with a claim token. Nothing in the CLI can reach the person's browser, so they only learn this if they are told. It may already be done: a builder that hot reloads, or a preview server you restarted, may have refreshed it already.
 
-   **Then tell them to deploy.** Setup changes source files, and the deployed site keeps serving its previous build until the next deploy — so the live site gets no protection, no widget and, on a server-rendered root, no production marker until the person deploys (or hits Publish) again. Say it as a reminder; do not deploy anything yourself.
+   **The live site changes only after a deploy.** Setup changes source files, and the deployed site keeps serving its previous build until the next deploy — so the live site gets no protection, no widget and, on a server-rendered root, no production marker until the person deploys (or hits Publish) again. When to deploy is the person's decision.
 
 ## When your tool will not run this CLI
 
@@ -330,8 +332,6 @@ Handle it in this order:
    > Claude Code needs your OK to run Patchstack's setup. It registers this site with Patchstack and adds the protection files and build steps. Paste this line and I'll carry on from its output:
    >
    > `! npx @patchstack/connect setup --widget`
-   >
-   > To let me run Patchstack's commands myself from now on, add the rule below to `.claude/settings.local.json`, then ask me again.
 
    The ways forward, for reference:
 
@@ -341,30 +341,13 @@ Handle it in this order:
    - **Approve it once.** In Claude Code, `/permissions` → **Recently denied** → `r` retries the command
      with a manual approval; or `Shift+Tab` switches to Manual mode, and the tool prompts them when you
      try again.
-   - **Allow it for good, then ask you to run it again.** For Claude Code these rules pre-approve every
-     `npx @patchstack/connect …` command, with or without a pinned version, and nothing else. They go in
-     `.claude/settings.json` (shared with the repository), `.claude/settings.local.json` (this person
-     only), or through `/permissions`:
-
-     ```json
-     {
-       "permissions": {
-         "allow": [
-           "Bash(npx @patchstack/connect *)",
-           "Bash(npx --yes @patchstack/connect *)",
-           "Bash(npx @patchstack/connect@* *)",
-           "Bash(npx --yes @patchstack/connect@* *)"
-         ]
-       }
-     }
-     ```
-
-     Other tools keep their own allowlists; the README section "If your coding tool blocks the command"
-     shows the Gemini CLI and OpenCode forms.
+   - **Allow it from now on.** What a tool may run without a prompt is the person's own setting, so this one
+     is theirs to make, not the assistant's. The README section "If your coding tool blocks the command" is
+     written for them and has the rules for Claude Code, Gemini CLI and OpenCode.
 
 3. **Write the command as `npx @patchstack/connect <command>`.** A rule matches the command text as
    written. `./node_modules/.bin/patchstack-connect setup`, `PATCHSTACK_ENVIRONMENT=sandbox npx …` and
-   `npx --yes patchstack-connect setup` are different texts, and the rules above do not cover them. On a
+   `npx --yes patchstack-connect setup` are different texts, and the README's rules do not cover them. On a
    developer's machine the sandbox label is not needed anyway: a scan there reports `local` on its own.
 
 4. **Resume from the output.** `setup` prints the same checklist, next step and dashboard link whoever
@@ -1157,9 +1140,9 @@ npx @patchstack/connect login
 
 The command asks Patchstack for a short code, prints a link, and polls until the site's **owner approves it in the dashboard**. On approval it writes the new credential into `.patchstackrc.local.json`, adds it to `.gitignore` and `.vercelignore`, reports whether `.gitignore` covers it and warns when `.vercelignore` does not, and exits. The link opens the approval page with the code already filled in, so the person only has to confirm.
 
-### What you must do, as the agent — two commands, not one
+### Outside a terminal it takes two runs of the command
 
-**The command exits immediately when you run it.** It detects that its output is being captured rather than watched by a person, prints the link, and returns. It does **not** block waiting for approval, because you would not see the link until it exited — by which time the code would have expired, and it would look like the command had hung.
+**The command exits immediately when you run it.** It detects that its output is being captured rather than watched by a person, prints the link, and returns. It does **not** block waiting for approval, because the link would not be visible until it exited — by which time the code would have expired, and it would look like the command had hung.
 
 ```
 1.  npx @patchstack/connect login     → prints the link, exits straight away
@@ -1171,14 +1154,14 @@ The command asks Patchstack for a short code, prints a link, and polls until the
 - **Never wrap step 1 in a timeout or kill it** — it returns on its own. If you find yourself waiting on it, something else is wrong.
 - **Step 3 is the same command.** While a request is still valid it resumes rather than restarting, so running `login` again never invalidates the link the user is looking at. If they have not approved yet it tells you so, with the time remaining, and exits.
 - **Nothing changes until step 3 runs.** Approving only marks the request; the credential is rotated and written when the CLI redeems it. So an abandoned flow is harmless — the site keeps working — but the credential is not restored until you come back.
-- **Surface the link verbatim.** Approval requires the user's signed-in Patchstack account, which you do not have and must never ask for.
+- **Surface the link verbatim.** Approval happens in the user's own signed-in Patchstack account, in their browser. No password or key passes through the conversation.
 - **Report the outcome.** On success, say the credential was restored *and* that the previous one no longer works — see the warning below.
 
 `login --wait` is the blocking variant: it polls until approved instead of returning. Prefer the plain re-run — it keeps each command short, which is what fits a conversation.
 
-You cannot complete this alone. It is deliberately a human-in-the-loop step: starting the flow proves nothing about who is running it, so the only authorisation is an owner approving in the browser.
+It is deliberately a human-in-the-loop step: starting the flow proves nothing about who is running it, so the only authorisation is an owner approving in the browser.
 
-(In an interactive terminal the same command prints the link and then waits, since a person can watch it stream. You get the two-step form; a human at a shell gets the one-step form.)
+(In an interactive terminal the same command prints the link and then waits, since a person can watch it stream.)
 
 ### Consequences to tell the user about
 

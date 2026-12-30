@@ -339,7 +339,7 @@ describe('renderSummary', () => {
 
   it('ends on the word AGENT-INSTALL.md maps to next, and the doc still maps the summary for later', () => {
     const doc = readFileSync(new URL('../AGENT-INSTALL.md', import.meta.url), 'utf8');
-    const table = doc.slice(doc.indexOf('### Commands for later'), doc.indexOf('Say only what the output says.')).split('\n');
+    const table = doc.slice(doc.indexOf('### Commands for later'), doc.indexOf('**The project\'s credential.**')).split('\n');
     expect(table.some((row) => row.includes(`"${NEXT_REPLY}"`) && row.includes('`npx @patchstack/connect next`'))).toBe(true);
     expect(table.some((row) => row.includes(`"${SUMMARY_AGAIN}"`) && row.includes('`npx @patchstack/connect summary`'))).toBe(true);
     expect(SUMMARY_INTRO).toContain(`"${NEXT_REPLY}"`);

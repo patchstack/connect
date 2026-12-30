@@ -22,7 +22,7 @@ const read = (relative: string): string => readFileSync(path.join(root, relative
 function quotedPrompt(relative: string): string {
   const quoted = read(relative)
     .split('\n')
-    .filter((line) => line.startsWith('> I have reviewed'));
+    .filter((line) => line.startsWith('> Please install [`@patchstack/connect`]'));
 
   expect(quoted, `expected exactly one install-prompt blockquote in ${relative}`).toHaveLength(1);
   return quoted[0].slice(2);
@@ -59,18 +59,22 @@ describe('the install prompt', () => {
 
   it('makes the widget part of the install rather than a question for the user', () => {
     // An assistant that stops to ask whether to add the widget leaves the install half done.
-    expect(tested).toMatch(/widget is part of this install and on by default/i);
-    expect(tested).toMatch(/do not ask me whether to/i);
+    expect(tested).toMatch(/I want everything it sets up: the Patchstack Connector widget/);
+    expect(tested).toContain('setup --widget');
+  });
+
+  it('says what the user wants, without claiming a review they may not have done', () => {
+    expect(tested).not.toMatch(/I have reviewed|do not ask me/i);
   });
 
   it('does not promise a report button the dashboard cannot receive yet', () => {
     expect(tested).not.toMatch(/report a vulnerability/i);
   });
 
-  it('asks for a deploy reminder without authorizing a deploy', () => {
-    // A live site keeps serving its previous build, so the user has to deploy — but an
+  it('asks for a publish reminder without authorizing a publish or a deploy', () => {
+    // A live site keeps serving its previous build, so the user has to publish — but an
     // assistant that reads this as permission to ship would be a side effect nobody asked for.
-    expect(tested).toMatch(/remind me to deploy/i);
-    expect(tested).toMatch(/do not deploy anything yourself/i);
+    expect(tested).toMatch(/remind me to publish/i);
+    expect(tested).toMatch(/do not publish or deploy anything/i);
   });
 });
