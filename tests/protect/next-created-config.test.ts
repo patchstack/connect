@@ -102,12 +102,12 @@ describe('a Next.js app with no next.config', () => {
 });
 
 describe('probes verify on a Next.js app\'s node_modules', () => {
-  it('fails where the .next build holds the canary without probes', async () => {
+  it('fails where the .next server build carries no probes, its canary minified', async () => {
     const dir = app({
       'node_modules/lodash/package.json': '{"name":"lodash","version":"4.17.21"}\n',
       'node_modules/lodash/index.js': 'module.exports = function merge(a, b) { return Object.assign(a, b); };\n',
-      // The canary as Turbopack inlines it into the server build, with no probe.
-      '.next/server/chunks/canary.js': 'module.exports = function patchstackProbeCanary(x) { return x; };\n',
+      // The server build as a minifier leaves it: the canary inlined under another name, with no probe.
+      '.next/server/chunks/869.js': 'exports.id=869;exports.modules={12:(a,b)=>{let y=function(a){let b=String(a);return b.split("").reverse().join("")};b.patchstackProbeCanary=y}};\n',
     }, { next: '16.0.0' }, { build: 'next build' });
     try {
       await instrumentOnDisk(path.join(dir, 'node_modules'), { include: '*' });
@@ -115,7 +115,7 @@ describe('probes verify on a Next.js app\'s node_modules', () => {
       expect(report.packages.has('lodash')).toBe(true);
       expect(report.nextBuildWithoutProbes).toBe(true);
       expect(probeVerifyOutcome(report)).toBe('failed');
-      expect(formatProbeVerify(report).join('\n')).toContain('.next build holds the self-test canary without probes');
+      expect(formatProbeVerify(report).join('\n')).toContain('.next server build carries no probes');
       rmSync(path.join(dir, '.next'), { recursive: true });
       expect(verifyProbes(path.join(dir, 'node_modules')).nextBuildWithoutProbes).toBeUndefined();
     } finally {

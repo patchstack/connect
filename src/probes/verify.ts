@@ -69,8 +69,8 @@ export interface ProbeVerifyReport {
    */
   angularServer?: string;
   /**
-   * Where `dir` is a Next.js app's node_modules: the app's `.next` build holds the self-test canary without
-   * probes. The server runs that build, and the packages bundled into it, not node_modules.
+   * Where `dir` is a Next.js app's node_modules: the app's `.next` server build carries no probes, the
+   * canary's included. The server runs that build, and the packages bundled into it, not node_modules.
    */
   nextBuildWithoutProbes?: true;
 }
@@ -529,7 +529,11 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
   return report;
 }
 
-/** Whether `dir` is the node_modules of a Next.js app whose `.next` build holds the canary without probes. */
+/**
+ * Whether `dir` is the node_modules of a Next.js app whose `.next` server build carries no probes: neither
+ * the canary nor any package. Read by the probes' own registrations, which minification keeps; the
+ * canary's name it does not.
+ */
 function nextBuildWithoutProbes(dir: string, maxFiles: number): boolean {
   if (basename(resolve(dir)) !== 'node_modules') return false;
   const app = dirname(resolve(dir));
@@ -544,11 +548,12 @@ function nextBuildWithoutProbes(dir: string, maxFiles: number): boolean {
     return deps !== null && typeof deps === 'object' && Object.prototype.hasOwnProperty.call(deps, 'next');
   });
   try {
-    if (!next || !statSync(join(app, '.next')).isDirectory()) return false;
+    if (!next || !statSync(join(app, '.next', 'server')).isDirectory()) return false;
   } catch {
     return false;
   }
-  return verifyProbes(join(app, '.next'), maxFiles).canary === 'not_instrumented';
+  const built = verifyProbes(join(app, '.next'), maxFiles);
+  return built.canary !== 'instrumented' && built.packages.size === 0 && !built.truncated;
 }
 
 /**
@@ -609,7 +614,7 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
   }
   if (report.angularServer !== undefined) lines.push(`  ✗ ${angularServerGap(report.angularServer)}`);
   if (report.nextBuildWithoutProbes === true && selfTest === undefined) {
-    lines.push('  ✗ the app\'s .next build holds the self-test canary without probes: the Next.js server runs that build and the packages bundled into it, not this node_modules; run `npx @patchstack/connect protect` again, then build, and verify .next');
+    lines.push('  ✗ the app\'s .next server build carries no probes, the self-test canary\'s included: the Next.js server runs that build and the packages bundled into it, not this node_modules; run `npx @patchstack/connect protect` again, then build, and verify .next');
   }
   if (report.includedMissing.length > 0) {
     lines.push(`  ! named by the app's --include, with no probes here: ${report.includedMissing.join(', ')} (bundled away, or not instrumented)`);
