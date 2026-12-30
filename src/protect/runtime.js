@@ -30,6 +30,7 @@ import { appendOwn, setOwn } from './engine/own.js';
 import { credentialHeaderNames, installEgressGuard } from './egress.js';
 import { parseCredentialOrigins } from './credential-origins.js';
 import { serviceFetch } from './unscreened-fetch.js';
+import { outsideRender } from './outside-render.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
 import { renderBlockPage } from './block-page.js';
 // Rule lifecycle (source / tiered store / refresh) lives in ./rules/ — this file stays focused on
@@ -2777,9 +2778,20 @@ export async function createProtection(options = {}) {
     if (!fromRequest) requestRefresher?.note(next.source?.ok !== false);
     return next.source ?? { ok: true };
   };
+  // How long one refresh may hold the single flight. Its fetches have their own timeouts, but a fetch a
+  // framework holds open ignores them, and a refresh that never settled would stop every later one: no new
+  // rules and no switch-off for the life of the process.
+  const refreshSettleMs = Math.max(60_000, 2 * (Number(options.refreshTimeoutMs) > 0 ? Number(options.refreshTimeoutMs) : 30_000));
   const runRefreshTick = (fromRequest = false) => {
     if (activeRefresh) return fromRequest ? activeRefresh : activeRefresh.catch(() => {}).then(() => runRefreshTick());
-    activeRefresh = performRefresh(fromRequest).finally(() => { activeRefresh = null; });
+    // From outside any render this one started in: Next.js holds a fetch made inside a prerender open.
+    const work = outsideRender(() => performRefresh(fromRequest));
+    let timer;
+    const expired = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false }), refreshSettleMs);
+      timer?.unref?.();
+    });
+    activeRefresh = Promise.race([work, expired]).finally(() => { clearTimeout(timer); activeRefresh = null; });
     return activeRefresh;
   };
 
