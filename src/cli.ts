@@ -1472,7 +1472,7 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     for (const c of report.checks.filter((c) => c.group !== 'reporting' && c.group !== 'probes')) line(c);
     console.log(
       !report.applicable
-        ? 'no guard to wire — this project has no request path'
+        ? report.verdict ?? 'no guard to wire — this project has no request path'
         : report.wired
           ? report.verdict ?? 'guard is wired ✓'
           : 'guard is NOT fully wired ✗',
@@ -1738,6 +1738,13 @@ function reportProbesManual(manual: string[] | undefined, report: StatusReport):
 
 function reportProtection(protection: ReturnType<typeof setupProtection>, report: StatusReport): boolean {
   for (const line of protection.log) detail(`patchstack protect: ${line}`);
+
+  if (protection.install.status === 'unsupported') {
+    const reason = protection.install.reason ?? 'Runtime protection does not support this stack.';
+    report.done.push('Runtime protection is not added: this stack is not supported');
+    report.missing.push({ key: 'runtime-protection', text: 'Runtime protection: not supported for this stack', hint: [reason], note: true, plain: { text: reason, hint: [] } });
+    return true;
+  }
 
   if (protection.install.status === 'not-applicable') {
     const separate = protection.install.separate ?? [];
@@ -2008,7 +2015,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   detail(`Build hooks: ${wired.detail}`);
 
   if (unreachable !== null) {
-    for (const line of siteNotCreatedLines(unreachable, report, noServer, before.siteUuid !== null, wiringSteps(protection))) console.error(line);
+    for (const line of siteNotCreatedLines(unreachable, report, noServer, before.siteUuid !== null, wiringSteps(protection), protection.install.status === 'unsupported' ? protection.install.reason : undefined)) console.error(line);
     return 1;
   }
 
@@ -2789,7 +2796,7 @@ const SITE_NOT_CREATED: ReadonlySet<string> = new Set(['NETWORK_ERROR', 'NETWORK
  * finds it wired (or there is no server to wire it into).
  */
 function wiringSteps(protection: ReturnType<typeof setupProtection>): string[] | null {
-  if (protection.install.status === 'not-applicable' || protection.verification.wired) return null;
+  if (protection.install.status === 'not-applicable' || protection.install.status === 'unsupported' || protection.verification.wired) return null;
   if (protection.install.status === 'scaffolded') return protection.install.plan.split('\n');
   const failed = protection.verification.checks
     .filter((check) => !check.ok && !check.optional && !check.unverifiable && (check.group ?? 'wiring') === 'wiring')
@@ -2798,13 +2805,13 @@ function wiringSteps(protection: ReturnType<typeof setupProtection>): string[] |
 }
 
 /** What setup says when it installed protection but could not create the site. */
-function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean, hasSite: boolean, wiring: string[] | null): string[] {
+function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean, hasSite: boolean, wiring: string[] | null, unsupported?: string): string[] {
   const changed = [...new Set((report.changed ?? []).map((change) => change.file))];
   return [
     `${hasSite ? 'Setup could not update this project\'s site on Patchstack' : 'Patchstack did not create a site for this project'}: ${plainErrorMessage(err) ?? err.message} (${err.code})`,
     ...(verbose && plainErrorMessage(err) !== null ? [`Detail: ${err.message}`] : []),
     ...(noServer
-      ? ['This project has no server, so there is no runtime protection to install.']
+      ? [unsupported ?? 'This project has no server, so there is no runtime protection to install.']
       : wiring !== null
         ? ['The guard files are installed, but runtime protection is not active yet. Complete the wiring below, then run `npx @patchstack/connect protect --check`.', ...wiring]
         : [hasSite ? 'Runtime protection is installed anyway.' : 'Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.']),

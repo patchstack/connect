@@ -91,7 +91,8 @@ export type ProtectResult =
       leftovers: string[];
       separate?: string[];
     }
-  | { status: 'unsupported'; supported: string[] };
+  /** A stack no adapter supports, where a generic guard would not be in the request path either: nothing was added. */
+  | { status: 'unsupported'; supported: string[]; reason?: string };
 
 export interface VerifyReport extends VerifyResult {
   /** Which adapter/stack the verification ran against (or "generic"). */

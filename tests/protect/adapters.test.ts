@@ -721,3 +721,42 @@ describe('React Router adapter', () => {
     }
   });
 });
+
+describe('Encore apps', () => {
+  // An Encore backend serves requests from Encore's own runtime, beside a browser-only front end.
+  function encoreWorkspace(): string {
+    const dir = tmp('ps-encore-');
+    const put = (rel: string, text: string) => {
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      writeFileSync(path.join(dir, rel), text);
+    };
+    put('package.json', JSON.stringify({ name: 'app', private: true, workspaces: ['backend', 'frontend'] }));
+    put('backend/package.json', JSON.stringify({ name: 'backend', type: 'module', dependencies: { 'encore.dev': '^1.57.0' } }));
+    put('backend/encore.app', '{"id":"sample","lang":"typescript"}');
+    put('backend/hello/encore.service.ts', 'import { Service } from "encore.dev/service";\nexport default new Service("hello");\n');
+    put('backend/hello/hello.ts', 'import { api } from "encore.dev/api";\nexport const get = api({ expose: true, method: "GET", path: "/hello" }, async () => ({ message: "hi" }));\n');
+    put('frontend/package.json', JSON.stringify({ name: 'frontend', type: 'module', scripts: { build: 'vite build' }, devDependencies: { vite: '^6.0.0' } }));
+    put('frontend/index.html', '<script type="module" src="/src/main.ts"></script>\n');
+    put('frontend/vite.config.ts', 'export default {};\n');
+    put('frontend/src/main.ts', 'document.title = "x";\n');
+    return dir;
+  }
+
+  it.each(['.', 'backend'])('says it is unsupported and adds nothing, run from %s', (from) => {
+    const dir = encoreWorkspace();
+    try {
+      const before = execFileSync('find', ['.', '-type', 'f'], { cwd: dir, encoding: 'utf8' });
+      const res: any = runProtect(path.join(dir, from), { probes: true });
+      expect(res.status).toBe('unsupported');
+      expect(res.reason).toContain('Encore');
+      expect(execFileSync('find', ['.', '-type', 'f'], { cwd: dir, encoding: 'utf8' })).toBe(before);
+      expect(read(dir, 'package.json')).not.toContain('probes instrument');
+      expect(read(dir, 'frontend/vite.config.ts')).toBe('export default {};\n');
+      const report = runVerify(path.join(dir, from));
+      expect(report).toMatchObject({ stack: 'encore', applicable: false, wired: false });
+      expect(report.verdict).toContain('not supported');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
