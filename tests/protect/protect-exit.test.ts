@@ -94,6 +94,8 @@ describe.skipIf(!existsSync(cli))('protect, where it wires nothing', () => {
     const run = protect(dir);
     expect(run.status, run.stdout).toBe(1);
     expect(run.stdout).toContain('• Directus:');
+    // The preload screens requests only through a mounted adapter, which Directus has no place for.
+    expect(run.stdout).toContain('The `@patchstack/connect/register` preload alone screens no requests: it adds dormant probes, with PATCHSTACK_PROBES=1.');
     // The files exactly as printed: each path line is followed by its content.
     const lines = run.stdout.split('\n').map((text) => text.trim());
     const after = (path: string, count: number) => lines.slice(lines.indexOf(path) + 1, lines.indexOf(path) + 1 + count).join('\n');

@@ -101,6 +101,30 @@ describe.skipIf(!existsSync(register))('built Node preload', () => {
     expect(result[3]).not.toContain('fixture-value');
   });
 
+  it('screens no request through the preload alone: only a mounted adapter does', () => {
+    const child = start('synthetic-key-1', `
+      const { default: express } = await import(${JSON.stringify(pathToFileURL(require.resolve('express')).href)});
+      const app = express();
+      app.use(express.json());
+      app.post('/', (req, res) => res.json({ label: req.body.label }));
+      const server = app.listen(0, '127.0.0.1');
+      await new Promise((resolve, reject) => {
+        server.once('listening', resolve).once('error', reject);
+      });
+      try {
+        const sent = await fetch('http://127.0.0.1:' + server.address().port, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'fixture-block' }),
+        });
+        console.log(JSON.stringify([sent.status, protection.synchronization.rules.request]));
+      } finally {
+        server.close();
+        await protection.stop();
+      }
+    `);
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim().split('\n').at(-1)!)).toEqual([200, 1]);
+  });
+
   it('starts the app unguarded, with one line in the log, where a secret is missing', () => {
     const child = start(undefined, `
       const { default: express } = await import(${JSON.stringify(pathToFileURL(require.resolve('express')).href)});

@@ -266,7 +266,7 @@ function directusSteps(cwd: string, dir: string, specifier: string): string[] {
     '                      extensions/patchstack-guard/index.js',
     `                        import { patchstackMiddleware } from "../../${dir}/${specifier}";`,
     '                        export default ({ init }) => init("middlewares.after", ({ app }) => app.use(patchstackMiddleware));',
-    '                    Starting Directus with the `@patchstack/connect/register` preload adds dormant probes, not request screening.',
+    '                    The `@patchstack/connect/register` preload alone screens no requests: it adds dormant probes, with PATCHSTACK_PROBES=1.',
   ];
 }
 
