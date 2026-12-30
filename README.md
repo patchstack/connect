@@ -1514,6 +1514,17 @@ an API route, and App Router's `text()` and `json()` cannot read such a body eit
 bytes itself, with `arrayBuffer()`, gets 415 for those charsets in block mode too. Other Fetch hosts only report the
 skip.
 
+Multipart bodies get strict multipart header parsing, on the Node and the Fetch path alike. Each part is read the way
+busboy (multer, Express), `@fastify/busboy` and `request.formData()` read it, and filed under every name, filename and
+charset they read it with; a part busboy reads as a file because its Content-Type is `application/octet-stream` is
+filed as a file and as a field. A part whose header block those parsers could read differently is reported as a
+`multipart-headers` skip, and in block mode answered with 400: a header line that does not end in CRLF or starts with
+whitespace, a header name with whitespace before its colon, two `Content-Disposition` or `Content-Type` headers, a
+repeated `name`, `filename` or `filename*`, or a Content-Type the parsers take different charsets from. What browsers,
+curl and the common HTTP client libraries send is not affected: quoted and unquoted values, `filename*`, a `%22` or a
+backslash escape in a quoted value, header names in any case, and extra part headers. A header block cut short by the
+byte limit is not checked.
+
 `node()` hands the body on in the request stream: a body parser or handler after it reads the bytes as they were sent.
 A body over the byte limit is read only up to the limit, and the rest is left in the request for the next reader, so a
 large upload reaches its parser whole. Only the first `maxBodyBytes` of a body are screened; the rest reaches the

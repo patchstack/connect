@@ -9,7 +9,7 @@
 // bytes on to a parser or handler that reads the request after it.
 import { resolveClientIp } from '../client-ip.js';
 import { RuleEngine } from './engine.js';
-import { evaluateFetchRequest, noPartsRecord, parseBody, withReadings } from './fetch.js';
+import { MALFORMED_MULTIPART, evaluateFetchRequest, noPartsRecord, parseBody, withReadings } from './fetch.js';
 import { notify } from '../notify.js';
 import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
@@ -240,6 +240,7 @@ export function fromNodeRequest(req, rawBody, options = {}) {
   let body = {};
   let files;
   let parts;
+  let strictParts = true;
   if (rawBody) {
     // Same permissive content-type handling as the fetch adapter (+json / text/plain / no-CT bodies
     // still populate post.<field>; multipart exposes field + file metadata) on a raw-Node server too.
@@ -247,6 +248,7 @@ export function fromNodeRequest(req, rawBody, options = {}) {
     body = parsed.body;
     files = parsed.files;
     parts = parsed.parts;
+    strictParts = parsed.strict !== false;
   } else if (bodyRead) {
     // Read and empty (a GET, or a POST with no body): there are no parts to read.
     parts = noPartsRecord(contentType);
@@ -278,7 +280,9 @@ export function fromNodeRequest(req, rawBody, options = {}) {
     _clientIp: client,
     cookies: parseCookieHeader(headers.cookie),
     // Verbatim body text: preserves literal keys (e.g. `__proto__`) that JSON.stringify drops.
-    _rawBody: rawBody
+    _rawBody: rawBody,
+    // A multipart part header block the parsers could read differently (see `readPartHeaders`).
+    ...(strictParts ? {} : { _multipartHeaders: true })
   };
 }
 
@@ -288,6 +292,13 @@ export function unsupportedCharset(res) {
   res.statusCode = 415;
   res.setHeader('content-type', 'application/json');
   res.end(JSON.stringify({ error: 'Unsupported charset', message: 'The request body charset is not supported.' }));
+}
+
+/** The answer to a multipart request with a part header block the parsers could read differently. */
+export function malformedMultipart(res) {
+  res.statusCode = 400;
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify(MALFORMED_MULTIPART));
 }
 
 function defaultBlock(res, result) {
@@ -329,6 +340,7 @@ export function createNodeMiddleware(rulesData, options = {}) {
         shaped = shapeNodeRequest(req, read, { trustedProxy: options.trustedProxy }); // never crash
         if (read.skip) notify(options.onSkip, { phase: 'request', reason: read.skip }, 'onSkip');
         if (read.unreadCharset !== null) notify(options.onSkip, { phase: 'request', reason: 'body-charset' }, 'onSkip');
+        if (shaped._multipartHeaders) notify(options.onSkip, { phase: 'request', reason: 'multipart-headers' }, 'onSkip');
         result = evaluateNodeRequest(engine, shaped);
       } catch (err) {
         notify(options.onError, err, 'onError');
@@ -353,6 +365,11 @@ export function createNodeMiddleware(rulesData, options = {}) {
       if (read.unreadCharset !== null) {
         if (typeof req.resume === 'function') req.resume();
         return unsupportedCharset(res);
+      }
+      // Nor is a multipart body whose part headers the parsers could read differently.
+      if (shaped._multipartHeaders) {
+        if (typeof req.resume === 'function') req.resume();
+        return malformedMultipart(res);
       }
 
       // Expose the parsed body downstream so a body-parser isn't also required — unless the body was

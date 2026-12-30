@@ -164,8 +164,9 @@ function utf32(bytes, littleEndian) {
 
 const MULTIPART = /^\s*multipart\/form-data\s*(?:;|$)/i;
 const URLENCODED = /^\s*application\/x-www-form-urlencoded\s*(?:;|$)/i;
-// A cheap gate for the part-charset reading; fieldValuesInCharset reads each part's headers.
-const PART_CHARSET = /charset/i;
+// A cheap gate for the part-charset reading, which reads each part's headers: `charset`, with the spaces,
+// tabs and quotes the dicer-based parsers drop from a parameter name anywhere in it.
+const PART_CHARSET = /c[ \t"]*h[ \t"]*a[ \t"]*r[ \t"]*s[ \t"]*e[ \t"]*t/i;
 
 /**
  * The texts a body parser could read from `bytes`, the screened prefix: `text` to shape the request from,

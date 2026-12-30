@@ -13,7 +13,8 @@ import { parseCookieHeader } from './cookies.js';
 import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
-import { bodyReadings, declaredCharsets } from './charset.js';
+import { bodyReadings } from './charset.js';
+import { base64Bytes, decodeInPartCharset, legacyParameter, otherDecoder, ownPartCharset, readPartHeaders } from './multipart.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
 // (fail-open) rather than buffered into memory — matches the node adapter's maxBodyBytes.
@@ -59,11 +60,13 @@ export async function fromFetchRequest(request, options = {}) {
   let body = {};
   let files;
   let parts;
+  let strictParts = true;
   if (rawBody) {
     const parsed = parseBody(rawBody, contentType);
     body = parsed.body;
     files = parsed.files;
     parts = parsed.parts;
+    strictParts = parsed.strict !== false;
   } else if (bodyInspectionSkip === null) {
     // Read in full and empty (or a GET or HEAD, which has none): there are no parts to read.
     parts = noPartsRecord(contentType);
@@ -98,7 +101,9 @@ export async function fromFetchRequest(request, options = {}) {
     _rawBody: rawBody,
     ...(bodyInspectionSkip === null ? {} : { _bodyInspectionSkip: bodyInspectionSkip }),
     ...(bodyInspectionSkip === null || bodyEncoding === null ? {} : { _bodyEncoding: bodyEncoding }),
-    ...(unreadCharset === null ? {} : { _bodyCharset: unreadCharset })
+    ...(unreadCharset === null ? {} : { _bodyCharset: unreadCharset }),
+    // A multipart part header block the parsers could read differently (see `readPartHeaders`).
+    ...(strictParts ? {} : { _multipartHeaders: true })
   };
   if (receivedBody !== null) {
     // A Fetch handler reads the bytes as they were sent, not decoded, so those are screened as well.
@@ -298,14 +303,17 @@ function parseJsonObject(rawBody) {
  */
 function parseMultipartReadings(rawBody, boundaries, partCharsets = false) {
   const collector = partCollector();
-  boundaries.forEach((boundary, index) => collectParts(rawBody, boundary, collector, index > 0, partCharsets));
-  return collector.result();
+  let strict = true;
+  boundaries.forEach((boundary, index) => {
+    if (!collectParts(rawBody, boundary, collector, index > 0, partCharsets)) strict = false;
+  });
+  return { ...collector.result(), strict };
 }
 
 export function parseMultipart(rawBody, boundary) {
   const collector = partCollector();
-  collectParts(rawBody, boundary, collector, false);
-  return collector.result();
+  const strict = collectParts(rawBody, boundary, collector, false);
+  return { ...collector.result(), strict };
 }
 
 /** Field and file values by name, appended in place; turned into the body and files objects at the end. */
@@ -334,63 +342,84 @@ function partCollector() {
   };
 }
 
-// Every Content-Disposition header of a part, with any folded continuation lines (a line end followed by a
-// space or tab). Matched at the start of a header line, whitespace before the colon allowed, and not
-// inside another header's value. Parsers differ on which of several they read (busboy the first,
-// Request.formData() the last), so every one is read.
-const CONTENT_DISPOSITION = /(?:^|\n)content-disposition[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gi;
-
+/**
+ * File each part of `rawBody`, split on `boundary`, with `collector`, and return whether every part header
+ * block the parsers read is strict (see `readPartHeaders`).
+ *
+ * A part is filed under each name, filename and file-or-field reading the parsers give it, and each of its
+ * field values in every charset they read it in (with `partCharsets`, `rawBody` is latin1, one character
+ * per byte). A delimiter counts for the strict check where the parsers find one: the first in the body, and
+ * any other at the start of a line. A header block cut short (by the body cap, say) is not checked, and
+ * neither is anything after the closing delimiter. Every other text between delimiters is still read, line
+ * ends of either kind, so a parser more lenient than these sees nothing this one has not.
+ */
 function collectParts(rawBody, boundary, collector, onlyNew, partCharsets = false) {
   const chunks = rawBody.split('--' + boundary);
+  let strict = true;
+  let closed = false;
   // The text before the first delimiter is the preamble, not a part: under a boundary the body does not
   // use, it is the whole body.
   for (let index = 1; index < chunks.length; index++) {
     const part = chunks[index];
-    // Tolerate both CRLF and LF-only line endings (some clients/proxies send bare \n).
-    const sep = /\r?\n\r?\n/.exec(part);
-    if (!sep) continue;
-    const rawHeaders = part.slice(0, sep.index);
-    // A bounded number of names per part, as the parsers pick them: busboy reads the first Content-Disposition
-    // header and its first `name`, @fastify/busboy that header's last `name`, Request.formData() the last
-    // header. The first and last header are read, and the first and last name of each.
-    const headers = [...rawHeaders.matchAll(CONTENT_DISPOSITION)];
-    const names = new Set();
-    let filename;
-    let asField = false;
-    for (const match of new Set([headers[0], headers[headers.length - 1]])) {
-      if (match === undefined) continue;
-      const folded = match[1];
-      // busboy and the dicer-based parsers unfold by dropping the line end; a parser that does not fold
-      // reads the first line alone. The names of both readings are kept.
-      const unfolded = folded.replace(/\r?\n(?=[ \t])/g, '');
-      const readings = [dispositionFields(unfolded)];
-      if (unfolded !== folded) readings.push(dispositionFields(folded.split(/\r?\n/, 1)[0]));
-      for (const fields of readings) {
-        if (fields.names.length > 0) names.add(fields.names[0]).add(fields.names[fields.names.length - 1]);
-      }
-      if (readings[0].filename === undefined) asField = true;
-      else filename ??= readings[0].filename;
+    const seen = !closed && (index === 1 || chunks[index - 1].endsWith('\r\n'));
+    if (seen && part.startsWith('--')) {
+      closed = true;
+      continue;
     }
-    if (names.size === 0) continue;
-    const content = part.slice(sep.index + sep[0].length).replace(/\r?\n$/, '');
+    const end = part.indexOf('\r\n\r\n');
+    let block;
+    let content;
+    let checked = false;
+    if (seen && end !== -1 && part.startsWith('\r\n')) {
+      checked = true;
+      block = end === 0 ? '' : part.slice(2, end);
+      content = part.slice(end + 4);
+    } else {
+      // A delimiter followed by anything but a line end: the dicer-based parsers read headers straight
+      // after it, and the others read no part there.
+      if (seen && end !== -1) strict = false;
+      // Tolerate both CRLF and LF-only line endings (some clients/proxies send bare \n).
+      const sep = /\r?\n\r?\n/.exec(part);
+      if (!sep) continue;
+      block = part.slice(0, sep.index);
+      content = part.slice(sep.index + sep[0].length);
+    }
+    content = content.replace(/\r?\n$/, '');
+    const read = readPartHeaders(block, checked);
+    if (checked && !read.strict) strict = false;
+    if (read.readings.length === 0) continue;
+    // undici reads a part sent with `Content-Transfer-Encoding: base64` decoded.
+    const decoded = read.base64 ? base64Bytes(content) : null;
+    const values = new Set();
+    if (read.readings.some((reading) => !reading.file)) {
+      if (partCharsets) {
+        for (const charset of read.charsets) {
+          values.add(decodeInPartCharset(content, charset));
+          // busboy reads a charset outside its own list with TextDecoder, @fastify/busboy as UTF-8.
+          if (ownPartCharset(charset)) continue;
+          const other = decodeInPartCharset(content, charset, otherDecoder(charset));
+          if (other !== undefined) values.add(other);
+        }
+      } else values.add(content);
+      if (decoded !== null) values.add(decodeInPartCharset(decoded, 'utf-8'));
+    }
     // Capture the part's declared content-type and CONTENT (not just the filename), so rules can
     // inspect an upload's bytes (files.<name>.content) and detect a declared-vs-actual type mismatch
-    // (files.<name>.mismatch). The content rides inside the already-capped rawBody. Read once per part:
-    // the part is the same whichever of its names it is filed under.
-    const file =
-      filename === undefined
-        ? undefined
-        : { filename, type: /content-type:\s*([^\r\n;]+)/i.exec(rawHeaders)?.[1]?.trim() || '', content };
-    const fileIdentity = file && `${file.filename}\0${file.type}\0${content}`;
-    // A part is recorded under every name its headers could be read as: parsers disagree on a repeated
-    // `name` (some keep the first, some the last), and a rule addressed to either must see the value. A
-    // part whose Content-Disposition headers disagree on a filename is filed both as a file and a field.
-    const values = !file || asField ? (partCharsets ? fieldValuesInCharset(content, rawHeaders) : [content]) : [];
-    for (const name of names) {
-      if (file) collector.add(true, name, file, fileIdentity, onlyNew);
-      for (const value of values) collector.add(false, name, value, value, onlyNew);
+    // (files.<name>.mismatch). The content rides inside the already-capped rawBody.
+    const type = read.types[0] ?? '';
+    const contents = decoded === null ? [content] : [content, decoded];
+    for (const reading of read.readings) {
+      if (!reading.file) {
+        for (const value of values) collector.add(false, reading.name, value, value, onlyNew);
+        continue;
+      }
+      for (const bytes of contents) {
+        const filename = reading.filename ?? '';
+        collector.add(true, reading.name, { filename, type, content: bytes }, `${filename}\0${type}\0${bytes}`, onlyNew);
+      }
     }
   }
+  return strict;
 }
 
 /**
@@ -549,7 +578,7 @@ export function multipartPartHeaders(rawBody, boundaries) {
  *
  * - the WHATWG MIME type parser's and busboy 1.x's: the first `boundary` parameter whose name is a plain
  *   token, so `boundary =B` names nothing;
- * - the dicer-based parsers' (@fastify/busboy, busboy 0.x): whitespace outside quotes is dropped, so
+ * - the dicer-based parsers' (@fastify/busboy 3 and 2, busboy 0.x): whitespace outside quotes is dropped, so
  *   `boundary =B` is `B`, and `boundary*=` is read as an RFC 2231 extended value: `utf-8''B` is `B`, and
  *   with no charset and language the `=` is kept, so `boundary*=B` is `=B`;
  * - formidable's: the first `boundary=` anywhere in the value, `xboundary=` included.
@@ -565,167 +594,10 @@ export function multipartBoundaries(contentType) {
   };
   add(contentTypeParameters(text).get('boundary'));
   add(legacyParameter(text, 'boundary'));
+  add(legacyParameter(text, 'boundary', 2));
   const formidable = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(text);
   if (formidable) add(formidable[1] || formidable[2]);
   return found;
-}
-
-const LEGACY_KEY = 0;
-const LEGACY_VALUE = 1;
-const LEGACY_CHARSET = 2;
-const LEGACY_LANG = 3;
-
-const PART_CONTENT_TYPE = /(?:^|\n)content-type[ \t]*:([^\r\n]*(?:\r?\n[ \t][^\r\n]*)*)/gi;
-
-/**
- * A multipart field's value, given as latin1, as the multipart parsers read it in the charset its part's
- * Content-Type declares: busboy reads a charset outside its own list with TextDecoder, and leaves out a
- * value it cannot read; @fastify/busboy reads one outside its list as UTF-8. Every distinct reading, of
- * the first and last charset of the part's first and last Content-Type header (busboy reads the first),
- * and the charset @fastify/busboy's parameter reading takes from each.
- * With none, the value is read as UTF-8.
- */
-function fieldValuesInCharset(text, rawHeaders) {
-  const headers = [...rawHeaders.matchAll(PART_CONTENT_TYPE)];
-  // The dicer-based parsers file a header with a space before its colon under another name, so their first
-  // Content-Type can be a later one than the first matched here: the first and last of those are read too.
-  // Only the header name is tested, and the line must start after a CRLF, as dicer splits header lines.
-  const strict = headers.filter((match) => /^\n?content-type:/i.test(match[0]) && (match.index === 0 || rawHeaders[match.index - 1] === '\r'));
-  const chosen = new Set([headers[0], headers[headers.length - 1], strict[0], strict[strict.length - 1]]);
-  const charsets = new Set();
-  for (const match of chosen) {
-    if (match === undefined) continue;
-    const value = match[1].replace(/\r?\n/g, '');
-    for (const charset of declaredCharsets(value)) charsets.add(charset.toLowerCase());
-    // @fastify/busboy's own parameter reading: an RFC 2231 `charset*=`, and quotes dropped inside a value.
-    const legacy = legacyParameter(value, 'charset');
-    if (legacy) charsets.add(legacy.toLowerCase());
-  }
-  if (charsets.size === 0) return [decodeLegacyCharset(text, 'utf-8')];
-  const values = new Set();
-  for (const charset of charsets) {
-    values.add(decodeLegacyCharset(text, charset));
-    const busboy = decodeLegacyCharset(text, charset, (bytes) => {
-      try {
-        return new TextDecoder(charset.toLowerCase()).decode(bytes);
-      } catch {
-        return undefined;
-      }
-    });
-    if (busboy !== undefined) values.add(busboy);
-  }
-  return [...values];
-}
-
-/**
- * A latin1 string read in `charset` the way @fastify/busboy's `decodeText` reads it: the latin1 family
- * unchanged, UTF-16LE and base64 as such, and every other charset, unknown ones included, as UTF-8. busboy
- * reads the same list alike, and gives `other` the bytes of a charset outside it.
- */
-function decodeLegacyCharset(text, charset, other) {
-  const bytes = () => Uint8Array.from(text, (c) => c.charCodeAt(0) & 0xff);
-  const name = String(charset).toLowerCase();
-  switch (name) {
-    case 'latin1':
-    case 'ascii':
-    case 'us-ascii':
-    case 'iso-8859-1':
-    case 'iso8859-1':
-    case 'iso88591':
-    case 'iso_8859-1':
-    case 'windows-1252':
-    case 'iso_8859-1:1987':
-    case 'cp1252':
-    case 'x-cp1252':
-      return text;
-    case 'utf16le':
-    case 'utf-16le':
-    case 'ucs2':
-    case 'ucs-2':
-      // A trailing odd byte is dropped, as Buffer#ucs2Slice drops it.
-      return new TextDecoder('utf-16le').decode(bytes().subarray(0, text.length - (text.length % 2)));
-    case 'base64':
-      return btoa(text);
-    case 'utf-8':
-    case 'utf8':
-      return /[^\x00-\x7f]/.test(text) ? new TextDecoder('utf-8').decode(bytes()) : text;
-    default:
-      if (other) return other(bytes());
-      return /[^\x00-\x7f]/.test(text) ? new TextDecoder('utf-8').decode(bytes()) : text;
-  }
-}
-
-/**
- * The boundary as the dicer-based parsers read it: a port of @fastify/busboy's `parseParams`, kept to the
- * steps that decide the value. The first parameter named `boundary`, in any case, wins.
- */
-function legacyParameter(text, name) {
-  if (text.indexOf(';') === -1) return undefined;
-  const res = [];
-  let state = LEGACY_KEY;
-  let charset = '';
-  let inquote = false;
-  let escaping = false;
-  let p = 0;
-  let tmp = '';
-  const decodeTail = () => {
-    if (charset) {
-      if (tmp.length) tmp = decodeLegacyCharset(tmp.replace(/%[a-fA-F0-9]{2}/g, (m) => String.fromCharCode(parseInt(m.slice(1), 16))), charset);
-      charset = '';
-    } else if (tmp.length) {
-      tmp = decodeLegacyCharset(tmp, 'utf-8');
-    }
-  };
-  for (let i = 0; i < text.length; ++i) {
-    const char = text[i];
-    if (char === '\\' && inquote) {
-      if (escaping) escaping = false;
-      else {
-        escaping = true;
-        continue;
-      }
-    } else if (char === '"') {
-      if (!escaping) {
-        if (inquote) {
-          inquote = false;
-          state = LEGACY_KEY;
-          while (i + 1 < text.length && text[i + 1] !== ';') ++i;
-        } else inquote = true;
-        continue;
-      } else escaping = false;
-    } else {
-      if (escaping && inquote) tmp += '\\';
-      escaping = false;
-      if ((state === LEGACY_CHARSET || state === LEGACY_LANG) && char === "'") {
-        if (state === LEGACY_CHARSET) {
-          state = LEGACY_LANG;
-          charset = tmp.substring(1);
-        } else state = LEGACY_VALUE;
-        tmp = '';
-        continue;
-      } else if (state === LEGACY_KEY && (char === '*' || char === '=') && res.length) {
-        state = char === '*' ? LEGACY_CHARSET : LEGACY_VALUE;
-        res[p] = [tmp, undefined];
-        tmp = '';
-        continue;
-      } else if (!inquote && char === ';') {
-        state = LEGACY_KEY;
-        decodeTail();
-        if (res[p] === undefined) res[p] = tmp;
-        else res[p][1] = tmp;
-        tmp = '';
-        ++p;
-        continue;
-      } else if (!inquote && (char === ' ' || char === '\t')) continue;
-    }
-    tmp += char;
-  }
-  decodeTail();
-  if (res[p] === undefined) {
-    if (tmp) res[p] = tmp;
-  } else res[p][1] = tmp;
-  for (const entry of res) if (Array.isArray(entry) && entry[0].toLowerCase() === name) return entry[1];
-  return undefined;
 }
 
 const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
@@ -777,71 +649,13 @@ function contentTypeParameters(value) {
   return params;
 }
 
-/**
- * The field name(s) and filename a multipart part's Content-Disposition value declares.
- *
- * Parsed as parameters, not searched for: `name=` also occurs inside `filename=`, parameters come in
- * any order, a value may be quoted — holding `;`, `=` or an escaped `"` — or bare, and parameter names
- * are case-insensitive. Read the way the most permissive real parsers read it, so a value the
- * application's own parser accepts is never filed under a different name here. `filename*` (RFC 5987)
- * takes precedence over `filename`, as it does for those parsers.
- *
- * Every parameter is read, however many there are: stopping early would let a name placed after enough
- * padding go unread. The work is linear in the length of the value, which the body cap already bounds.
- */
-export function dispositionFields(value) {
-  const text = String(value);
-  const names = new Set();
-  let filename;
-  let extendedFilename;
-  let i = text.indexOf(';');
-  while (i !== -1 && i < text.length) {
-    i++; // past ';'
-    while (text[i] === ' ' || text[i] === '\t') i++;
-    let key = '';
-    while (i < text.length && text[i] !== '=' && text[i] !== ';') key += text[i++];
-    key = key.trim().toLowerCase();
-    let val = null;
-    if (text[i] === '=') {
-      i++;
-      while (text[i] === ' ' || text[i] === '\t') i++;
-      if (text[i] === '"') {
-        i++;
-        val = '';
-        while (i < text.length && text[i] !== '"') {
-          if (text[i] === '\\' && i + 1 < text.length) i++;
-          val += text[i++];
-        }
-        i++; // past the closing quote
-        while (i < text.length && text[i] !== ';') i++;
-      } else {
-        let bare = '';
-        while (i < text.length && text[i] !== ';') bare += text[i++];
-        val = bare.trim();
-      }
-    }
-    if (val !== null) {
-      if (key === 'name') names.add(val);
-      else if (key === 'filename') filename = val;
-      else if (key === 'filename*') extendedFilename = decodeExtendedValue(val);
-    }
-    i = i < text.length && text[i] === ';' ? i : -1;
-  }
+/** The body of the 400 answer to a multipart request with part headers the parsers could read differently. */
+export const MALFORMED_MULTIPART = { error: 'Malformed multipart body', message: 'A part of the multipart body has headers that are not valid.' };
 
-  return { names: [...names], filename: extendedFilename ?? filename };
+/** The 400 answer to a multipart request with part headers the parsers could read differently. */
+export function malformedMultipartResponse() {
+  return new Response(JSON.stringify(MALFORMED_MULTIPART), { status: 400, headers: { 'content-type': 'application/json' } });
 }
-
-/** An RFC 5987 `charset'language'percent-encoded` value, decoded; the raw text if it is not one. */
-function decodeExtendedValue(value) {
-  const match = /^([^']*)'[^']*'(.*)$/.exec(value);
-  if (!match) return value;
-  try {
-    return decodeURIComponent(match[2]);
-  } catch {
-    return match[2];
-  }
-}
-
 
 function defaultBlockResponse(result) {
   return new Response(
@@ -874,6 +688,7 @@ export function createFetchMiddleware(rulesData, options = {}) {
       if (req._bodyInspectionSkip) {
         notify(options.onSkip, { phase: 'request', reason: req._bodyInspectionSkip }, 'onSkip');
       }
+      if (req._multipartHeaders) notify(options.onSkip, { phase: 'request', reason: 'multipart-headers' }, 'onSkip');
       result = evaluateFetchRequest(engine, req);
       for (const reason of result.skips ?? []) {
         notify(options.onSkip, { phase: 'request', reason }, 'onSkip');
@@ -894,6 +709,9 @@ export function createFetchMiddleware(rulesData, options = {}) {
       }, 'onBlock');
       return (options.response || defaultBlockResponse)(result);
     }
+
+    // A multipart body whose part headers the parsers could read differently is not passed on.
+    if (req._multipartHeaders) return malformedMultipartResponse();
 
     return null;
   };

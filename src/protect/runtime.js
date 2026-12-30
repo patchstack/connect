@@ -23,8 +23,8 @@ import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engi
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
-import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { drainAfterResponse, evaluateNodeRequest, fromNodeRequest, readRequestBody, shapeNodeRequest, unsupportedCharset } from './engine/node.js';
+import { evaluateFetchRequest, fromFetchRequest, malformedMultipartResponse } from './engine/fetch.js';
+import { drainAfterResponse, evaluateNodeRequest, fromNodeRequest, malformedMultipart, readRequestBody, shapeNodeRequest, unsupportedCharset } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { credentialHeaderNames, installEgressGuard } from './egress.js';
@@ -1320,6 +1320,7 @@ export async function createProtection(options = {}) {
         });
       }
       if (shaped?._bodyCharset) recordSkip('request', 'body-charset', { charset: shaped._bodyCharset });
+      if (shaped?._multipartHeaders) recordSkip('request', 'multipart-headers');
       result = evaluateFetchRequest(engine, shaped);
       recordEvaluationSkips(result);
     } catch (err) {
@@ -1335,7 +1336,12 @@ export async function createProtection(options = {}) {
       // route reads it in that charset, and the guard cannot tell which route a request ends at (a rewrite,
       // a basePath or a locale changes the path after it). Refused when blocking; elsewhere a Fetch handler
       // reads the body as UTF-8, which was screened, and the skip is only reported.
-      () => (shaped?._bodyCharset && mode === 'block' && isNextRequest(request) && PARSED_AS_TEXT.test(shaped.headers?.['content-type'] ?? '') ? unsupportedCharsetResponse() : null),
+      () => {
+        if (mode !== 'block') return null;
+        if (shaped?._bodyCharset && isNextRequest(request) && PARSED_AS_TEXT.test(shaped.headers?.['content-type'] ?? '')) return unsupportedCharsetResponse();
+        // A multipart body whose part headers the parsers could read differently: refused when blocking.
+        return shaped?._multipartHeaders ? malformedMultipartResponse() : null;
+      },
       () => requestMeta(shaped, request),
     );
 
@@ -2546,6 +2552,7 @@ export async function createProtection(options = {}) {
             ? shapeNodeRequest(req, read, { trustedProxy: options.trustedProxy })
             : fromNodeRequest(req, body, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
+          if (shaped?._multipartHeaders) recordSkip('request', 'multipart-headers');
           result = evaluateNodeRequest(engine, shaped, { inspectBody, passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
@@ -2574,6 +2581,11 @@ export async function createProtection(options = {}) {
             if (read?.unreadCharset && mode === 'block') {
               if (typeof req.resume === 'function') req.resume();
               return unsupportedCharset(res);
+            }
+            // So is a multipart body whose part headers the parsers could read differently.
+            if (shaped?._multipartHeaders && mode === 'block') {
+              if (typeof req.resume === 'function') req.resume();
+              return malformedMultipart(res);
             }
             // This guard consumed the request stream to screen it; re-expose the parsed
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
