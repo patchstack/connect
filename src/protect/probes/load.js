@@ -70,6 +70,37 @@ export function loadProbeRuntime() {
   return loading;
 }
 
+/**
+ * The load-time hooks a generated guard installs for the dependencies the server loads after it
+ * (`probes-guard.cjs` beside this build, `src/probes/guard.ts`), so a server started with plain `node` gets
+ * its dependencies' probes where no install or build script ran. Only from the package's own Node builds:
+ * from the sources, a bundle that moved this file or a failure, the server starts without them.
+ *
+ * Loaded through `createRequire`, which bundlers do not follow: a bundle of the guard carries neither the
+ * hooks nor the `typescript` they plan with. The `import()` of `probes-guard-hint.cjs` runs only on a Node
+ * without `process.getBuiltinModule`; it is there for file tracers (Vercel's and Netlify's nft), which
+ * follow it and the hint's `require.resolve` to the hooks and `typescript`, where a bundler stops at the hint.
+ * Not in a Next.js build, which traces its own output: OpenNext bundles that output again with esbuild,
+ * from another folder, and Next.js with Cache Components wraps each `import()`, so esbuild would fail the
+ * build on a file it cannot find there.
+ */
+export function loadGuardHooks() {
+  try {
+    const cjs = typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'require';
+    const esm = typeof __PATCHSTACK_PROBES_LOAD__ !== 'undefined' && __PATCHSTACK_PROBES_LOAD__ === 'node';
+    if (!cjs && !esm) return;
+    const module = globalThis.process?.getBuiltinModule?.('node:module');
+    if (!module) {
+      // Next.js writes its runtime's name here as it builds, and drops the import from its output.
+      if (process.env.NEXT_RUNTIME === undefined) import(/* webpackIgnore: true */ /* turbopackIgnore: true */ /* @vite-ignore */ './probes-guard-hint.cjs').catch(() => {});
+      return;
+    }
+    module.createRequire(cjs ? __filename : import.meta.url)('./probes-guard.cjs');
+  } catch {
+    // Without them: probes come from the build plugin or `probes instrument`, where those ran.
+  }
+}
+
 /** Load the runtime without waiting, where this build can; null where it cannot. */
 function loadNow() {
   if (full !== null) return full;

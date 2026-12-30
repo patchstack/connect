@@ -94,6 +94,38 @@ export const config = { matcher: ['/members/:path*', '/account'] };
     expect(event.waitUntil).toHaveBeenCalledTimes(5);
   });
 
+  it('composes a matcher that excludes paths with one negative lookahead, as the stock Supabase middleware has', async () => {
+    const stock = `
+export async function proxy(request: Request) {
+  return new Response('session', { headers: { 'x-session': '1' } });
+}
+export const config = {
+  matcher: [
+    '/((?!_next/static|_next/image|favicon.ico|.*\\\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+  ],
+};
+`;
+    const composed = composeNextMiddleware(ts, 'proxy.ts', stock, './guard.mjs')!;
+    expect(composed).not.toBeNull();
+    const api = await load(composed, GUARD_STUB);
+    expect(api.config.matcher).toBe('/:path*');
+    for (const path of ['/', '/dashboard', '/api/notes', '/_next/data/b/page.json']) {
+      expect((await api.proxy(new Request(`https://app.example${path}`))).headers.get('x-session')).toBe('1');
+    }
+    for (const path of ['/_next/static/chunk.js', '/_next/image', '/favicon.ico', '/logo.svg', '/img/a.webp']) {
+      const next = await api.proxy(new Request(`https://app.example${path}`));
+      expect(next.headers.get('x-session')).toBeNull();
+      expect(next.headers.get('x-middleware-next')).toBe('1');
+    }
+    expect((await api.proxy(new Request('https://app.example/logo.svg', { headers: { 'x-test-deny': '1' } }))).status).toBe(403);
+    const dir = fixture();
+    put(dir, 'package.json', JSON.stringify({ type: 'module', dependencies: { next: '^16.0.0' } }));
+    put(dir, 'proxy.ts', stock);
+    runProtect(dir);
+    expect(read(dir, 'proxy.ts')).toContain('matcher: "/:path*"');
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
   it('passes every continuing request on marked as screened, and replaces a marker the client sent', async () => {
     const composed = composeNextMiddleware(ts, 'middleware.ts', `
 export async function middleware(request: Request) {
@@ -184,7 +216,7 @@ async function rewrite(request: Request) {
     `export { middleware } from './auth';`,
     `export const middleware = makeMiddleware();`,
     `export function middleware(request: Request) {}\nexport const config = { matcher: [{ source: '/private', has: [{ type: 'header', key: 'x-a' }] }] };`,
-    `export function middleware(request: Request) {}\nexport const config = { matcher: '/((?!api).*)' };`,
+    `export function middleware(request: Request) {}\nexport const config = { matcher: '/docs/:id(\\d+)' };`,
     `export function middleware(request: Request) {}\nexport const config = getConfig();`,
   ])('does not guess unsupported exports or matchers', source => {
     expect(composeNextMiddleware(ts, 'middleware.ts', source, './guard.mjs')).toBeNull();
@@ -197,6 +229,40 @@ async function rewrite(request: Request) {
     runProtect(dir);
     expect(read(dir, 'middleware.ts')).toBe(source);
     expect(runVerify(dir).wired).toBe(false);
+  });
+
+  it('wires behind a config a plugin wraps, and asks for its routing options to be checked by hand', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const dir = fixture();
+    put(dir, 'middleware.ts', source);
+    put(dir, 'next.config.ts', `import { withPlugin } from 'some-next-plugin';
+import path from 'path';
+const nextConfig = { webpack: (config) => config, turbopack: { root: path.resolve('.') } };
+export default withPlugin(nextConfig, { devBundleServerPackages: false });`);
+    runProtect(dir);
+    expect(read(dir, 'middleware.ts')).not.toBe(source);
+    const report = runVerify(dir);
+    expect(report.wired).toBe(true);
+    expect(report.checks.find(c => c.label.includes('catch-all matcher'))).toMatchObject({ ok: true });
+    expect(report.checks.find(c => c.label === 'Next.js config routing options read')).toMatchObject({ ok: false, optional: true });
+    expect(report.checks.find(c => c.label === 'Next.js config routing options read')!.hint).toMatch(/next\.config\.ts is not a plain object.*basePath/);
+  });
+
+  it('names a routing option inside a wrapped or changed config as the reason it is not wired', () => {
+    for (const config of [
+      `export default withPlugin({ webpack: (c) => c, basePath: '/app' });`,
+      `const config = { webpack: (c) => c }; config.i18n = { locales: ['en'], defaultLocale: 'en' }; export default config;`,
+    ]) {
+      const dir = fixture();
+      put(dir, 'middleware.ts', source);
+      put(dir, 'next.config.mjs', config);
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      runProtect(dir);
+      expect(read(dir, 'middleware.ts')).toBe(source);
+      const report = runVerify(dir);
+      expect(report.wired).toBe(false);
+      expect(report.checks.find(c => c.label.includes('catch-all matcher'))!.hint).toMatch(/next\.config\.mjs sets (?:basePath|i18n), which changes the paths/);
+    }
   });
 
   it('only widens statically understood framework configuration', () => {
@@ -227,6 +293,31 @@ export default withPatchstackProbes(config);`,
 import { withPatchstackProbes } from '@patchstack/connect/probes';
 export default withPatchstackProbes({ images: { domains: ['images.example'] } } satisfies NextConfig);`,
     ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(true);
+  });
+
+  it('reads past OpenNext\'s dev hook, which leaves the config as it is', () => {
+    for (const source of [
+      `import type { NextConfig } from "next";
+import { withPatchstackProbes } from '@patchstack/connect/probes';
+const nextConfig: NextConfig = {};
+export default withPatchstackProbes(nextConfig);
+import('@opennextjs/cloudflare').then(m => m.initOpenNextCloudflareForDev());`,
+      `import { initOpenNextCloudflareForDev } from '@opennextjs/cloudflare';
+const nextConfig = { reactStrictMode: true };
+export default nextConfig;
+initOpenNextCloudflareForDev();`,
+    ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(true);
+    for (const source of [
+      `export default { basePath: '/app' };
+import('@opennextjs/cloudflare').then(m => m.initOpenNextCloudflareForDev());`,
+      `export default {};
+import('@opennextjs/cloudflare').then(m => m.other());`,
+      `import { initOpenNextCloudflareForDev, other } from '@opennextjs/cloudflare';
+export default {};
+initOpenNextCloudflareForDev();`,
+      `export default {};
+import('./routing').then(m => m.initOpenNextCloudflareForDev());`,
+    ]) expect(standardNextRouting(ts, 'next.config.ts', source)).toBe(false);
   });
 
   it('does not overwrite an existing helper or attach middleware to an unrelated file', () => {
@@ -289,13 +380,16 @@ export default withPatchstackProbes({ images: { domains: ['images.example'] } } 
     `export { auth as middleware } from './auth';`,
     `export default function middleware(request: Request): Response { return new Response('ok'); }`,
     `export function middleware(request: Request) {}\nexport const config = { matcher: [{ source: '/private', missing: [{ type: 'cookie', key: 'session' }] }] };`,
-    `export function middleware(request: Request) {}\nexport const config = { matcher: '/((?!api|_next/static|favicon.ico).*)', runtime: 'nodejs' };`,
+    `export function middleware(request: Request) {}\nexport const config = { matcher: '/((?!api).*)/settings', runtime: 'nodejs' };`,
   ])('reports unsupported authentication and routing shapes without editing them', source => {
     const dir = fixture();
     put(dir, 'middleware.ts', source);
     runProtect(dir);
     expect(read(dir, 'middleware.ts')).toBe(source);
-    expect(runVerify(dir).wired).toBe(false);
+    const report = runVerify(dir);
+    expect(report.wired).toBe(false);
+    // Not advice to run protect again, which just left the file as it is.
+    expect(report.checks.find((c) => c.label.includes('catch-all matcher'))?.hint).toContain('running it again changes nothing');
   });
 });
 

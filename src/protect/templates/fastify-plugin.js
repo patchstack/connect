@@ -12,7 +12,14 @@ let fallbackRules;
 try {
   fallbackRules = JSON.parse(readFileSync(new URL("./rules.json", import.meta.url), "utf8"));
 } catch (err) {
-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
+  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
+  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
+  try {
+    if (typeof require !== "function") throw err;
+    fallbackRules = require("./rules.json");
+  } catch {
+    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
+  }
 }
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
 let protection;

@@ -144,6 +144,33 @@ export interface ProbeOptions {
   platform?: string;
   /** For tests: the reporter to preload, defaulting to the one shipped beside this file. */
   preload?: string;
+  /**
+   * A line the caller needs from the app's log (the probe self-test). Where it is not there once the
+   * listeners were asked, one plain request goes to the first of them, since a guard built on its first
+   * request logs then, and the run waits a little for the line before it stops the app.
+   */
+  awaitOutput?: RegExp;
+}
+
+/** How long to wait for `awaitOutput` after the plain request. */
+const AWAIT_OUTPUT_MS = 3000;
+
+/** One plain GET, its answer ignored: what an ordinary first visitor sends. */
+function plainRequest(listener: { scheme: 'http' | 'https'; host: string; port: number }, budgetMs: number): Promise<void> {
+  if (budgetMs <= 0) return Promise.resolve();
+  const send = listener.scheme === 'https' ? httpsRequest : httpRequest;
+  const options: Record<string, unknown> = { host: listener.host, port: listener.port, path: '/', method: 'GET', timeout: budgetMs };
+  if (listener.scheme === 'https') options.agent = new HttpsAgent({ rejectUnauthorized: false });
+  return new Promise((resolve) => {
+    // The answer is not read, and a streamed one (server-sent events) would never end: close on the headers.
+    const req = send(options as never, (res) => {
+      res.destroy();
+      resolve();
+    });
+    req.on('timeout', () => req.destroy(new Error('timed out')));
+    req.on('error', () => resolve());
+    req.end();
+  });
 }
 
 /**
@@ -261,6 +288,9 @@ async function askListener(
       res.on('close', finish); // a body this stopped reading ends here rather than at `end`
     });
     req.on('timeout', () => req.destroy(new Error('timed out')));
+    // `timeout` counts only silence; an answer that keeps streaming is cut at the budget instead.
+    const deadline = setTimeout(() => req.destroy(new Error('timed out')), budgetMs);
+    req.on('close', () => clearTimeout(deadline));
     req.on('error', (err) => resolve({ ...listener, outcome: 'unreachable', detail: (err as Error).message }));
     req.end();
   });
@@ -536,6 +566,13 @@ export async function probeRuntimeTraversal(options: ProbeOptions): Promise<Runt
     // asking the rest would produce a partial pass that reads like a whole one.
     const contained = unsupported.length === 0 && created.length === 0 && workers.length === 0 && offLoopback.length === 0;
     const listeners = contained ? await Promise.all(observed.map((l) => askListener(l, challenge, answer, Math.min(PROBE_MS, remaining())))) : [];
+    const wanted = options.awaitOutput;
+    const reached = listeners.find((l) => l.outcome !== 'unreachable');
+    if (wanted && reached && !wanted.test(chunks.join(''))) {
+      await plainRequest(reached, Math.min(PROBE_MS, remaining()));
+      const until = Date.now() + Math.min(AWAIT_OUTPUT_MS, remaining());
+      while (!wanted.test(chunks.join('')) && exitHow === null && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    }
 
     // Only now is what the app opened knowable. Everything below reads sets this can no longer change.
     const confirmed = await freeze();

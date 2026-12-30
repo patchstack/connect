@@ -302,7 +302,7 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       expect(spawnSync(process.execPath, [bin, 'probes', 'instrument'], { cwd: project, encoding: 'utf8' }).status).toBe(1);
       const best = spawnSync(process.execPath, [bin, 'probes', 'instrument', '--best-effort'], { cwd: project, encoding: 'utf8' });
       expect(best.status).toBe(0);
-      expect(best.stderr).toContain('nothing instrumented, and the script goes on (--best-effort)');
+      expect(best.stderr).toContain('No probes were added here: the app runs without them until a run succeeds. The script goes on (--best-effort).');
       // A workspace package without node_modules of its own instruments the root's.
       writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'root', private: true, workspaces: ['apps/*'] }));
       mkdirSync(path.join(project, 'apps', 'web'), { recursive: true });
@@ -338,6 +338,33 @@ describe.skipIf(!built)('the packaged bin, invoked as npm invokes it', () => {
       expect(removed.status).toBe(0);
       expect(removed.stdout).toContain('Put back 2 files');
       for (const name of ['qs', 'web-lib']) expect(readFileSync(path.join(project, 'node_modules', name, 'index.js'), 'utf8')).not.toContain('__patchstack_probes');
+    } finally {
+      rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  it('protect --check --strict exits 1 where the build no longer adds the probes node_modules carries', () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'ps-bin-strict-'));
+    try {
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify({ name: 'api', version: '1.0.0', main: 'server.js', scripts: { build: 'tsc' }, dependencies: { express: '^5.0.0', lib: '1.0.0' } }));
+      mkdirSync(path.join(project, 'node_modules', 'lib'), { recursive: true });
+      writeFileSync(path.join(project, 'node_modules', 'lib', 'package.json'), JSON.stringify({ name: 'lib', version: '1.0.0' }));
+      writeFileSync(path.join(project, 'node_modules', 'lib', 'index.js'), 'exports.get = function get(o, k) { return o[k]; };\n');
+      writeFileSync(path.join(project, 'server.js'), "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n");
+      const env = { PATH: process.env.PATH, HOME: process.env.HOME, PATCHSTACK_TELEMETRY: 'off' };
+      const run = (...args: string[]) => spawnSync(process.execPath, [bin, ...args], { cwd: project, encoding: 'utf8', env });
+      expect(run('protect').status).toBe(0);
+      expect(run('probes', 'instrument', '--include', '*').status).toBe(0);
+      expect(run('protect', '--check', '--strict').status).toBe(0);
+      // The build script loses its probe steps: node_modules still carries the probes, the next install will not.
+      const pkg = JSON.parse(readFileSync(path.join(project, 'package.json'), 'utf8'));
+      pkg.scripts.build = 'tsc';
+      writeFileSync(path.join(project, 'package.json'), JSON.stringify(pkg));
+      const strict = run('protect', '--check', '--strict');
+      expect(strict.stdout).toContain('✗ the build or install adds dormant probes');
+      expect(strict.stdout).toContain('dormant probes are not fully set up ✗');
+      expect(strict.status).toBe(1);
+      expect(run('protect', '--check').status).toBe(0);
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

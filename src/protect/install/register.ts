@@ -8,7 +8,7 @@ import { read, log } from './util.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { nodeLoadsRules } from './json-imports.js';
 import { genericDir, scaffoldGeneric } from './generic.js';
-import { findAppInstance, importSpecifier } from './find-app.js';
+import { findAppInstance, importSpecifier, type AppInstance } from './find-app.js';
 import {
   isTopLevelLine,
   inSameBlockAfter,
@@ -22,7 +22,9 @@ import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, statementPosition, type Compiler } from './syntax.js';
 import { matchesGuardTemplate } from './template-match.js';
-import { guardInsertLine, hoistGuardBinding } from './guard-first.js';
+import { guardInsertLine, hoistGuardBinding, loadsBeforeGuard } from './guard-first.js';
+import { guardInstallsHooks } from './probes.js';
+import { instrumentedOnDisk } from '../../probes/disk.js';
 
 /**
  * A route or router registration — `app.get(...)`, `app.post(...)`, `app.use('/path', router)`.
@@ -44,8 +46,8 @@ const routeRegistration = (appVar: string) =>
  * Both prefixed and bare router mounts count. An identifier passed to `app.use` can be a router, so it
  * cannot safely be treated as a non-terminating middleware merely because the prefix is absent. A
  * statement that matches `anchor` (a path-scoped body parser, `app.use('/api', express.json())`) is not a
- * route: it registers no handler. Neither is `app.use(name)` for a name in `passThrough`: a function known
- * to hand every request on.
+ * route: it registers no handler. Neither is `app.use(name)` or `app.use('/path', name)` for a name in
+ * `passThrough`: a function known to hand every request on, or a rate limiter.
  */
 export function routesBefore(
   source: string,
@@ -56,13 +58,13 @@ export function routesBefore(
 ): number[] {
   if (guardIndex < 0) return [];
   const pattern = routeRegistration(appVar);
-  const bareUse = new RegExp(`^\\s*${appVar}\\.use\\(\\s*([A-Za-z_$][\\w$]*)\\s*\\)`);
+  const bareUse = new RegExp(`^\\s*${appVar}\\.use\\(\\s*(?:(['"\`])[^'"\`]*\\1\\s*,\\s*)?([A-Za-z_$][\\w$]*)\\s*\\)`);
   const lines = source.split('\n');
 
   return lines
     .map((line, index) => ({ line, index }))
     .filter(({ line, index }) => index < guardIndex && pattern.test(line) && !(anchor && anchoredAt(lines, index, anchor)))
-    .filter(({ line }) => !passThrough?.has(bareUse.exec(line)?.[1] ?? ''))
+    .filter(({ line }) => !passThrough?.has(bareUse.exec(line)?.[2] ?? ''))
     .map(({ index }) => index + 1); // 1-based, for a message a person reads
 }
 
@@ -115,6 +117,13 @@ export interface RegisterSpec {
   passThrough?: (compiler: Compiler, file: string, source: string) => ReadonlySet<string>;
   label: string; // human label for logs / verify checks, e.g. 'Express app'
   manualHint: string; // guidance when no app-instance site is found
+  /** The entry to wire, where it is not the file `findAppInstance` picks by `appRe`. */
+  find?: (cwd: string) => AppInstance | null;
+  /**
+   * The `appRe` line opens a function whose first parameter is the app (a plugin the framework's own CLI
+   * loads): the registration goes first in that function's body, not after the line.
+   */
+  callInside?: boolean;
 }
 
 const REGION = '// #region patchstack (managed by patchstack-connect protect — do not edit)';
@@ -219,7 +228,9 @@ function wiringState(
 
   return {
     importAtTopLevel: importIndex !== -1 && isTopLevelLine(code, importIndex),
-    callInAppScope: callIndex !== -1 && inSameBlockAfter(code, appIndex, callIndex),
+    callInAppScope: callIndex !== -1 && (spec.callInside
+      ? appIndex !== -1 && (callIndex === appIndex + 1 || inSameBlockAfter(code, appIndex + 1, callIndex))
+      : inSameBlockAfter(code, appIndex, callIndex)),
     ordered: anchor && !(anchorIndex === -1 && spec.withoutAnchor?.(code, guard.cwd)) ? anchorIndex !== -1 && callIndex > anchorIndex : callIndex !== -1,
     callIndex,
     appIndex,
@@ -303,7 +314,7 @@ function nameTsGuard(cwd: string, fileRel: string, source: string, guardDir: str
 }
 
 export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec): WireResult {
-  const entry = findAppInstance(cwd, spec.appRe);
+  const entry = spec.find ? spec.find(cwd) : findAppInstance(cwd, spec.appRe);
   if (!entry) {
     const { changed } = scaffoldGeneric(cwd, opts, spec.guardTemplate);
     log(`${spec.label} not located — scaffolded guard; ${spec.manualHint}`);
@@ -416,7 +427,9 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
 
   // Recomputed after the insert, because the import line shifted everything below it.
   const appIdx = lines.findIndex((l) => spec.appRe.test(l));
-  if (appIdx !== -1 && !state.callInAppScope) {
+  if (appIdx !== -1 && !state.callInAppScope && spec.callInside) {
+    lines.splice(appIdx + 1, 0, `  ${REGION}`, `  ${spec.call(entry.appVar)}`, '  // #endregion patchstack');
+  } else if (appIdx !== -1 && !state.callInAppScope) {
     const preferred = spec.callAfter?.(entry.appVar);
     const preferredIdx = preferred
       ? lines.reduce((last, _line, index) => index > appIdx && anchoredAt(lines, index, preferred)
@@ -508,7 +521,7 @@ function serverIsGuarded(
 
 export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
   const dir = genericDir(cwd);
-  const entry = findAppInstance(cwd, spec.appRe);
+  const entry = spec.find ? spec.find(cwd) : findAppInstance(cwd, spec.appRe);
   const target = entry ? guardTarget(cwd, entry.relPath, spec) : null;
   const scaffolded = target ? existsSync(join(cwd, dir, target.file)) : false;
   const helperVerified = !!target && matchesGuardTemplate(cwd, `${dir}/${target.file}`, target.template);
@@ -532,6 +545,16 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
   const unguarded = (entry?.others ?? [])
     .filter((other) => !serverIsGuarded(cwd, spec, other, dir))
     .map((other) => other.relPath);
+
+  // The guard's load-time hooks add probes only to what runs after them: a package the entry requires or
+  // imports above the guard runs without any where no install or build step added them (in an ES module
+  // entry, a CommonJS package imported below the guard is compiled after it). Only where the hooks run
+  // (probes set up, nothing instrumented on disk).
+  const compiler = entry && state.importAtTopLevel && guardInstallsHooks(cwd) && !instrumentedOnDisk(cwd)
+    ? sourceCompiler(cwd)
+    : null;
+  const notFirst = compiler !== null && entry !== null
+    && loadsBeforeGuard(compiler, entry.relPath, entrySource, (specifier) => namesGuardModule(specifier, entry.relPath, { cwd, guardDir: dir }));
 
   return {
     wired: scaffolded && helperVerified && wired && noEarlyRoutes && unguarded.length === 0 && rulesLoad?.ok !== false,
@@ -562,6 +585,15 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
                 : earlyRouteAdvice(early, entry ? spec.call(entry.appVar).trim() : ''),
             },
           ]
+        : []),
+      ...(notFirst && entry
+        ? [{
+          group: 'probes' as const,
+          label: `the guard is the first import in ${entry.relPath}`,
+          ok: false,
+          deploy: true as const,
+          hint: `packages ${entry.relPath} loads above the guard get no probes from its load-time hooks; run \`npx @patchstack/connect protect\`, which moves the guard's import first`,
+        }]
         : []),
     ],
   };

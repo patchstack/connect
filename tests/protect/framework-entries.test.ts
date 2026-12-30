@@ -56,6 +56,32 @@ describe('native TanStack server boundary',()=>{
     expect(runProtect(cwd).status).toBe('scaffolded');
     expect(read(cwd,'src/server.ts')).toBe(source);
   });
+  it('wires the config the official scaffold writes, exported through a constant', () => {
+    const cwd = tanstack();
+    put(cwd, 'vite.config.ts', [
+      "import { defineConfig } from 'vite'",
+      "import { tanstackStart } from '@tanstack/react-start/plugin/vite'",
+      "import viteReact from '@vitejs/plugin-react'",
+      "import { nitro } from 'nitro/vite'",
+      '',
+      'const config = defineConfig({',
+      '  resolve: { tsconfigPaths: true },',
+      '  plugins: [',
+      '    nitro({ rollupConfig: { external: [/^@sentry\\//] } }),',
+      '',
+      '    tanstackStart(),',
+      '    viteReact(),',
+      '  ],',
+      '})',
+      '',
+      'export default config',
+      '',
+    ].join('\n'));
+    expect(runProtect(cwd, { probes: true }).status).toBe('wired');
+    expect(read(cwd, 'src/server.ts')).toContain('protectFetch(handler.fetch.bind(handler))');
+    expect(read(cwd, 'vite.config.ts')).toContain('    viteReact(), patchstackProbes(),\n');
+    expect(runVerify(cwd).wired).toBe(true);
+  });
   it('refuses ambiguous entry configuration and reports a removed wrapper',()=>{
     const cwd=tanstack();
     put(cwd,'vite.config.ts','export default { server: { entry: "custom.ts" } };');

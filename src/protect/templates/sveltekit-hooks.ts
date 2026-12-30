@@ -1,11 +1,12 @@
 // Patchstack runtime guard for SvelteKit — server hook. Managed by `patchstack-connect protect`.
 // Runs the request-phase WAF (+ egress SSRF) and screens the response body/headers for every request.
 // If you already have a `handle`, compose them with `sequence()` from "@sveltejs/kit/hooks".
-import type { Handle } from "@sveltejs/kit";
-import { createProtection } from "@patchstack/connect/protect";
+import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./patchstack.rules.json";
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
+// Read only behind a `typeof process` check: declared here so the hook compiles in an app without Node's types.
+declare const process: { env: Record<string, string | undefined> } | undefined;
 
 /**
  * One protection policy, memoized on the IN-FLIGHT promise rather than the resolved value.
@@ -66,7 +67,15 @@ function psStepAside(err: unknown) {
   return null;
 }
 // #region patchstack-sveltekit (managed by patchstack-connect protect — do not edit)
-export const handle: Handle = async ({ event, resolve }) => {
+// Typed loosely, not as SvelteKit's `Handle` (which SvelteKit 3 no longer exports from "@sveltejs/kit"), so it
+// compiles under every version and still composes with `sequence()`.
+export const handle = async <Event extends { request: Request }>({ event, resolve }: {
+  event: Event;
+  resolve: (event: Event) => Response | Promise<Response>;
+}): Promise<Response> => {
+  // The answer to `protect --check --runtime`, which proves a request reaches this hook.
+  const answered = await sentinelAnswer(event.request.headers.get(VERIFY_HEADER));
+  if (answered) return new Response(answered, { headers: { "content-type": "text/plain" } });
   const protection = await getProtection().catch(psStepAside);
   if (!protection) return resolve(event);
   const blocked = await protection.fetchGuard()(event.request);

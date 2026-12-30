@@ -275,9 +275,31 @@ async function probes(base, protectedApp) {
     assert.deepEqual(await outbound(base, 'httpUpstream'), { answer: '200' });
   }
   await selfCalls(base);
+  await charsetChecks(base, protectedApp);
   // Next's own proxy of the /tenant rewrite to its port reached the server.
   assert.doesNotMatch(serverOutput, /Failed to proxy/);
   console.log(`PASS Next ${version.next}: ${protectedApp ? 'protected' : 'baseline'} auth, rewrites, cookies, JSON, signed bytes, uploads, SSE, methods, errors and outbound calls`);
+}
+
+// A Pages Router API route parses a body in the charset it declares, here at its own path and at a public
+// path a rewrite sends to it. Unguarded, the route gets the marker; guarded, the request is blocked, or
+// refused with 415 when the guard does not read the charset. An App Router route reads UTF-8.
+async function charsetChecks(base, protectedApp) {
+  const send = (url, type, body) => fetch(base + url, { method: 'POST', headers: { 'content-type': type }, body, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const wide = text => Buffer.from(text, 'utf16le');
+  for (const url of ['/api/charset', '/inbound']) {
+    const marked = await send(url, 'application/json; charset=utf-16le', wide('{"message":"synthetic-deny"}'));
+    assert.equal(marked.status, protectedApp ? 403 : 200, `UTF-16LE JSON to ${url}`);
+    if (!protectedApp) assert.match(await marked.text(), /synthetic-deny/);
+    const unread = await send(url, 'text/plain; charset=utf-7', '+AHM-ynthetic-deny');
+    assert.equal(unread.status, protectedApp ? 415 : 200, `UTF-7 text to ${url}`);
+    if (!protectedApp) assert.match(await unread.text(), /synthetic-deny/);
+    const fine = await send(url, 'application/json; charset=utf-16le', wide('{"message":"hello"}'));
+    assert.equal(fine.status, 200);
+    assert.match(await fine.text(), /hello/);
+  }
+  const appRouter = await send('/api/contact', 'application/json; charset=iso-8859-1', '{"message":"hello"}');
+  assert.equal(appRouter.status, 201);
 }
 
 try {
@@ -291,7 +313,7 @@ try {
     '@patchstack/connect': `file:${tarball}`, next: version.next, react: version.react, 'react-dom': version.react,
   }, devDependencies: { typescript: '5.9.3', '@types/react': version.types, '@types/node': '22.18.6' } }));
   // Single build worker keeps the fixture inexpensive in shared CI runners.
-  put('next.config.mjs', 'export default { experimental: { cpus: 1 } };');
+  put('next.config.mjs', "export default { experimental: { cpus: 1 }, async rewrites() { return [{ source: '/inbound', destination: '/api/charset' }]; } };");
   put('src/middleware.ts', middleware);
   put('src/app/layout.tsx', `export default function Layout({ children }: { children: React.ReactNode }) { return <html><body>{children}</body></html>; }`);
   put('src/app/page.tsx', `export default function Page() { return <main>Public fixture</main>; }`);
@@ -320,6 +342,9 @@ try {
   put('src/app/api/error/route.ts', `export const dynamic = 'force-dynamic';
     export async function GET() { throw new Error('synthetic application failure'); return new Response('unreachable'); }`);
   put('src/app/api/outbound/route.ts', outboundRoute);
+  put('src/pages/api/charset.ts', `export default function handler(req: any, res: any) {
+    res.status(200).send(typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? null));
+  }`);
   console.log(`Installing synthetic fixture: Next ${version.next}, React ${version.react}`);
   run('npm', ['install', '--include=dev', '--ignore-scripts', '--no-audit', '--no-fund']);
   assert.equal(JSON.parse(read('node_modules/next/package.json')).version, version.next);

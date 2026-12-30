@@ -1178,8 +1178,12 @@ node --import @patchstack/connect/register server.js
 
 If the host configures startup through environment variables, add
 `--import=@patchstack/connect/register` to the application's existing
-`NODE_OPTIONS`. Scope it to the running application. The preload requires both
-values, waits for the initial rules lookup using Connect's startup timeout, and
+`NODE_OPTIONS`. Scope it to the running application. The preload needs both
+values: where either is missing it logs one line and the app starts without
+Patchstack protection (the middleware below passes every request). Whitespace
+around a value is ignored; a value that is set but not valid (a quoted key, say)
+stops the app with an error naming it. It waits for
+the initial rules lookup using Connect's startup timeout, and
 refreshes rules while the app runs. It uses the existing cache and reporting.
 Set `PATCHSTACK_MODE=dry-run` to observe, or `PATCHSTACK_EGRESS=1` to enable
 outbound screening now (left unset, egress rules delivered live for the site with the service's opt-in turn it
@@ -1209,6 +1213,25 @@ one mount per request path and keep any body parser and webhook configuration
 the app already needs. The ESM preload and the middleware import use the same
 guard instance. CommonJS apps can load the same export with `await import()`
 during their async startup.
+
+Set `PATCHSTACK_PROBES=1` as well to add dormant probes: the preload then
+instruments the app's dependencies as Node loads them, so probe rules for a
+vulnerable package apply. Without it the preload adds request screening through
+the mount only.
+
+This route needs no command: `@patchstack/connect` in `dependencies`, the
+`--import` in the start script and the mount, so an agent with file edits only
+can set it up ("File edits only: a Node server started with the preload" in
+AGENT-INSTALL.md). Its limits:
+
+- the site ID and API key are the host's secrets, set in the running app's
+  environment, never in a file;
+- a frozen install (`npm ci`, `--frozen-lockfile`) fails until the lockfile
+  lists `@patchstack/connect`, which takes a command to update;
+- a server the build bundles into one file, and a Next.js app, need the CLI
+  (`protect`): the preload's hooks cannot reach dependency code a bundle
+  carries inside it, and a bundler that inlines `@patchstack/connect/register`
+  can fail the build.
 
 The Fastify startup pilot attaches the existing adapter without editing the app
 source or copying a plugin file. On a Node runtime with synchronous module
@@ -1348,9 +1371,33 @@ monitor mode.
 ```bash
 npx @patchstack/connect probes instrument        # instrument node_modules on disk
 npx @patchstack/connect probes restore           # put the original files back
+npx @patchstack/connect probes verify [dir]      # check the built output: exits 1 where probes or the fallback rules are missing
 npx @patchstack/connect probes lint rules.json   # check probe rules before delivering them
 npx @patchstack/connect protect --check          # includes a section on the probes
+npx @patchstack/connect protect --check --strict # and fails where a deploy starts the app without them
 ```
+
+`probes verify` reads what ships (`.next`, `.vercel/output`, `.netlify/functions`, `dist`, `node_modules`,
+or a container image's application folder) and changes nothing. It lists the instrumented packages, checks
+that the probe self-test's canary carries a probe, and checks that each guard it finds can load its
+fallback rules (a rules file beside it, or rules inlined in the bundle). It exits 1 where no dependency is
+instrumented, the canary is there without a probe, or a guard's rules cannot load. An unbundled guard that
+adds the probes at load time is named instead of failing, since its files carry none on disk; `--runtime`
+confirms it. Run it as the last
+build step; `--runtime` also starts the app (where it can, as `protect --check --runtime` does), and then its `probe self-test` line decides: only `working`
+passes, whatever the files carry on disk. Zipped functions (`.netlify/functions/*.zip`) are read inside. A generated guard
+that no file imports fails; a folder with no dependency code (a `tsc` output), or a start bundle with no
+notes to read and no probes, gets a `?` line and exits 2 (could not be established). Under
+a Bun or Deno start command only probes on disk count, since Node's load-time hooks do not run there.
+It checks the folder it runs in, so in a multi-stage image it belongs in the final stage. In a Dockerfile, after
+the final install and the instrument step:
+
+```dockerfile
+RUN npx --offline @patchstack/connect probes verify
+```
+
+Supabase functions (`supabase/functions/*`) run on the Supabase Edge Runtime from their own imports:
+neither dormant probes nor the request guard reach them, and `protect` and `protect --check` name each one.
 
 With a site credential, the build plugins and `probes instrument` ask the Patchstack API which of the
 app's locked package versions have advisories, sending only the names and exact versions of packages the
@@ -1457,6 +1504,26 @@ the other single-byte charsets), and the charset of each multipart part. The bod
 in a charset the guard does not read (`utf-7`; the multi-byte East Asian charsets Shift_JIS, GBK, Big5, EUC-KR and
 EUC-JP; or a name it does not know) is reported as a `body-charset` skip, and in block mode answered with 415 rather than
 passed on unscreened. A Shift_JIS, GBK, Big5, EUC-KR or EUC-JP body therefore gets 415 in block mode.
+
+The Fetch adapters (`fetch()`, `fetchGuard()`, and the Next.js middleware, proxy and route wrappers) screen the body in
+its declared charset as well as in UTF-8, read the same way: Next.js's Pages Router API routes parse a body in the
+charset it declares, while `request.text()`, `request.json()` and `request.formData()` read UTF-8. A body in a charset
+the guard does not read is reported as a `body-charset` skip. On Next.js, a JSON, form or text body in such a charset is
+also answered with 415 in block mode, whatever the path: a rewrite, a basePath or a locale prefix can send any path to
+an API route, and App Router's `text()` and `json()` cannot read such a body either. An application that reads those
+bytes itself, with `arrayBuffer()`, gets 415 for those charsets in block mode too. Other Fetch hosts only report the
+skip.
+
+Multipart bodies get strict multipart header parsing, on the Node and the Fetch path alike. Each part is read the way
+busboy (multer, Express), `@fastify/busboy` and `request.formData()` read it, and filed under every name, filename and
+charset they read it with; a part busboy reads as a file because its Content-Type is `application/octet-stream` is
+filed as a file and as a field. A part whose header block those parsers could read differently is reported as a
+`multipart-headers` skip, and in block mode answered with 400: a header line that does not end in CRLF or starts with
+whitespace, a header name with whitespace before its colon, two `Content-Disposition` or `Content-Type` headers, a
+repeated `name`, `filename` or `filename*`, or a Content-Type the parsers take different charsets from. What browsers,
+curl and the common HTTP client libraries send is not affected: quoted and unquoted values, `filename*`, a `%22` or a
+backslash escape in a quoted value, header names in any case, and extra part headers. A header block cut short by the
+byte limit is not checked.
 
 `node()` hands the body on in the request stream: a body parser or handler after it reads the bytes as they were sent.
 A body over the byte limit is read only up to the limit, and the rest is left in the request for the next reader, so a

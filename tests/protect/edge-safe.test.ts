@@ -42,6 +42,14 @@ describe('protect runtime stays edge-safe', () => {
     expect(offenders.map((f) => f.replace(PROTECT_DIR, ''))).toEqual([]);
   });
 
+  it('reads process.versions only through globalThis', () => {
+    // Next.js fails a build that has a bare `process.versions` in a module its Edge bundle includes;
+    // `globalThis.process?.versions` is not flagged and is undefined there.
+    const BARE = /(?<![.\w$])process\.versions\b/;
+    const offenders = files.filter((f) => BARE.test(readFileSync(f, 'utf8').replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')));
+    expect(offenders.map((f) => f.replace(PROTECT_DIR, ''))).toEqual([]);
+  });
+
   // Next's edge build fails on a direct reference to a Node-only global such as `process.nextTick`; the
   // runtime reads those through `globalThis.process`.
   it('never names a Node-only process API directly in the runtime graph', () => {

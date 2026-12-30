@@ -63,3 +63,17 @@ export function statementPosition(ts: Compiler, file: string, source: string, li
   visit(tree);
   return statements.length === 1 ? statements[0]! : null;
 }
+
+/**
+ * The expression a config exports, through a name: for `export default config`, the initializer of the
+ * top-level `const config = …` it names. Any other expression as is;
+ * null for a name that is not such a constant.
+ */
+export function constantValue(ts: Compiler, tree: tsType.SourceFile, node: tsType.Expression): tsType.Expression | null {
+  if (!ts.isIdentifier(node)) return node;
+  const name = node.text;
+  const found = tree.statements.filter(ts.isVariableStatement).flatMap((st) => st.declarationList.declarations
+    .filter((d) => ts.isIdentifier(d.name) && d.name.text === name)
+    .map((d) => ({ d, constant: (st.declarationList.flags & ts.NodeFlags.Const) !== 0 })));
+  return found.length === 1 && found[0]!.constant ? found[0]!.d.initializer ?? null : null;
+}

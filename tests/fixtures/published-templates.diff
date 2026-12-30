@@ -1,7 +1,10 @@
 diff --git a/src/protect/templates/astro-middleware.ts b/src/protect/templates/astro-middleware.ts
-index 47d6e5e..183b135 100644
+index 47d6e5e..3e9ebbf 100644
 --- a/src/protect/templates/astro-middleware.ts
 +++ b/src/protect/templates/astro-middleware.ts
+@@ -5 +5 @@ import type { MiddlewareHandler } from "astro";
+-import { createProtection } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 @@ -32,4 +32,4 @@ async function buildProtection() {
 -  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
 -  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
@@ -11,7 +14,11 @@ index 47d6e5e..183b135 100644
 +  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
 +  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
 +  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
-@@ -77 +77,2 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
+@@ -69,0 +70,3 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
++  // The answer to `protect --check --runtime`, which proves a request reaches this middleware.
++  const answered = await sentinelAnswer(context.request.headers.get(VERIFY_HEADER));
++  if (answered) return new Response(answered, { headers: { "content-type": "text/plain" } });
+@@ -77 +80,2 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
 -  return protection.screenResponse(await next(), context.request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
 +  return protection.screenResponse(await protection.probeRequest(context.request, () => next()), context.request);
@@ -56,24 +63,34 @@ index 7f8b7ee..f639adf 100644
 +psStart.unref?.();
 +
 diff --git a/src/protect/templates/express-guard.js b/src/protect/templates/express-guard.js
-index 0493753..6dbdb0f 100644
+index 0493753..18fcaab 100644
 --- a/src/protect/templates/express-guard.js
 +++ b/src/protect/templates/express-guard.js
 @@ -3 +3 @@ import { readFileSync } from "node:fs";
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -33 +33,3 @@ async function getProtection() {
+@@ -14 +14,8 @@ try {
+-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
++  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
++  try {
++    if (typeof require !== "function") throw err;
++    fallbackRules = require("./rules.json");
++  } catch {
++    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  }
+@@ -33 +40,3 @@ async function getProtection() {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
-@@ -41 +43 @@ async function buildProtection() {
+@@ -41 +50 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
-@@ -46 +48 @@ async function buildProtection() {
+@@ -46 +55 @@ async function buildProtection() {
 -        : { ...common, rules: fallbackRules },
 +        : { ...common, rules: fallbackRules }
-@@ -49,0 +52,21 @@ async function buildProtection() {
+@@ -49,0 +59,21 @@ async function buildProtection() {
 +async function buildProtection() {
 +  return createProtection(psOptions());
 +}
@@ -185,24 +202,34 @@ index a003e1b..53f30ad 100644
 @@ -109,0 +129 @@ async function patchstackFastify(fastify, options = {}) {
 +    if (protection) probing = protection;
 diff --git a/src/protect/templates/fastify-plugin.js b/src/protect/templates/fastify-plugin.js
-index 27d542f..9961dd2 100644
+index 27d542f..9f217c6 100644
 --- a/src/protect/templates/fastify-plugin.js
 +++ b/src/protect/templates/fastify-plugin.js
 @@ -4 +4 @@ import { readFileSync } from "node:fs";
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -50 +50,3 @@ function psScreeningUrl(target) {
+@@ -15 +15,8 @@ try {
+-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
++  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
++  try {
++    if (typeof require !== "function") throw err;
++    fallbackRules = require("./rules.json");
++  } catch {
++    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  }
+@@ -50 +57,3 @@ function psScreeningUrl(target) {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
-@@ -58 +60 @@ async function buildProtection() {
+@@ -58 +67 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
-@@ -63 +65 @@ async function buildProtection() {
+@@ -63 +72 @@ async function buildProtection() {
 -        : { ...common, rules: fallbackRules },
 +        : { ...common, rules: fallbackRules }
-@@ -66,0 +69,10 @@ async function buildProtection() {
+@@ -66,0 +76,10 @@ async function buildProtection() {
 +async function buildProtection() {
 +  return createProtection(psOptions());
 +}
@@ -213,7 +240,7 @@ index 27d542f..9961dd2 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
-@@ -94 +106,8 @@ export async function patchstackFastify(fastify, options = {}) {
+@@ -94 +113,8 @@ export async function patchstackFastify(fastify, options = {}) {
 -  await activeProtection();
 +  let probing = await activeProtection();
 +
@@ -223,7 +250,7 @@ index 27d542f..9961dd2 100644
 +    if (!probing || typeof probing.probeRequest !== "function") return done();
 +    probing.probeRequest(request.raw, () => done(), reply.raw);
 +  });
-@@ -110,0 +130 @@ export async function patchstackFastify(fastify, options = {}) {
+@@ -110,0 +137 @@ export async function patchstackFastify(fastify, options = {}) {
 +    if (protection) probing = protection;
 diff --git a/src/protect/templates/fastify-plugin.ts b/src/protect/templates/fastify-plugin.ts
 index dca4483..bfcd3fc 100644
@@ -384,24 +411,34 @@ index 07a61a6..6f74457 100644
 -module.exports = { getProtection, protectFetch, patchstackMiddleware };
 +module.exports = { getProtection, protectFetch, patchstackMiddleware, patchstackHeadersMiddleware, patchstackKoa };
 diff --git a/src/protect/templates/generic-guard.js b/src/protect/templates/generic-guard.js
-index 175d516..1a65809 100644
+index 175d516..69c0fa2 100644
 --- a/src/protect/templates/generic-guard.js
 +++ b/src/protect/templates/generic-guard.js
 @@ -4 +4 @@ import { readFileSync } from "node:fs";
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -34 +34,3 @@ export async function getProtection() {
+@@ -15 +15,8 @@ try {
+-  console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  // A bundler that turned this file into CommonJS (esbuild in a serverless function build) leaves
++  // `import.meta.url` empty and no file beside the bundle, and inlines the file through `require`.
++  try {
++    if (typeof require !== "function") throw err;
++    fallbackRules = require("./rules.json");
++  } catch {
++    console.warn("[patchstack] ./rules.json was not read (" + err.message + "); the guard holds no local rules");
++  }
+@@ -34 +41,3 @@ export async function getProtection() {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
-@@ -42 +44 @@ async function buildProtection() {
+@@ -42 +51 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
-@@ -47 +49 @@ async function buildProtection() {
+@@ -47 +56 @@ async function buildProtection() {
 -        : { ...common, rules: fallbackRules },
 +        : { ...common, rules: fallbackRules }
-@@ -50,0 +53,10 @@ async function buildProtection() {
+@@ -50,0 +60,10 @@ async function buildProtection() {
 +async function buildProtection() {
 +  return createProtection(psOptions());
 +}
@@ -412,12 +449,12 @@ index 175d516..1a65809 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
-@@ -89 +101,3 @@ export function protectFetch(handler) {
+@@ -89 +108,3 @@ export function protectFetch(handler) {
 -    return active.screenResponse(await handler(request, ...rest), request);
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
 +    // answers 403.
 +    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
-@@ -95,0 +110,65 @@ export function patchstackMiddleware(req, res, next) {
+@@ -95,0 +117,65 @@ export function patchstackMiddleware(req, res, next) {
 +  screenNode(req, res, next, { screenResponses: true });
 +}
 +
@@ -483,7 +520,7 @@ index 175d516..1a65809 100644
 +}
 +
 +function screenNode(req, res, next, nodeOptions) {
-@@ -113 +192 @@ export function patchstackMiddleware(req, res, next) {
+@@ -113 +199 @@ export function patchstackMiddleware(req, res, next) {
 -      (active) => active.node({ screenResponses: true })(req, res, carryOn),
 +      (active) => active.node(nodeOptions)(req, res, carryOn),
 diff --git a/src/protect/templates/generic-guard.ts b/src/protect/templates/generic-guard.ts
@@ -676,9 +713,14 @@ index 29cbba6..de35b8e 100644
 +  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
 +  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 diff --git a/src/protect/templates/nuxt-middleware.ts b/src/protect/templates/nuxt-middleware.ts
-index 47d50e4..82a6413 100644
+index 47d50e4..d07453e 100644
 --- a/src/protect/templates/nuxt-middleware.ts
 +++ b/src/protect/templates/nuxt-middleware.ts
+@@ -4,2 +4,2 @@
+-import { defineEventHandler, getRequestURL, readRawBody, setResponseStatus, setResponseHeader } from "h3";
+-import { createProtection } from "@patchstack/connect/protect";
++import { defineEventHandler, getRequestHeader, getRequestURL, readRawBody, setResponseStatus, setResponseHeader } from "h3";
++import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 @@ -32,4 +32,4 @@ async function buildProtection() {
 -  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
 -  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
@@ -688,10 +730,20 @@ index 47d50e4..82a6413 100644
 +  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
 +  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
 +  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
+@@ -69,0 +70,6 @@ export default defineEventHandler(async (event) => {
++  // The answer to `protect --check --runtime`, which proves a request reaches this middleware.
++  const answered = await sentinelAnswer(getRequestHeader(event, VERIFY_HEADER) ?? null);
++  if (answered) {
++    setResponseHeader(event, "content-type", "text/plain");
++    return answered;
++  }
 diff --git a/src/protect/templates/react-router-guard.server.ts b/src/protect/templates/react-router-guard.server.ts
-index 2eb0fc6..c19feea 100644
+index 2eb0fc6..212a7c9 100644
 --- a/src/protect/templates/react-router-guard.server.ts
 +++ b/src/protect/templates/react-router-guard.server.ts
+@@ -5 +5 @@
+-import { createProtection } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 @@ -32,4 +32,4 @@ async function buildProtection() {
 -  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
 -  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
@@ -701,7 +753,11 @@ index 2eb0fc6..c19feea 100644
 +  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
 +  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
 +  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
-@@ -83 +83,2 @@ export async function patchstackRootMiddleware(
+@@ -78,0 +79,3 @@ export async function patchstackRootMiddleware(
++  // The answer to `protect --check --runtime`, which proves a request reaches this middleware.
++  const answered = await sentinelAnswer(request.headers.get(VERIFY_HEADER));
++  if (answered) return new Response(answered, { headers: { "content-type": "text/plain" } });
+@@ -83 +86,2 @@ export async function patchstackRootMiddleware(
 -  return protection.screenResponse(await next(), request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
 +  return protection.screenResponse(await protection.probeRequest(request, next), request);
@@ -713,10 +769,17 @@ index cf4a25f..8f35333 100644
 -  "_comment": "Starter fallback rules — used ONLY when PATCHSTACK_WAF_TOKEN is unset. The guard blocks by default, so these are deliberately HIGH-PRECISION signatures (structural markers legitimate traffic doesn't carry) to avoid false positives before a token is configured. Once a token is set the guard fetches the per-site, version-scoped corpus from the Patchstack API (api.patchstack.com/api/get-rules/3, cached to disk) and this file is no longer used. For a broad, many-class DEMONSTRATION (SQLi/XSS/XXE/SSRF/PII/…), seed this file from examples/protect/demo-rules.json — see that folder's README.",
 +  "_comment": "Bundled fallback rules. The guard uses them until it fetches this site's rules from Patchstack (after `npx @patchstack/connect setup` connects the site), and whenever a fetch fails. They are high-precision signatures, so they block only requests that carry structural markers ordinary traffic does not. Server-side only: never import this file into browser code.",
 diff --git a/src/protect/templates/sveltekit-hooks.ts b/src/protect/templates/sveltekit-hooks.ts
-index c266ba7..52c61ca 100644
+index c266ba7..a9b8351 100644
 --- a/src/protect/templates/sveltekit-hooks.ts
 +++ b/src/protect/templates/sveltekit-hooks.ts
-@@ -32,4 +32,4 @@ async function buildProtection() {
+@@ -4,2 +4 @@
+-import type { Handle } from "@sveltejs/kit";
+-import { createProtection } from "@patchstack/connect/protect";
++import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -8,0 +8,2 @@ const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
++// Read only behind a `typeof process` check: declared here so the hook compiles in an app without Node's types.
++declare const process: { env: Record<string, string | undefined> } | undefined;
+@@ -32,4 +33,4 @@ async function buildProtection() {
 -  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
 -  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
 -  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
@@ -725,7 +788,18 @@ index c266ba7..52c61ca 100644
 +  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
 +  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
 +  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
-@@ -77 +77,2 @@ export const handle: Handle = async ({ event, resolve }) => {
+@@ -69 +70,9 @@ function psStepAside(err: unknown) {
+-export const handle: Handle = async ({ event, resolve }) => {
++// Typed loosely, not as SvelteKit's `Handle` (which SvelteKit 3 no longer exports from "@sveltejs/kit"), so it
++// compiles under every version and still composes with `sequence()`.
++export const handle = async <Event extends { request: Request }>({ event, resolve }: {
++  event: Event;
++  resolve: (event: Event) => Response | Promise<Response>;
++}): Promise<Response> => {
++  // The answer to `protect --check --runtime`, which proves a request reaches this hook.
++  const answered = await sentinelAnswer(event.request.headers.get(VERIFY_HEADER));
++  if (answered) return new Response(answered, { headers: { "content-type": "text/plain" } });
+@@ -77 +86,2 @@ export const handle: Handle = async ({ event, resolve }) => {
 -  return protection.screenResponse(await resolve(event), event.request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
 +  return protection.screenResponse(await protection.probeRequest(event.request, () => resolve(event)), event.request);

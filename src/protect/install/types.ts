@@ -29,6 +29,8 @@ export interface VerifyCheck {
    * command, since an app deliberately reporting nothing is correctly configured. Absent means wiring.
    */
   group?: 'wiring' | 'reporting' | 'probes';
+  /** A `probes` line whose failure means a deploy starts the app without dormant probes: `--check --strict` fails on it. */
+  deploy?: true;
   /** How to fix it, shown when `ok` is false. */
   hint?: string;
   /**
@@ -55,6 +57,8 @@ export interface VerifyCheck {
 export interface VerifyResult {
   wired: boolean;
   checks: VerifyCheck[];
+  /** The verdict line `protect --check` prints in place of "guard is wired", where that would say more than is so. */
+  verdict?: string;
 }
 
 export interface Adapter {
@@ -87,7 +91,8 @@ export type ProtectResult =
       leftovers: string[];
       separate?: string[];
     }
-  | { status: 'unsupported'; supported: string[] };
+  /** A stack no adapter supports, where a generic guard would not be in the request path either: nothing was added. */
+  | { status: 'unsupported'; supported: string[]; reason?: string };
 
 export interface VerifyReport extends VerifyResult {
   /** Which adapter/stack the verification ran against (or "generic"). */

@@ -11,6 +11,7 @@ import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { resolveEntry } from '../../src/protect/install/runtime/entry.js';
+import { classifyNodeOptions } from '../../src/protect/install/node-flags.js';
 
 let dirs: string[] = [];
 afterEach(() => {
@@ -281,5 +282,37 @@ describe('what it refuses to launch', () => {
 
   it('says so when package.json cannot be read as JSON', () => {
     refuses({ 'package.json': '{ not json', 'src/index.ts': '' }, /declare one as a "start" script/);
+  });
+});
+
+describe("Yarn Plug'n'Play and Connect's load-time hooks", () => {
+  it("passes on Yarn's runtime and Connect's hooks, and nothing else they could stand for", () => {
+    const dir = project({ 'package.json': pkg({}), '.pnp.cjs': '', '.pnp.loader.mjs': '', 'server.js': '', 'boot.cjs': '' });
+    const write = (start: string) => writeFileSync(join(dir, 'package.json'), pkg({ scripts: { start } }));
+    const pnp = `--require=${join(dir, '.pnp.cjs')}`;
+    for (const [start, nodeArgs] of [
+      ['node -r ./.pnp.cjs server.js', [pnp]],
+      ['node --require=./.pnp.cjs --import @patchstack/connect/probes/register server.js', [pnp, '--import=@patchstack/connect/probes/register']],
+      ['yarn node server.js', [pnp, `--experimental-loader=file://${join(dir, '.pnp.loader.mjs')}`]],
+    ] as const) {
+      write(start);
+      expect(resolveEntry(dir)).toMatchObject({ kind: 'entry', file: join(dir, 'server.js'), nodeArgs });
+    }
+    for (const start of ['node -r ./boot.cjs server.js', 'node --import ./boot.cjs server.js', 'node -r ./missing/.pnp.cjs server.js', 'yarn start']) {
+      write(start);
+      expect(resolveEntry(dir).kind).toBe('unavailable');
+    }
+  });
+
+  it('refuses `yarn node` where there is no Plug\'n\'Play runtime', () => {
+    const dir = project({ 'package.json': pkg({ scripts: { start: 'yarn node server.js' } }), 'server.js': '' });
+    expect(resolveEntry(dir).kind).toBe('unavailable');
+  });
+
+  it("keeps Yarn's runtime in an inherited NODE_OPTIONS, and refuses any other preload", () => {
+    const dir = project({ '.pnp.cjs': '', '.pnp.loader.mjs': '', 'boot.cjs': '' });
+    expect(classifyNodeOptions(`--require ${join(dir, '.pnp.cjs')} --experimental-loader file://${join(dir, '.pnp.loader.mjs')} --no-warnings`)).toEqual({ kind: 'safe' });
+    expect(classifyNodeOptions(`--require ${join(dir, 'boot.cjs')}`).kind).toBe('refused');
+    expect(classifyNodeOptions(`--require ${join(dir, 'gone', '.pnp.cjs')}`).kind).toBe('refused');
   });
 });

@@ -11,13 +11,20 @@
 //     with `edgeAllDependencies: false`, the application's production dependencies on disk. So
 //     `['*', 'profile:nextjs']` adds the Next.js server to what would be instrumented anyway.
 //
-// Connect itself and its compiler are always left out, and framework internals (FRAMEWORK_PACKAGES) are
+// Connect itself and its compiler are always left out (but for the self-test's canary), and framework internals (FRAMEWORK_PACKAGES) are
 // left out unless an entry names them, by name, pattern or profile, or `include` is the string `'*'`.
 
 import { ADVISORY_PACKAGES } from './advisory-packages.js';
 
 /** Always left out: Connect itself and its compiler. */
 export const ALWAYS_EXCLUDED = ['@patchstack/connect', 'typescript'];
+
+/**
+ * The one file of Connect that is instrumented, on every path and whatever the settings: the canary the
+ * guard's probe self-test calls (`src/protect/probe-canary.cjs`).
+ */
+export const PROBE_CANARY = { name: '@patchstack/connect', rel: 'dist/probe-canary.cjs' } as const;
+const isCanary = (name: string, rel: string) => name === PROBE_CANARY.name && rel === PROBE_CANARY.rel;
 
 /**
  * Framework internals, left out unless `include` names them: they are a large share of a server build
@@ -229,11 +236,12 @@ export function fileFilter(
   const out = matcher([...ALWAYS_EXCLUDED, ...exclude.filter((entry) => entry !== '*')]);
   // A single package name given as a string, from JavaScript callers.
   if (typeof include === 'string' && include !== '*') include = [include];
-  if (include === '*') return (name, rel) => !matches(out, name, rel) && !NOT_LOADED.test(rel);
+  if (include === '*') return (name, rel) => isCanary(name, rel) || (!matches(out, name, rel) && !NOT_LOADED.test(rel));
   const chosen = include === undefined ? fallback : include.flatMap((entry) => (entry === '*' ? fallback : [entry]));
   const into = matcher(chosen, advisories);
   const frameworks = new Set(FRAMEWORK_PACKAGES);
   return (name, rel) => {
+    if (isCanary(name, rel)) return true;
     if (matches(out, name, rel)) return false;
     // Only a file pattern that names one gets probes there; a package name does not.
     if (NOT_LOADED.test(rel)) return into.patterns.get(name)?.some((re) => re.test(rel)) ?? false;

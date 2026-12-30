@@ -113,3 +113,112 @@ describe('the serialiser on its own', () => {
     expect(await second).toEqual({ ok: true });
   });
 });
+
+// A framework that renders inside an async context and holds open a fetch made there, as Next.js does in a
+// prerender: a refresh started in one, or one whose fetch never settles at all, does not stop later ones.
+describe('a rule refresh whose fetch is held open', () => {
+  const answering = (id: string) => new Response(JSON.stringify(bundle('base', id)), { status: 200, headers: { etag: `"${id}"` } });
+
+  it('started inside a render, on a guard built there, fetches from outside it', async () => {
+    const { AsyncLocalStorage } = await import('node:async_hooks');
+    vi.stubGlobal('AsyncLocalStorage', AsyncLocalStorage);
+    vi.resetModules();
+    const fresh = await import('../../src/protect/runtime.js');
+    const render = new AsyncLocalStorage<{ type: string }>();
+    let next = 'boot';
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!String(url).includes('/rules/')) return new Response('{}', { status: 200 });
+      if (render.getStore()?.type === 'prerender') return new Promise<Response>(() => {});
+      return answering(next);
+    }));
+    vi.stubGlobal('AsyncLocalStorage', undefined);
+    const options = { siteUuid: SITE, pulseAuth: CREDENTIAL, pulseRulesUrl: URL_OPT, reportManifest: false, mode: 'block', refreshMs: 0, onError: () => {} };
+    const p: any = await fresh.createProtection(options as never);
+    const ids = () => p.rules.request.map((r: any) => r.id).sort();
+    next = 'from-render';
+    await render.run({ type: 'prerender' }, () => p.refresh());
+    expect(ids()).toEqual(['base', 'from-render']);
+    next = 'later';
+    await p.refresh();
+    expect(ids()).toEqual(['base', 'later']);
+    await p.stop();
+  });
+
+  it('that never settles frees the refresh once its time is up, and the next one runs', async () => {
+    let next = 'boot';
+    let hold = false;
+    let heldOnce!: () => void;
+    const holding = new Promise<void>((resolve) => (heldOnce = resolve));
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (!String(url).includes('/rules/')) return new Response('{}', { status: 200 });
+      if (hold) {
+        hold = false;
+        heldOnce();
+        return new Promise<Response>(() => {});
+      }
+      return answering(next);
+    }));
+    const p: any = await createProtection({ siteUuid: SITE, pulseAuth: CREDENTIAL, pulseRulesUrl: URL_OPT, reportManifest: false, mode: 'block', refreshMs: 0, onError: () => {} } as never);
+    const ids = () => p.rules.request.map((r: any) => r.id).sort();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      hold = true;
+      const held = p.refresh();
+      await holding;
+      next = 'after';
+      const after = p.refresh();
+      await vi.advanceTimersByTimeAsync(61_000);
+      await held;
+      await after;
+      expect(ids()).toEqual(['after', 'base']);
+    } finally {
+      vi.useRealTimers();
+      await p.stop();
+    }
+  });
+
+  it('given up on, and settling after a newer one, puts back neither its rules nor its tag', async () => {
+    let releaseSlow!: () => void;
+    const slowReleased = new Promise<void>((resolve) => (releaseSlow = resolve));
+    let heldOnce!: () => void;
+    const holding = new Promise<void>((resolve) => (heldOnce = resolve));
+    const answers: Array<() => Promise<Response>> = [
+      async () => new Response(JSON.stringify(bundle('base')), { status: 200, headers: { etag: '"1"' } }),
+      async () => {
+        heldOnce();
+        await slowReleased;
+        return new Response(JSON.stringify(bundle('base')), { status: 200, headers: { etag: '"2"' } });
+      },
+      async () => new Response(JSON.stringify(bundle('base', 'published-later')), { status: 200, headers: { etag: '"3"' } }),
+    ];
+    let fetches = 0;
+    const tags: Array<string | null> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { headers?: Record<string, string> }) => {
+      if (!String(url).includes('/rules/')) return new Response('{}', { status: 200 });
+      tags.push(init?.headers?.['If-None-Match'] ?? null);
+      const answer = answers[Math.min(fetches, answers.length - 1)]!;
+      fetches += 1;
+      return answer(); // the abort is ignored
+    }));
+    const p: any = await createProtection({ siteUuid: SITE, pulseAuth: CREDENTIAL, pulseRulesUrl: URL_OPT, reportManifest: false, mode: 'block', refreshMs: 0, onError: () => {} } as never);
+    const ids = () => p.rules.request.map((r: any) => r.id).sort();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const slow = p.refresh();
+      await holding;
+      await vi.advanceTimersByTimeAsync(61_000);
+      await slow;
+      await p.refresh();
+      expect(ids()).toEqual(['base', 'published-later']);
+      releaseSlow();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(ids()).toEqual(['base', 'published-later']);
+      // The next request revalidates against the newer refresh's tag, not the abandoned one's.
+      await p.refresh();
+      expect(tags.at(-1)).toBe('"3"');
+    } finally {
+      vi.useRealTimers();
+      await p.stop();
+    }
+  });
+});

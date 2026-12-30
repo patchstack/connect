@@ -24,6 +24,18 @@ function loadLib(): { parse(s: string): string } {
   return module.exports;
 }
 
+/** The self-test's canary as an app that instruments its dependencies carries it. */
+function loadCanary(): void {
+  const out = transformProbes('exports.patchstackProbeCanary = function patchstackProbeCanary(v) { return v; };', {
+    file: '/app/node_modules/@patchstack/connect/dist/probe-canary.cjs',
+    package: { name: '@patchstack/connect', version: '0.6.1', dir: '/app/node_modules/@patchstack/connect' },
+    prelude: 'inline',
+    trivialFunctions: true,
+  })!;
+  const module = { exports: {} as any };
+  runInThisContext(`(function (module, exports) {${out.code}\n})`)(module, module.exports);
+}
+
 const probeRule = {
   id: 'P1',
   kind: 'probe',
@@ -58,15 +70,18 @@ describe('probe rules delivered with the rule bundle', () => {
     delete (globalThis as any)[announced];
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     try {
+      // The probe self-test says its result once per process, whatever is instrumented.
+      const others = () => info.mock.calls.filter(([line]) => !String(line).startsWith('[patchstack] probe self-test: '));
       const none = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
       await none.stop();
-      expect(info).not.toHaveBeenCalled();
+      expect(others()).toEqual([]);
       loadLib();
       const first = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
       await first.stop();
       const again = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
       await again.stop();
-      expect(info.mock.calls).toEqual([['[patchstack] probe rules active (1 instrumented module)']]);
+      expect(others()).toEqual([['[patchstack] probe rules active (1 instrumented module)']]);
+      expect(info.mock.calls.filter(([line]) => String(line).startsWith('[patchstack] probe self-test: '))).toHaveLength(1);
     } finally {
       info.mockRestore();
       delete (globalThis as any)[announced];
@@ -615,6 +630,65 @@ describe('probe rule delivery', () => {
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
+  });
+
+  it('link instrumented code that loads after the guard on the next request, before any refresh', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'ps-probes-late-request-'));
+    const calls: Array<Record<string, string>> = [];
+    try {
+      const protection = await createProtection(pulse(() => ({ firewall: [], probes: [probeRule] }), calls, cacheDir));
+      expect(protection.probeStatus()).toBeNull();
+      // Loaded with a route, as a Worker or a lazily imported module does: the next request links it.
+      const lib = loadLib();
+      expect((await inRequest(protection, () => lib.parse('too long'))).status).toBe(403);
+      expect(calls).toHaveLength(1);
+      expect(protection.probeStatus()!.rules).toEqual([expect.objectContaining({ id: 'P1', probes: 1 })]);
+      // On the Node path too.
+      await protection.stop();
+      resetProbeGlobals();
+      const node: any = await createProtection(pulse(() => ({ firewall: [], probes: [probeRule] }), calls, cacheDir));
+      const again = loadLib();
+      const outcome = await new Promise<string>((resolve) => {
+        const req: any = { method: 'GET', url: '/', headers: { host: 'app.test' }, on() { return this; } };
+        const res: any = { statusCode: 200, setHeader() {}, end: () => resolve(`status ${res.statusCode}`), on() { return this; }, once() { return this; } };
+        node.node({ inspectBody: false })(req, res, () => {
+          try {
+            again.parse('too long');
+            resolve('passed');
+          } catch (error) {
+            resolve((error as { code?: string }).code ?? String(error));
+          }
+        });
+      });
+      expect(outcome).not.toBe('passed');
+      await node.stop();
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('block in the first request to a fresh process a dependency that loads with that request', async () => {
+    // The app instruments its dependencies (the canary carries a probe), and none has loaded yet.
+    loadCanary();
+    const protection = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
+    expect((await inRequest(protection, () => loadLib().parse('too long'))).status).toBe(403);
+    await protection.stop();
+    // Off Node (a Worker), where only a build puts probes in place, without the canary.
+    resetProbeGlobals();
+    configureProbes({ report: () => {} });
+    vi.stubGlobal('navigator', { userAgent: 'Cloudflare-Workers' });
+    try {
+      const worker = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
+      expect((await inRequest(worker, () => loadLib().parse('too long'))).status).toBe(403);
+      await worker.stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    // On Node with nothing instrumented and no canary, held probe rules still wait for instrumented code.
+    resetProbeGlobals();
+    const plain = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
+    expect(plain.probeStatus()).toBeNull();
+    await plain.stop();
   });
 
   it('do not revalidate a cache fetched without the same probe claim', async () => {

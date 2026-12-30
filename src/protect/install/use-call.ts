@@ -108,7 +108,9 @@ const RESPONSE_SETUP = new Set([
  * position would. Whether an identifier is one or the other cannot be told from the `app.use(name)` line,
  * so it is read from the declaration, and only a declaration that proves it counts: the response is used
  * for headers, cookies, locals and listeners alone, is never handed to other code, and the name is bound
- * exactly once and never reassigned. Anything else — an imported function included — is left out.
+ * exactly once and never reassigned. Also a const made by `express-rate-limit`, which answers only a
+ * request over its limit, with a 429 that runs no route. Anything else — an imported function included —
+ * is left out.
  */
 export function passThroughMiddleware(ts: Compiler, file: string, source: string): Set<string> {
   const tree = parsedSource(ts, file, source);
@@ -141,7 +143,26 @@ export function passThroughMiddleware(ts: Compiler, file: string, source: string
   };
   count(tree);
 
+  // A rate limiter answers a request over its limit itself, without running any of the app's routes.
+  const limiters = new Set<string>();
   for (const statement of tree.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== 'express-rate-limit') continue;
+    const clause = statement.importClause;
+    if (clause?.name) limiters.add(clause.name.text);
+    if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+      for (const element of clause.namedBindings.elements) {
+        if (['rateLimit', 'default'].includes((element.propertyName ?? element.name).text)) limiters.add(element.name.text);
+      }
+    }
+  }
+
+  for (const statement of tree.statements) {
+    if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Const) {
+      for (const { name, initializer } of statement.declarationList.declarations) {
+        if (ts.isIdentifier(name) && initializer && ts.isCallExpression(initializer) && ts.isIdentifier(initializer.expression)
+          && limiters.has(initializer.expression.text) && bindings.get(name.text) === 1 && !reassigned.has(name.text)) names.add(name.text);
+      }
+    }
     const candidates: [string, tsType.FunctionLikeDeclaration][] = [];
     if (ts.isFunctionDeclaration(statement) && statement.name) {
       candidates.push([statement.name.text, statement]);

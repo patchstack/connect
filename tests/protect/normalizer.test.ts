@@ -250,6 +250,15 @@ describe('Normalizer Module', () => {
 
     describe('normalizeObject', () => {
 
+        it('keeps an own __proto__ key of an array as a key of the copy', () => {
+            const list: any[] = ['a'];
+            Object.defineProperty(list, '__proto__', { value: { v: 'mark-q7' }, enumerable: true, configurable: true, writable: true });
+            const copy = normalizeObject(list);
+            assert.deepStrictEqual(Object.keys(copy), ['0', '__proto__']);
+            assert.strictEqual(Object.getPrototypeOf(copy), Array.prototype);
+            assert.strictEqual(copy.__proto__.v, 'mark-q7');
+        });
+
         it('should normalize string values', () => {
             const result = normalizeObject('hello%20world');
             assert.strictEqual(result, 'hello world');

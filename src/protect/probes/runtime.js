@@ -22,7 +22,7 @@ import { checkCostVaries, checkInheritedParts, checkKeepsState, checkReadsOneArg
 import { parseVersion, satisfies } from './semver.js';
 import { PROBE_CONTRACT } from './probe-contract.js';
 import { probesSwitchedOffByEnvironment } from './switch.js';
-import { instrumentedCodePresent, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
+import { instrumentedCodePresent, isProbeCanary, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
 import { PROVIDED_RUNTIME } from './stub.js';
 import { activationHeader, describeProbeEvent } from './state.js';
 
@@ -705,6 +705,8 @@ export function installProbeRuntime() {
     blockOutsideRequests: false,
     context: createRequestContext(),
     tracking: null,
+    // Node's AsyncResource: a resource a library made and runs code in (see `throwReaches`).
+    asyncResource: typeof builtinAsyncHooks()?.AsyncResource === 'function' ? builtinAsyncHooks().AsyncResource : null,
     continuation: null,
     drainResource: null,
     fatalUncaught: uncaughtIsFatal(),
@@ -750,6 +752,8 @@ export function installProbeRuntime() {
   const addModule = (entry) => {
     const [key, count, prefix, flags, names, fingerprints] = entry;
     if (typeof key !== 'string' || !KEY.test(key) || !Number.isSafeInteger(count) || count < 0 || typeof prefix !== 'string') return;
+    // The self-test's canary is no module of the app's: nothing counts it, and no rule reaches it.
+    if (isProbeCanary(prefix)) return;
     const known = state.modules.get(key);
     if (known) {
       if (known.prefix !== prefix || known.count !== count) conflict(key, known.prefix, prefix);
@@ -1326,6 +1330,13 @@ export function installProbeRuntime() {
       return false;
     }
     if (resource === frame.entry) return true;
+    // A scope a library entered with `runInAsyncScope` (Nest's router runs each route handler in one): a
+    // throw goes straight back to the code that entered it. Where that is the request's chain, it answers
+    // the throw like a continuation's; where it is a callback fired later, the throw is an uncaught
+    // exception, which the listeners `guardBlock` installs contain while none of the application's own listen.
+    if (frame.awaited === true && typeof state.asyncResource === 'function' && resource instanceof state.asyncResource) {
+      return uncaughtContainable() && (frame.contained !== true || rejectionsContainable());
+    }
     // A throw in a promise continuation rejects that promise; the rejection guard answers it if nothing awaits it.
     if (frame.awaited !== true || !(resource instanceof Promise || isContinuationResource(resource))) return false;
     // A request whose router does not await its handlers (Express 4's, through a guard's middleware in the
@@ -1359,6 +1370,13 @@ export function installProbeRuntime() {
     const now = wallClock();
     for (const other of state.wrappers) if (other !== frame && now - other.openedAt < WRAPPER_COUNTED_MS) return false;
     return true;
+  };
+  const uncaughtContainable = () => {
+    try {
+      return !state.fatalUncaught || nodeProcess().listeners('uncaughtException').every((listener) => listener === onUncaught);
+    } catch {
+      return false;
+    }
   };
   const rejectionsContainable = () => {
     try {

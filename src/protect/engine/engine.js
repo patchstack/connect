@@ -1648,9 +1648,48 @@ function canScreenWithoutBody(conditions) {
     if (parameter === 'rules' && Array.isArray(rules)) return canScreenWithoutBody(rules);
     if (match?.type === 'cross_origin') return true;
     const sources = Array.isArray(parameter) ? parameter : [parameter];
-    return sources.every((source) =>
-      typeof source === 'string' && EARLY_REQUEST_SOURCES.has(source.split('.', 1)[0]));
+    return sources.every(isEarlySource);
   });
+}
+
+function isEarlySource(source) {
+  return typeof source === 'string' && EARLY_REQUEST_SOURCES.has(source.split('.', 1)[0]);
+}
+
+// The part of a rule that request metadata alone can decide, or null when no part can. A condition names
+// sources that any one of may match, the inclusive conditions must all match, and any other condition
+// matches on its own: so a condition keeps only its early sources, a non-inclusive condition left with
+// none is dropped, and an inclusive one left with none drops the inclusive group. What is left can only
+// match a request the whole rule matches (`get.file` matching decides `["get.file", "post.file"]`).
+const metadataParts = new WeakMap();
+function metadataPart(conditions) {
+  if (!metadataParts.has(conditions)) metadataParts.set(conditions, reduceToMetadata(conditions));
+  return metadataParts.get(conditions);
+}
+
+function reduceToMetadata(conditions) {
+  const kept = [];
+  let inclusiveLost = false;
+  for (const condition of conditions) {
+    const reduced = reduceConditionToMetadata(condition);
+    if (reduced) kept.push(reduced);
+    else if (condition && typeof condition === 'object' && condition.inclusive) inclusiveLost = true;
+  }
+  const part = inclusiveLost ? kept.filter((condition) => !condition.inclusive) : kept;
+  return part.length > 0 ? part : null;
+}
+
+function reduceConditionToMetadata(condition) {
+  if (!condition || typeof condition !== 'object') return null;
+  const { parameter, match, rules } = condition;
+  if (parameter === 'rules' && Array.isArray(rules)) {
+    const nested = reduceToMetadata(rules);
+    return nested && { ...condition, rules: nested };
+  }
+  if (match?.type === 'cross_origin') return condition;
+  const sources = (Array.isArray(parameter) ? parameter : [parameter]).filter(isEarlySource);
+  if (sources.length === 0) return null;
+  return { ...condition, parameter: Array.isArray(parameter) ? sources : sources[0] };
 }
 
 export class RuleEngine {
@@ -1700,7 +1739,7 @@ export class RuleEngine {
   }
 
   /**
-   * `inspectBody: false` evaluates only what request metadata can decide (see canScreenWithoutBody).
+   * `inspectBody: false` evaluates only what request metadata can decide (see metadataPart).
    * `passOver(rule)`, when given, names rules this evaluation steps past: the caller has already
    * reported that rule for this same request and it would not block it, so returning it again would
    * only repeat the report and hide the rules after it. Every other rule is evaluated as usual.
@@ -1727,15 +1766,17 @@ export class RuleEngine {
           continue;
         }
 
-        const conditions = rule.rule_v2;
+        let conditions = rule.rule_v2;
 
         if (!Array.isArray(conditions) || conditions.length === 0) {
           continue;
         }
 
+        // Without the body, a rule is put to the request by the part of it metadata can decide.
         if (!inspectBody && !canScreenWithoutBody(conditions)) {
           resolver.noteSkip('body-inspection-disabled');
-          continue;
+          conditions = metadataPart(conditions);
+          if (!conditions) continue;
         }
 
         if (this.#evaluateRule(conditions, resolver)) {

@@ -2,7 +2,7 @@
 // `patchstack-connect protect`. Runs the request-phase WAF (+ egress SSRF) and screens the response for
 // every request. Wired from your root route: `export const middleware = [patchstackRootMiddleware]`.
 // The `.server` suffix keeps it out of the browser bundle; never import it into client code.
-import { createProtection } from "@patchstack/connect/protect";
+import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 import fallbackRules from "./patchstack.rules.json";
 
 const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";
@@ -76,6 +76,9 @@ export async function patchstackRootMiddleware(
   { request }: { request: Request },
   next: () => Promise<Response>,
 ): Promise<Response> {
+  // The answer to `protect --check --runtime`, which proves a request reaches this middleware.
+  const answered = await sentinelAnswer(request.headers.get(VERIFY_HEADER));
+  if (answered) return new Response(answered, { headers: { "content-type": "text/plain" } });
   const protection = await getProtection().catch(psStepAside);
   if (!protection) return next();
   const blocked = await protection.fetchGuard()(request);

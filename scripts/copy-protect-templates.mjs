@@ -1,7 +1,7 @@
 // Copy the runtime-guard templates next to the built CLI so `patchstack-connect protect`
 // can scaffold them. Runs AFTER tsup (post-build), so tsup's async .d.ts pass can't clobber
 // the .d.ts templates (which it does if we copy via tsup's onSuccess).
-import { cpSync, mkdirSync, copyFileSync } from 'node:fs';
+import { cpSync, mkdirSync, copyFileSync, readFileSync, writeFileSync } from 'node:fs';
 
 mkdirSync('dist/protect', { recursive: true });
 cpSync('src/protect/templates', 'dist/protect/templates', { recursive: true });
@@ -25,6 +25,23 @@ console.log('copied protect types -> dist/protect.d.ts, dist/protect.d.cts');
 mkdirSync('dist/protect/runtime', { recursive: true });
 copyFileSync('src/protect/install/runtime/report-listeners.cjs', 'dist/protect/runtime/report-listeners.cjs');
 console.log('copied listener reporter -> dist/protect/runtime/report-listeners.cjs');
+
+// The probe self-test's canary: a file of its own, which every probe path instruments like a dependency's,
+// imported by the protect runtime as `@patchstack/connect/probe-canary`.
+// It ships as written, so its map is the identity: each line of the file to the same line of itself.
+{
+  const source = readFileSync('src/protect/probe-canary.cjs', 'utf8').replace(/\n$/, '');
+  const lines = source.split('\n').length;
+  writeFileSync('dist/probe-canary.cjs', `${source}\n//# sourceMappingURL=probe-canary.cjs.map\n`);
+  writeFileSync('dist/probe-canary.cjs.map', JSON.stringify({
+    version: 3,
+    file: 'probe-canary.cjs',
+    sources: ['probe-canary.cjs'],
+    names: [],
+    mappings: ['AAAA', ...Array(lines - 1).fill('AACA')].join(';'),
+  }));
+}
+console.log('copied probe canary -> dist/probe-canary.cjs');
 
 // Keep the loader and its ESM facade as separate files for Node resolution.
 cpSync('src/hosted', 'dist/hosted', { recursive: true });

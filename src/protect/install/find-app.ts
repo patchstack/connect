@@ -17,7 +17,7 @@ const MAX_DEPTH = 8;
  * A test kept beside the code it covers (`entry.test.ts`, `entry.spec.js`), skipped for the same reason as
  * the test directories above: an app a test starts serves no traffic, so a guard there protects nothing.
  */
-const TEST_FILE = /\.(?:test|spec)\.(?:ts|js|mjs|cjs)$/;
+const TEST_FILE = /\.(?:test|spec)\.(?:tsx?|jsx?|mjs|cjs)$/;
 
 export interface AppInstance {
   relPath: string;
@@ -65,7 +65,7 @@ export function findAppInstance(cwd: string, re: RegExp): AppInstance | null {
       }
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) walk(p, depth + 1);
-      else if (/\.(?:ts|js|mjs|cjs)$/.test(name) && !TEST_FILE.test(name)) {
+      else if (/\.(?:tsx?|jsx?|mjs|cjs)$/.test(name) && !TEST_FILE.test(name)) {
         let src: string;
         try {
           src = readFileSync(p, 'utf8');
@@ -129,7 +129,7 @@ function rankEntry(
 }
 
 function entryRank(relPath: string): number {
-  const base = (relPath.split('/').pop() ?? '').replace(/\.(?:ts|js|mjs|cjs)$/, '');
+  const base = (relPath.split('/').pop() ?? '').replace(/\.(?:tsx?|jsx?|mjs|cjs)$/, '');
   const index = ENTRY_NAMES.indexOf(base);
 
   return index === -1 ? ENTRY_NAMES.length : index;
@@ -151,7 +151,7 @@ function declaredEntries(cwd: string): Set<string> {
 
   const add = (value: unknown): void => {
     if (typeof value !== 'string') return;
-    for (const match of value.matchAll(/[\w./@-]+\.(?:ts|js|mjs|cjs)/g)) {
+    for (const match of value.matchAll(/[\w./@-]+\.(?:tsx?|jsx?|mjs|cjs)/g)) {
       paths.add(match[0].replace(/^\.\//, ''));
     }
   };

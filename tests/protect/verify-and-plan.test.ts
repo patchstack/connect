@@ -51,3 +51,49 @@ describe('generic scaffold + wiring plan (unmatched stack)', () => {
     expect(report.wired).toBe(true);
   });
 });
+
+// A queue worker takes no HTTP requests: there is no request path for the guard, so the check says so and
+// passes, rather than asking for wiring that has nowhere to go.
+describe('a project with no HTTP server', () => {
+  function worker(source: string, extra: Record<string, string> = {}): string {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ps-worker-'));
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'jobs', type: 'module', scripts: { start: 'node worker.js' }, dependencies: { bullmq: '^5.0.0', lodash: '^4.17.21' } }));
+    writeFileSync(path.join(dir, 'worker.js'), source);
+    for (const [file, text] of Object.entries(extra)) writeFileSync(path.join(dir, file), text);
+    return dir;
+  }
+  const JOB = "import { Worker } from 'bullmq';\nimport _ from 'lodash';\nnew Worker('names', async (job) => _.capitalize(job.data.q));\n";
+
+  it('says there is no server to guard, and passes the check with the guard lines', () => {
+    const dir = worker(JOB);
+    try {
+      const res: any = runProtect(dir);
+      expect(res.status).toBe('scaffolded');
+      expect(res.plan).toMatch(/no HTTP server was found.*outside a request a probe rule reports and cannot block/s);
+      const report: any = runVerify(dir);
+      expect(report.wired).toBe(true);
+      expect(report.verdict).toBe('no HTTP server to guard — nothing to wire');
+      expect(report.checks.find((c: any) => c.label === 'no HTTP server found')).toMatchObject({ ok: true, info: true });
+      expect(report.checks.some((c: any) => c.label.includes('imported and called'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still asks for the guard where a file serves or exports a request handler', () => {
+    for (const extra of [
+      { 'api.js': "import http from 'node:http';\nhttp.createServer(() => {}).listen(3000);\n" },
+      { 'handler.js': 'export const handler = async (event) => ({ statusCode: 200 });\n' },
+    ]) {
+      const dir = worker(JOB, extra);
+      try {
+        runProtect(dir);
+        const report: any = runVerify(dir);
+        expect(report.wired).toBe(false);
+        expect(report.checks.find((c: any) => c.label.includes('imported and called')).ok).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+});

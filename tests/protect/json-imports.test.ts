@@ -162,3 +162,50 @@ describe('allowJsonImports', () => {
     }
   });
 });
+
+// TypeScript 7's package exports only its version: the compiler is a native binary with no API to read
+// tsconfig.json with. Its `tsc` still refuses the JSON import without the option (TS2732).
+describe('allowJsonImports with TypeScript 7', () => {
+  function ts7(files: Record<string, string>): string {
+    const dir = project(files, false);
+    const pkg = join(dir, 'node_modules', 'typescript');
+    mkdirSync(join(pkg, 'lib'), { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: 'typescript', version: '7.1.2', type: 'module', exports: { './package.json': './package.json', '.': './lib/version.cjs' } }));
+    writeFileSync(join(pkg, 'lib', 'version.cjs'), "module.exports = { version: '7.1.2' };\n");
+    return dir;
+  }
+
+  it('turns resolveJsonModule on in the same places, as text', () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const text = '{\n  // the app\'s settings\n  "compilerOptions": {\n    /* layout */\n    "module": "node16",\n    "rootDir": "src"\n  },\n  "include": ["src"]\n}\n';
+    const dir = ts7({ 'tsconfig.json': text });
+    expect(allowJsonImports(dir)).toEqual(['tsconfig.json']);
+    expect(tsconfig(dir)).toBe('{\n  // the app\'s settings\n  "compilerOptions": {\n    /* layout */\n    "resolveJsonModule": true,\n    "module": "node16",\n    "rootDir": "src"\n  },\n  "include": ["src"]\n}\n');
+    expect(allowJsonImports(dir)).toEqual([]);
+    const inline = ts7({ 'tsconfig.json': '{ "extends": "@tsconfig/node20", "compilerOptions": { "module": "commonjs" } }' });
+    allowJsonImports(inline);
+    expect(tsconfig(inline)).toBe('{ "extends": "@tsconfig/node20", "compilerOptions": { "resolveJsonModule": true, "module": "commonjs" } }');
+    const none = ts7({ 'tsconfig.json': '{ "include": ["src"] }' });
+    allowJsonImports(none);
+    expect(JSON.parse(tsconfig(none))).toEqual({ compilerOptions: { resolveJsonModule: true }, include: ['src'] });
+    const empty = ts7({ 'tsconfig.json': '{"compilerOptions":{}}' });
+    allowJsonImports(empty);
+    expect(JSON.parse(tsconfig(empty))).toEqual({ compilerOptions: { resolveJsonModule: true } });
+  });
+
+  it("leaves the project's own choice and a config it extends", () => {
+    expect(allowJsonImports(ts7({ 'tsconfig.json': '{"compilerOptions":{"module":"node16","resolveJsonModule":false}}' }))).toEqual([]);
+    expect(allowJsonImports(ts7({ 'base.json': '{"compilerOptions":{"resolveJsonModule":true}}', 'tsconfig.json': '{"extends":"./base","compilerOptions":{"module":"node16"}}' }))).toEqual([]);
+  });
+
+  it('is undone by protect --remove', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const text = '{\n  "compilerOptions": {\n    "module": "node16"\n  }\n}\n';
+    const dir = ts7({ 'tsconfig.json': text, 'src/server.ts': '' });
+    scaffoldGeneric(dir, {}, 'generic-guard.ts', 'guard.ts');
+    expect(tsconfig(dir)).toContain('"resolveJsonModule": true');
+    const { removeProtection } = await import('../../src/protect/install/remove.js');
+    removeProtection(dir);
+    expect(tsconfig(dir)).toBe(text);
+  });
+});

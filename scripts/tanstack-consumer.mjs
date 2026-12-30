@@ -29,7 +29,8 @@ export default defineConfig({plugins:[tanstackStart()]});`;
     const file = `src/server.${extension}`;
     const source = 'export default {fetch() {return new Response("Unauthorized", {status:401});}};';
     write(file, source);
-    run(process.execPath,[cli,'protect']);
+    // Nothing wired: protect prints the steps left to do and exits 1.
+    assert.throws(() => run(process.execPath,[cli,'protect']), (error) => error.status === 1);
     assert.equal(existsSync(join(scratch,'src/server.ts')), false, 'must not shadow the existing server');
     assert.equal(readFileSync(join(scratch,file),'utf8'), source);
     assert.throws(() => run(process.execPath,[cli,'protect','--check']));
@@ -37,7 +38,7 @@ export default defineConfig({plugins:[tanstackStart()]});`;
   }
   write('start-options.ts','export default {srcDirectory:"web"};');
   write('vite.config.ts',"import options from './start-options';\n" + config.replace('tanstackStart()', 'tanstackStart(options)'));
-  run(process.execPath,[cli,'protect']);
+  assert.throws(() => run(process.execPath,[cli,'protect']), (error) => error.status === 1);
   assert.equal(existsSync(join(scratch,'src/server.ts')), false, 'must not assume an imported configuration uses src/server.ts');
   assert.throws(() => run(process.execPath,[cli,'protect','--check']));
   write('vite.config.ts',config);

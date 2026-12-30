@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type * as tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
@@ -40,8 +40,8 @@ export function tsProject(cwd: string): TsProject | null {
 }
 
 export function allowJsonImports(cwd: string, project = tsProject(cwd)): string[] {
-  if (!project) return [];
-  const { ts, options } = project;
+  if (!project) return nativeCompiler(cwd) ? allowJsonImportsAsText(cwd) : [];
+  const { ts, options, file } = project;
   try {
     // Set either way by the project (its own file or one it extends): its choice stands.
     if (options.resolveJsonModule !== undefined) return [];
@@ -107,6 +107,99 @@ function addCompilerOption(cwd: string, project: TsProject, name: string, why: s
     }
     writeProjectFileSync(cwd, file, out, { encoding: 'utf8' });
     log(`turned on ${name} in tsconfig.json: ${why}`);
+    return ['tsconfig.json'];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Whether the project's TypeScript is a compiler with no JavaScript API to read its config with: TypeScript
+ * 7, whose package exports only its version, the compiler being a native binary.
+ */
+function nativeCompiler(cwd: string): boolean {
+  if (!existsSync(join(cwd, 'tsconfig.json'))) return false;
+  try {
+    const pkg = createRequire(join(cwd, 'package.json'))('typescript/package.json') as { version?: unknown };
+    return typeof pkg.version === 'string' && Number.parseInt(pkg.version, 10) >= 7;
+  } catch {
+    return false;
+  }
+}
+
+/** Where tsconfig.json, or a file it extends by path, sets `resolveJsonModule` itself, either way. */
+function setInChain(file: string, seen = new Set<string>()): boolean {
+  if (seen.has(file) || !existsSync(file)) return false;
+  seen.add(file);
+  try {
+    const config = JSON.parse(jsonWithoutComments(readFileSync(file, 'utf8'))) as { extends?: unknown; compilerOptions?: { resolveJsonModule?: unknown } };
+    if (config.compilerOptions?.resolveJsonModule !== undefined) return true;
+    const bases = (Array.isArray(config.extends) ? config.extends : [config.extends]).filter((base): base is string => typeof base === 'string' && base.startsWith('.'));
+    return bases.some((base) => setInChain(join(dirname(file), base.endsWith('.json') ? base : `${base}.json`), seen));
+  } catch {
+    return true; // a file it cannot read: left as it is
+  }
+}
+
+/** The index of the next character in `text` from `i` that is neither whitespace nor in a comment. */
+function significant(text: string, i: number): number {
+  while (i < text.length) {
+    if (/\s/.test(text[i]!)) i++;
+    else if (text.startsWith('//', i)) i = text.indexOf('\n', i) === -1 ? text.length : text.indexOf('\n', i);
+    else if (text.startsWith('/*', i)) i = text.indexOf('*/', i + 2) === -1 ? text.length : text.indexOf('*/', i + 2) + 2;
+    else break;
+  }
+  return i;
+}
+
+/**
+ * `allowJsonImports` for TypeScript 7, edited as text in the same places: before the first option of
+ * `compilerOptions`, or a new `compilerOptions` at the top. TypeScript 7 has dropped the module kinds and
+ * the classic resolution that refuse the option.
+ */
+function allowJsonImportsAsText(cwd: string): string[] {
+  const file = join(cwd, 'tsconfig.json');
+  try {
+    if (setInChain(file)) return [];
+    const text = readFileSync(file, 'utf8');
+    const root = significant(text, 0);
+    if (text[root] !== '{') return [];
+    // The `{` of the top-level `compilerOptions`, found by walking the text with strings and comments skipped.
+    let object = -1;
+    let depth = 0;
+    let key: string | null = null;
+    for (let i = root; i < text.length && object === -1; i++) {
+      i = significant(text, i);
+      const char = text[i];
+      if (char === '"') {
+        let end = i + 1;
+        while (end < text.length && text[end] !== '"') end += text[end] === '\\' ? 2 : 1;
+        if (depth === 1) key = text.slice(i + 1, end);
+        i = end;
+      } else if (char === '{' || char === '[') depth++;
+      else if (char === '}' || char === ']') depth--;
+      else if (char === ':' && depth === 1 && key === 'compilerOptions') {
+        const value = significant(text, i + 1);
+        if (text[value] !== '{') return [];
+        object = value;
+      } else if (char === ',') key = null;
+    }
+    let out: string;
+    if (object >= 0) {
+      const first = significant(text, object + 1);
+      if (text[first] === '}') out = `${text.slice(0, object + 1)} "resolveJsonModule": true ${text.slice(object + 1)}`;
+      else {
+        const lineStart = text.lastIndexOf('\n', first - 1) + 1;
+        const indent = text.slice(lineStart, first);
+        const gap = lineStart > object && /^[ \t]*$/.test(indent) ? `\n${indent}` : ' ';
+        out = `${text.slice(0, first)}"resolveJsonModule": true,${gap}${text.slice(first)}`;
+      }
+    } else {
+      const rest = text[significant(text, root + 1)] === '}' ? '' : ',';
+      out = `${text.slice(0, root + 1)}\n  "compilerOptions": { "resolveJsonModule": true }${rest}${text.slice(root + 1)}`;
+    }
+    writeProjectFileSync(cwd, file, out, { encoding: 'utf8' });
+    log('turned on resolveJsonModule in tsconfig.json: the TypeScript guard imports its rules from rules.json');
     return ['tsconfig.json'];
   } catch {
     return [];

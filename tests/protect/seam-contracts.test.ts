@@ -234,13 +234,16 @@ describe('what counts as the generic guard being wired', () => {
     const plan = wiringPlan(cwd, 'src/patchstack');
     expect(plan).toContain('http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))');
     expect(plan).toContain('app.use(bodyParser()); app.use(patchstackKoa);');
-    expect(plan).toContain('rules on the request body do not apply there');
+    expect(plan).toContain('rule conditions on the request body do not apply there');
     expect(genericVerify(cwd).wired).toBe(true);
     // Building the policy alone screens nothing.
     const startupOnly = scaffolded({
       'src/server.ts': ['import http from "node:http";', 'import { getProtection } from "./patchstack/guard";', 'getProtection();', 'http.createServer((req, res) => res.end("ok")).listen(3000);', ''].join('\n'),
     });
     expect(genericVerify(startupOnly).wired).toBe(false);
+    // The printed import paths are relative paths, which an import resolves; a bare one names a package.
+    expect(plan).toMatch(/import from "\.\/src\/patchstack\/guard/);
+    expect(genericVerify(startupOnly).checks.find((check) => check.label === 'guard imported and called in a server entry')?.hint).toContain('from "./src/patchstack/guard');
   });
 
   it('gives a Deno project the ES module guard, and is satisfied by the Deno.serve snippet the plan prints', () => {

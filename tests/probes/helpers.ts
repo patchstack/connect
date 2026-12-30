@@ -14,6 +14,9 @@ export const fixturesRoot = join(repoRoot, 'tests', 'fixtures', 'probes');
 export function resetProbeGlobals(): void {
   const g = globalThis as Record<string, unknown>;
   delete g.__patchstack_probes;
+  // The probe self-test and staleness results, kept once per process.
+  delete (g as Record<symbol, unknown>)[Symbol.for('@patchstack/connect.probeSelfTest')];
+  delete (g as Record<symbol, unknown>)[Symbol.for('@patchstack/connect.probeStaleness')];
   for (const key of Object.getOwnPropertyNames(globalThis)) {
     if (/^\$ps_?[0-9a-z]{9,}$/.test(key)) delete g[key];
   }

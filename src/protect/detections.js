@@ -1,6 +1,7 @@
 import { pulseFetch } from '../pulse-token.js';
 import { ACTIONS } from './rules/contract.js';
 import { clientIpFields } from './client-ip.js';
+import { outsideRender } from './outside-render.js';
 import { wallClock } from './clock.js';
 import { readRuleParameters, ruleParameters } from './rule-parameters.js';
 import { isSafeOrigin } from './safe-origin.js';
@@ -755,9 +756,17 @@ export function createDetectionReporter(opts) {
     // A hung request must look like a failure rather than holding the only send slot forever.
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     inFlight.controller = controller;
-    const timeout = controller
-      ? unattended(setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS))
-      : null;
+    // The timeout also settles the attempt itself: a transport that ignores the abort (a fetch a framework
+    // holds open) would otherwise keep the only send slot, and every later batch with it, for good.
+    let timedOut = null;
+    const expired = new Promise((_, reject) => {
+      timedOut = reject;
+    });
+    expired.catch(() => {});
+    const timeout = unattended(setTimeout(() => {
+      controller?.abort();
+      timedOut(new Error('timed out'));
+    }, ATTEMPT_TIMEOUT_MS));
     // Owned by the batch, so termination can cancel it. A transport that ignores an abort would otherwise
     // leave this scheduled past the shutdown that already reported itself finished.
     inFlight.timeout = timeout;
@@ -776,7 +785,8 @@ export function createDetectionReporter(opts) {
       return fetchImpl(url, init);
     };
     try {
-      const res = await post(body, inFlight.key, controller?.signal, counted);
+      const delivery = post(body, inFlight.key, controller?.signal, counted);
+      const res = await Promise.race([delivery, expired]);
       if (mine !== epoch) return; // the drain was terminated while this was open
       if (res && res.ok) {
         settle();
@@ -813,7 +823,7 @@ export function createDetectionReporter(opts) {
       retryTimer = unattended(
         setTimeout(() => {
           retryTimer = null;
-          void attempt();
+          void outsideRender(attempt);
         }, delay),
       );
 
@@ -897,7 +907,7 @@ export function createDetectionReporter(opts) {
 
     sequence += 1;
     inFlight = { key: `${instanceId}-${sequence}`, events, dropped: droppedWith, state, attempts: 0 };
-    void attempt();
+    void outsideRender(attempt);
   };
 
   /**
@@ -1208,7 +1218,7 @@ export function createDetectionReporter(opts) {
       if (retryTimer) {
         clearTimeout(retryTimer);
         retryTimer = null;
-        void attempt();
+        void outsideRender(attempt);
 
         return drainPromise;
       }

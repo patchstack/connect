@@ -1,0 +1,58 @@
+name: End-to-end (weekly)
+
+# Fresh apps on the latest release of each framework, with the published @patchstack/connect: `protect`,
+# build, start, then the probe self-test, a probe rule served by a local rules service, and the browser
+# output; for NestJS (the latest, 11 and 10) also the request bodies that reach the controller. No request
+# goes to Patchstack. See scripts/e2e/run.mjs. Run by hand with `local` to test this checkout, packed.
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      connect:
+        description: The @patchstack/connect to install (a version, a dist-tag, a tarball URL, or local for this checkout)
+        required: false
+        default: latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [express, next, vite-express, hono, koa, fastify, astro, nuxt, nest, nest11, nest10]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24.x
+
+      - name: Install this checkout
+        if: inputs.connect == 'local'
+        run: npm ci
+
+      - name: Run
+        env:
+          CONNECT_SPEC: ${{ inputs.connect || 'latest' }}
+          APP: ${{ matrix.app }}
+        run: |
+          if [ "$CONNECT_SPEC" = local ]; then
+            node scripts/e2e/run.mjs "$APP" local
+          else
+            node scripts/e2e/run.mjs "$APP" "@patchstack/connect@${CONNECT_SPEC}"
+          fi

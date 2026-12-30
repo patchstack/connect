@@ -446,6 +446,50 @@ describe('dormant probe transform', () => {
     expect(instrumented.decode(' a ')).toBe('a');
   });
 
+  it('leaves a function read as text where it is written as it was: React Router\'s ScrollRestoration, which inlines it in the page', () => {
+    // react-router's ScrollRestoration (7.x and 8.x): the function is stringified in place, and its text is
+    // the inline <script> the server renders, so a probe in it would reach the browser and change the
+    // script's CSP hash.
+    const source = [
+      'function ScrollRestoration({ storageKey, ...props }) {',
+      '\tlet ssrKey = props.ssrKey || null;',
+      '\tlet restoreScroll = ((storageKey, restoreKey) => {',
+      '\t\tif (!window.history.state || !window.history.state.key) {',
+      '\t\t\tlet key = Math.random().toString(32).slice(2);',
+      '\t\t\twindow.history.replaceState({ key }, "");',
+      '\t\t}',
+      '\t\ttry {',
+      '\t\t\tlet storedY = JSON.parse(sessionStorage.getItem(storageKey) || "{}")[restoreKey || window.history.state.key];',
+      '\t\t\tif (typeof storedY === "number") window.scrollTo(0, storedY);',
+      '\t\t} catch (error) {',
+      '\t\t\tconsole.error(error);',
+      '\t\t\ttry {',
+      '\t\t\t\tsessionStorage.removeItem(storageKey);',
+      '\t\t\t} catch {}',
+      '\t\t}',
+      '\t}).toString();',
+      '\treturn { __html: `(${restoreScroll})(${JSON.stringify(storageKey || "key")}, ${JSON.stringify(ssrKey)})` };',
+      '}',
+      'module.exports = {',
+      '  ScrollRestoration,',
+      '  texts: [',
+      '    String(function inline(a) { return a.b(); }),',
+      '    `<script>(${function (a) { return a.c(); }})()</script>`,',
+      '    "(" + ((a) => { return a.d(); }) + ")()",',
+      '    (class { open(a) { return a.e(); } }).toString(),',
+      '  ],',
+      '};',
+    ].join('\n');
+    const out = transform(source)!;
+    // The component itself still has its probe; what it inlines does not.
+    expect(out.plan.probes.map((p) => p.name)).toEqual(['ScrollRestoration']);
+    const instrumented = evaluate(out.code);
+    const original = evaluate(source);
+    expect(instrumented.ScrollRestoration({ storageKey: 'k' }).__html).toBe(original.ScrollRestoration({ storageKey: 'k' }).__html);
+    expect(instrumented.texts).toEqual(original.texts);
+    expect([instrumented.ScrollRestoration({}).__html, ...instrumented.texts].join('\n')).not.toMatch(/\$ps|__ps/);
+  });
+
   // Each source reads a name as text where that name is a parameter or a local, while a function elsewhere
   // in the file has the same name: patterns from h3's error messages and from minified server bundles.
   const sharedNames: [string, string[]][] = [

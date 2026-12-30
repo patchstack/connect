@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { NO_COMPILER, setCompilerLoader } from '../../src/probes/transform.js';
 import { runProtect } from '../../src/protect/install/index.js';
-import { VITE_CONFIG_FILES, conventionalViteConfigs, instrumentingWorkspaceApps, probeChecks, probeSetupLines, removeInstrumentStep, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
+import { VITE_CONFIG_FILES, conventionalViteConfigs, instrumentingWorkspaceApps, probeChecks, recordProbesOptOut, probeSetupLines, removeInstrumentStep, unwireProbes, wireProbes } from '../../src/protect/install/probes.js';
 import { instrumentOnDisk } from '../../src/probes/disk.js';
 import { existsSync } from 'node:fs';
 
@@ -24,6 +24,43 @@ const require = createRequire(import.meta.url);
 const text = (dir: string, file: string) => readFileSync(path.join(dir, file), 'utf8');
 
 describe('protect --probes', () => {
+  it('fail the deploy check for an Angular app whose build makes a server', () => {
+    const angular = JSON.stringify({ projects: { shop: { architect: { build: { options: { browser: 'src/main.ts', outputMode: 'server', ssr: { entry: 'src/server.ts' } } } } } } });
+    const dir = app({ 'angular.json': angular }, { express: '5', '@angular/ssr': '22' }, { build: 'ng build && patchstack-connect probes instrument --best-effort', 'serve:ssr:shop': 'node dist/shop/server/server.mjs' });
+    try {
+      expect(probeChecks(dir, true).find((c) => c.label === "Angular's server build carries probes")).toMatchObject({ ok: false, deploy: true });
+      writeFileSync(path.join(dir, 'angular.json'), angular.replace('"server"', '"static"'));
+      expect(probeChecks(dir, true).some((c) => c.label === "Angular's server build carries probes")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('wire a Qwik City Express app: the guard in its .tsx entry, the build plugin in the config its server build extends', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const base = "import { defineConfig, type UserConfig } from 'vite';\nimport { qwikVite } from '@builder.io/qwik/optimizer';\nimport { qwikCity } from '@builder.io/qwik-city/vite';\n\nexport default defineConfig(({ command, mode }): UserConfig => {\n  return {\n    plugins: [qwikCity(), qwikVite()],\n  };\n});\n";
+    const dir = app(
+      {
+        'vite.config.ts': base,
+        'adapters/express/vite.config.ts': "import { nodeServerAdapter } from '@builder.io/qwik-city/adapters/node-server/vite';\nimport { extendConfig } from '@builder.io/qwik-city/vite';\nimport baseConfig from '../../vite.config';\n\nexport default extendConfig(baseConfig, () => ({ build: { ssr: true }, plugins: [nodeServerAdapter({ name: 'express' })] }));\n",
+        'src/entry.express.tsx': "import { createQwikCity } from '@builder.io/qwik-city/middleware/node';\nimport express from 'express';\nconst { router, notFound } = createQwikCity({});\nconst app = express();\napp.use(router);\napp.use(notFound);\napp.listen(3000);\n",
+        'tsconfig.json': '{}\n',
+      },
+      { express: '4', '@builder.io/qwik': '1', '@builder.io/qwik-city': '1', vite: '7' },
+      { build: 'qwik build', 'build.server': 'vite build -c adapters/express/vite.config.ts', serve: 'node server/entry.express' },
+    );
+    try {
+      expect(runProtect(dir, { probes: true })).toMatchObject({ status: 'wired', adapter: 'express' });
+      expect(text(dir, 'src/entry.express.tsx')).toContain('app.use(patchstackMiddleware);');
+      expect(text(dir, 'vite.config.ts')).toContain('plugins: [qwikCity(), qwikVite(), patchstackProbes()]');
+      expect(text(dir, 'vite.config.ts')).not.toContain('patchstackProbeOriginals');
+      expect(text(dir, 'adapters/express/vite.config.ts')).not.toContain('patchstack');
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('append the Vite plugin to the plugins the config already has, once', () => {
     const source = "import { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\n\nexport default defineConfig({\n  plugins: [react()],\n  server: { port: 3000 },\n});\n";
     const dir = app({ 'vite.config.ts': source });
@@ -44,9 +81,63 @@ describe('protect --probes', () => {
     expect(wireProbes(dir, 'tanstack-start').changed).toEqual([]);
     unwireProbes(dir);
     expect(text(dir, 'vite.config.ts')).toBe(source);
-    // An arrow with a body of statements stays a step to do by hand.
-    const block = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\nexport default defineConfig(() => {\n  return { plugins: [] };\n});\n" });
-    expect(wireProbes(block, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
+    // A function body that ends in its one `return {...}` is edited too; one that returns more than once stays
+    // a step to do by hand.
+    const block = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\nexport default defineConfig(async () => {\n  const port = 8080;\n  return { server: { port }, plugins: [] };\n});\n" });
+    expect(wireProbes(block, 'tanstack-start').changed).toContain('vite.config.ts');
+    expect(text(block, 'vite.config.ts')).toContain('plugins: [patchstackProbes()]');
+    const branches = app({ 'vite.config.ts': "import { defineConfig } from 'vite';\nexport default defineConfig(({ mode }) => {\n  if (mode === 'test') return { plugins: [] };\n  return { plugins: [] };\n});\n" });
+    expect(wireProbes(branches, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
+  });
+
+  it('add the Vite plugin to an Astro config\'s vite key, which runs its server bundle through Vite, and take it out again', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const shapes = [
+        // No `vite` key: one is added.
+        ["export default defineConfig({ adapter: node({ mode: 'standalone' }) });\n", "export default defineConfig({ vite: { plugins: [patchstackProbes()] }, adapter: node({ mode: 'standalone' }) });\n"],
+        // A `vite` key with plugins of its own.
+        ["export default defineConfig({ vite: { plugins: [tailwind()] }, adapter: node({ mode: 'standalone' }) });\n", "export default defineConfig({ vite: { plugins: [tailwind(), patchstackProbes()] }, adapter: node({ mode: 'standalone' }) });\n"],
+        // A `vite` key without plugins.
+        ["export default defineConfig({ vite: { ssr: { noExternal: ['x'] } } });\n", "export default defineConfig({ vite: { plugins: [patchstackProbes()], ssr: { noExternal: ['x'] } } });\n"],
+        // The config exported through a constant.
+        ["const config = defineConfig({ adapter: node({ mode: 'standalone' }) });\nexport default config;\n", "const config = defineConfig({ vite: { plugins: [patchstackProbes()] }, adapter: node({ mode: 'standalone' }) });\nexport default config;\n"],
+      ];
+      const head = "import { defineConfig } from 'astro/config';\nimport node from '@astrojs/node';\n";
+      for (const [before, after] of shapes) {
+        const dir = app({ 'astro.config.mjs': head + before }, { astro: '5', '@astrojs/node': '9' }, { build: 'astro build', start: 'node dist/server/entry.mjs' });
+        try {
+          expect(wireProbes(dir, 'astro').manual ?? []).toEqual([]);
+          expect(text(dir, 'astro.config.mjs')).toBe(`${head}import { patchstackProbes } from '@patchstack/connect/probes';\n${after}`);
+          expect(wireProbes(dir, 'astro').changed).not.toContain('astro.config.mjs');
+          expect(probeChecks(dir, false).map((check) => check.label)).toContain('probes: added by the Vite build plugin in astro.config.mjs to the server bundle; the dependencies it leaves external by the `build` script (skipped by platform build commands of their own on Vercel, Netlify, Railway, Render and the like)');
+          expect(unwireProbes(dir).changed).toContain('astro.config.mjs');
+          expect(text(dir, 'astro.config.mjs')).toBe(head + before);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('edit a Vite or Nuxt config exported through a constant (`const config = defineConfig({...}); export default config`)', () => {
+    const vite = "import { defineConfig } from 'vite'\nimport { tanstackStart } from '@tanstack/react-start/plugin/vite'\n\nconst config = defineConfig({\n  plugins: [\n    tanstackStart(),\n  ],\n})\n\nexport default config\n";
+    const dir = app({ 'vite.config.ts': vite });
+    expect(wireProbes(dir, 'tanstack-start').changed).toContain('vite.config.ts');
+    expect(text(dir, 'vite.config.ts')).toContain('    tanstackStart(), patchstackProbes(),\n');
+    unwireProbes(dir);
+    expect(text(dir, 'vite.config.ts')).toBe(vite);
+    const nuxt = 'const config = defineNuxtConfig({ modules: [] });\nexport default config;\n';
+    const other = app({ 'nuxt.config.ts': nuxt });
+    wireProbes(other, 'nuxt');
+    expect(text(other, 'nuxt.config.ts')).toContain('defineNuxtConfig({ modules: [patchstackProbesNuxt()] })');
+    unwireProbes(other);
+    expect(text(other, 'nuxt.config.ts')).toBe(nuxt);
+    // A name that is not one top-level constant stays a step to do by hand.
+    const loose = app({ 'vite.config.ts': 'let config = { plugins: [] };\nexport default config;\n' });
+    expect(wireProbes(loose, 'tanstack-start').hint).toMatch(/not in a shape this can edit/);
   });
 
   it('add a plugins list to a config without one', () => {
@@ -122,6 +213,23 @@ describe('protect --probes', () => {
       log.mockRestore();
     }
     expect(JSON.parse(text(member, 'package.json')).scripts.build).toContain('--exclude next');
+  });
+
+  it('say on OpenNext that probe rules block in route handlers and only report in pages and server actions', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const files = { 'next.config.ts': 'export default {};\n', 'app/page.tsx': 'export default function Page() { return null; }\n' };
+    const dir = app(files, { next: '16.0.0', '@opennextjs/cloudflare': '1.21.2' }, { build: 'next build' });
+    const plain = app(files, { next: '16.0.0' }, { build: 'next build' });
+    try {
+      wireProbes(dir, 'nextjs');
+      expect(log.mock.calls.flat().join('\n')).toContain('in pages and server actions, which OpenNext runs after the proxy has handed the request on, a match is reported');
+      const line = probeChecks(dir, false).find((check) => check.label === 'on OpenNext, probe rules block in route handlers only');
+      expect(line).toMatchObject({ ok: true, info: true });
+      wireProbes(plain, 'nextjs');
+      expect(probeChecks(plain, false).some((check) => check.label.includes('OpenNext'))).toBe(false);
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('add the Nuxt module', () => {
@@ -450,12 +558,63 @@ describe('protect --probes', () => {
     expect(text(dir, 'next.config.mjs')).toBe(config);
   });
 
+  it('name in protect --check how the probes get into production, one line per project', () => {
+    const mechanism = (dir: string) => probeChecks(dir, false).filter((c) => c.label.startsWith('probes: ')).map((c) => [c.label, c.ok]);
+    const vitePlugin = "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n";
+    // An Express server whose guard installs the load-time hooks: no script needs to run.
+    const express = app({ 'patchstack/guard.cjs': 'const { startGuardProbeRules } = require("@patchstack/connect/protect");\nstartGuardProbeRules(psOptions());\n' }, { express: '4' }, { start: 'node server.js' });
+    wireProbes(express, 'express');
+    expect(mechanism(express)).toEqual([[expect.stringMatching(/^probes: added at load time by the guard import \(patchstack\/guard\.cjs\) to the dependencies loaded after it, where the step did not run; on disk by the `postinstall` script where it runs$/), true]]);
+    // The guard alone, with no step and no record: probes are not set up, and the hooks stay out.
+    const GUARD = { 'patchstack/guard.cjs': 'startGuardProbeRules(psOptions());\n' };
+    const guardOnly = app(GUARD, { express: '4' }, { start: 'node server.js' });
+    expect(mechanism(guardOnly)).toEqual([]);
+    // `"probes": { "enabled": true }` sets them up without the step.
+    writeFileSync(path.join(guardOnly, '.patchstackrc.json'), JSON.stringify({ siteUuid: 'x', probes: { include: ['a'], enabled: true } }));
+    expect(mechanism(guardOnly)).toEqual([['probes: added at load time by the guard import (patchstack/guard.cjs) to the dependencies loaded after it, where the step did not run', true]]);
+    expect(probeChecks(guardOnly, false).filter((c) => !c.ok && !c.optional)).toEqual([]);
+    // `--no-probes` or `--remove-probes` recorded the opt-out: the guard's hooks are no mechanism, and other settings stay.
+    expect(recordProbesOptOut(guardOnly, true)).toBe(true);
+    expect(recordProbesOptOut(guardOnly, true)).toBe(false);
+    expect(JSON.parse(text(guardOnly, '.patchstackrc.json'))).toEqual({ siteUuid: 'x', probes: { include: ['a'], enabled: false } });
+    expect(mechanism(guardOnly)).toEqual([]);
+    expect(recordProbesOptOut(guardOnly, false)).toBe(true);
+    expect(JSON.parse(text(guardOnly, '.patchstackrc.json'))).toEqual({ siteUuid: 'x', probes: { include: ['a'] } });
+    // An ES module entry: its static imports load before the guard, so a deploy that skips the step stays a ✗.
+    const POSTINSTALL = { start: 'node server.js', postinstall: 'patchstack-connect probes instrument --best-effort' };
+    const vercel = { 'vercel.json': '{"installCommand":"npm ci --ignore-scripts"}' };
+    const esm = app({ 'patchstack/guard.js': GUARD['patchstack/guard.cjs'], ...vercel }, { express: '4' }, POSTINSTALL);
+    const pkg = JSON.parse(text(esm, 'package.json'));
+    writeFileSync(path.join(esm, 'package.json'), JSON.stringify({ ...pkg, type: 'module' }));
+    expect(mechanism(esm)[0][0]).toMatch(/^probes: added at load time by the guard import \(patchstack\/guard\.js\) where the step did not run, to the dependencies loaded after it; the ES module entry's static imports load before it, and get them only from the `postinstall` script/);
+    expect(probeChecks(esm, false).find((c) => c.label.startsWith('the deploy runs'))).toMatchObject({ ok: false, deploy: true });
+    // The same app with a CommonJS guard: the hooks cover it, and the skipped step is a note.
+    const cjs = app({ ...GUARD, ...vercel }, { express: '4' }, POSTINSTALL);
+    expect(probeChecks(cjs, false).find((c) => c.label.startsWith('the deploy runs'))).toMatchObject({ ok: false, optional: true });
+    // A guard written by hand, without the call: the script alone, with what skips it.
+    const older = app({ 'patchstack/guard.cjs': 'require("@patchstack/connect/protect");\n' }, { express: '4' }, { start: 'node server.js' });
+    wireProbes(older, 'express');
+    expect(mechanism(older)[0][0]).toMatch(/^probes: added only by the `postinstall` script \(skipped by `--ignore-scripts`, .*platform install commands of their own\)$/);
+    // A Vite server build: the plugin, and the script for the dependencies it leaves external.
+    const vite = app({ 'vite.config.ts': vitePlugin }, { vite: '6' }, { build: 'patchstack-connect probes instrument --best-effort && vite build' });
+    expect(mechanism(vite)[0][0]).toMatch(/^probes: added by the Vite build plugin in vite\.config\.ts to the server bundle; the dependencies it leaves external by the `build` script \(skipped by platform build commands of their own on Vercel, Netlify, Railway, Render and the like\)$/);
+    const nuxt = app({ 'nuxt.config.ts': "import { patchstackProbesNuxt } from '@patchstack/connect/probes';\nexport default { modules: [patchstackProbesNuxt()] };\n" }, { nuxt: '3' });
+    expect(mechanism(nuxt)[0][0]).toMatch(/^probes: added by the Nuxt module in nuxt\.config/);
+    // Nothing set up: no mechanism line.
+    expect(mechanism(app({}, { express: '4' }, { start: 'node server.js' }))).toEqual([]);
+  });
+
   it('say in protect --check whether the build adds probes and whether node_modules carries them', () => {
     const bare = app({}, { express: '4' }, { start: 'node server.js' });
-    // A project that never set probes up is told they are optional, and how to add them: nothing fails.
+    // A project with no probe step and no opt-out recorded: nothing shows its deploy carries probes, so the
+    // line fails `--strict` (a `!`, optional otherwise), and says how to add them or record the opt-out.
     const notSetUp = probeChecks(bare, false);
-    expect(notSetUp.map((c) => [c.label, c.ok, c.info])).toEqual([['dormant probes are optional and not set up', true, true]]);
-    expect(notSetUp[0].hint).toMatch(/npx @patchstack\/connect protect/);
+    expect(notSetUp.map((c) => [c.label, c.ok, c.info, c.optional, c.deploy])).toEqual([['dormant probes are optional and not set up', false, undefined, true, true]]);
+    expect(notSetUp[0].hint).toMatch(/npx @patchstack\/connect protect.*--no-probes/);
+    // With the opt-out recorded (`protect --no-probes`), it is information, and nothing fails.
+    writeFileSync(path.join(bare, '.patchstackrc.json'), JSON.stringify({ probes: { enabled: false } }));
+    expect(probeChecks(bare, false).map((c) => [c.label, c.ok, c.info])).toEqual([['dormant probes are optional and not set up', true, true]]);
+    rmSync(path.join(bare, '.patchstackrc.json'));
     // Set up on disk only: what the install still has to do is said.
     expect(probeChecks(bare, true).map((c) => [c.label, c.ok])).toEqual([
       ['the build or install adds dormant probes', false],
@@ -466,19 +625,20 @@ describe('protect --probes', () => {
     expect(probeChecks(bare, true).every((c) => c.ok && c.group === 'probes')).toBe(true);
     const vite = app({ 'vite.config.ts': "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n" }, { vite: '6' });
     // A build plugin in the config adds probes at the next build: before one has run, nothing carries them.
-    const before = probeChecks(vite, false).find((c) => c.label === 'node_modules carries probes now')!;
-    expect([before.ok, before.optional]).toEqual([false, true]);
-    expect(before.hint).toMatch(/^not yet: the next build adds them/);
+    const before = probeChecks(vite, false).find((c) => c.label.startsWith('node_modules carries'))!;
+    // The line says what is missing, not what would be there: `! node_modules carries no probes yet`.
+    expect([before.label, before.ok, before.optional]).toEqual(['node_modules carries no probes yet', false, true]);
+    expect(before.hint).toMatch(/^the next build adds them/);
     // Once a build with the plugin has written its probe map beside the output, they are there.
     mkdirSync(path.join(vite, 'dist', 'server'), { recursive: true });
     writeFileSync(path.join(vite, 'dist', 'server', 'patchstack-probes.json'), '{}');
     expect(probeChecks(vite, false).every((c) => c.ok)).toBe(true);
     // A Next.js build under Turbopack leaves it in .next/server/chunks.
     const next = app({ 'next.config.mjs': "import { withPatchstackProbes } from '@patchstack/connect/probes';\nexport default withPatchstackProbes({});\n" }, { next: '15.0.0' });
-    expect(probeChecks(next, false).find((c) => c.label === 'node_modules carries probes now')!.ok).toBe(false);
+    expect(probeChecks(next, false).find((c) => c.label.startsWith('node_modules carries'))!.ok).toBe(false);
     mkdirSync(path.join(next, '.next', 'server', 'chunks'), { recursive: true });
     writeFileSync(path.join(next, '.next', 'server', 'chunks', 'patchstack-probes.json'), '{}');
-    expect(probeChecks(next, false).find((c) => c.label === 'node_modules carries probes now')!.ok).toBe(true);
+    expect(probeChecks(next, false).find((c) => c.label.startsWith('node_modules carries'))).toMatchObject({ label: 'node_modules carries probes now', ok: true });
     // Without a usable TypeScript compiler the line fails and says why.
     setCompilerLoader(() => ({ version: '7.0.2' }));
     try {
@@ -492,8 +652,10 @@ describe('protect --probes', () => {
 
   it('say after protect where dormant probes stand, in the words of each case', () => {
     const instrumentNow = 'Run `npx @patchstack/connect probes instrument` to add them now.';
-    // Not set up: nothing to say.
-    expect(probeSetupLines(app({}, { express: '4' }, { start: 'node server.js' }), false)).toEqual([]);
+    // Not set up, with no opt-out recorded: said, with how to add them or record the opt-out.
+    expect(probeSetupLines(app({}, { express: '4' }, { start: 'node server.js' }), false)).toEqual([
+      'dormant probes: not set up: no build or install step adds them. Run `npx @patchstack/connect protect` again, or `npx @patchstack/connect protect --no-probes` if this app goes without them.',
+    ]);
     // A postinstall step: the next install adds them.
     const postinstall = app({}, { express: '4' }, { postinstall: 'patchstack-connect probes instrument' });
     expect(probeSetupLines(postinstall, false)).toEqual([
@@ -502,7 +664,7 @@ describe('protect --probes', () => {
     // Yarn 1 skips postinstall on an install that changes nothing.
     writeFileSync(path.join(postinstall, 'yarn.lock'), '# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile v1\n\n');
     expect(probeSetupLines(postinstall, false)[0]).toMatch(/Yarn 1 runs postinstall only on an install that changes something, so run `npx @patchstack\/connect probes instrument` now/);
-    expect(probeChecks(postinstall, false).find((check) => check.label === 'node_modules carries probes now')?.hint).toMatch(/^Yarn 1 runs postinstall only on an install that changes something/);
+    expect(probeChecks(postinstall, false).find((check) => check.label.startsWith('node_modules carries'))?.hint).toMatch(/^Yarn 1 runs postinstall only on an install that changes something/);
     // A step after the build: the next build adds them.
     const build = app({}, { express: '4' }, { build: 'tsc && patchstack-connect probes instrument' });
     expect(probeSetupLines(build, false)).toEqual([
@@ -512,7 +674,9 @@ describe('protect --probes', () => {
     const own = app({}, { express: '4' }, { prepare: 'patchstack-connect probes instrument' });
     expect(probeSetupLines(own, false)[0]).toBe(`dormant probes: set up. They are added to your dependencies when the \`prepare\` script runs. ${instrumentNow}`);
     // A step in a script only run by hand sets nothing up.
-    expect(probeSetupLines(app({}, { express: '4' }, { 'deps:probes': 'patchstack-connect probes instrument' }), false)).toEqual([]);
+    expect(probeSetupLines(app({}, { express: '4' }, { 'deps:probes': 'patchstack-connect probes instrument' }), false)).toEqual([
+      expect.stringContaining('dormant probes: not set up'),
+    ]);
     // A build plugin: the next build adds them.
     const vite = app({ 'vite.config.ts': "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n" }, { vite: '6' });
     expect(probeSetupLines(vite, false)).toEqual(['dormant probes: set up. The next build adds them (the Connect build plugin in the build config).']);
@@ -821,6 +985,14 @@ describe('protect --probes', () => {
     wireProbes(fresh, 'generic');
     const own = JSON.parse(readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8')).version;
     expect(JSON.parse(text(fresh, 'deno.json')).tasks.start).toBe(`deno run -A npm:@patchstack/connect@${own} probes instrument --best-effort && deno run -A main.ts`);
+    // Once installed, the step runs the installed CLI, not a published copy of the same version; the pinned step moves to it.
+    mkdirSync(path.join(fresh, 'node_modules', '@patchstack', 'connect', 'dist'), { recursive: true });
+    writeFileSync(path.join(fresh, 'node_modules', '@patchstack', 'connect', 'dist', 'cli.js'), '');
+    expect(wireProbes(fresh, 'generic').changed).toEqual(['deno.json']);
+    expect(JSON.parse(text(fresh, 'deno.json')).tasks.start).toBe('deno run -A ./node_modules/@patchstack/connect/dist/cli.js probes instrument --best-effort && deno run -A main.ts');
+    expect(wireProbes(fresh, 'generic').changed).toEqual([]);
+    expect(unwireProbes(fresh).changed).toEqual(['deno.json']);
+    expect(JSON.parse(text(fresh, 'deno.json')).tasks.start).toBe('deno run -A main.ts');
   });
 
   it('merge the hook into an existing register(), and take it out again', () => {
@@ -994,8 +1166,68 @@ describe('protect --probes: the Vite config Vite reads', () => {
       expect(result.changed).toContain('vite.config.ts');
       expect(result.manual ?? []).toEqual([]);
       rmSync(dir, { recursive: true, force: true });
+      // A `--config` naming the file Vite reads anyway is the conventional config: it is wired.
+      for (const command of ['vite build --config vite.config.ts', 'vite build -c ./vite.config.ts', 'vite build --config=vite.config.ts']) {
+        const named = app({ 'vite.config.ts': esm }, { vite: '5' }, { dev: 'vite --config vite.config.ts --host 0.0.0.0', build: command });
+        const wired = wireProbes(named, 'react-router');
+        expect(wired.changed, command).toContain('vite.config.ts');
+        expect(wired.manual ?? [], command).toEqual([]);
+        rmSync(named, { recursive: true, force: true });
+      }
     } finally {
       log.mockRestore();
+    }
+  });
+
+  it('add the esbuild plugin last to the one build for Node in a build file the build script runs, once', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const build = [
+      'import { build as esbuild } from "esbuild";',
+      'import pino from "esbuild-plugin-pino";',
+      '',
+      'await esbuild({',
+      '  entryPoints: ["src/index.ts"], platform: "node", bundle: true, format: "esm", outdir: "dist",',
+      '  plugins: [',
+      '    pino({ transports: ["pino-pretty"] })',
+      '  ],',
+      '});',
+      '',
+    ].join('\n');
+    const dir = app({ 'build.mjs': build, 'src/index.ts': 'import express from "express";\nexpress().listen(3000);\n' }, { express: '5', esbuild: '0.25' }, { build: 'node ./build.mjs', start: 'node dist/index.mjs' });
+    try {
+      const wired = wireProbes(dir, 'express');
+      expect(wired.changed).toContain('build.mjs');
+      expect(text(dir, 'build.mjs')).toContain("import pino from \"esbuild-plugin-pino\";\nimport { patchstackProbesEsbuild } from '@patchstack/connect/probes';\n");
+      expect(text(dir, 'build.mjs')).toContain('pino({ transports: ["pino-pretty"] }), patchstackProbesEsbuild()\n  ],');
+      expect(wireProbes(dir, 'express').changed).not.toContain('build.mjs');
+      // Removal takes out exactly what was added, so the build runs once Connect is uninstalled.
+      expect(unwireProbes(dir).changed).toContain('build.mjs');
+      expect(text(dir, 'build.mjs')).toBe(build);
+      // No `plugins` yet, in a CommonJS build file: both added.
+      writeFileSync(path.join(dir, 'build.cjs'), 'const esbuild = require("esbuild");\nesbuild.build({ bundle: true, platform: "node", entryPoints: ["src/index.ts"], outfile: "dist/index.cjs" });\n');
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'app', dependencies: { express: '5' }, scripts: { build: 'node build.cjs' } }));
+      wireProbes(dir, 'express');
+      expect(text(dir, 'build.cjs')).toBe("const { patchstackProbesEsbuild } = require('@patchstack/connect/probes');\nconst esbuild = require(\"esbuild\");\nesbuild.build({ plugins: [patchstackProbesEsbuild()], bundle: true, platform: \"node\", entryPoints: [\"src/index.ts\"], outfile: \"dist/index.cjs\" });\n");
+      const cjs = 'const esbuild = require("esbuild");\nesbuild.build({ bundle: true, platform: "node", entryPoints: ["src/index.ts"], outfile: "dist/index.cjs" });\n';
+      unwireProbes(dir);
+      expect(text(dir, 'build.cjs')).toBe(cjs);
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leave a build file with more than one build for Node to the hand, with the lines to add', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const build = 'import * as esbuild from "esbuild";\nfor (const entry of ["a", "b"]) await esbuild.build({ bundle: true, platform: "node", entryPoints: [entry] });\nawait esbuild.build({ bundle: true, platform: "node", entryPoints: ["c"] });\n';
+    const dir = app({ 'scripts/build.mjs': build }, { express: '5' }, { build: 'node scripts/build.mjs' });
+    try {
+      const wired = wireProbes(dir, 'express');
+      expect(text(dir, 'scripts/build.mjs')).toBe(build);
+      expect(wired.manual).toEqual(expect.arrayContaining([expect.stringContaining("scripts/build.mjs bundles the server with esbuild, and it has more than one build for Node; add `import { patchstackProbesEsbuild } from '@patchstack/connect/probes';`")]));
+    } finally {
+      log.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

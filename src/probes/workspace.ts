@@ -14,8 +14,8 @@ import type { AdvisoryList } from './advisory-list.js';
 import { probeSettings } from './settings.js';
 import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 
-/** A script part that runs `probes instrument`, through the bin or `npx`. */
-export const NAMES_INSTRUMENT = /\bpatchstack-connect probes instrument\b|@patchstack\/connect(?:@[0-9A-Za-z.+-]+)? probes instrument\b/;
+/** A script part that runs `probes instrument`, through the bin, `npx`, or the installed CLI file (as a Deno task runs it). */
+export const NAMES_INSTRUMENT = /\bpatchstack-connect probes instrument\b|@patchstack\/connect(?:@[0-9A-Za-z.+-]+|\/dist\/cli\.js)? probes instrument\b/;
 
 /** Whether one part of a script chain instruments its own application's dependencies. */
 export function instrumentsOwn(part: string): boolean {

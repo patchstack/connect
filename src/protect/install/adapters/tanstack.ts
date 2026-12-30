@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js';
-import { sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
+import { constantValue, sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
@@ -22,7 +22,7 @@ const WRANGLER_CONFIGS = ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
 
 type WorkerMain = { value: string; start: number; end: number };
 
-function readWorkerMain(cwd: string, file: string, source: string): WorkerMain | null {
+export function readWorkerMain(cwd: string, file: string, source: string): WorkerMain | null {
   if (file.endsWith('.toml')) {
     const [root] = source.split(/^\s*\[/m, 1);
     const matches = [...(root ?? '').matchAll(/^[ \t]*main[ \t]*=[ \t]*("[^"\r\n]*")[ \t]*(?:#.*)?$/gm)];
@@ -79,7 +79,9 @@ function defaultEntryConfig(ts: Compiler, file: string, source: string): boolean
   };
   const exports = tree.statements.filter(ts.isExportAssignment);
   if (exports.length !== 1 || exports[0]!.isExportEquals) return false;
-  let config = unwrap(exports[0]!.expression);
+  const value = constantValue(ts, tree, unwrap(exports[0]!.expression));
+  if (value === null) return false;
+  let config = unwrap(value);
   let wrapped = false;
   if (ts.isCallExpression(config)) {
     if (!ts.isIdentifier(config.expression)) return false;
@@ -206,6 +208,44 @@ export function composeTanstackEntry(ts: Compiler, source: string): string | nul
   const insertion = tree.statements.filter(ts.isImportDeclaration).at(-1)?.end ?? 0;
   const result = patched.slice(0, insertion) + '\n' + IMPORT + '\n' + patched.slice(insertion);
   return parsedSource(ts, ENTRY, result) ? result : null;
+}
+
+/**
+ * The entry without the wiring `protect` added: the `protectFetch(…)` around its fetch handler and the
+ * import. Null where `protect` did not write it so (the wiring would not compose back to the same text).
+ * `DEFAULT` comes back where `protect` created the entry, which is then not the app's to keep.
+ */
+export function unwireTanstackEntry(ts: Compiler, source: string): { source: string; created: boolean } | null {
+  const tree = parsedSource(ts, ENTRY, source);
+  if (!tree || !source.includes(`\n${IMPORT}\n`)) return null;
+  const wrappers: import('typescript').CallExpression[] = [];
+  const visit = (node: import('typescript').Node) => {
+    if (ts.isCallExpression(node) && node.expression.getText(tree) === 'protectFetch') wrappers.push(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  if (wrappers.length !== 1 || wrappers[0]!.arguments.length !== 1) return null;
+  const wrapper = wrappers[0]!;
+  const plain = (source.slice(0, wrapper.getStart(tree)) + wrapper.arguments[0]!.getText(tree) + source.slice(wrapper.end)).replace(`\n${IMPORT}\n`, '');
+  if (composeTanstackEntry(ts, plain) !== source) return null;
+  return { source: plain, created: plain === DEFAULT };
+}
+
+/**
+ * On removal: a Cloudflare Worker whose wrangler `main` runs the managed entry, which `protect` set there in
+ * place of the package entry. Where the entry is gone (protect created it, and removal deleted it), `main`
+ * goes back to the package entry; where it is the app's own (`ownEntry`, unwrapped by this removal), the
+ * change is a manual step, since `main` may have named it before.
+ */
+export function unwireWorkerMain(cwd: string, ownEntry: boolean): { changed?: string; manual?: string } {
+  const worker = workerEntry(cwd, viteConfigs(cwd));
+  if (!worker?.main || !runsManagedEntry(worker.main.value)) return {};
+  if (!existsSync(join(cwd, ENTRY))) {
+    const config = read(join(cwd, worker.file));
+    writeProjectFileSync(cwd, join(cwd, worker.file), config.slice(0, worker.main.start) + JSON.stringify(PACKAGE_ENTRY) + config.slice(worker.main.end));
+    return { changed: worker.file };
+  }
+  return ownEntry ? { manual: `${worker.file}: \`main\` runs ${ENTRY}; protect set it there in place of \`${PACKAGE_ENTRY}\`: set it back if that was the Worker's entry before` } : {};
 }
 
 /** Whether the entry builds its own Patchstack protection rather than importing the managed guard. */

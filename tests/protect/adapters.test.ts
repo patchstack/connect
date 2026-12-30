@@ -38,6 +38,34 @@ describe('Express adapter', () => {
     }
   });
 
+  it('recognises an app whose variable has a type: const app: Express = express()', () => {
+    const dir = expressApp();
+    try {
+      writeFileSync(path.join(dir, 'src/server.ts'), "import express, { type Express } from 'express';\nconst app: Express = express();\napp.use(express.json());\napp.listen(3000);\n");
+      const res: any = runProtect(dir);
+      expect(res.status).toBe('wired');
+      expect(res.adapter).toBe('express');
+      expect(read(dir, 'src/server.ts')).toContain('app.use(patchstackMiddleware);');
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('finds the app in a .tsx entry, as Qwik City writes it: src/entry.express.tsx', () => {
+    const dir = tmp('ps-express-tsx-');
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', type: 'module', dependencies: { express: '^4.19.0' } }));
+      mkdirSync(path.join(dir, 'src'), { recursive: true });
+      writeFileSync(path.join(dir, 'src/entry.express.tsx'), "import express from 'express';\nconst app = express();\napp.use(router);\napp.listen(3000);\n");
+      expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'express' });
+      expect(read(dir, 'src/entry.express.tsx')).toContain('app.use(patchstackMiddleware);');
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('is idempotent (re-run does not duplicate the middleware)', () => {
     const dir = expressApp();
     try {
@@ -200,6 +228,43 @@ describe('Express adapter', () => {
     });
   }
 
+  it('splits a mounted call where a call after the parser is the handler (Apollo), and puts the guard between', () => {
+    const apollo = "app.use('/graphql', cors(), express.json(), expressMiddleware(server));";
+    const dir = esmApp(
+      'ps-express-apollo-',
+      `import express from 'express';\nimport cors from 'cors';\nimport { expressMiddleware } from '@as-integrations/express5';\nconst app = express();\nconst server = {};\n${apollo}\napp.listen(3000);\n`,
+    );
+    try {
+      runProtect(dir);
+      const server = read(dir, 'server.js');
+      expect(server).toContain("app.use('/graphql', cors(), express.json());\n");
+      expect(server).toContain("app.use('/graphql', expressMiddleware(server));");
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeGreaterThan(server.indexOf('express.json()'));
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeLessThan(server.indexOf('expressMiddleware(server))'));
+      expect(runVerify(dir).wired).toBe(true);
+      // A guard an earlier version registered after the whole call leaves /graphql unscreened: not ticked.
+      writeFileSync(path.join(dir, 'server.js'), server.replace("app.use('/graphql', cors(), express.json());\n", '').replace(/(\n)(\/\/ #region patchstack)/, `$1${apollo}\n$2`).replace("app.use('/graphql', expressMiddleware(server));\n", ''));
+      const verdict = runVerify(dir);
+      expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(false);
+      expect(verdict.wired).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps an unmounted parser call with middleware after it as the anchor', () => {
+    const dir = esmApp('ps-express-unmounted-', "import express from 'express';\nimport cors from 'cors';\nconst app = express();\napp.use(express.json(), cors());\napp.get('/', (req, res) => res.end());\napp.listen(3000);\n");
+    try {
+      runProtect(dir);
+      const server = read(dir, 'server.js');
+      expect(server).toContain('app.use(express.json(), cors());\n');
+      expect(server.indexOf('app.use(patchstackMiddleware)')).toBeGreaterThan(server.indexOf('app.use(express.json(), cors())'));
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('keeps the indentation of a shared call inside a bootstrap function', () => {
     const dir = esmApp(
       'ps-express-shared-call-nested-',
@@ -255,6 +320,23 @@ describe('Express adapter', () => {
       );
       try {
         runProtect(dir);
+        const verdict = runVerify(dir);
+        expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(true);
+        expect(verdict.wired).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const use of ['app.use(limiter);', "app.use('/api', limiter);"]) {
+    it(`accepts a rate limiter from express-rate-limit above the body parser: ${use}`, () => {
+      const dir = esmApp(
+        'ps-express-rate-limit-',
+        `import express from 'express';\nimport rateLimit from 'express-rate-limit';\nconst app = express();\nconst limiter = rateLimit({ windowMs: 60000, limit: 100 });\n${use}\napp.use(express.json());\napp.get('/', (req, res) => res.end());\n`,
+      );
+      try {
+        expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'express' });
         const verdict = runVerify(dir);
         expect(verdict.checks.find((c) => c.label.includes('every route registered after the guard'))?.ok).toBe(true);
         expect(verdict.wired).toBe(true);
@@ -429,6 +511,34 @@ describe('Fastify adapter', () => {
     return dir;
   }
 
+  it('recognises an app whose variable has a type: const app: FastifyInstance = Fastify()', () => {
+    const dir = fastifyApp();
+    try {
+      writeFileSync(path.join(dir, 'src/server.ts'), "import Fastify, { type FastifyInstance } from 'fastify';\nconst app: FastifyInstance = Fastify();\napp.listen({ port: 3000 });\n");
+      expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'fastify' });
+      expect(read(dir, 'src/server.ts')).toContain('app.register(patchstackFastify);');
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recognises an app made by calling the required module: require(\'fastify\')()', () => {
+    const dir = tmp('ps-fastify-require-');
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', dependencies: { fastify: '^5.0.0' } }));
+      writeFileSync(path.join(dir, 'server.js'), "const fastify = require('fastify')({ logger: true });\nfastify.get('/', async () => 'ok');\nfastify.listen({ port: 3000 });\n");
+      const res: any = runProtect(dir);
+      expect(res).toMatchObject({ status: 'wired', adapter: 'fastify' });
+      const server = read(dir, 'server.js');
+      expect(server).toContain('fastify.register(patchstackFastify);');
+      expect(server.indexOf("require('fastify')")).toBeLessThan(server.indexOf('fastify.register(patchstackFastify)'));
+      expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('scaffolds the plugin and registers app.register(patchstackFastify) after the fastify() app', () => {
     const dir = fastifyApp();
     try {
@@ -452,6 +562,51 @@ describe('Fastify adapter', () => {
       runProtect(dir);
       runProtect(dir);
       expect(count(read(dir, 'src/server.ts'), 'app.register(patchstackFastify)')).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Fastify adapter, an app fastify-cli starts (the create-fastify layout)', () => {
+  // Its entry creates no fastify() instance: it exports a plugin, which `fastify start` registers.
+  function cliApp(type: 'commonjs' | 'module'): string {
+    const dir = tmp('ps-fastify-cli-');
+    writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', type, scripts: { start: 'fastify start -l info app.js', dev: 'fastify start -w -l info -P app.js' }, dependencies: { fastify: '^5.0.0', 'fastify-cli': '^7.0.0' } }));
+    const head = type === 'module' ? "import path from 'node:path'\n\nexport default async function (fastify, opts) {" : "'use strict'\n\nconst path = require('node:path')\n\nmodule.exports = async function (fastify, opts) {";
+    writeFileSync(path.join(dir, 'app.js'), `${head}\n  // Place here your custom code!\n  fastify.get('/', async () => ({ root: true }))\n}\n`);
+    // A route plugin of the same shape, which the entry loads: never the one wired.
+    mkdirSync(path.join(dir, 'routes'), { recursive: true });
+    writeFileSync(path.join(dir, 'routes/root.js'), `${type === 'module' ? 'export default' : 'module.exports ='} async function (fastify, opts) {\n  fastify.get('/x', async () => 1)\n}\n`);
+    return dir;
+  }
+
+  for (const type of ['commonjs', 'module'] as const) {
+    it(`registers the guard first inside the exported plugin (${type})`, () => {
+      const dir = cliApp(type);
+      try {
+        const res: any = runProtect(dir);
+        expect(res.status).toBe('wired');
+        expect(res.adapter).toBe('fastify');
+        const app = read(dir, 'app.js');
+        expect(app).toContain(type === 'module' ? 'import { patchstackFastify } from "./patchstack/guard.js";' : 'const { patchstackFastify } = require("./patchstack/guard.cjs");');
+        expect(app).toMatch(/async function \(fastify, opts\) \{\n {2}\/\/ #region patchstack [^\n]*\n {2}fastify\.register\(patchstackFastify\);\n {2}\/\/ #endregion patchstack\n/);
+        expect(read(dir, 'routes/root.js')).not.toContain('patchstack');
+        expect(runVerify(dir).wired).toBe(true);
+        runProtect(dir);
+        expect(count(read(dir, 'app.js'), 'fastify.register(patchstackFastify)')).toBe(1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it('leaves an app whose scripts start no plugin file to the generic guard', () => {
+    const dir = cliApp('commonjs');
+    try {
+      writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'x', scripts: { start: 'node app.js' }, dependencies: { fastify: '^5.0.0' } }));
+      const res: any = runProtect(dir);
+      expect(res.adapter).not.toBe('fastify');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -482,6 +637,28 @@ describe('NestJS adapter', () => {
       expect(main).toContain('app.use(patchstackMiddleware);');
       expect(main.indexOf('NestFactory.create')).toBeLessThan(main.indexOf('app.use(patchstackMiddleware)'));
       expect(runVerify(dir).wired).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('registers the Fastify guard plugin on the Fastify platform, not middleware that reads the body stream', () => {
+    const dir = nestApp();
+    try {
+      writeFileSync(
+        path.join(dir, 'src/main.ts'),
+        "import { NestFactory } from '@nestjs/core';\nimport { FastifyAdapter } from '@nestjs/platform-fastify';\nimport type { NestFastifyApplication } from '@nestjs/platform-fastify';\nimport { AppModule } from './app.module';\nasync function bootstrap() {\n  const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter());\n  await app.listen(3000);\n}\nbootstrap();\n",
+      );
+      const res: any = runProtect(dir);
+      expect(res.status).toBe('wired');
+      const main = read(dir, 'src/main.ts');
+      expect(main).toContain('import { patchstackFastify } from "./patchstack/guard";');
+      expect(main).toContain('await app.register(patchstackFastify);');
+      expect(main).not.toContain('patchstackMiddleware');
+      expect(read(dir, 'src/patchstack/guard.ts')).toContain('export async function patchstackFastify');
+      expect(runVerify(dir).wired).toBe(true);
+      runProtect(dir);
+      expect(count(read(dir, 'src/main.ts'), 'app.register(patchstackFastify)')).toBe(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -570,6 +747,45 @@ describe('React Router adapter', () => {
       expect(count(read(dir, 'app/root.tsx'), 'export const middleware')).toBe(1);
       expect(read(dir, 'app/root.tsx')).not.toContain('patchstackRootMiddleware');
       expect(runVerify(dir).wired).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Encore apps', () => {
+  // An Encore backend serves requests from Encore's own runtime, beside a browser-only front end.
+  function encoreWorkspace(): string {
+    const dir = tmp('ps-encore-');
+    const put = (rel: string, text: string) => {
+      mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      writeFileSync(path.join(dir, rel), text);
+    };
+    put('package.json', JSON.stringify({ name: 'app', private: true, workspaces: ['backend', 'frontend'] }));
+    put('backend/package.json', JSON.stringify({ name: 'backend', type: 'module', dependencies: { 'encore.dev': '^1.57.0' } }));
+    put('backend/encore.app', '{"id":"sample","lang":"typescript"}');
+    put('backend/hello/encore.service.ts', 'import { Service } from "encore.dev/service";\nexport default new Service("hello");\n');
+    put('backend/hello/hello.ts', 'import { api } from "encore.dev/api";\nexport const get = api({ expose: true, method: "GET", path: "/hello" }, async () => ({ message: "hi" }));\n');
+    put('frontend/package.json', JSON.stringify({ name: 'frontend', type: 'module', scripts: { build: 'vite build' }, devDependencies: { vite: '^6.0.0' } }));
+    put('frontend/index.html', '<script type="module" src="/src/main.ts"></script>\n');
+    put('frontend/vite.config.ts', 'export default {};\n');
+    put('frontend/src/main.ts', 'document.title = "x";\n');
+    return dir;
+  }
+
+  it.each(['.', 'backend'])('says it is unsupported and adds nothing, run from %s', (from) => {
+    const dir = encoreWorkspace();
+    try {
+      const before = execFileSync('find', ['.', '-type', 'f'], { cwd: dir, encoding: 'utf8' });
+      const res: any = runProtect(path.join(dir, from), { probes: true });
+      expect(res.status).toBe('unsupported');
+      expect(res.reason).toContain('Encore');
+      expect(execFileSync('find', ['.', '-type', 'f'], { cwd: dir, encoding: 'utf8' })).toBe(before);
+      expect(read(dir, 'package.json')).not.toContain('probes instrument');
+      expect(read(dir, 'frontend/vite.config.ts')).toBe('export default {};\n');
+      const report = runVerify(path.join(dir, from));
+      expect(report).toMatchObject({ stack: 'encore', applicable: false, wired: false });
+      expect(report.verdict).toContain('not supported');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

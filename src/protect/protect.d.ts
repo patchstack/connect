@@ -85,12 +85,15 @@ export interface Protection {
    * not decode in full is screened as far as it decoded, counted as a `body-cap`, `decode-ratio`,
    * `encoded-body` or `decode-failed` skip, and is not exposed as `req.body`. The body is screened in the
    * charset its Content-Type declares, and as UTF-8; one in a charset the guard does not read is counted as
-   * a `body-charset` skip and, in block mode, answered with 415.
+   * a `body-charset` skip and, in block mode, answered with 415. A multipart body with a part header block the
+   * multipart parsers could read differently is counted as a `multipart-headers` skip and, in block mode,
+   * answered with 400.
    */
   node(options?: {
     maxBodyBytes?: number;
-    /** Leave the request stream to downstream middleware. Rules or exemptions that need the body
-     *  make the affected rule ineligible at this hook. Defaults to true. A later `node()` or `express()`
+    /** Leave the request stream to downstream middleware. A rule is then put to the request by the
+     *  conditions on its query, path, headers and cookies, its body conditions left out; an exemption
+     *  that needs the body makes the rule it exempts ineligible at this hook. Defaults to true. A later `node()` or `express()`
      *  of the same protection on the same request evaluates every rule again on the request as it is
      *  then; it does not repeat a dry-run detection this pass reported for an unchanged request. */
     inspectBody?: boolean;

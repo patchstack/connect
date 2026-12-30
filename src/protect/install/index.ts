@@ -6,11 +6,15 @@
 // app is a gap in auto-wiring coverage to be closed by a new adapter or an agent-assisted install,
 // not a reason to leave the app unprotected quietly.
 
-import { relative, resolve } from 'node:path';
+import { supabaseFunctionChecks } from './supabase.js';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { classifyArchitecture } from '../../architecture.js';
 import { findSiteUuidUp, log, unbakedGuards } from './util.js';
 import { workspacePackageDirs } from './workspaces.js';
 import { tanstackSupabaseAdapter } from './adapters/tanstack-supabase.js';
+import { tanstackStartMiddlewareAdapter } from './adapters/tanstack-start-middleware.js';
+import { vinextAdapter } from './adapters/vinext.js';
 import { tanstackAdapter } from './adapters/tanstack.js';
 import { nextAdapter } from './adapters/next.js';
 import { sveltekitAdapter } from './adapters/sveltekit.js';
@@ -31,7 +35,10 @@ import type { Adapter, VerifyCheck, WireOptions, ProtectResult, VerifyReport } f
 // bare server libraries (a SvelteKit/Astro app may also carry express/fastify as a transitive dep).
 const ADAPTERS: Adapter[] = [
   tanstackSupabaseAdapter,
+  tanstackStartMiddlewareAdapter,
   tanstackAdapter,
+  // Before Next.js: a vinext app may list `next`, which neither builds nor serves it.
+  vinextAdapter,
   nextAdapter,
   sveltekitAdapter,
   astroAdapter,
@@ -176,9 +183,38 @@ function wireAsBrowserMember(cwd: string): { changed: string[]; manual?: string[
   return wireBrowserMember(cwd);
 }
 
+/**
+ * The package of an Encore app at `cwd` or in one of its workspace packages, or null. Encore serves the
+ * app's requests from a runtime of its own: no adapter wires it, and a generic guard would not be in the
+ * request path, while probe wiring would only add probe code to the browser bundle.
+ */
+function encoreApp(cwd: string): string | null {
+  for (const dir of [cwd, ...workspacePackageDirs(cwd)]) {
+    let deps: Record<string, unknown> = {};
+    try {
+      const manifest = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
+      deps = { ...manifest.dependencies, ...manifest.devDependencies };
+    } catch { /* no readable manifest */ }
+    if (deps['encore.dev'] !== undefined || existsSync(join(dir, 'encore.app'))) return relative(cwd, dir).replace(/\\/g, '/') || '.';
+  }
+  return null;
+}
+
+function encoreNote(dir: string): string {
+  return `${dir === '.' ? 'This project' : dir} is an Encore app. Encore serves its requests from its own runtime, `
+    + 'which Patchstack runtime protection does not support yet, so no guard and no probe wiring were added. '
+    + 'Dependency scanning and the widget still apply.';
+}
+
 /** Scaffold + wire the runtime guard into the app at `cwd`. Best-effort — never throws. */
 export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
   try {
+    const encore = encoreApp(cwd);
+    if (encore !== null) {
+      log(encoreNote(encore));
+      removeInstrumentStep(cwd);
+      return { status: 'unsupported', supported: ADAPTERS.map((a) => a.label), reason: encoreNote(encore) };
+    }
     // Asked before any adapter, because an adapter recognises a framework, not a request path. SvelteKit
     // with `adapter-static` is still SvelteKit to its adapter, which would write a server hook that a
     // static build only ever runs at prerender time — a guard on nothing. A `none` verdict is decisive;
@@ -243,7 +279,7 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
  * an environment variable in the deployment. Without it the guard runs on the rules it shipped with: it
  * screens every request, reports healthy, and never receives another rule.
  */
-const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'generic']);
+const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'tanstack-start-middleware', 'vinext', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'generic']);
 
 /**
  * A note about the deployment credential, when the stack needs one and this machine cannot confirm it.
@@ -347,9 +383,28 @@ function verifyAt(cwd: string): VerifyReport | null {
  * over it would teach people to ignore the command.
  */
 export function runVerify(cwd: string): VerifyReport {
+  const report = verifyProject(cwd);
+  const supabase = supabaseFunctionChecks(cwd);
+  return supabase.length > 0 ? { ...report, checks: [...report.checks, ...supabase] } : report;
+}
+
+function verifyProject(cwd: string): VerifyReport {
   try {
     // Same order as `runProtect`: the static verdict is decisive, and reporting is still checked — a
     // static site posts manifests like any other.
+    const encore = encoreApp(cwd);
+    if (encore !== null) {
+      return {
+        stack: 'encore',
+        applicable: false,
+        wired: false,
+        verdict: 'no guard — this stack is not supported',
+        checks: [
+          { label: 'runtime protection supports this stack', ok: false, optional: true, hint: encoreNote(encore) },
+          ...reportingChecks(cwd, process.env, { hasGuard: false }),
+        ],
+      };
+    }
     const architecture = classifyArchitecture(cwd);
     if (architecture.requestPath === 'none' || architecture.requestPath === 'elsewhere') {
       return {

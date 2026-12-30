@@ -59,6 +59,7 @@ declare module "@sveltejs/kit" {
 }
 declare module "h3" {
   export const defineEventHandler: (h: (event: any) => unknown) => unknown;
+  export const getRequestHeader: (event: any, name: string) => string | undefined;
   export const getRequestURL: (event: any) => URL;
   export const readRawBody: (event: any) => Promise<string | undefined>;
   export const setResponseStatus: (event: any, code: number) => void;

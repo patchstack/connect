@@ -15,6 +15,7 @@ import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsPr
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
 import { recordRulesFile } from './rules-record.js';
+import { noRequestEntry } from '../../architecture.js';
 import {
   stripComments,
   maskStringContents,
@@ -181,6 +182,13 @@ function candidateEntries(cwd: string): string[] {
   return [...new Set(hits)];
 }
 
+/** Said where nothing in the project takes HTTP requests (a queue worker, a script). */
+const NO_REQUEST_ENTRY =
+  'Could not locate a server entry, and no HTTP server was found: nothing here listens, serves or exports a request handler (a queue worker or a script, say). ' +
+  'The request guard has no request to screen, so `protect --check` does not ask for it to be wired. ' +
+  'Dormant probes still go into the dependencies; outside a request a probe rule reports and cannot block. ' +
+  'If requests do reach this app, wire the guard where they enter, as above.';
+
 export function wiringPlan(cwd: string, dir: string): string {
   const entries = candidateEntries(cwd);
   const express = hasDependency(cwd, 'express');
@@ -190,7 +198,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     'Finish by wiring it into your server (pick the one that fits):',
     // The specifier is the one this project's loader resolves — a bare path is right for a compiler and
     // wrong for `require()`, which never guesses `.cjs`.
-    `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "${dir}/${target.specifier}"`,
+    `  • Web-Fetch entry:  export default { fetch: protectFetch(yourHandler) }   // import from "./${dir}/${target.specifier}"`,
     ...(denoProject(cwd)
       ? [
         `  • Deno.serve:       Deno.serve(protectFetch(yourHandler))                  // import from "./${dir}/${target.specifier}"`,
@@ -200,16 +208,66 @@ export function wiringPlan(cwd: string, dir: string): string {
     `  • Node / Connect:   app.use(patchstackMiddleware)                          // before any body parser`,
     `  • Koa:              app.use(bodyParser()); app.use(patchstackKoa);   // after the body parser, before the routes`,
     `  • Node http:        http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))`,
-    '    (patchstackHeadersMiddleware leaves the body to the app: rules on the request body do not apply there;',
+    '    (patchstackHeadersMiddleware leaves the body to the app: rule conditions on the request body do not apply there;',
     '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
+    ...nitroSteps(cwd, dir, target.specifier),
+    ...directusSteps(cwd, dir, target.specifier),
     entries.length
       ? `Likely server ${entries.length === 1 ? 'entry' : 'entries'}: ${entries.join(', ')}${express ? '  (Express detected)' : ''}.`
-      : 'Could not locate a server entry — wire it wherever requests enter your app.',
+      : noRequestEntry(cwd)
+        ? NO_REQUEST_ENTRY
+        : 'Could not locate a server entry — wire it wherever requests enter your app.',
     'Then confirm it is hooked up:  npx @patchstack/connect protect --check',
     ...workerEnvNote(cwd),
   ];
   return lines.join('\n');
+}
+
+/**
+ * A standalone Nitro server: none of the entries above exists in its source (Nitro builds the server), so
+ * the guard goes in a server middleware, and dormant probes reach the bundled server through the Nitro
+ * module. Nitro 3 (`nitro`) only: the middleware is written against its h3, where `event.req` is a Request.
+ */
+function nitroSteps(cwd: string, dir: string, specifier: string): string[] {
+  if (hasDependency(cwd, 'nuxt')) return [];
+  if (hasDependency(cwd, 'nitro')) {
+    // The guard is in server/patchstack where the app has a server/ folder: the middleware sits beside it.
+    const beside = dir.startsWith('server/');
+    const from = beside ? `../${dir.slice('server/'.length)}/${specifier}` : `<the path from it to ${dir}/${specifier}>`;
+    return [
+      `  • Nitro:            ${beside ? 'server/middleware' : 'middleware/ in your Nitro serverDir'}/0.patchstack.ts, so it runs before the other middleware:`,
+      `                      import { protectFetch } from "${from}";`,
+      '                      import { defineMiddleware, toResponse } from "nitro/h3";',
+      '                      export default defineMiddleware((event, next) => protectFetch(async () => toResponse(await next(), event))(event.req));',
+      '                    and, for dormant probes in the server Nitro bundles, `modules: [patchstackProbesNitro()]` in nitro.config',
+      '                    (import { patchstackProbesNitro } from "@patchstack/connect/probes"): the build script\'s `probes instrument` step does not reach it.',
+    ];
+  }
+  if (hasDependency(cwd, 'nitropack')) {
+    return ['  • Nitro 2 (nitropack): no step here is known to work for it; it is not covered by this guard yet.'];
+  }
+  return [];
+}
+
+/**
+ * Directus: the server is the installed package, so the app has no entry to wire. A hook extension gets
+ * Directus's Express app. On `middlewares.after` the guard runs after Directus's JSON parser and before its
+ * routes, and screens the body that parser left; an earlier hook would read the stream itself, and the
+ * parser behind it would then refuse every JSON body. The folder is not named `patchstack`, which `--check`
+ * skips as the scaffold's own directory.
+ */
+function directusSteps(cwd: string, dir: string, specifier: string): string[] {
+  if (!hasDependency(cwd, 'directus')) return [];
+  return [
+    '  • Directus:         a hook extension in extensions/ (or your EXTENSIONS_PATH), which runs after Directus parses the body and before its routes:',
+    '                      extensions/patchstack-guard/package.json',
+    '                        { "name": "directus-extension-patchstack-guard", "version": "1.0.0", "type": "module", "directus:extension": { "type": "hook", "path": "index.js", "source": "index.js", "host": "*" } }',
+    '                      extensions/patchstack-guard/index.js',
+    `                        import { patchstackMiddleware } from "../../${dir}/${specifier}";`,
+    '                        export default ({ init }) => init("middlewares.after", ({ app }) => app.use(patchstackMiddleware));',
+    '                    The `@patchstack/connect/register` preload alone screens no requests: it adds dormant probes, with PATCHSTACK_PROBES=1.',
+  ];
 }
 
 /**
@@ -411,6 +469,18 @@ export function genericVerify(cwd: string): VerifyResult {
   const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
   const rulesLoad = present === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${present}`) : null;
   const workerEnv = workerEnvNote(cwd);
+  // Nothing takes HTTP requests (a queue worker): there is no request path to put the guard in.
+  if (scaffolded && helperVerified && !imported && noRequestEntry(cwd)) {
+    return {
+      wired: true,
+      verdict: 'no HTTP server to guard — nothing to wire',
+      checks: [
+        { label: 'generic guard scaffolded', ok: true },
+        { label: 'guard helper implementation verified', ok: true },
+        { label: 'no HTTP server found', ok: true, info: true, hint: 'nothing here listens, serves or exports a request handler, so the request guard has no request to screen; if requests do reach this app, wire the guard where they enter. Dormant probes still apply (see below); outside a request a probe rule reports and cannot block' },
+      ],
+    };
+  }
   return {
     wired: scaffolded && helperVerified && imported && rulesLoad?.ok !== false,
     checks: [
@@ -420,7 +490,7 @@ export function genericVerify(cwd: string): VerifyResult {
       {
         label: 'guard imported and called in a server entry',
         ok: imported,
-        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
+        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
       },
       ...(workerEnv.length > 0
         ? [{ label: "the Worker's process.env carries the guard's settings", ok: false, optional: true, hint: workerEnv.map((line) => line.trim()).join(' ').replace(/^Warning: /, '') }]

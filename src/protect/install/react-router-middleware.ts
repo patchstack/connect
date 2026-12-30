@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type tsType from 'typescript';
 import { read } from './util.js';
-import { sourceCompiler, parsedSource, type Compiler } from './syntax.js';
+import { constantValue, sourceCompiler, parsedSource, type Compiler } from './syntax.js';
 import { writeProjectFileSync } from '../../safe-file.js';
 
 const CONFIG_FILES = [
@@ -57,11 +57,12 @@ export function reactRouterConfigFile(cwd: string): string | null {
   return CONFIG_FILES.find((file) => existsSync(join(cwd, file))) ?? null;
 }
 
-/** The object literal a `react-router.config` default-exports, unwrapping `satisfies`/`as`/`defineConfig(...)`. */
+/** The object literal a `react-router.config` default-exports, unwrapping `satisfies`/`as`/`defineConfig(...)` and a top-level constant's name. */
 function defaultExportObject(ts: Compiler, tree: tsType.SourceFile): tsType.ObjectLiteralExpression | null {
   for (const node of tree.statements) {
     if (!ts.isExportAssignment(node) || node.isExportEquals) continue;
-    let expr: tsType.Expression = node.expression;
+    let expr: tsType.Expression | null = constantValue(ts, tree, node.expression);
+    if (expr === null) return null;
     while (ts.isSatisfiesExpression(expr) || ts.isAsExpression(expr) || ts.isParenthesizedExpression(expr)) {
       expr = expr.expression;
     }

@@ -21,6 +21,7 @@
 // originals back for browser builds, from the journal; a file that carries the transform's header and
 // whose original is not there fails the build, with the way to recover (`probes restore`). Other bundlers
 // should run before `probes instrument`.
+import { ruleProbePackages } from './rule-files.js';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   appendFileSync,
@@ -40,6 +41,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { gunzipSync, gzipSync } from 'node:zlib';
+import { hostname, uptime } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
 import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
@@ -49,11 +51,37 @@ import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
 import type { AdvisoryList } from './advisory-list.js';
 
+/** The Connect version, defined by the builds and the test runner from package.json. */
+declare const __PATCHSTACK_CONNECT_VERSION__: string | undefined;
+const CONNECT_VERSION = typeof __PATCHSTACK_CONNECT_VERSION__ === 'string' && __PATCHSTACK_CONNECT_VERSION__ !== '' ? __PATCHSTACK_CONNECT_VERSION__ : 'unknown';
+
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
 const JOURNAL_FILE = 'journal.ndjson';
 /** The settings the files in the journal were instrumented with. */
 const SETTINGS_FILE = 'settings.json';
+/**
+ * What the last run left instrumented, for the guard to compare with what is installed when it starts
+ * (`protect/probes/staleness.js`): the Connect version that ran, each instrumented package's folder and
+ * version, and the application's direct dependencies at the time.
+ */
+export const INVENTORY_FILE = 'inventory.json';
+
+export interface ProbeInventory {
+  /** The Connect version whose transform the files carry. */
+  connect: string;
+  /** Each instrumented package, by its folder relative to `node_modules`: `name@version`. */
+  packages: Record<string, string>;
+  /** The application's direct runtime dependencies when it ran. */
+  dependencies: string[];
+  /** Whether a direct dependency added since would have been instrumented by the run's settings. */
+  everyDependency: boolean;
+  /**
+   * The application folders whose dependencies those are, relative to the folder holding `node_modules`
+   * (`packages/api` in a workspace); absent where it is that folder's own package.json.
+   */
+  apps?: string[];
+}
 // The lock sits beside the journal's folder, not in it: `restore` removes that folder while it still
 // holds the lock, so no other run can start in between and lose its journal.
 const LOCK_FILE = `${DISK_JOURNAL_DIR}.lock`;
@@ -93,8 +121,20 @@ export interface DiskProbeOptions {
    * so a run for one leaves out nothing another needs.
    */
   appDir?: string | readonly string[];
+  /** For tests: the packages the app's probe rules target, instead of reading its rules files. */
+  rulePackages?: readonly string[];
   /** Report what would change without writing anything. */
   dryRun?: boolean;
+  /**
+   * How long to wait for another run (a parallel build of another workspace package) to finish with the
+   * folder, in milliseconds. Default: two minutes.
+   */
+  lockWaitMs?: number;
+  /**
+   * The Connect version the run records, and compares with the version the files already carrying probes
+   * were instrumented by. Default: this package's version.
+   */
+  connectVersion?: string;
   /**
    * The packages the API's advisory lookup added to the bundled advisory list (`resolveAdvisoryList`):
    * they join `profile:advisories` and the default patch sites, and those of the `return` tier get return
@@ -133,6 +173,8 @@ export interface DiskProbeResult {
    * (or put back as they were, where they no longer get probes).
    */
   repaired: number;
+  /** Packages re-instrumented from their originals because another Connect version instrumented them. */
+  reinstrumented: string[];
 }
 
 /**
@@ -143,7 +185,8 @@ export interface DiskProbeResult {
  */
 export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): DiskProbeResult {
   const roots = nodeModulesRoots(dir);
-  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [], repaired: 0 };
+  const result: DiskProbeResult = { roots, instrumented: 0, probes: 0, already: 0, unchanged: 0, failed: [], settingsChanged: false, raised: [], patchSitesMissing: [], repaired: 0, reinstrumented: [] };
+  const version = options.connectVersion ?? CONNECT_VERSION;
   // Patch sites everywhere by default where every dependency is instrumented: a Node server that loads
   // them from node_modules, where their size costs nothing. A narrower set (profiles, named packages)
   // may be read by a bundler (Next.js middleware, an edge build), where the two tiers keep bundles small.
@@ -166,12 +209,20 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
   for (const root of roots) {
     // The default set: the production dependencies, framework internals left out unless named.
     const production = productionPackages(root, options.appDir);
-    const include = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
+    // The packages the app's probe rules target (bundled beside its guard, or cached from Patchstack) are
+    // instrumented whatever the include says, at the advisory tier: a rule finds probes where it applies.
+    const rulePackages = options.rulePackages ?? ruleProbePackages(typeof options.appDir === 'object' ? options.appDir : [options.appDir ?? dirname(root)]);
+    const given = Array.isArray(options.include) && options.include.includes(NEXT_EXTERNALS)
       ? options.include.flatMap((entry) => (entry === NEXT_EXTERNALS ? nextExternals(root, production) : [entry]))
       : options.include;
-    const selects = fileFilter(include, options.exclude, production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*'], advisories);
-    const patches = patchSiteFilter(patchSites, advisories);
-    const release = options.dryRun ? () => {} : lock(root);
+    const include = Array.isArray(given) && rulePackages.length > 0 ? [...new Set([...given, ...rulePackages])] : given;
+    const tiered = [...new Set([...advisories, ...rulePackages])];
+    // The rule packages join the default set by name, so a rule on a framework package (next, react-dom)
+    // gets probes there too; the always-excluded and `--exclude` still win.
+    const fallback = [...(production ? [...production].filter((n) => !FRAMEWORK_PACKAGES.includes(n)) : ['*']), ...rulePackages];
+    const selects = fileFilter(include, options.exclude, fallback, tiered);
+    const patches = patchSiteFilter(patchSites, tiered);
+    const release = options.dryRun ? () => {} : lock(root, options.lockWaitMs ?? LOCK_WAIT_MS);
     try {
       if (!options.dryRun) mkdirSync(join(root, DISK_JOURNAL_DIR), { recursive: true });
     } catch (error) {
@@ -191,6 +242,16 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
     // probes and the next run tries again.
     const sameSettings = earlier === null || earlier === settings;
     let journal: Map<string, JournalEntry> | null = null;
+    // Files another Connect version instrumented (a journal with no inventory is from a version that kept
+    // none) are planned again from their originals with this version's transform.
+    const before = readInventory(root);
+    const upgraded = before !== null ? before.connect !== version : existsSync(join(root, DISK_JOURNAL_DIR, JOURNAL_FILE));
+    // The folder of each package whose files carry probes after this run, for the inventory.
+    const carried = new Map<string, string>();
+    const carries = (file: string, rel: string) => {
+      const folder = relative(root, file.slice(0, file.length - rel.length - 1)).split(sep).join('/');
+      if (folder !== '' && !folder.startsWith('..')) carried.set(folder, '');
+    };
     try {
       // Files an earlier version instrumented with another stub, before anything else.
       result.repaired += repairStubs(root, options, (name, rel) => (selects(name, rel)
@@ -209,7 +270,32 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         }
         const returnProbes = returnProbesFor(name, options.returnProbes, options.advisoryList?.returnProbes);
         const sites = patches(found.name, found.rel);
+        if (bytes.includes(MARKER) && upgraded) {
+          const rel = relative(root, file).split(sep).join('/');
+          const had = (journal ??= readJournal(root)).get(rel);
+          const tier = had === undefined ? null : { patchSites: sites || had.patchSites, returnProbes: returnProbes || had.returnProbes };
+          const again = had === undefined || tier === null ? null : planFromOriginal(root, file, had.hash, { ...tier, trivialFunctions: options.trivialFunctions === true });
+          if (again !== null && had !== undefined && tier !== null) {
+            carries(file, found.rel);
+            if (again.code === bytes.toString('utf8')) {
+              result.already++;
+              continue;
+            }
+            result.instrumented++;
+            result.probes += again.probes;
+            if (!result.reinstrumented.includes(name)) result.reinstrumented.push(name);
+            if (options.dryRun) continue;
+            try {
+              replaceFile(file, again.code);
+              journalLine(root, rel, had.hash, tier);
+            } catch {
+              result.failed.push(file);
+            }
+            continue;
+          }
+        }
         if (bytes.includes(MARKER)) {
+          carries(file, found.rel);
           // Carrying an earlier stub still, its original gone (`repairStubs` did the rest): the stub alone
           // is swapped, the probes and their registration do not depend on its text.
           const swapped = swapEarlierStub(bytes);
@@ -263,6 +349,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           continue;
         }
         const code = renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code;
+        carries(file, found.rel);
         result.instrumented++;
         result.probes += plan.probes.length;
         if (options.dryRun) continue;
@@ -277,6 +364,18 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
         }
       }
       if (earlier !== null && earlier !== settings && result.already > alreadyBefore) result.settingsChanged = true;
+      if (!options.dryRun && existsSync(join(root, DISK_JOURNAL_DIR))) {
+        writeInventory(root, {
+          connect: version,
+          packages: Object.fromEntries([...carried.keys()].sort().flatMap((folder) => {
+            const id = installedPackage(join(root, ...folder.split('/')));
+            return id === null ? [] : [[folder, id]];
+          })),
+          dependencies: directDependencies(root, options.appDir),
+          everyDependency: include === undefined || include === '*' || include.includes('*'),
+          ...(options.appDir === undefined ? {} : { apps: appFolders(root, options.appDir) }),
+        });
+      }
       if (!options.dryRun && (earlier === null || (earlier !== settings && !result.settingsChanged)) && existsSync(join(root, DISK_JOURNAL_DIR))) {
         // What the files here were instrumented with, for a later run to compare with. Kept as it was while
         // files with the earlier settings remain: `probes restore` clears it.
@@ -734,41 +833,78 @@ function holdForTest(variable: string): void {
   for (let i = 0; i < 6000 && !existsSync(join(at, 'go')); i++) Atomics.wait(wait, 0, 0, 10);
 }
 
+const LOCK_WAIT_MS = 120_000;
+
 /**
- * Take the folder's lock, or say who holds it. Returns the release. A lock left by a run that died (its
- * process is gone) is taken over.
+ * Take the folder's lock, waiting up to `waitMs` for another run to release it, or say who holds it.
+ * Returns the release. A lock left by a run that died (its process is gone) is taken over.
  */
-function lock(root: string): () => void {
+function lock(root: string, waitMs = 0): () => void {
   const path = join(root, LOCK_FILE);
+  const until = Date.now() + waitMs;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
   let fd: number | undefined;
-  for (let attempt = 0; fd === undefined; attempt++) {
+  while (fd === undefined) {
     try {
       fd = openSync(path, 'wx');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      if (attempt === 0 && !holderAlive(path)) {
+      if (!holderAlive(path)) {
         rmSync(path, { force: true });
         continue;
       }
-      throw new Error(`another \`probes instrument\` or \`probes restore\` is working on ${root}; if none is, remove ${path}`);
+      if (Date.now() >= until) {
+        const seconds = Math.ceil(waitMs / 1000);
+        const waited = waitMs > 0 ? ` and did not finish within ${seconds} second${seconds === 1 ? '' : 's'}` : '';
+        throw new Error(`another \`probes instrument\` or \`probes restore\` is working on ${root}${waited}; if none is, remove ${path}`);
+      }
+      Atomics.wait(pause, 0, 0, 100);
     }
   }
   try {
-    writeFileSync(fd, String(process.pid));
+    writeFileSync(fd, `${process.pid}\n${hostname()}\n${bootedAt()}`);
   } finally {
     closeSync(fd);
   }
   return () => rmSync(path, { force: true });
 }
 
+/** A lock with no process id this old was left by a run that died between creating it and writing its id. */
+const EMPTY_LOCK_STALE_MS = 5_000;
+/**
+ * A lock this old is stale whatever process id it names: in a node_modules restored from a cache, or in a
+ * new container, the id can belong to an unrelated process. Longer than any run holds the lock.
+ */
+const LOCK_STALE_MS = 10 * 60_000;
+
+/** When this machine started, in milliseconds since the epoch: a process id names a process only until a restart. */
+const bootedAt = (): number => Math.round(Date.now() - uptime() * 1000);
+/** How far two readings of the boot time of one machine may differ. */
+const BOOT_DRIFT_MS = 60_000;
+
+/**
+ * Whether the run that wrote the lock may still be working. The lock names its process id, machine and
+ * boot time: an id from another machine (a node_modules from a cache, in a new container) or from before
+ * a restart names no run, whatever process has it now.
+ */
 function holderAlive(path: string): boolean {
   let pid: number;
+  let age: number;
+  let host: string | undefined;
+  let boot: number;
   try {
-    pid = Number(readFileSync(path, 'utf8'));
+    const [id, name, booted] = readFileSync(path, 'utf8').trim().split('\n');
+    pid = Number(id || NaN);
+    host = name;
+    boot = Number(booted);
+    age = Date.now() - statSync(path).mtimeMs;
   } catch {
     return true;
   }
-  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  if (age > LOCK_STALE_MS) return false;
+  // Written by this version: another machine's, or this one's before it restarted.
+  if (host !== undefined && (host !== hostname() || !(Math.abs(boot - bootedAt()) <= BOOT_DRIFT_MS))) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return age <= EMPTY_LOCK_STALE_MS;
   try {
     process.kill(pid, 0);
     return true;
@@ -932,3 +1068,52 @@ function readJournal(root: string): Map<string, JournalEntry> {
 function sha256(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
+
+/** The inventory the last run here wrote, or null. */
+export function readInventory(root: string): ProbeInventory | null {
+  try {
+    const found = JSON.parse(readFileSync(join(root, DISK_JOURNAL_DIR, INVENTORY_FILE), 'utf8')) as Partial<ProbeInventory>;
+    return typeof found.connect === 'string' && found.packages !== null && typeof found.packages === 'object' ? (found as ProbeInventory) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeInventory(root: string, inventory: ProbeInventory): void {
+  try {
+    writeFileSync(join(root, DISK_JOURNAL_DIR, INVENTORY_FILE), `${JSON.stringify(inventory)}\n`);
+  } catch {
+    // The guard then reports no staleness: the files themselves are instrumented as they should be.
+  }
+}
+
+/** `name@version` of the package in `folder`, or null. */
+function installedPackage(folder: string): string | null {
+  try {
+    const manifest = JSON.parse(readFileSync(join(folder, 'package.json'), 'utf8')) as { name?: unknown; version?: unknown };
+    return typeof manifest.name === 'string' && typeof manifest.version === 'string' ? `${manifest.name}@${manifest.version}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The application folders a run instruments for, relative to the folder holding `root`, with `/`. */
+function appFolders(root: string, appDir: string | readonly string[]): string[] {
+  const list = typeof appDir === 'object' ? [...appDir] : [appDir];
+  return [...new Set(list.map((dir) => relative(dirname(root), resolve(dir)).split(sep).join('/') || '.'))].sort();
+}
+
+/** The direct runtime dependencies of the application(s) a run instruments for. */
+function directDependencies(root: string, appDir?: string | readonly string[]): string[] {
+  const bases = typeof appDir === 'object' ? [...appDir] : [appDir ?? dirname(root)];
+  const names = new Set<string>();
+  for (const base of bases) {
+    try {
+      for (const name of runtimeDependencies(JSON.parse(readFileSync(join(base, 'package.json'), 'utf8')) as Record<string, unknown>)) names.add(name);
+    } catch {
+      // No manifest: nothing to compare later.
+    }
+  }
+  return [...names].sort();
+}
+

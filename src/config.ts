@@ -8,6 +8,7 @@ import { inHostedBuilder } from './go-live.js';
 import { detectSiteUrl, normaliseSiteUrl } from './site-url.js';
 import { detectSiteName, normaliseSiteName } from './site-name.js';
 import { isCanonicalUuid, safeRemoteUrl } from './endpoint-policy.js';
+import { ignoreUnsupportedSync } from './safe-file.js';
 
 const CONFIG_FILENAME = '.patchstackrc.json';
 
@@ -326,7 +327,11 @@ async function writeAtomicFile(target: string, content: string, mode: number): P
   try {
     handle = await open(temporary, 'wx', mode);
     await handle.writeFile(content, 'utf8');
-    await handle.sync();
+    try {
+      await handle.sync();
+    } catch (error) {
+      ignoreUnsupportedSync(error);
+    }
     await handle.close();
     handle = undefined;
     try {

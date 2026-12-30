@@ -426,6 +426,9 @@ async function readyForProbeRules(options, ...bundles) {
   }
 }
 
+/** What `resolveRules` answers once its caller has moved on: nothing to apply. */
+export const SUPERSEDED = Object.freeze({ superseded: true, source: Object.freeze({ ok: false }) });
+
 export async function resolveRules(options, store, ctx = {}) {
   await readyForProbeRules(options, options.rules);
   // The INITIAL load is on the app's startup path, so the runtime gives it a short budget (see
@@ -483,6 +486,9 @@ export async function resolveRules(options, store, ctx = {}) {
       egress: ctx.egress === true,
     });
     const res = await client.getRules();
+    // A caller that has stopped waiting for this answer (a newer refresh has started) leaves the store as
+    // the newer one finds it: nothing read when this one started is written back.
+    if (ctx.superseded?.()) return SUPERSEDED;
     await readyForProbeRules(options, res);
     const now = Date.now();
     // Reached the source and refused what it sent. Not ok: the running rules are not the delivered ones.
@@ -575,6 +581,9 @@ export async function resolveRules(options, store, ctx = {}) {
       timeoutMs,
     });
     const res = await client.getRules();
+    // A caller that has stopped waiting for this answer (a newer refresh has started) leaves the store as
+    // the newer one finds it: nothing read when this one started is written back.
+    if (ctx.superseded?.()) return SUPERSEDED;
     await readyForProbeRules(options, res);
     const now = Date.now();
     const scope = { cached: remote, local };

@@ -12,9 +12,9 @@ import { installProbeRuntime } from '../protect/probes/runtime.js';
 import { probesSwitchedOffByEnvironment } from '../protect/probes/switch.js';
 import { packageFileOf } from './build.js';
 import { fileFilter, patchSiteFilter } from './include.js';
-import { cachedPlan, defaultCacheDir, openPlanCache } from './plan-cache.js';
+import { cachedPlan, loadTimeCacheDir, openPlanCache } from './plan-cache.js';
 import { returnProbesFor } from './advisory-packages.js';
-import { NO_COMPILER, registrationFlags, renderPlan } from './transform.js';
+import { NO_COMPILER, isInstrumented, registrationFlags, renderPlan } from './transform.js';
 
 export interface ProbeHookOptions {
   /** Also compile return-value probes in — for every package, or only the listed ones. */
@@ -93,7 +93,7 @@ type Registry = NonNullable<ReturnType<typeof installProbeRuntime>>;
  * the registry stub and its names.
  */
 function createTransform(options: ProbeHookOptions, ps: Registry | null): Transform {
-  const cacheDir = options.cacheDir === false ? null : (options.cacheDir ?? defaultCacheDir());
+  const cacheDir = options.cacheDir === false ? null : (options.cacheDir ?? loadTimeCacheDir());
   const cache = openPlanCache(cacheDir);
   const returnFor = (name: string) => returnProbesFor(name, options.returnProbes);
   // Load-time hooks serve a Node process and never a bundle: every instrumented file gets patch sites
@@ -101,6 +101,8 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null): Transf
   const patches = patchSiteFilter(options.patchSites ?? true);
   let compilerMissing = false;
   return (file, source, name) => {
+    // A file `probes instrument` changed on disk carries its probes already, and is read without the compiler.
+    if (isInstrumented(source)) return null;
     const located = packageFileOf(file);
     const { plan, missing } = cachedPlan(cache, file, source, {
       returnProbes: returnFor(name),
@@ -125,8 +127,60 @@ function createTransform(options: ProbeHookOptions, ps: Registry | null): Transf
   };
 }
 
+/** The dependency files the hooks in this thread were handed, instrumented or not. */
+const seen = new Set<string>();
+
+/** Whether the load-time hooks in this thread were handed `file` (an absolute path) as it loaded. */
+export function seenByProbeHooks(file: string): boolean {
+  return seen.has(file);
+}
+
+/** The dependency files the hooks in this thread were handed. */
+export function seenFiles(): ReadonlySet<string> {
+  return seen;
+}
+
+/** Every dependency file the load hook in this thread saw load, instrumented or not (ES modules too). */
+const loaded = new Set<string>();
+
+export function loadedFiles(): ReadonlySet<string> {
+  return loaded;
+}
+
+/** Packages the hooks instrument whatever the include says: those the probe rules the guard holds target. */
+const rulePackages = new Set<string>();
+
+/** Instrument these packages too, as they load from now on. */
+export function addProbePackages(names: Iterable<string>): void {
+  const added: string[] = [];
+  for (const name of names) {
+    if (typeof name !== 'string' || name === '' || name.startsWith('.') || rulePackages.has(name)) continue;
+    rulePackages.add(name);
+    added.push(name);
+  }
+  // Before Node 24, ES modules load in the off-thread loader: it gets them too.
+  if (added.length > 0) loaderPort?.postMessage(added);
+}
+
+/** Before Node 24: the port to the off-thread loader, in the thread that registered it. */
+let loaderPort: import('node:worker_threads').MessagePort | null = null;
+
 /** The dependency a file belongs to, when this run instruments it. */
-function wantedName(file: string, options: ProbeHookOptions): string | null {
+export function wantedName(file: string, options: ProbeHookOptions): string | null {
+  const included = includedName(file, options);
+  if (included !== null || rulePackages.size === 0) return included;
+  // A package a probe rule targets, unless excluded: Connect itself, its compiler, and the app's exclude.
+  const found = packageFileOf(file);
+  if (found === null || !rulePackages.has(found.name)) return null;
+  let allowed = notExcluded.get(options);
+  if (!allowed) notExcluded.set(options, (allowed = fileFilter('*', options.exclude)));
+  return allowed(found.name, found.rel) ? found.name : null;
+}
+
+const notExcluded = new WeakMap<ProbeHookOptions, (name: string, rel: string) => boolean>();
+
+/** The dependency a file belongs to, when the include and exclude of `options` select it. */
+export function includedName(file: string, options: ProbeHookOptions): string | null {
   const found = packageFileOf(file);
   if (found === null || found.name.startsWith('.')) return null;
   let selects = filters.get(options);
@@ -167,8 +221,10 @@ export function installProbeHooks(options: ProbeHookOptions = {}): ProbeHookResu
         if (format != null && format !== 'commonjs' && format !== 'module') return result;
         if (format == null && !/\.(c|m)?js$/.test(new URL(url).pathname)) return result;
         const file = fileURLToPath(url);
+        loaded.add(file);
         const name = wantedName(file, options);
         if (name === null) return result;
+        seen.add(file);
         let source = result.source;
         if (source == null) source = readFileSync(file, 'utf8');
         const text = typeof source === 'string' ? source : Buffer.from(source as Uint8Array).toString('utf8');
@@ -185,6 +241,9 @@ export function installProbeHooks(options: ProbeHookOptions = {}): ProbeHookResu
       }
     },
   });
+  // A CommonJS file an ES module entry imports statically is read before the guard runs and compiled after
+  // it: the load hook never sees it, the compile step does.
+  patchCompile(options, transform, true);
   installed = 'hooks';
   return support;
 }
@@ -196,15 +255,38 @@ export function installProbeHooks(options: ProbeHookOptions = {}): ProbeHookResu
  * the application's.
  */
 function installCompilePath(options: ProbeHookOptions, ps: Registry): void {
-  const transform = createTransform(options, ps);
+  patchCompile(options, createTransform(options, ps), false);
+  try {
+    const { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } = options;
+    const loader = options.loader ?? new URL('./probes-loader.js', import.meta.url).href;
+    // The rule packages known now, and through the port those of rules that arrive later.
+    const { port1, port2 } = new workerThreads.MessageChannel();
+    port1.unref();
+    (nodeModule as unknown as { register: (specifier: string, options: { parentURL: string; data: unknown; transferList: unknown[] }) => void }).register(loader, {
+      parentURL: import.meta.url,
+      data: { options: { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites }, rulePackages: [...rulePackages], port: port2 },
+      transferList: [port2],
+    });
+    loaderPort = port1;
+  } catch {
+    // No off-thread loader: CommonJS still gets probes; ES modules load as they are.
+  }
+}
+
+/**
+ * Transform CommonJS dependency files as Node's own loader compiles them. With `afterHooks`, only those
+ * the load hook was not handed.
+ */
+function patchCompile(options: ProbeHookOptions, transform: Transform, afterHooks: boolean): void {
   type Compile = (this: unknown, content: string, filename: string, ...rest: unknown[]) => unknown;
   const Module = (nodeModule as unknown as { Module: { prototype: { _compile: Compile } } }).Module;
   const original = Module.prototype._compile;
   Module.prototype._compile = function patchstackProbesCompile(this: unknown, content: string, filename: string, ...rest: unknown[]) {
     let code = content;
     try {
-      if (typeof content === 'string' && typeof filename === 'string' && /[\\/]node_modules[\\/]/.test(filename) && /\.(c|m)?js$/.test(filename)) {
+      if (typeof content === 'string' && typeof filename === 'string' && !(afterHooks && seen.has(filename)) && /[\\/]node_modules[\\/]/.test(filename) && /\.(c|m)?js$/.test(filename)) {
         const name = wantedName(filename, options);
+        if (name !== null) seen.add(filename);
         const out = name === null ? null : transform(filename, content, name);
         // `require()` of an ES module passes its source here with the format `module` (Node 22.12
         // and later), and Node compiles what it is given as a module. A file with ES module syntax and no
@@ -219,16 +301,6 @@ function installCompilePath(options: ProbeHookOptions, ps: Registry): void {
     }
     return original.call(this, code, filename, ...rest);
   };
-  try {
-    const { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } = options;
-    const loader = options.loader ?? new URL('./probes-loader.js', import.meta.url).href;
-    (nodeModule as unknown as { register: (specifier: string, options: { parentURL: string; data: unknown }) => void }).register(loader, {
-      parentURL: import.meta.url,
-      data: { options: { returnProbes, cacheDir, include, exclude, trivialFunctions, sourceMaps, patchSites } },
-    });
-  } catch {
-    // No off-thread loader: CommonJS still gets probes; ES modules load as they are.
-  }
 }
 
 // ---- the off-thread loader (`module.register`), before Node 24 ----
@@ -237,8 +309,13 @@ let loaderTransform: Transform | null = null;
 let loaderOptions: ProbeHookOptions = {};
 
 /** Loader thread: receives the options `installCompilePath` registered with. */
-export function initialize(data: { options?: ProbeHookOptions } | undefined): void {
+export function initialize(data: { options?: ProbeHookOptions; rulePackages?: string[]; port?: import('node:worker_threads').MessagePort } | undefined): void {
   loaderOptions = data?.options ?? {};
+  if (Array.isArray(data?.rulePackages)) addProbePackages(data.rulePackages);
+  data?.port?.on('message', (names: unknown) => {
+    if (Array.isArray(names)) addProbePackages(names as string[]);
+  });
+  data?.port?.unref();
   loaderTransform = createTransform(loaderOptions, null);
 }
 

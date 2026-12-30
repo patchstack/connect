@@ -123,7 +123,7 @@ import {
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
 import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
-import { formatRuntimeCheck, runRuntimeCheck, runtimeExitCode } from './protect/install/runtime/check.js';
+import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode, selfTestFailsStrict, SELF_TEST_LINE } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
 import { bundleRulesAllowed } from './bundled-rules.js';
 import { getStringFlag } from './flags.js';
@@ -244,6 +244,13 @@ Usage:
   patchstack-connect probes restore [dir]            Put back every file probes instrument changed
                                                      --best-effort: warn and exit 0 where it cannot
                                                      (what the installer writes before a build)
+  patchstack-connect probes verify [dir]             Read a built artefact (.next, .vercel/output,
+                                                     .netlify/functions, dist, node_modules, an image's
+                                                     app folder) for instrumented dependencies, the
+                                                     self-test canary and loadable fallback rules;
+                                                     exits 1 where any is missing. Run it as the last
+                                                     build step. --runtime also starts the app and
+                                                     reads its probe self-test line
   patchstack-connect probes start-line <bin> [-- a] For a server that is itself an installed package:
                                                      print the start line that runs its bin with the
                                                      preload (node --import), no wrapper process
@@ -335,6 +342,10 @@ Usage:
                                                      --check verifies the guard is wired (exit 1
                                                      if not) — for the wire-then-verify loop.
                                                      It reads the app's source and never runs it.
+                                                     --check --strict also exits 1 where a deploy
+                                                     config or a Docker final stage starts the
+                                                     app without dormant probes, or another
+                                                     dormant-probe line is marked ✗.
                                                      --check --runtime additionally STARTS THE APP
                                                      on a loopback port and sends it one request,
                                                      to establish that a request reaches the
@@ -1444,6 +1455,10 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
   // `--check`: verify the guard is wired (for the agent/CI loop). Non-zero exit if not.
   if (args.flags.get('check') === true) {
     const report = runVerify(process.cwd());
+    const strict = args.flags.get('strict') === true;
+    let deployGap = false;
+    let deployUnknown = false;
+    let probeFailed = false;
     console.log(`patchstack protect --check (${report.stack}):`);
     const line = (c: (typeof report.checks)[number]) => {
       // Three states, not two. A check this machine cannot answer is marked `?` and always prints its
@@ -1454,12 +1469,12 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       console.log(`  ${mark} ${c.label}${note ? ` — ${note}` : ''}`);
     };
 
-    for (const c of report.checks.filter((c) => c.group !== 'reporting')) line(c);
+    for (const c of report.checks.filter((c) => c.group !== 'reporting' && c.group !== 'probes')) line(c);
     console.log(
       !report.applicable
-        ? 'no guard to wire — this project has no request path'
+        ? report.verdict ?? 'no guard to wire — this project has no request path'
         : report.wired
-          ? 'guard is wired ✓'
+          ? report.verdict ?? 'guard is wired ✓'
           : 'guard is NOT fully wired ✗',
     );
 
@@ -1471,11 +1486,19 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       for (const c of reporting) line(c);
     }
     // Dormant probes: what makes probe rules able to apply. Printed apart; none decides the verdict.
-    if (report.applicable) {
+    const separate = report.checks.filter((c) => c.group === 'probes');
+    if (report.applicable || separate.length > 0) {
       const { probeChecks } = await import('./protect/install/probes.js');
       const { instrumentedOnDisk } = await import('./probes/disk.js');
-      console.log('dormant probes (does not affect the verdict above):');
-      for (const c of probeChecks(process.cwd(), instrumentedOnDisk(process.cwd()))) line(c);
+      const probes = report.applicable ? probeChecks(process.cwd(), instrumentedOnDisk(process.cwd())) : [];
+      console.log(strict ? 'dormant probes (with --strict, a deploy that skips them fails the check):' : 'dormant probes (does not affect the verdict above):');
+      for (const c of probes) line(c);
+      for (const c of separate) line(c);
+      deployGap = [...probes, ...separate].some((c) => c.deploy === true && !c.ok && !c.unverifiable);
+      // A deploy this cannot read: whether it ships probes is not established either way.
+      deployUnknown = [...probes, ...separate].some((c) => c.deploy === true && c.unverifiable === true);
+      if (deployUnknown && !report.checks.some((c) => c.unverifiable)) console.log('One or more checks could not be answered from here — see the `?` lines above.');
+      probeFailed = [...probes, ...separate].some((c) => !c.ok && !c.optional && !c.info && !c.unverifiable);
     }
     if (report.checks.some((c) => c.unverifiable)) {
       console.log('One or more checks could not be answered from here — see the `?` lines above.');
@@ -1486,6 +1509,21 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     // The structural verdict comes first either way: an app whose guard is not wired has nothing to
     // gain from being started, and its runtime result would only be a second way of saying the same no.
     if (!report.wired) return 1;
+    // `--strict`: a deploy known to start the app without probes fails too.
+    if (strict && deployGap) {
+      console.log('a deploy starts the app without dormant probes ✗ (see the ✗ lines above)');
+      return 1;
+    }
+    // `--strict`: so does any other dormant-probe line it marks ✗, such as a build that no longer adds them.
+    if (strict && probeFailed) {
+      console.log('dormant probes are not fully set up ✗ (see the ✗ lines above)');
+      return 1;
+    }
+    // `--strict`: and a deploy it cannot read is not a pass.
+    if (strict && deployUnknown) {
+      console.log('whether a deploy ships dormant probes could not be established ? (see the ? lines above)');
+      return 2;
+    }
     if (runtimeUrl) {
       const activation = await checkActivation(runtimeUrl, await resolveCliConfig(args), process.cwd());
       console.log(activation.message);
@@ -1497,20 +1535,36 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
     const runtimeReport = await runRuntimeCheck(process.cwd());
     for (const line of formatRuntimeCheck(runtimeReport)) console.log(line);
 
-    return runtimeExitCode(runtimeReport);
+    const exit = runtimeExitCode(runtimeReport);
+    // `--strict`: a self-test seen and not `working` fails too (partial, not_instrumented, hooks_missing).
+    if (strict && exit === 0 && selfTestFailsStrict(runtimeReport.output)) {
+      console.log('the started app\'s probe self-test is not working ✗ (see the probe self-test line above)');
+      return 1;
+    }
+    return exit;
   }
   if (args.flags.get('remove') === true) return removeProtect();
   if (args.flags.get('remove-probes') === true) {
     const probes = await removeProbeWiring('--remove-probes');
+    // The guard's load-time hooks read it, and stay off until a later `protect` adds probes again.
+    const { recordProbesOptOut } = await import('./protect/install/probes.js');
+    recordProbesOptOut(process.cwd(), true);
     if (probes.nothing) console.log('No dormant probe wiring found.');
     return probes.ok ? 0 : 1;
   }
-  // Best-effort: like mark-build, this runs during builds and must never fail one.
+  // An error is reported and never fails the command; a guard left unwired does (exit 1).
   const demo = args.flags.get('demo') === true;
   // On by default; `--probes` is still accepted and changes nothing.
   const probes = args.flags.get('no-probes') !== true;
   try {
     const result = runProtect(process.cwd(), { demo, probes });
+    // `--no-probes` keeps the guard's load-time hooks off too; probes on (the default) clears that.
+    if (result.status === 'wired' || result.status === 'scaffolded') {
+      const { recordProbesOptOut } = await import('./protect/install/probes.js');
+      recordProbesOptOut(process.cwd(), !probes);
+    }
+    const { supabaseFunctionLines } = await import('./protect/install/supabase.js');
+    for (const line of supabaseFunctionLines(process.cwd())) console.log(line);
     if (probes && (result.status === 'wired' || result.status === 'scaffolded')) {
       for (const step of result.manual ?? []) console.log(`dormant probes, to do by hand: ${step.replace(/^dormant probes: /, '')}`);
     }
@@ -1519,6 +1573,15 @@ async function runProtectCommand(args: ParsedArgs): Promise<number> {
       const { probeSetupLines } = await import('./protect/install/probes.js');
       const { instrumentedOnDisk } = await import('./probes/disk.js');
       for (const line of probeSetupLines(process.cwd(), instrumentedOnDisk(process.cwd()))) console.log(line);
+    }
+    // Nothing wired into the server: the steps printed above are still to do, so this is not a success.
+    // An app with no server found at all is not that: it only gets the files, for when it has one. Nor is
+    // a guard wired by hand, which `--check` passes: the scaffold is reported again on every run.
+    if (result.status === 'scaffolded' && !(result.plan.includes('Could not locate a server entry') && !serverFound(process.cwd()))
+      && !runVerify(process.cwd()).wired) {
+      if (result.adapter !== 'generic' && result.plan.trim() !== '') console.log(`patchstack protect: to finish by hand:\n${result.plan}`);
+      console.log('patchstack protect: the guard is not wired into the server yet ✗ — finish the steps above, then run `npx @patchstack/connect protect --check`');
+      return 1;
     }
   } catch (err) {
     console.warn(`patchstack protect: skipped (${(err as Error).message}).`);
@@ -1676,6 +1739,13 @@ function reportProbesManual(manual: string[] | undefined, report: StatusReport):
 function reportProtection(protection: ReturnType<typeof setupProtection>, report: StatusReport): boolean {
   for (const line of protection.log) detail(`patchstack protect: ${line}`);
 
+  if (protection.install.status === 'unsupported') {
+    const reason = protection.install.reason ?? 'Runtime protection does not support this stack.';
+    report.done.push('Runtime protection is not added: this stack is not supported');
+    report.missing.push({ key: 'runtime-protection', text: 'Runtime protection: not supported for this stack', hint: [reason], note: true, plain: { text: reason, hint: [] } });
+    return true;
+  }
+
   if (protection.install.status === 'not-applicable') {
     const separate = protection.install.separate ?? [];
     report.done.push(
@@ -1713,7 +1783,8 @@ function reportProtection(protection: ReturnType<typeof setupProtection>, report
     for (const file of protection.install.changed) recordChange(report, file, what);
     reportProbesManual(protection.install.manual, report);
   }
-  if (protection.verification.wired) {
+  // Where nothing takes requests, `--check` passes with nothing wired: said below as no server found.
+  if (protection.verification.wired && !(scaffoldedWithoutServer && protection.verification.verdict !== undefined)) {
     const changed = protection.install.status === 'wired' && protection.install.changed.length > 0;
     report.done.push(
       changed
@@ -1803,6 +1874,8 @@ async function removeProtect(): Promise<number> {
   const probes = await removeProbeWiring('--remove');
   const { removeProtection } = await import('./protect/install/remove.js');
   const removal = removeProtection(cwd);
+  const { recordProbesOptOut } = await import('./protect/install/probes.js');
+  if (recordProbesOptOut(cwd, false)) removal.changed.push('.patchstackrc.json');
   for (const file of removal.changed) console.log(`restored ${file}`);
   for (const file of removal.removed) console.log(`removed ${file}`);
   if (probes.nothing && removal.changed.length === 0 && removal.removed.length === 0 && removal.manual.length === 0) {
@@ -1929,6 +2002,10 @@ async function runSetup(args: ParsedArgs): Promise<number> {
 
   const protection = setupProtection(process.cwd(), { probes: args.flags.get('no-probes') !== true });
   const noServer = reportProtection(protection, report);
+  {
+    const { recordProbesOptOut } = await import('./protect/install/probes.js');
+    recordProbesOptOut(process.cwd(), args.flags.get('no-probes') === true);
+  }
 
   const wired = wireBuildScripts(process.cwd(), before.packageManager);
   report.done.push(buildStepsLine(wired));
@@ -1938,7 +2015,7 @@ async function runSetup(args: ParsedArgs): Promise<number> {
   detail(`Build hooks: ${wired.detail}`);
 
   if (unreachable !== null) {
-    for (const line of siteNotCreatedLines(unreachable, report, noServer, before.siteUuid !== null, wiringSteps(protection))) console.error(line);
+    for (const line of siteNotCreatedLines(unreachable, report, noServer, before.siteUuid !== null, wiringSteps(protection), protection.install.status === 'unsupported' ? protection.install.reason : undefined)) console.error(line);
     return 1;
   }
 
@@ -2719,7 +2796,7 @@ const SITE_NOT_CREATED: ReadonlySet<string> = new Set(['NETWORK_ERROR', 'NETWORK
  * finds it wired (or there is no server to wire it into).
  */
 function wiringSteps(protection: ReturnType<typeof setupProtection>): string[] | null {
-  if (protection.install.status === 'not-applicable' || protection.verification.wired) return null;
+  if (protection.install.status === 'not-applicable' || protection.install.status === 'unsupported' || protection.verification.wired) return null;
   if (protection.install.status === 'scaffolded') return protection.install.plan.split('\n');
   const failed = protection.verification.checks
     .filter((check) => !check.ok && !check.optional && !check.unverifiable && (check.group ?? 'wiring') === 'wiring')
@@ -2728,13 +2805,13 @@ function wiringSteps(protection: ReturnType<typeof setupProtection>): string[] |
 }
 
 /** What setup says when it installed protection but could not create the site. */
-function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean, hasSite: boolean, wiring: string[] | null): string[] {
+function siteNotCreatedLines(err: PatchstackError, report: StatusReport, noServer: boolean, hasSite: boolean, wiring: string[] | null, unsupported?: string): string[] {
   const changed = [...new Set((report.changed ?? []).map((change) => change.file))];
   return [
     `${hasSite ? 'Setup could not update this project\'s site on Patchstack' : 'Patchstack did not create a site for this project'}: ${plainErrorMessage(err) ?? err.message} (${err.code})`,
     ...(verbose && plainErrorMessage(err) !== null ? [`Detail: ${err.message}`] : []),
     ...(noServer
-      ? ['This project has no server, so there is no runtime protection to install.']
+      ? [unsupported ?? 'This project has no server, so there is no runtime protection to install.']
       : wiring !== null
         ? ['The guard files are installed, but runtime protection is not active yet. Complete the wiring below, then run `npx @patchstack/connect protect --check`.', ...wiring]
         : [hasSite ? 'Runtime protection is installed anyway.' : 'Runtime protection is installed anyway. Until the site is connected, the guard uses the rules it ships with.']),
@@ -2886,7 +2963,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     const bestEffort = args.flags.has('best-effort');
     const failed = (message: string) => {
       if (bestEffort) {
-        console.warn(`patchstack probes instrument: ${message}; nothing instrumented, and the script goes on (--best-effort).`);
+        console.warn(`patchstack probes instrument: ${message.replace(/\.$/, '')}. No probes were added here: the app runs without them until a run succeeds. The script goes on (--best-effort).`);
         return 0;
       }
       console.error(message);
@@ -3049,6 +3126,37 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.error('Put this in the start script, with PATCHSTACK_SITE_UUID, PATCHSTACK_API_KEY and PATCHSTACK_PROBES=1 in the environment.');
     return 0;
   }
+  if (action === 'verify') {
+    const { formatProbeVerify, probeVerifyOutcome, probeVerifyVerdict, verifyProbes } = await import('./probes/verify.js');
+    const report = verifyProbes(dir);
+    // With --runtime the started app's self-test decides the probes: only `working` passes. The static
+    // lines are read in its light, since probes the guard adds as the app loads are on no file.
+    // Where this cannot start the app (Next.js, a start script that is not `node <file>`), the started app
+    // has nothing to say: the result rests on the files, and, as for `protect --check --runtime`, an app
+    // this could not start is `2` (could not be established), and one it never starts (Next.js) is `0`.
+    let selfTest: string | null | undefined;
+    let runtimeLines: string[] = [];
+    let unestablished: 0 | 2 | null = null;
+    if (args.flags.get('runtime') === true) {
+      const runtimeReport = await runRuntimeCheck(dir, { awaitOutput: SELF_TEST_LINE });
+      runtimeLines = ['', ...formatRuntimeCheck(runtimeReport)];
+      const found = probeProof(runtimeReport.output).selfTest;
+      if (found === null && runtimeReport.outcome === 'unavailable') {
+        unestablished = runtimeExitCode(runtimeReport) === 0 ? 0 : 2;
+        runtimeLines.push('probe self-test: not read, since the app was not started here; the result below rests on the files. Start the production artefact, look for `[patchstack] probe self-test: working` in its log, and send it one request a rule protects');
+      } else {
+        selfTest = found;
+        if (selfTest === null) runtimeLines.push('probe self-test: no line in the app\'s output, after a request to it ✗');
+      }
+    }
+    for (const line of [...formatProbeVerify(report, selfTest), ...runtimeLines, probeVerifyVerdict(report, selfTest)]) console.log(line);
+    // `unknown`: nothing here showed probes or their absence; `2`, could not be established.
+    const outcome = probeVerifyOutcome(report, selfTest);
+    if (outcome === 'failed') return 1;
+    if (outcome === 'unknown') return 2;
+    console.log('This shows the probes are in these files. Verify the folder you deploy after its final install; to confirm one rule, send a request to a route that uses its package.');
+    return unestablished ?? 0;
+  }
   if (action === 'lint') {
     // A probe rule file: a list of rules, a rule bundle carrying them in `probes`, or one rule.
     const { readFileSync } = await import('node:fs');
@@ -3087,7 +3195,7 @@ async function runProbesCommand(args: ParsedArgs): Promise<number> {
     console.log(`${accepted.length} probe rules usable, ${rejected.length} rejected, ${errors} errors, ${warnings} warnings.`);
     return rejected.length > 0 || errors > 0 ? 1 : 0;
   }
-  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] [--best-effort] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
+  console.error('Usage: npx @patchstack/connect probes instrument [dir] [--all] [--include a,b] [--exclude a,b] [--dry-run] [--best-effort] [--no-advisory-lookup] | restore [dir] [--best-effort] | verify [dir] [--runtime] | lint <rules.json> [--allow-risky] | start-line <bin> [-- args]');
   return 1;
 }
 

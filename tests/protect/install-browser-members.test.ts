@@ -37,6 +37,18 @@ function workspace(siteScripts: Record<string, string>, siteFiles: Record<string
 }
 
 describe('browser-only workspace packages', () => {
+  it('name the package in the "no server code was found" line', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { root } = workspace({ build: 'vite build' });
+    try {
+      runProtect(root, { probes: true });
+      expect(log.mock.calls.map((call) => String(call[0])).find((line) => line.includes('no server code was found'))).toContain('no server code was found in site');
+    } finally {
+      log.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('get a Vite config that only reads the originals where they have none, and removal takes it out', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const { root, site } = workspace({ build: 'vite build' });
@@ -299,9 +311,9 @@ describe('browser-only workspace packages', () => {
     }
   });
 
-  it('name a sibling config removal cannot edit, a defineConfig callback with a body', () => {
+  it('name a sibling config removal cannot edit, a defineConfig callback that returns in more than one place', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    const callback = "import { defineConfig } from 'vite';\nimport { patchstackProbeOriginals } from '@patchstack/connect/probes';\n\nexport default defineConfig((env) => {\n  return { plugins: [patchstackProbeOriginals()] };\n});\n";
+    const callback = "import { defineConfig } from 'vite';\nimport { patchstackProbeOriginals } from '@patchstack/connect/probes';\n\nexport default defineConfig((env) => {\n  if (env.mode === 'test') return { plugins: [] };\n  return { plugins: [patchstackProbeOriginals()] };\n});\n";
     const { root, api, site } = workspace({ build: 'vite build' }, { 'vite.config.ts': callback });
     try {
       writeFileSync(path.join(api, 'package.json'), JSON.stringify({ name: 'api', dependencies: { express: '5' }, scripts: { build: 'tsc && patchstack-connect probes instrument --best-effort' } }, null, 2) + '\n');

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
+import { hostname, uptime } from 'node:os';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
 import { instrumentOnDisk, instrumentTargets, instrumentedOnDisk, onDiskOriginal, restoreOnDisk, DISK_JOURNAL_DIR } from '../../src/probes/disk.js';
@@ -419,7 +420,46 @@ describe('on-disk probes', () => {
     try {
       const { file } = app(dir);
       writeFileSync(join(dir, 'node_modules', `${DISK_JOURNAL_DIR}.lock`), String(process.pid));
-      expect(() => instrumentOnDisk(dir)).toThrow(/another `probes instrument`/);
+      expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);
+      expect(() => instrumentOnDisk(dir, { lockWaitMs: 300 })).toThrow(/did not finish within 1 second;/);
+      expect(readFileSync(file, 'utf8')).toBe(LIB);
+    } finally {
+      remove();
+    }
+  });
+
+  it('take over at once a lock left empty, one too old for any run to hold it, or one from another machine or boot', () => {
+    const { dir, remove } = scratchDir('disk-stale-lock');
+    try {
+      const { file } = app(dir);
+      const lockFile = join(dir, 'node_modules', `${DISK_JOURNAL_DIR}.lock`);
+      const age = (path: string, ms: number) => { const at = new Date(Date.now() - ms); utimesSync(path, at, at); };
+      // A run that died between creating the lock and writing its id, ten seconds ago.
+      writeFileSync(lockFile, '');
+      age(lockFile, 10_000);
+      const started = Date.now();
+      expect(instrumentOnDisk(dir).instrumented).toBe(1);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      // An id that names a live process, in a lock written an hour ago: a node_modules restored from a cache.
+      writeFileSync(lockFile, String(process.pid));
+      age(lockFile, 60 * 60_000);
+      expect(instrumentOnDisk(dir, { lockWaitMs: 0 }).instrumented).toBe(1);
+      expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      // A live id in a lock just written on another machine, or on this one before it restarted.
+      const booted = Math.round(Date.now() - uptime() * 1000);
+      for (const written of [`${process.pid}\nanother-host\n${booted}`, `${process.pid}\n${hostname()}\n${booted - 3_600_000}`]) {
+        writeFileSync(lockFile, written);
+        expect(instrumentOnDisk(dir, { lockWaitMs: 0 }).instrumented).toBe(1);
+        expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
+      }
+      // The same, written by a run on this machine since it started: it is waited for.
+      writeFileSync(lockFile, `${process.pid}\n${hostname()}\n${booted}`);
+      expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);
+      // An empty lock just created is a run about to write its id: it is waited for.
+      writeFileSync(lockFile, '');
+      expect(() => instrumentOnDisk(dir, { lockWaitMs: 0 })).toThrow(/another `probes instrument`/);
+      rmSync(lockFile);
       expect(readFileSync(file, 'utf8')).toBe(LIB);
     } finally {
       remove();
@@ -442,18 +482,45 @@ describe('on-disk probes', () => {
       restoring.stdout.on('data', (chunk) => (restored += chunk));
       const exited = new Promise<number | null>((resolve) => restoring.on('exit', resolve));
       while (!existsSync(join(hold, 'ready'))) await new Promise((r) => setTimeout(r, 10));
-      // A second process starting to instrument now is refused: the restore still holds the lock.
-      expect(() => runNode([run, 'instrument', dir])).toThrow(/another `probes instrument`/);
+      // A second process starting to instrument now waits: the restore still holds the lock.
+      const instrumenting = spawn(process.execPath, [run, 'instrument', dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let instrumented = '';
+      instrumenting.stdout.on('data', (chunk) => (instrumented += chunk));
+      const done = new Promise<number | null>((resolve) => instrumenting.on('exit', resolve));
+      await new Promise((r) => setTimeout(r, 300));
+      expect(instrumenting.exitCode).toBeNull();
       writeFileSync(join(hold, 'go'), '');
       expect(await exited).toBe(0);
       expect(JSON.parse(restored)).toEqual({ restored: 1, failed: [] });
-      expect(readFileSync(file, 'utf8')).toBe(LIB);
-      // Then it runs, and its journal stays: every file it instrumented can be restored.
-      expect(JSON.parse(runNode([run, 'instrument', dir]))).toBe(1);
+      // Then it runs once the restore is done, and its journal stays: every file it instrumented can be restored.
+      expect(await done).toBe(0);
+      expect(JSON.parse(instrumented)).toBe(1);
       expect(existsSync(join(dir, 'node_modules', DISK_JOURNAL_DIR, 'journal.ndjson'))).toBe(true);
       expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
       expect(readFileSync(file, 'utf8')).toBe(LIB);
       expect(existsSync(join(dir, 'node_modules', `${DISK_JOURNAL_DIR}.lock`))).toBe(false);
+    } finally {
+      remove();
+    }
+  });
+
+  it('both complete when two runs start at once, as parallel workspace builds do', async () => {
+    const { dir, remove } = scratchDir('disk-parallel');
+    try {
+      const { file } = app(dir);
+      const disk = await bundleForNode(join(repoRoot, 'src', 'probes', 'disk.ts'), 'disk-for-parallel');
+      const run = join(dir, 'run.mjs');
+      writeFileSync(run, `const d = await import(${JSON.stringify(disk)}); d.instrumentOnDisk(process.argv[2]); console.log('done');`);
+      const start = () => {
+        const child = spawn(process.execPath, [run, dir], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let err = '';
+        child.stderr.on('data', (chunk) => (err += chunk));
+        return new Promise<{ code: number | null; err: string }>((resolve) => child.on('exit', (code) => resolve({ code, err })));
+      };
+      const results = await Promise.all([start(), start()]);
+      for (const result of results) expect(result.code, result.err).toBe(0);
+      expect(readFileSync(file, 'utf8')).toContain('__patchstack_probes');
+      expect(restoreOnDisk(dir)).toEqual({ restored: 1, failed: [] });
     } finally {
       remove();
     }

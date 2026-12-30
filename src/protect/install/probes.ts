@@ -2,14 +2,14 @@
 //
 // Each app gets what reaches it without NODE_OPTIONS or a preload, which many hosts do not let an app set,
 // and never the load-time hooks, which cost start-up time and memory:
-//   - Vite, SvelteKit, React Router, TanStack Start, Nuxt: the build plugin or module.
+//   - Vite, SvelteKit, React Router, TanStack Start, Nuxt, Astro (its `vite` key): the build plugin or module.
 //   - Next.js: the config wrapper (its server and edge builds), `probes instrument` with the Next.js
 //     profile in the build script (Next.js's own server, which runs from node_modules), and
 //     `instrumentation.ts`, which installs the request seam for Next.js's server and creates the guard in
 //     the server's process so probe rules apply there.
 //   - Servers without a bundler (Express, Fastify, NestJS, Hono, Koa, or any other with a guard), Astro,
 //     React Router and SvelteKit: `probes instrument` in the build script, or in `postinstall` where there
-//     is no build script.
+//     is no build script (beside the plugin, for what the server build leaves external).
 // What `probes instrument` covers (`probeInclude`): on a Node server, every production dependency, the
 // packages with published advisories and the framework's profile, so a dependency has probes before an
 // advisory for it is published; for Next.js, its own server and the packages it leaves out of its build;
@@ -20,13 +20,13 @@
 // its syntax tree; the rest of the file is kept byte for byte. What is already there is left alone, so
 // running it again changes nothing, and `protect --remove-probes` takes out what this added. Anything
 // else gets the line to add by hand.
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
-import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
+import { constantValue, parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { compiler, NO_COMPILER } from '../../probes/transform.js';
 import { instrumentingApps, NAMES_INSTRUMENT, reconcileAfterRemoval, STEP_SCRIPTS } from '../../probes/workspace.js';
 import { PROBE_MAP_FILE } from '../probes/core.js';
@@ -37,6 +37,24 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
+import { angularServerBuild, angularServerGap, entryBundle, startRuntime } from '../../probes/verify.js';
+import { probeSettings } from '../../probes/settings.js';
+import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
+import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
+import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
+import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, scriptExpander, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
+
+/** Whether a build-script step in `cwd` bundles the server for Node: esbuild and ncc by their flags, webpack and rollup by their config. */
+function serverBundle(cwd: string): (step: string) => boolean {
+  const bundler = nodeBundlerStep(cwd);
+  return (step) => NODE_BUNDLE(step) || bundler(step);
+}
+
+/** A server bundle that is a step of its own, with no other command joined to it by `;`, `&` or `|`. */
+function plainBundle(cwd: string): (step: string) => boolean {
+  const bundle = serverBundle(cwd);
+  return (step) => bundle(step) && !/[;&|]/.test(step.trim());
+}
 
 const MODULE = '@patchstack/connect/probes';
 const EXTENSIONS = ['ts', 'mts', 'js', 'mjs', 'cjs', 'cts'];
@@ -95,15 +113,18 @@ function mergeWirings(parts: ProbeWiring[]): ProbeWiring {
   };
 }
 
-type Kind = 'vite' | 'next' | 'nuxt';
+type Kind = 'vite' | 'next' | 'nuxt' | 'astro';
 
 const STACKS: Record<string, Kind> = {
   'tanstack-start': 'vite',
+  'tanstack-start-middleware': 'vite',
+  vinext: 'vite',
   'tanstack-supabase': 'vite',
   'react-router': 'vite',
   sveltekit: 'vite',
   nextjs: 'next',
   nuxt: 'nuxt',
+  astro: 'astro',
 };
 
 const INSTRUMENT = 'patchstack-connect probes instrument';
@@ -122,6 +143,8 @@ const STACK_PROFILE: Readonly<Record<string, string | null>> = {
   // TanStack Start's server build leaves its dependencies external (the Vite plugin no longer bundles
   // them by default), so they get their probes where they are installed.
   'tanstack-start': null,
+  'tanstack-start-middleware': null,
+  vinext: null,
   'tanstack-supabase': null,
   'react-router': 'react-router',
   sveltekit: 'sveltekit',
@@ -245,6 +268,7 @@ const MANUAL: Record<Kind, string> = {
   vite: `add \`patchstackProbes()\` from '${MODULE}' to the Vite config's plugins`,
   next: `wrap the Next.js config: \`export default withPatchstackProbes(config)\`, from '${MODULE}'`,
   nuxt: `add \`patchstackProbesNuxt()\` from '${MODULE}' to the Nuxt config's modules`,
+  astro: `add \`patchstackProbes()\` from '${MODULE}' to the Astro config's vite.plugins`,
 };
 
 /**
@@ -256,10 +280,12 @@ const MANUAL: Record<Kind, string> = {
  * (a `start` script that runs a server the signs did not name, say), no step is added and one already
  * there is kept.
  */
-const NO_SERVER_HINT =
-  'dormant probes: no server code was found (the build runs a client bundler, and there is no server dependency, ' +
+const noServerHint = (cwd: string): string => {
+  const name = readPackageJson(cwd)?.data.name;
+  return 'dormant probes: no server code was found in ' + (typeof name === 'string' && name !== '' ? name : 'this package') + ' (the build runs a client bundler, and there is no server dependency, ' +
   'server entry or SSR adapter), so only the post-build `probes instrument` step was skipped; the guard is in place. ' +
   'The widget and dependency scanning still apply. Once a server is wired, run `npx @patchstack/connect protect` again';
+};
 const UNSURE_SERVER_HINT =
   'dormant probes: no server dependency, server entry or SSR adapter was found, but the scripts or sources do not rule a ' +
   'server out, so no post-build `probes instrument` step was added; the guard is in place. If the app runs a server, ' +
@@ -396,10 +422,10 @@ function addConnectDevDependency(cwd: string): string[] | null {
 
 /** A package already known to be a browser-only workspace package: its build reads the originals. */
 export function wireBrowserMember(cwd: string): ProbeWiring {
-  log(NO_SERVER_HINT);
+  log(noServerHint(cwd));
   const removed = removeInstrumentStep(cwd);
   const originals = wireOriginals(cwd);
-  return { ...originals, changed: [...new Set([...removed, ...originals.changed])], hint: originals.hint ?? NO_SERVER_HINT };
+  return { ...originals, changed: [...new Set([...removed, ...originals.changed])], hint: originals.hint ?? noServerHint(cwd) };
 }
 
 /**
@@ -411,8 +437,8 @@ export function wireProbes(cwd: string, stack: string, workspaceRoot?: string): 
   if (noServer === 'client') {
     // In a workspace, another package's `probes instrument` may change the node_modules its bundler reads.
     if (sharesWorkspaceNodeModules(cwd, workspaceRoot)) return wireBrowserMember(cwd);
-    log(NO_SERVER_HINT);
-    return { changed: [...new Set([...removeInstrumentStep(cwd), ...unwireOriginals(cwd)])], hint: NO_SERVER_HINT };
+    log(noServerHint(cwd));
+    return { changed: [...new Set([...removeInstrumentStep(cwd), ...unwireOriginals(cwd)])], hint: noServerHint(cwd) };
   }
   // No longer browser-only: the plugin that only reads originals would keep probes out of a server build,
   // except where it is there for a dev server beside the server (see `devServerOriginals`).
@@ -435,6 +461,10 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
     log(RUNTIME_HINT);
     return { changed: [], hint: RUNTIME_HINT };
   }
+  // A Next.js app with no config file gets one that only wraps an empty config, so the build adds probes
+  // to the packages it bundles into the server, as it does where the app has a config. Not where the
+  // wrapper cannot give the browser the originals (below): the step runs after that build either way.
+  const created = kind === 'next' && include !== null && !nextTurbopackWithoutRules(cwd) && !openNextCloudflare(cwd) ? createNextConfig(cwd) : null;
   const config = kind !== undefined ? wireConfig(cwd, kind) : null;
   // Before the build only where a Connect build plugin is in the config, which puts the originals back in
   // browser bundles; anywhere else after it, so no bundler of the app's reads an instrumented file. A
@@ -448,15 +478,150 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
   // Yarn Plug'n'Play keeps packages in zip archives, which no step can change: a Node server gets the
   // load-time hooks in its start script instead.
   const pnp = include !== null && !plugin && yarnPnp(cwd);
-  if (include !== null && kind === 'next' && openNextCloudflare(cwd)) log(`dormant probes: ${OPENNEXT_NOTE}`);
+  if (include !== null && kind === 'next' && openNextCloudflare(cwd)) for (const note of [OPENNEXT_NOTE, OPENNEXT_PAGES]) log(`dormant probes: ${note}`);
   const parts = [
+    ...(created ? [created] : []),
     ...(config ? [config] : []),
-    ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
+    ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && plugin ? { stepBeforeBuild: true } : {}), ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
     ...(kind === 'next' ? [wireNextInstrumentation(cwd)] : []),
+    // A Docker final stage installs (or copies) node_modules where no package.json step runs on them.
+    ...(include !== null && !pnp ? [wireDockerfiles(cwd, include)] : []),
+    // wrangler bundles node_modules on every deploy: its own build command instruments them first.
+    ...(worker && include !== null && deploysWorker(cwd) ? [wireWranglerBuild(cwd, include)] : []),
     ...(include !== null && !pnp && devServerOriginals(cwd, stack) ? [wireConfig(cwd, 'vite', ORIGINALS_PLUGIN)] : []),
-    ...(include !== null && !pnp && stack === 'astro' ? [astroDevOriginals(cwd)] : []),
+    // The same config building the server too (Qwik City's always does): the build plugin, which gives the
+    // browser the originals as well.
+    ...(include !== null && !pnp && ((expressWithVite(cwd, stack) || hasDependency(cwd, QWIK_CITY)) && viteServerBuild(cwd)) ? [wireConfig(cwd, 'vite')] : []),
+    // A build file the build script runs with Node that bundles the server with esbuild: its plugin, so the
+    // packages it bundles get probes (`probes instrument` reaches only node_modules).
+    ...(include !== null && !pnp && kind === undefined && !worker ? esbuildBuildFiles(cwd).map((file) => wireEsbuildFile(cwd, file)) : []),
+    // Their documented deploy copies the build and makes a production install beside it, where no build runs
+    // and their guards install no load-time hooks: the install instruments too.
+    ...(include !== null && !pnp && INSTALL_TOO.has(stack) ? [wireInstallStep(cwd, include)] : []),
   ];
   return mergeWirings(parts);
+}
+
+const ESBUILD_PLUGIN = 'patchstackProbesEsbuild';
+
+/** The Next.js config `protect` writes where an app has none; `--remove` deletes it while it reads the same. */
+export const CREATED_NEXT_CONFIG = 'next.config.mjs';
+/** Its text; before Next.js 15 it turns on `instrumentationHook`, without which the guard's hook does not run. */
+export const createdNextConfigText = (hook: boolean): string => [
+  '// Written by patchstack-connect protect: the Next.js build adds dormant probes to the server bundle.',
+  "import { withPatchstackProbes } from '@patchstack/connect/probes';",
+  '',
+  `export default withPatchstackProbes(${hook ? '{ experimental: { instrumentationHook: true } }' : '{}'});`,
+  '',
+].join('\n');
+
+/** Write `next.config.mjs` (an ES module whatever the package's type, read by Next.js 12 on) where none is. */
+function createNextConfig(cwd: string): ProbeWiring {
+  if (EXTENSIONS.some((ext) => existsSync(join(cwd, `next.config.${ext}`)))) return { changed: [], hint: null };
+  const major = appNextMajor(cwd);
+  writeProjectFileSync(cwd, CREATED_NEXT_CONFIG, createdNextConfigText(major === 13 || major === 14));
+  log(`created ${CREATED_NEXT_CONFIG}, which wraps an empty config, so the Next.js build adds dormant probes to the server bundle`);
+  return { changed: [CREATED_NEXT_CONFIG], hint: null };
+}
+
+/**
+ * The app's own files the build script runs with Node (`node ./build.mjs`) that bundle for Node with
+ * esbuild's API: they import esbuild and set `platform: 'node'`.
+ */
+function esbuildBuildFiles(cwd: string): string[] {
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  if (typeof scripts.build !== 'string') return [];
+  const files = new Set<string>();
+  for (const step of scriptChain(expandScripts(scripts.build, scripts)).steps) {
+    const file = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*node\s+(?:-\S+\s+)*([^\s"']+\.[cm]?js)\s*$/.exec(step.text)?.[1];
+    if (step.dir !== '.' || file === undefined) continue;
+    const rel = posix.normalize(file);
+    if (outside(rel) || !existsSync(join(cwd, rel))) continue;
+    const text = read(join(cwd, rel));
+    if (/\bfrom\s*["']esbuild["']|\brequire\(\s*["']esbuild["']\s*\)/.test(text) && /\bplatform\s*:\s*["']node["']/.test(text)) files.add(rel);
+  }
+  return [...files];
+}
+
+/**
+ * Add `patchstackProbesEsbuild()` last to the plugins of the one esbuild build for Node in `file` (an object
+ * literal with `bundle: true` and `platform: 'node'`), and its import. Any other shape is left for the hand,
+ * with the lines to add.
+ */
+function wireEsbuildFile(cwd: string, file: string): ProbeWiring {
+  const source = read(join(cwd, file));
+  if (source.includes(ESBUILD_PLUGIN)) return { changed: [], hint: null };
+  const manual = (why: string): ProbeWiring => {
+    const hint = `dormant probes: ${file} bundles the server with esbuild, and ${why}; add \`import { ${ESBUILD_PLUGIN} } from '${MODULE}';\` to it and \`${ESBUILD_PLUGIN}()\` last in the \`plugins\` of its build for Node, so the packages it bundles get probes`;
+    log(hint);
+    return { changed: [], hint, manual: [hint] };
+  };
+  const ts = sourceCompiler(cwd);
+  if (!ts) return manual('there is no TypeScript parser to read it with');
+  const tree = parsedSource(ts, file, source);
+  if (!tree) return manual('it does not parse');
+  const literal = (node: tsType.Expression | undefined, value: string | boolean): boolean =>
+    node !== undefined && (typeof value === 'boolean' ? node.kind === (value ? ts.SyntaxKind.TrueKeyword : ts.SyntaxKind.FalseKeyword) : ts.isStringLiteralLike(node) && node.text === value);
+  const builds: tsType.ObjectLiteralExpression[] = [];
+  const visit = (node: tsType.Node): void => {
+    if (ts.isObjectLiteralExpression(node)) {
+      const value = (key: string) => {
+        const prop = namedProperty(ts, node, key);
+        return prop ? prop.initializer : undefined;
+      };
+      if (literal(value('bundle'), true) && literal(value('platform'), 'node')) builds.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  if (builds.length !== 1) return manual(builds.length === 0 ? 'its build options are not written out as one object' : 'it has more than one build for Node');
+  const node = builds[0]!;
+  if (node.properties.some((p) => ts.isSpreadAssignment(p))) return manual('its build options spread in others');
+  const call = `${ESBUILD_PLUGIN}()`;
+  const commonjs = file.endsWith('.cjs') || !tree.statements.some((st) => ts.isImportDeclaration(st));
+  const plugins = namedProperty(ts, node, 'plugins');
+  let edit: Edit;
+  if (plugins === undefined) return manual('its `plugins` are not written out plainly');
+  if (plugins === null) edit = { at: node.getStart(tree) + 1, text: ` plugins: [${call}],` };
+  else {
+    const array = unwrap(ts, plugins.initializer);
+    if (!ts.isArrayLiteralExpression(array)) return manual('its `plugins` are not an array written out in it');
+    const last = array.elements[array.elements.length - 1];
+    edit = last ? { at: last.end, text: `, ${call}` } : { at: array.getStart(tree) + 1, text: call };
+  }
+  let out = source;
+  for (const one of [importEdit(ts, tree, ESBUILD_PLUGIN, commonjs), edit].sort((a, b) => b.at - a.at)) out = out.slice(0, one.at) + one.text + out.slice(one.at);
+  if (!parsedSource(ts, file, out)) return manual('the edit would not parse');
+  writeProjectFileSync(cwd, file, out);
+  log(`added ${call} to ${file}, so the packages esbuild bundles into the server get probes`);
+  return { changed: [file], hint: null };
+}
+
+/** Stacks whose deploy can be a fresh production install beside the copied build (`npm ci --omit dev`). */
+const INSTALL_TOO = new Set(['sveltekit', 'react-router', 'astro']);
+
+/**
+ * `probes instrument` in the postinstall script as well as the build: a production install made where the
+ * build output is deployed (`npm ci --omit dev`) runs no build. Never fails the install. Kept where a
+ * postinstall step is there already.
+ */
+function wireInstallStep(cwd: string, include: string): ProbeWiring {
+  const pkg = readPackageJson(cwd);
+  const scripts = (pkg?.data.scripts ?? {}) as Record<string, unknown>;
+  if (!pkg || (scripts.postinstall !== undefined && typeof scripts.postinstall !== 'string')) return { changed: [], hint: null };
+  const postinstall = scripts.postinstall as string | undefined;
+  if (postinstall !== undefined && NAMES_INSTRUMENT.test(postinstall)) return { changed: [], hint: null };
+  const base = instrumentCommand(include);
+  if (postinstall === undefined || postinstall.trim() === '') scripts.postinstall = `${base}${MISSING_COMMAND}`;
+  else {
+    const after = stepAfter(postinstall, `(${base}${MISSING_COMMAND})`, base);
+    if (after === null) return { changed: [], hint: null };
+    scripts.postinstall = `${postinstall} && ${after}`;
+  }
+  pkg.data.scripts = scripts;
+  writePackageJson(cwd, pkg);
+  log(`added \`${base}\` to package.json postinstall script, for a production install where no build runs`);
+  return { changed: ['package.json'], hint: null };
 }
 
 /**
@@ -465,16 +630,34 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
  * probes out of what the Vite dev server sends the browser.
  */
 function devServerOriginals(cwd: string, stack: string): boolean {
+  return expressWithVite(cwd, stack) && !viteServerBuild(cwd);
+}
+
+/** Qwik City: its server build is a Vite build that bundles Qwik City itself, which `probes instrument` does not reach. */
+const QWIK_CITY = '@builder.io/qwik-city';
+
+function expressWithVite(cwd: string, stack: string): boolean {
   return stack === 'express' && conventionalViteConfigs(cwd).length > 0 && hasDependency(cwd, 'vite');
 }
 
-/** Astro's Vite plugins sit under its `vite` key, which is not edited here: a step to do by hand until it is there. */
-function astroDevOriginals(cwd: string): ProbeWiring {
-  const file = EXTENSIONS.map((ext) => `astro.config.${ext}`).find((name) => existsSync(join(cwd, name)));
-  if (file === undefined || read(join(cwd, file)).includes(ORIGINALS_PLUGIN)) return { changed: [], hint: null };
-  const hint = `dormant probes: add \`${ORIGINALS_PLUGIN}()\` from '${MODULE}' to vite.plugins in ${file}, so \`astro dev\` sends the browser the original dependency files`;
-  log(hint);
-  return { changed: [], hint, manual: [hint] };
+/** Whether the Vite config Vite reads has Connect's plugin that only reads the originals, and not the build plugin. */
+function viteConfigReadsOriginalsOnly(cwd: string): boolean {
+  const file = conventionalViteConfigs(cwd)[0];
+  const text = file === undefined ? '' : read(join(cwd, file));
+  return text.includes(ORIGINALS_PLUGIN) && !/\bpatchstackProbes\b/.test(text);
+}
+
+/**
+ * Whether the Vite config also builds the server: the build script runs a Vite server build (`vite build
+ * --ssr …`), or the app is a Qwik City app, whose server build extends that config. Connect's build plugin
+ * then gives the server bundle probes, where the plugin that only reads the originals would leave it
+ * without any.
+ */
+function viteServerBuild(cwd: string): boolean {
+  if (hasDependency(cwd, QWIK_CITY)) return true;
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  const build = scripts.build;
+  return typeof build === 'string' && sequentialSteps(expandScripts(build, scripts).replace(/[()]/g, ' ')).some((step) => /\bvite\s+build\b[^&|;]*\s--ssr\b/.test(step));
 }
 
 /**
@@ -490,17 +673,20 @@ export function nextTurbopackWithoutRules(cwd: string): boolean {
 
 /**
  * A Worker that wrangler bundles: the generic guard, a wrangler config or dependency, and no client bundler
- * in the build script (whose output a step after install would reach).
+ * in the build script or wrangler's build command, through the package scripts they run (whose output a
+ * step after install, or one first in wrangler's build command, would reach).
  */
 export function wranglerWorker(cwd: string, stack: string): boolean {
   if (stack !== 'generic') return false;
   if (!EDGE_CONFIG.some((name) => existsSync(join(cwd, name))) && !hasDependency(cwd, 'wrangler')) return false;
-  const build = (readPackageJson(cwd)?.data.scripts as Record<string, unknown> | undefined)?.build;
-  return typeof build !== 'string' || !sequentialSteps(build).some((step) => clientBundlerBuild(step));
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  const commands = [scripts.build, wranglerBuildCommand(cwd)].filter((command): command is string => typeof command === 'string');
+  // The scripts written out in place, grouped in parentheses: each command inside is a step of its own here.
+  return !commands.some((command) => sequentialSteps(expandScripts(command, scripts).replace(/[()]/g, ' ')).some((step) => clientBundlerBuild(step)));
 }
 
 function wireConfig(cwd: string, kind: Kind, plugin?: string): ProbeWiring {
-  const base = kind === 'vite' ? 'vite.config' : kind === 'next' ? 'next.config' : 'nuxt.config';
+  const base = `${kind}.config`;
   const vite = kind === 'vite' ? conventionalViteConfigs(cwd) : [];
   const file = kind === 'vite' ? vite[0] : EXTENSIONS.map((ext) => `${base}.${ext}`).find((name) => existsSync(join(cwd, name)));
   const ts = sourceCompiler(cwd);
@@ -537,8 +723,17 @@ const VITE_SUBCOMMANDS = new Set(['build', 'preview', 'optimize', 'serve', 'dev'
  * (`vite web`, `vite build web`, or one run after a `cd`): Vite reads a config there that the
  * conventional lookup does not find, so which file to change is left to the hand.
  */
+/** Whether the Vite config `file` imports `usual`, the conventional config, as Qwik City's adapter configs do. */
+function extendsConfig(cwd: string, file: string, usual: string | undefined): boolean {
+  if (usual === undefined || outside(posix.normalize(file)) || !existsSync(join(cwd, file))) return false;
+  const base = usual.replace(/\.[cm]?[jt]s$/, '');
+  return [...read(join(cwd, file)).matchAll(/\bfrom\s*["'](\.{1,2}\/[^"']+)["']/g)]
+    .some((m) => posix.join(posix.dirname(file), m[1]!).replace(/\.[cm]?[jt]s$/, '') === base);
+}
+
 function viteCommandsWithOwnConfig(cwd: string): string[] {
   const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  const usual = conventionalViteConfigs(cwd)[0];
   const found = new Set<string>();
   for (const value of Object.values(scripts)) {
     if (typeof value !== 'string') continue;
@@ -548,8 +743,14 @@ function viteCommandsWithOwnConfig(cwd: string): string[] {
       const args = VITE_SUBCOMMANDS.has(command.args[0] ?? '') ? command.args.slice(1) : command.args;
       // A word that follows a flag is that flag's value (`--mode production`), not a root.
       const root = args.some((arg, i) => !arg.startsWith('-') && (i === 0 || !args[i - 1]!.startsWith('-')));
+      // A `--config` that names the file Vite reads without it is the conventional config.
+      const at = args.findIndex((arg) => /^(?:--config|-c)(?:=|$)/.test(arg));
+      const config = at < 0 ? null : args[at]!.includes('=') ? args[at]!.slice(args[at]!.indexOf('=') + 1) : (args[at + 1] ?? '');
+      const named = config?.replace(/^["']|["']$/g, '').replace(/^\.\//, '');
+      // Or one that imports the conventional config to extend it, so a plugin added there reaches it too.
+      const own = named != null && named !== usual && !extendsConfig(cwd, named, usual);
       if (step.dir !== '.') found.add(value.trim());
-      else if (root || args.some((arg) => /^(?:--config|-c)(?:=|$)/.test(arg))) found.add(step.text.trim());
+      else if (root || own) found.add(step.text.trim());
     }
   }
   return [...found];
@@ -567,12 +768,28 @@ const unwrap = (ts: Compiler, node: tsType.Expression): tsType.Expression => {
 
 /**
  * The object a Vite or Nuxt config exports: the object itself, `defineConfig({...})`, or
- * `defineConfig(() => ({...}))`, an arrow that returns the object. Any other shape is null.
+ * `defineConfig(() => ({...}))`, an arrow that returns the object; directly, or through the name of a
+ * top-level constant (`const config = defineConfig({...}); export default config`). Any other shape is null.
  */
-function configObject(ts: Compiler, exported: tsType.Expression): tsType.ObjectLiteralExpression | null {
-  let node = unwrap(ts, exported);
+function configObject(ts: Compiler, tree: tsType.SourceFile, exported: tsType.Expression): tsType.ObjectLiteralExpression | null {
+  const value = constantValue(ts, tree, unwrap(ts, exported));
+  if (value === null) return null;
+  let node = unwrap(ts, value);
   if (ts.isCallExpression(node) && node.arguments.length === 1) node = unwrap(ts, node.arguments[0]!);
   if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) node = unwrap(ts, node.body);
+  // A function whose body ends in the one `return {...}` it has.
+  else if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node)) && node.body && ts.isBlock(node.body)) {
+    let returns = 0;
+    const count = (child: tsType.Node): void => {
+      if (ts.isFunctionLike(child)) return;
+      if (ts.isReturnStatement(child)) returns++;
+      ts.forEachChild(child, count);
+    };
+    ts.forEachChild(node.body, count);
+    const last = node.body.statements.at(-1);
+    if (returns !== 1 || !last || !ts.isReturnStatement(last) || !last.expression) return null;
+    node = unwrap(ts, last.expression);
+  }
   return ts.isObjectLiteralExpression(node) ? node : null;
 }
 
@@ -585,15 +802,21 @@ function configArray(ts: Compiler, initializer: tsType.Expression): tsType.Array
 
 /** The import line, after the last import (ES modules) or as a `require` at the top (CommonJS). */
 function importEdit(ts: Compiler, tree: tsType.SourceFile, name: string, commonjs: boolean): Edit {
+  const eol = tree.text.includes('\r\n') ? '\r\n' : '\n';
+  // After the statement's line: past a comment that ends it (`import x from 'x'; // why`), which stays on it.
+  const lineEnd = (end: number) => {
+    const rest = /^[^\S\r\n]*(?:\/\/[^\r\n]*|\/\*[^\r\n]*?\*\/[^\S\r\n]*)?(?=\r?\n|$)/.exec(tree.text.slice(end));
+    return rest ? end + rest[0].length : end;
+  };
   if (commonjs) {
     // After the directive prologue ('use strict'), which must stay first to apply.
     const directives = tree.statements.filter((s, i) => tree.statements.slice(0, i + 1).every((d) => ts.isExpressionStatement(d) && ts.isStringLiteral(d.expression)));
     const last = directives[directives.length - 1];
-    return last ? { at: last.end, text: `\nconst { ${name} } = require('${MODULE}');` } : { at: firstStatementStart(tree, ts), text: `const { ${name} } = require('${MODULE}');\n` };
+    return last ? { at: lineEnd(last.end), text: `${eol}const { ${name} } = require('${MODULE}');` } : { at: firstStatementStart(tree, ts), text: `const { ${name} } = require('${MODULE}');${eol}` };
   }
   const imports = tree.statements.filter(ts.isImportDeclaration);
   const last = imports[imports.length - 1];
-  return last ? { at: last.end, text: `\nimport { ${name} } from '${MODULE}';` } : { at: firstStatementStart(tree, ts), text: `import { ${name} } from '${MODULE}';\n` };
+  return last ? { at: lineEnd(last.end), text: `${eol}import { ${name} } from '${MODULE}';` } : { at: firstStatementStart(tree, ts), text: `import { ${name} } from '${MODULE}';${eol}` };
 }
 
 /**
@@ -640,15 +863,36 @@ function nextEdits(ts: Compiler, tree: tsType.SourceFile, file: string): Edit[] 
   ];
 }
 
-/** Vite and Nuxt: append to the `plugins` or `modules` array of the object the config exports. */
-function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt', plugin?: string): Edit[] | null {
+/** A property of an object literal by name: null where it is not there, undefined where it is there more than once or not plainly. */
+function namedProperty(ts: Compiler, node: tsType.ObjectLiteralExpression, key: string): tsType.PropertyAssignment | null | undefined {
+  const props = node.properties.filter(
+    (p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key,
+  );
+  if (props.length === 0) return null;
+  return props.length === 1 && ts.isPropertyAssignment(props[0]!) ? props[0] : undefined;
+}
+
+/**
+ * Vite and Nuxt: append to the `plugins` or `modules` array of the object the config exports. Astro: to
+ * the `plugins` of its `vite` key, which is added where there is none.
+ */
+function arrayEdits(ts: Compiler, tree: tsType.SourceFile, kind: 'vite' | 'nuxt' | 'astro', plugin?: string): Edit[] | null {
   const found = exported(ts, tree);
   if (!found) return null;
-  const node = configObject(ts, found.node);
+  let node = configObject(ts, tree, found.node);
   if (!node) return null;
-  const key = kind === 'vite' ? 'plugins' : 'modules';
-  const name = plugin ?? (kind === 'vite' ? 'patchstackProbes' : 'patchstackProbesNuxt');
+  const name = plugin ?? (kind === 'nuxt' ? 'patchstackProbesNuxt' : 'patchstackProbes');
   const call = `${name}()`;
+  if (kind === 'astro') {
+    if (node.properties.some((p) => ts.isSpreadAssignment(p))) return null;
+    const vite = namedProperty(ts, node, 'vite');
+    if (vite === undefined) return null;
+    if (vite === null) return [importEdit(ts, tree, name, found.commonjs), { at: node.getStart(tree) + 1, text: ` vite: { plugins: [${call}] },` }];
+    const inner = unwrap(ts, vite.initializer);
+    if (!ts.isObjectLiteralExpression(inner)) return null;
+    node = inner;
+  }
+  const key = kind === 'nuxt' ? 'modules' : 'plugins';
   const props = node.properties.filter(
     (p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && p.name && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key,
   );
@@ -685,6 +929,13 @@ export function openNextCloudflare(cwd: string): boolean {
 }
 
 const OPENNEXT_NOTE = 'OpenNext rewrites Next.js\'s server files by matching their source, which probes would change, so the `probes instrument` step leaves `next` out (`--exclude next`): probe rules on Next.js itself do not apply in this deploy; those on the app\'s other dependencies do';
+
+/**
+ * What probe rules do in a Next.js app OpenNext deploys to Cloudflare: its worker renders pages and runs
+ * server actions after the proxy's guard has handed the request on, outside a request a probe rule could
+ * answer.
+ */
+const OPENNEXT_PAGES = 'a probe rule blocks in the route handlers the guard wraps; in pages and server actions, which OpenNext runs after the proxy has handed the request on, a match is reported ("outside a request it could answer, so not blocked") and the call goes on';
 
 /** Whether a relative path leaves the package. */
 const outside = (file: string) => file === '..' || file.startsWith('../') || isAbsolute(file);
@@ -776,7 +1027,7 @@ function instrumentStepScript(scripts: Record<string, unknown>): string | undefi
   return STEP_SCRIPTS.find((name) => typeof scripts[name] === 'string' && NAMES_INSTRUMENT.test(scripts[name] as string));
 }
 
-export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean; afterInstall?: boolean; exclude?: string } = {}): ProbeWiring {
+export function wireInstrumentScript(cwd: string, include: string | null, options: { beforeBuild?: boolean; afterInstall?: boolean; exclude?: string; stepBeforeBuild?: boolean } = {}): ProbeWiring {
   const base = instrumentCommand(include, true, options.exclude);
   let command = base;
   const manual = (why: string): ProbeWiring => {
@@ -844,7 +1095,7 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     }
     // A step this or an earlier version wrote before the build, where no build plugin now gives a browser
     // bundle the originals, moves after it.
-    if (options.beforeBuild !== true && existingName === 'build' && at === 0 && parts.length > 1 && WRITTEN_STEP.test(parts[0]!.trim())) {
+    if (options.beforeBuild !== true && existingName === 'build' && at === 0 && parts.length > 1 && WRITTEN_STEP.test(parts[0]!.trim()) && !parts.some(serverBundle(cwd))) {
       parts.shift();
       const moved = stepAfter(parts.join(' && '), command, base);
       if (moved === null) return folderLost(parts.join(' && '), command);
@@ -852,12 +1103,59 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
       edited = true;
       log('moved the `probes instrument` step after the build in package.json build script, so the build reads the original files');
     }
+    // A Next.js app whose config now has the wrapper: a step this or an earlier version wrote after the
+    // build, with the restore before it, becomes the one before the build, as for an app wired with it.
+    const last = parts.length - 1;
+    if (options.stepBeforeBuild === true && existingName === 'build' && last >= 2 && at === last && WRITTEN_STEP.test(step)
+      && WRITTEN_RESTORE.test(parts[0]!.trim()) && parts.slice(1, last).every((part) => !NAMES_INSTRUMENT.test(part) && !RESTORE_STEP.test(part.trim()))) {
+      parts.splice(last, 1);
+      parts[0] = command;
+      edited = true;
+      log('moved the `probes instrument` step before the build in package.json build script, as the Next.js config wrapper gives the browser the original files');
+    }
+    // A step this or an earlier version wrote after a step that bundles the server moves before it: the
+    // bundle carries the files as they are when it runs.
+    const bundleAt = parts.findIndex(plainBundle(cwd));
+    const stepAt = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
+    if (existingName === 'build' && bundleAt >= 0 && stepAt > bundleAt && WRITTEN_STEP.test(parts[stepAt]!.trim())) {
+      const [written] = parts.splice(stepAt, 1);
+      parts.splice(bundleAt, 0, written!);
+      edited = true;
+      log('moved the `probes instrument` step before the server bundle in package.json build script, so the bundle carries probes');
+    }
+    // Steps after the bundle (a browser build) read the originals: they are put back straight after it,
+    // and node_modules is instrumented again at the end, for the packages the bundle left out.
+    const bundled = parts.findIndex(plainBundle(cwd));
+    const first = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
+    if (existingName === 'build' && bundled >= 0 && bundled > first && bundled < parts.length - 1) {
+      if (!RESTORE_STEP.test(parts[bundled + 1]!.trim())) {
+        parts.splice(bundled + 1, 0, RESTORE);
+        edited = true;
+        log(`added \`${RESTORE}\` after the server bundle in package.json build script, so the steps after it read the original files`);
+      }
+      if (bundled + 1 === parts.length - 1 || !NAMES_INSTRUMENT.test(parts[parts.length - 1]!)) {
+        const again = stepAfter(parts.join(' && '), command, base);
+        if (again === null) return folderLost(parts.join(' && '), command);
+        parts.push(again);
+        edited = true;
+        log('added the `probes instrument` step again at the end of package.json build script, for the packages the server bundle leaves out');
+      }
+    }
     const after = parts.findIndex((part) => NAMES_INSTRUMENT.test(part));
     // A step after the build, however it was written, gets the originals put back before the build.
     if (existingName === 'build' && after > 0 && !parts.slice(0, after).some((part) => RESTORE_STEP.test(part.trim()))) {
       parts.unshift(RESTORE);
       edited = true;
       log(`added \`${RESTORE}\` before the build in package.json build script, so the build reads the original files`);
+    }
+    // An install after the step (`npm ci --omit=dev` to end the build) replaces the files it instrumented:
+    // the step runs again after it.
+    if (existingName === 'build' && reinstallAfterStep(parts.join(' && '), scripts) !== null) {
+      const again = stepAfter(parts.join(' && '), command, base);
+      if (again === null) return folderLost(parts.join(' && '), command);
+      parts.push(again);
+      edited = true;
+      log('added `probes instrument` after the install that ends package.json build script, which replaces node_modules');
     }
     if (!edited && !moved) return { changed: [], hint: null };
     scripts[existingName] = parts.join(' && ');
@@ -873,10 +1171,35 @@ export function wireInstrumentScript(cwd: string, include: string | null, option
     // the app is built with the same node_modules, and whether or not PATCHSTACK_PROBES is on.
     if (options.beforeBuild === true) scripts.build = `${command} && ${build}`;
     else {
+      // A step that bundles the server for Node takes the files as they are: the step goes before it, and
+      // node_modules stays instrumented after the build, as it does where the step comes last.
+      const parts = build.split(' && ');
+      // A server bundle in one step with other commands: no placement keeps a browser build beside it from
+      // reading probes, so the step is left to the app.
+      const mixed = parts.find((part) => serverBundle(cwd)(part) && !plainBundle(cwd)(part));
+      if (mixed !== undefined) {
+        const hint = `dormant probes: the build script bundles the server in a step that runs other commands too (\`${mixed.trim()}\`), so no \`probes instrument\` step was added; split it with \`&&\` and run \`npx @patchstack/connect protect\` again, or add \`${command}\` straight before the server bundle and \`${RESTORE}\` straight after it`;
+        log(hint);
+        return { changed: [], hint, manual: [hint] };
+      }
+      const bundle = parts.findIndex(serverBundle(cwd));
       // After a build that changes folder (`cd web && vite build`), the step names the package's.
-      const after = stepAfter(build, command, base);
-      if (after === null) return folderLost(build, command);
-      scripts.build = `${RESTORE} && ${build} && ${after}`;
+      const before = bundle >= 0 ? parts.slice(0, bundle).join(' && ') : build;
+      const after = before === '' ? command : stepAfter(before, command, base);
+      if (after === null) return folderLost(before, command);
+      // Steps after the bundle (a browser build) read the originals, put back straight after it; the step
+      // runs again at the end, for the packages the bundle leaves out.
+      const following = parts.slice(bundle + 1);
+      const again = following.length > 0 ? stepAfter(build, command, base) : null;
+      if (following.length > 0 && again === null) return folderLost(build, command);
+      scripts.build = bundle >= 0
+        ? [RESTORE, ...parts.slice(0, bundle), after, parts[bundle]!, ...(following.length > 0 ? [RESTORE, ...following, again!] : [])].join(' && ')
+        : `${RESTORE} && ${build} && ${after}`;
+      // A webpack or rollup build not known to be the server's: the step after it does not reach a server bundle.
+      const unclear = bundle < 0 ? unclearBundler(cwd, build) : null;
+      if (unclear !== null) {
+        log(`dormant probes: the build script runs ${unclear}, and its config does not show it bundles the server for Node only, so the step runs after it. If the server runs that bundle, it carries no probes: put \`${command}\` before ${unclear} in the build script and \`${RESTORE}\` after it${unclear === 'webpack' ? ', or add `new PatchstackProbesWebpackPlugin()` from @patchstack/connect/probes to its plugins' : ''}.`);
+      }
     }
   } else if (build === undefined) {
     if (postinstall !== undefined && (typeof postinstall !== 'string' || postinstall.trim() === '')) return manual('the postinstall script is not a command this can extend');
@@ -943,13 +1266,16 @@ function wirePnpStart(cwd: string, stack: string): ProbeWiring {
 // --- Deno: `probes instrument` before the start task ------------------------------------------------------
 
 /**
- * The step before the start task, pinned to the Connect version the app has installed (or, where none is
- * there yet, the one running this), so a start never fetches a newer, unreviewed release to run with
- * every permission.
+ * The step before the start task: the CLI the app installed in node_modules (`denoInstalledStep`), or,
+ * before it is there, `npm:` pinned to the version the app lists (else the one running this), so a start
+ * never fetches a newer, unreviewed release to run with every permission.
  */
 const denoStep = (version: string) => `deno run -A npm:@patchstack/connect@${version} probes instrument --best-effort`;
+/** Connect's CLI as the app installed it: run from there, the step is the code installed, not a published copy. */
+const INSTALLED_CLI = './node_modules/@patchstack/connect/dist/cli.js';
+const denoInstalledStep = `deno run -A ${INSTALLED_CLI} probes instrument --best-effort`;
 /** The step as this, or an earlier unpinned version, wrote it, at the start of the task. */
-const DENO_WRITTEN = /^deno run -A npm:@patchstack\/connect(?:@[0-9A-Za-z.+-]+)? probes instrument --best-effort && /;
+const DENO_WRITTEN = /^deno run -A (?:npm:@patchstack\/connect(?:@[0-9A-Za-z.+-]+)?|\.\/node_modules\/@patchstack\/connect\/dist\/cli\.js) probes instrument --best-effort && /;
 const DENO_HINT =
   'dormant probes for Deno: with `"nodeModulesDir": "auto"` (or "manual") in deno.json, run ' +
   `\`${denoStep('<version>')}\` (the installed @patchstack/connect version) after each \`deno install\` and before the ` +
@@ -1029,7 +1355,7 @@ function wireDenoStart(cwd: string): ProbeWiring {
   if (!config) return manual();
   const command = denoStartCommand(config);
   const version = connectVersion(cwd);
-  const step = version !== null ? denoStep(version) : null;
+  const step = existsSync(join(cwd, INSTALLED_CLI)) ? denoInstalledStep : version !== null ? denoStep(version) : null;
   if (command !== null && NAMES_INSTRUMENT.test(command)) {
     // A step this or an earlier version wrote, unpinned or pinned to another version, takes today's pin.
     const written = DENO_WRITTEN.exec(command);
@@ -1075,6 +1401,11 @@ function unwirePnpStart(cwd: string): string[] {
  * through `npx @patchstack/connect` too, so one written by hand is not doubled.
  */
 const RESTORE = 'patchstack-connect probes restore --best-effort';
+/**
+ * A step that bundles the server and runs nothing else: one with `;`, `&` or `|` in it runs other commands
+ * beside the bundle (a browser build after it), which no step placed around it can keep apart.
+ */
+
 const RESTORE_STEP = /^(?:patchstack-connect|npx @patchstack\/connect) probes restore(?: --best-effort)?$/;
 /** A restore this, or an earlier version, wrote: what `--remove-probes` takes out with its step. */
 const WRITTEN_RESTORE = /^patchstack-connect probes restore(?: --best-effort)?$/;
@@ -1143,7 +1474,11 @@ function unwireInstrumentScript(cwd: string): string[] {
 // --- what `protect --check` says about probes --------------------------------------------------------------
 
 /** A dormant probes line of `protect --check`, with what `protect` says of it when it fails (`said`). */
-export type ProbeCheck = VerifyCheck & { said?: string };
+/**
+ * `deploy` marks a line about a deploy that runs the app without probes (a hosting config that skips the
+ * step, a Docker final stage that is never instrumented): `protect --check --strict` exits 1 on one.
+ */
+export type ProbeCheck = VerifyCheck & { said?: string; deploy?: true };
 
 /**
  * Whether the nearest yarn.lock above `cwd` is Yarn 1's: an install that changes nothing ("Already
@@ -1170,7 +1505,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     ?? (denoCommand !== null && NAMES_INSTRUMENT.test(denoCommand) ? 'deno.json start' : undefined);
   const step = stepIn !== undefined;
   // A config whose only Connect plugin is the one that reads the originals adds no probes.
-  const plugin = EXTENSIONS.flatMap((ext) => [`vite.config.${ext}`, `next.config.${ext}`, `nuxt.config.${ext}`])
+  const plugin = EXTENSIONS.flatMap((ext) => [`vite.config.${ext}`, `next.config.${ext}`, `nuxt.config.${ext}`, `astro.config.${ext}`])
     .some((file) => {
       const text = existsSync(join(cwd, file)) ? read(join(cwd, file)) : '';
       return text.includes(MODULE) && (!text.includes(ORIGINALS_PLUGIN) || /\b(?:patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(text));
@@ -1180,12 +1515,39 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
   // hooks in the start script do.
   const pnp = yarnPnp(cwd);
   const hooks = startsWithHooks(scripts);
-  // Dormant probes are optional: a project that never set them up is told how to, and nothing fails.
-  if (!step && !plugin && !hooks && !instrumented) {
-    return [{ group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true,
-      hint: pnp
-        ? `to add them under Yarn Plug'n'Play, start the server with \`node ${REGISTER_FLAG}\`, or set \`nodeLinker: node-modules\` in .yarnrc.yml and run \`npx @patchstack/connect protect\` again`
-        : 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install' }];
+  // Bun, Deno and Cloudflare Workers run none of Node's load-time hooks: there, only probes on disk or a
+  // build plugin count.
+  const runtime = startRuntime(cwd);
+  const guardFile = runtime === null ? nodeGuardWithHooks(cwd) : undefined;
+  const guardHooks = guardFile !== undefined;
+  const where = runtime === 'workers' ? 'the app runs on Cloudflare Workers' : `the start command runs ${runtime === 'bun' ? 'Bun' : 'Deno'}`;
+  const runtimeGap: ProbeCheck[] = runtime !== null && !instrumented && !plugin && nodeGuardWithHooks(cwd) !== undefined
+    ? [{ group: 'probes', label: `${where}, where the guard's load-time hooks do not run`, ok: false, deploy: true,
+      hint: 'the probes must be on disk: run `npx @patchstack/connect probes instrument` after the final install (an install with `--ignore-scripts` skips a postinstall step)',
+      said: `${where}, where the guard's load-time hooks do not run. Run \`npx @patchstack/connect probes instrument\` after the final install.` }]
+    : [];
+  // package.json's own start script running Deno skips the deno.json start task and the step in it.
+  const pkgStart = [scripts.start, scripts.serve].find((v): v is string => typeof v === 'string' && v.trim() !== '');
+  if (runtime === 'deno' && stepIn === 'deno.json start' && pkgStart !== undefined && !/\bdeno\s+task\s+start\b/.test(pkgStart) && !instrumented && !plugin) {
+    runtimeGap.push({ group: 'probes', label: 'the start script runs the deno.json start task, which runs `probes instrument`', ok: false, deploy: true,
+      hint: `package.json's start script runs \`${pkgStart}\` itself, so the step in the deno.json start task never runs and nothing on disk carries probes: start with \`deno task start\`, or run \`npx @patchstack/connect probes instrument\` after the install`,
+      said: 'package.json\'s start script skips the deno.json start task, and its `probes instrument` step. Start with `deno task start`.' });
+  }
+  // In an ES module entry, the hooks come after the static imports: a deploy that skips the step still misses those.
+  const guardCovers = guardFile !== undefined && !esmGuard(cwd, guardFile);
+  // Dormant probes are optional: a project that opted out (`protect --no-probes`) is told how to add them,
+  // and nothing fails. One with no opt-out recorded has lost the step `protect` added, or never ran it:
+  // `--strict` fails there, since nothing shows the deploy carries probes.
+  if (!step && !plugin && !hooks && !guardHooks && !instrumented) {
+    const optedOut = probesOptedOut(cwd);
+    const add = pnp
+      ? `to add them under Yarn Plug'n'Play, start the server with \`node ${REGISTER_FLAG}\`, or set \`nodeLinker: node-modules\` in .yarnrc.yml and run \`npx @patchstack/connect protect\` again`
+      : 'to add them, run `npx @patchstack/connect protect` again (it adds them to the build), or `npx @patchstack/connect probes instrument` after each install';
+    return [optedOut
+      ? { group: 'probes', label: 'dormant probes are optional and not set up', ok: true, info: true, hint: `switched off in .patchstackrc.json; ${add}` }
+      : { group: 'probes', label: 'dormant probes are optional and not set up', ok: false, optional: true, deploy: true,
+        hint: `${add}; or record that this app goes without them with \`npx @patchstack/connect protect --no-probes\``,
+        said: 'not set up: no build or install step adds them. Run `npx @patchstack/connect protect` again, or `npx @patchstack/connect protect --no-probes` if this app goes without them.' }, ...runtimeGap];
   }
   const now = 'Run `npx @patchstack/connect probes instrument` to add them now.';
   // When the probes get into node_modules, as `protect` says it once it has set them up.
@@ -1200,42 +1562,193 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         : stepIn === 'deno.json start'
           ? `set up. They are added to your dependencies each time the server starts (the deno.json start task runs \`probes instrument\`). ${now}`
           : `set up. They are added to your dependencies when the \`${stepIn}\` script runs. ${now}`;
+  const carriesNow = instrumented || (plugin && builtWithProbes(cwd)) || (pnp && hooks);
   return [
     ...(openNextCloudflare(cwd) && hasDependency(cwd, 'next')
       ? [step && typeof scripts[stepIn!] === 'string' && !/ --exclude next\b/.test(scripts[stepIn!] as string)
         ? { group: 'probes' as const, label: 'the probe step leaves next out on OpenNext', ok: false, hint: `${OPENNEXT_NOTE}. Add \`--exclude next\` to the \`${stepIn}\` script's \`probes instrument\` step: without it every route of the deployed worker fails` }
-        : { group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE }]
+        : { group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE },
+        { group: 'probes' as const, label: 'on OpenNext, probe rules block in route handlers only', ok: true, info: true, hint: OPENNEXT_PAGES }]
       : []),
     pnp && !plugin
       ? { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: hooks,
         hint: `Yarn Plug'n'Play keeps packages in zip archives, which \`probes instrument\` cannot change: start the server with \`node ${REGISTER_FLAG}\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml`,
         said: `not added: Yarn Plug'n'Play keeps packages in zip archives, which \`probes instrument\` cannot change. Start the server with \`node ${REGISTER_FLAG}\` (\`npx @patchstack/connect protect\` writes it into a \`node\` start script), use a Connect build plugin, or set \`nodeLinker: node-modules\` in .yarnrc.yml.` }
-      : { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: step || plugin,
+      : { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: step || plugin || guardHooks,
         hint: 'run `npx @patchstack/connect protect` again, or add `npx @patchstack/connect probes instrument` after install, or after the build with `npx @patchstack/connect probes restore` before it',
         said: `${instrumented ? 'node_modules carries them now, but nothing in the build or install adds them again after the next install' : 'nothing in the build or install adds them'}. Run \`npx @patchstack/connect protect\` again, or add \`npx @patchstack/connect probes instrument\` after install, or after the build with \`npx @patchstack/connect probes restore\` before it.` },
+    ...(viteServerBuild(cwd) && viteConfigReadsOriginalsOnly(cwd)
+      ? [{ group: 'probes' as const, label: 'the Vite build of the server adds probes', ok: false, deploy: true as const,
+        hint: `the build script runs \`vite build --ssr\`, and the Vite config has only ${ORIGINALS_PLUGIN}(), which keeps probes out of what it bundles into the server: run \`npx @patchstack/connect protect\` again, which puts patchstackProbes() there instead`,
+        said: `the Vite config builds the server too, and ${ORIGINALS_PLUGIN}() keeps probes out of it. Run \`npx @patchstack/connect protect\` again.` }]
+      : []),
     ...(nextTurbopackWithoutRules(cwd) && step && !instrumentStepAfterBuild(scripts)
       ? [{ group: 'probes' as const, label: 'the browser build reads the original files', ok: false,
         hint: 'before Next.js 16, `next build --turbopack` reads the files `probes instrument` changed for the browser too; run `npx @patchstack/connect protect` again, which moves the step after the build',
         said: 'before Next.js 16, `next build --turbopack` reads the files `probes instrument` changed for the browser too. Run `npx @patchstack/connect protect` again, which moves the step after the build.' }]
+      : []),
+    ...(hasDependency(cwd, 'next') && step && !openNextCloudflare(cwd) && !EXTENSIONS.some((ext) => existsSync(join(cwd, `next.config.${ext}`)) && /\bwithPatchstackProbes\b/.test(read(join(cwd, `next.config.${ext}`))))
+      ? [{ group: 'probes' as const, label: 'the Next.js build adds probes to the packages it bundles', ok: false, deploy: true as const,
+        hint: nextTurbopackWithoutRules(cwd)
+          ? 'before Next.js 16, `next build --turbopack` takes no probes from the config wrapper, and the step after the build reaches only node_modules, not the packages bundled into .next: build with webpack or Next.js 16, then run `npx @patchstack/connect protect` again'
+          : `no next.config wraps the config with withPatchstackProbes, so the step after the build reaches only node_modules, not the packages bundled into .next; run \`npx @patchstack/connect protect\` again, which adds it (or writes ${CREATED_NEXT_CONFIG} where there is none)`,
+        said: 'the packages the Next.js build bundles into .next carry no probes: only the step after the build adds them, to node_modules. Run `npx @patchstack/connect protect` again.' }]
       : []),
     ...(appNextMajor(cwd) < 15 && plugin && !nextHookEnabled(cwd)
       ? [{ group: 'probes' as const, label: 'Next.js runs instrumentation.ts from the first request', ok: false,
         hint: 'before Next.js 15, add `experimental: { instrumentationHook: true }` to next.config, or the first request after a start is not checked',
         said: 'before Next.js 15, add `experimental: { instrumentationHook: true }` to next.config, or the first request after a start is not checked.' }]
       : []),
-    { group: 'probes', label: 'node_modules carries probes now', ok: instrumented || (plugin && builtWithProbes(cwd)) || (pnp && hooks), optional: true,
+    ...mechanismCheck(cwd, scripts, stepIn, pnp && hooks),
+    ...runtimeGap,
+    ...((): ProbeCheck[] => {
+      const angular = angularServerBuild(cwd);
+      return angular === null ? [] : [{ group: 'probes', label: "Angular's server build carries probes", ok: false, deploy: true, hint: angularServerGap(angular), said: `${angularServerGap(angular)}.` }];
+    })(),
+    // The start script's entry, where it is a bundle of dependencies outside node_modules (an Astro or
+    // esbuild server build): the server runs that file, so probes in node_modules do not reach them.
+    ...((): ProbeCheck[] => {
+      const bundle = entryBundle(cwd);
+      if (!bundle) return [];
+      const label = `the start script's entry ${bundle.file} carries probes for what it bundles`;
+      if (bundle.instrumented) return [{ group: 'probes', label, ok: true }];
+      const what = bundle.packages.length > 0 ? `${bundle.packages.slice(0, 8).join(', ')}${bundle.packages.length > 8 ? ', …' : ''}` : 'the guard and its dependencies';
+      const fix = bundle.unreadable === true
+        ? 'it is a bundle with no notes of what it holds (minified or webpack production output, or a compiled executable) and no probes, and the server runs that file, not node_modules: build it with a Connect build plugin, or run `npx @patchstack/connect probes verify --runtime`'
+        : `it bundles ${what} without them, and the server runs that file, not node_modules: add a Connect build plugin to the bundler config`;
+      // What ships until the next build: a bundle older than package.json (built before the wiring) fails
+      // too, with a note to rebuild.
+      const stale = mtimeMs(join(cwd, bundle.file)) < mtimeMs(join(cwd, 'package.json'));
+      const hint = stale ? `${fix}; it was built before package.json last changed, so rebuild and check again` : fix;
+      return [{ group: 'probes', label, ok: false, deploy: true, ...(bundle.unreadable === true ? { unverifiable: true } : {}), hint, said: `${bundle.file} ${fix.slice(3)}.` }];
+    })(),
+    // Worded for the state it reports, so a `!` line says what is missing rather than what is there.
+    { group: 'probes', label: carriesNow ? 'node_modules carries probes now' : 'node_modules carries no probes yet', ok: carriesNow, optional: true,
       hint: plugin
-        ? 'not yet: the next build adds them (a build with the plugin writes patchstack-probes.json beside its output)'
+        ? 'the next build adds them (a build with the plugin writes patchstack-probes.json beside its output)'
         : stepIn === 'postinstall' && yarnClassic(cwd)
           ? 'Yarn 1 runs postinstall only on an install that changes something: run `npx @patchstack/connect probes instrument` now'
           : 'they are added by the next install or build; run `npx @patchstack/connect probes instrument` to add them now',
       // Said only where the build or install adds them: where nothing does, the line above says so.
       said: plugin || (step && !pnp) ? added() : undefined },
+    // Each hosting config that runs a build or install: whether it runs the step above where the app is deployed.
+    ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
+      ? deployPaths(cwd, stepIn, enclosingWorkspaceRoot(cwd)).map((found): ProbeCheck => {
+        const label = found.bundled
+          ? `the server bundle is built after \`probes instrument\` (${found.file}: \`${found.command}\`)`
+          : `the deploy runs the \`${stepIn}\` step (${found.file}: \`${found.command}\`)`;
+        if (found.problem === null) return { group: 'probes', label, ok: true };
+        // A Connect build plugin or the load-time hooks (the start script's, or the guard's) add the probes without the script: skipping it is a note.
+        // Not for a server bundle: what it bundled no load-time hook reaches.
+        if ((plugin || hooks || guardCovers) && !found.bundled) return { group: 'probes', label, ok: false, optional: true, hint: `${found.problem}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` };
+        return { group: 'probes', label, ok: false, deploy: true, hint: found.problem, said: `${found.file} skips them on deploy: ${found.problem}.` };
+      })
+      : []),
+    // A Worker: whether `wrangler deploy` bundles instrumented dependencies.
+    ...((): ProbeCheck[] => {
+      const found = workerCheck(cwd, instrumented, /--include\s+["']?([^"'\s]+)/.exec(String(stepIn !== undefined ? scripts[stepIn] ?? '' : ''))?.[1] ?? '*,profile:advisories');
+      if (found === null) return [];
+      if (found.unknown) return [{ group: 'probes', label: found.label, ok: false, deploy: true, unverifiable: true, hint: found.hint }];
+      return [found.ok ? { group: 'probes', label: found.label, ok: true }
+        : { group: 'probes', label: found.label, ok: false, deploy: true, hint: found.hint, said: `A Worker deploy ships no probes: ${found.hint}.` }];
+    })(),
+    // Each Dockerfile whose final stage installs or copies node_modules: whether it instruments them after.
+    ...(stepIn !== undefined && stepIn !== 'deno.json start' && !pnp
+      ? dockerfilesIn(cwd).flatMap((file): ProbeCheck[] => {
+        const stage = finalStage(read(join(cwd, file)), scriptExpander(cwd));
+        if (stage === null) return [];
+        const label = `the final stage of ${file} instruments the dependencies it installs`;
+        const needs = stageNeeds(stage, ['postinstall', 'install', 'prepare'].includes(stepIn));
+        if (needs === 'ok') return [{ group: 'probes', label, ok: true }];
+        const include = /--include\s+["']?([^"'\s]+)/.exec(String(scripts[stepIn] ?? ''))?.[1] ?? '*,profile:advisories';
+        const fix = needs === 'line'
+          ? `add \`${dockerInstrumentLine(include)}\` after line ${stage.after + 1} (\`${stage.installs}\`), or run \`npx @patchstack/connect protect\` to add it`
+          : manualDockerHint(file, include, stage);
+        // The build plugin or load-time hooks that reach this app's code add the probes without the line: a note.
+        if (plugin || hooks || guardCovers) return [{ group: 'probes', label, ok: false, optional: true, hint: `${fix}; the ${plugin ? 'Connect build plugin' : hooks ? 'load-time hooks in the start script' : 'load-time hooks the guard installs'} still add${plugin ? 's' : ''} the probes` }];
+        // Where the file does not say what the stage runs with, it is neither a pass nor a known gap.
+        if (needs === 'unknown') return [{ group: 'probes', label, ok: false, deploy: true, unverifiable: true, hint: fix }];
+        return [{ group: 'probes', label, ok: false, deploy: true, hint: fix, said: `${file} starts the app with dependencies nothing instrumented: ${fix}.` }];
+      })
+      : []),
+    ...(stepIn !== undefined && ['postinstall', 'install', 'prepare'].includes(stepIn) && yarnClassic(cwd)
+      ? [{ group: 'probes' as const, label: 'Yarn 1 runs postinstall only on an install that changes something', ok: false, optional: true,
+        hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
+      : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),
     { group: 'probes', label: 'a TypeScript compiler the probe transform can use', ok: compiler() !== null, hint: NO_COMPILER,
       said: NO_COMPILER.replace(/^dormant probes are off: /, 'off: ') },
   ];
+}
+
+function mtimeMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Where a generated Node guard is kept: one that calls `startGuardProbeRules` installs the load-time hooks as it loads. */
+const NODE_GUARDS = ['src/patchstack', 'server/patchstack', 'patchstack'].flatMap((dir) => ['guard.ts', 'guard.js', 'guard.mjs', 'guard.cjs'].map((file) => `${dir}/${file}`));
+const GUARD_HOOKS = 'startGuardProbeRules(';
+/**
+ * The generated Node guard that installs the load-time hooks, where the app set probes up (the step, or
+ * `"probes": { "enabled": true }`) and has not opted out. The hooks then add the probes where the step did
+ * not run.
+ */
+function nodeGuardWithHooks(cwd: string): string | undefined {
+  const settings = probeSettings({}, cwd);
+  const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  if (!settings.enabled || (instrumentStepScript(scripts) === undefined && !settings.optedIn)) return undefined;
+  return NODE_GUARDS.find((file) => existsSync(join(cwd, file)) && read(join(cwd, file)).includes(GUARD_HOOKS));
+}
+
+/** Whether the app's generated Node guard installs the load-time hooks (see `nodeGuardWithHooks`). */
+export function guardInstallsHooks(cwd: string): boolean {
+  return nodeGuardWithHooks(cwd) !== undefined;
+}
+
+/**
+ * Whether the guard loads as an ES module: the entry's static imports then load before it, and its hooks
+ * miss them, so the step is still needed for them.
+ */
+function esmGuard(cwd: string, guard: string): boolean {
+  return guard.endsWith('.mjs') || (!guard.endsWith('.cjs') && readPackageJson(cwd)?.data.type === 'module');
+}
+
+/** What skips a step in each script, for the line that names it. */
+const INSTALL_SKIPS = '`--ignore-scripts`, Yarn 1 installs that change nothing, Docker stages that copy node_modules, and platform install commands of their own';
+const BUILD_SKIPS = 'platform build commands of their own on Vercel, Netlify, Railway, Render and the like';
+const SKIPPED_BY: Readonly<Record<string, string>> = {
+  postinstall: INSTALL_SKIPS, install: INSTALL_SKIPS, prepare: INSTALL_SKIPS,
+  build: BUILD_SKIPS, prebuild: `\`--ignore-scripts\` and ${BUILD_SKIPS}`, postbuild: `\`--ignore-scripts\` and ${BUILD_SKIPS}`,
+};
+
+/**
+ * Which mechanism gets the probes into what runs in production, as one `--check` line, for each
+ * project with probes set up: a build plugin in the build config, the load-time hooks of the guard or of
+ * the start script, or a script alone, named with what skips it.
+ */
+function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: string | undefined, pnpHooks: boolean): ProbeCheck[] {
+  const config = (base: string) => EXTENSIONS.map((ext) => `${base}.${ext}`).find((file) => existsSync(join(cwd, file)) && /\b(?:patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(read(join(cwd, file))));
+  const script = stepIn !== undefined && stepIn !== 'deno.json start' ? stepIn : undefined;
+  const skipped = (name: string) => `the \`${name}\` script (skipped by ${SKIPPED_BY[name] ?? BUILD_SKIPS})`;
+  const vite = config('vite.config') ?? config('astro.config');
+  const next = config('next.config');
+  // Load-time hooks only run on Node.
+  const guard = startRuntime(cwd) === null ? nodeGuardWithHooks(cwd) : undefined;
+  let how: string | null = null;
+  if (config('nuxt.config')) how = 'added by the Nuxt module in nuxt.config, to the server output and the dependencies it copies';
+  else if (next) how = `added by the Next.js config wrapper in ${next} to the server bundle${script ? `; Next.js's own server and its external packages by ${skipped(script)}` : ''}`;
+  else if (vite) how = `added by the Vite build plugin in ${vite} to the server bundle${script ? `; the dependencies it leaves external by ${skipped(script)}` : ''}`;
+  else if (guard && esmGuard(cwd, guard)) how = `added at load time by the guard import (${guard}) where the step did not run, to the dependencies loaded after it; the ES module entry's static imports load before it, and get them only from ${script ? skipped(script) : '`probes instrument`'}`;
+  else if (guard) how = `added at load time by the guard import (${guard}) to the dependencies loaded after it, where the step did not run${script ? `; on disk by the \`${script}\` script where it runs` : ''}`;
+  else if (pnpHooks) how = 'added at load time by `node --import @patchstack/connect/probes/register` in the start script (a platform start command of its own skips it)';
+  else if (stepIn === 'deno.json start') how = 'added by the deno.json start task (a start command of its own skips it)';
+  else if (script) how = `added only by ${skipped(script)}`;
+  return how === null ? [] : [{ group: 'probes', label: `probes: ${how}`, ok: true, optional: true }];
 }
 
 /**
@@ -1505,7 +2018,7 @@ function browserSiblingsLeft(cwd: string): string[] {
   const wired = others.filter((dir) => originalsConfigs(dir).length > 0);
   if (wired.length === 0) return [];
   const addsProbes = (dir: string) => hasInstrumentStep(dir)
-    || ['vite.config', 'next.config', 'nuxt.config'].flatMap((base) => EXTENSIONS.map((ext) => join(dir, `${base}.${ext}`)))
+    || ['vite.config', 'next.config', 'nuxt.config', 'astro.config'].flatMap((base) => EXTENSIONS.map((ext) => join(dir, `${base}.${ext}`)))
       .some((file) => existsSync(file) && /\b(patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(read(file)));
   if (others.some(addsProbes)) return [];
   return wired;
@@ -1526,17 +2039,48 @@ function unwireSibling(dir: string, rel: string): ProbeWiring {
 }
 
 function unwireOne(cwd: string): ProbeWiring {
-  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd)])];
+  const changed = [...new Set([...unwireInstrumentScript(cwd), ...unwireDockerfiles(cwd), ...unwireWranglerBuild(cwd), ...unwirePnpStart(cwd), ...unwireDenoStart(cwd), ...unwireNextInstrumentation(cwd), ...unwrapNextConfig(cwd), ...unwireOriginals(cwd), ...unwireArrayConfig(cwd), ...unwireEsbuildFiles(cwd)])];
   // Whatever is still there after that is in a shape this did not write: say where, never "nothing found".
-  const configs = ['vite.config', 'nuxt.config', 'next.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
-  const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json'].filter((name) => {
+  const configs = ['vite.config', 'nuxt.config', 'next.config', 'astro.config'].flatMap((base) => EXTENSIONS.map((ext) => `${base}.${ext}`));
+  const remaining = [...configs, ...HOOKS, 'package.json', 'deno.json', ...esbuildBuildFiles(cwd)].filter((name) => {
     if (!existsSync(join(cwd, name))) return false;
-    return /\b(patchstackProbes|patchstackProbeOriginals|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam|installNodeServerSeam)\b|probes instrument|probes\/register/.test(read(join(cwd, name)));
+    return /\b(patchstackProbes|patchstackProbesEsbuild|patchstackProbeOriginals|patchstackProbesNuxt|withPatchstackProbes|installNextServerSeam|installNodeServerSeam)\b|probes instrument|probes\/register/.test(read(join(cwd, name)));
   });
   const hint = remaining.length > 0 ? `dormant probes: remove what remains in ${remaining.join(', ')} by hand` : null;
   if (hint) log(hint);
   for (const file of changed) log(`removed dormant probes from ${file}`);
   return { changed, hint };
+}
+
+/**
+ * The esbuild plugin `wireEsbuildFile` added to a build file the build script runs, and its import: exactly
+ * the text it wrote, so the file builds once Connect is uninstalled. A file where any other mention is left
+ * stays as it is, for the hand.
+ */
+function unwireEsbuildFiles(cwd: string): string[] {
+  const call = `${ESBUILD_PLUGIN}()`;
+  const changed: string[] = [];
+  for (const file of esbuildBuildFiles(cwd)) {
+    const source = read(join(cwd, file));
+    if (!source.includes(ESBUILD_PLUGIN)) continue;
+    let out = source;
+    for (const [from, to] of [[` plugins: [${call}],`, ''], [`, ${call}`, ''], [`[${call}]`, '[]']] as const) {
+      if (out.includes(from)) {
+        out = out.replace(from, to);
+        break;
+      }
+    }
+    for (const eol of ['\r\n', '\n']) {
+      for (const line of [`import { ${ESBUILD_PLUGIN} } from '${MODULE}';`, `const { ${ESBUILD_PLUGIN} } = require('${MODULE}');`]) {
+        if (out.includes(`${eol}${line}`)) out = out.replace(`${eol}${line}`, '');
+        else if (out.includes(`${line}${eol}`)) out = out.replace(`${line}${eol}`, '');
+      }
+    }
+    if (out.includes(ESBUILD_PLUGIN)) continue;
+    writeProjectFileSync(cwd, file, out);
+    changed.push(file);
+  }
+  return changed;
 }
 
 function unwrapNextConfig(cwd: string): string[] {
@@ -1545,6 +2089,10 @@ function unwrapNextConfig(cwd: string): string[] {
   if (!file || !ts) return [];
   const source = read(join(cwd, file));
   if (!source.includes('withPatchstackProbes')) return [];
+  if (file === CREATED_NEXT_CONFIG && [false, true].some((hook) => source.replace(/\r\n/g, '\n') === createdNextConfigText(hook))) {
+    rmSync(join(cwd, file));
+    return [file];
+  }
   const tree = parsedSource(ts, file, source);
   const found = tree && exported(ts, tree);
   if (!tree || !found) return [];
@@ -1552,8 +2100,12 @@ function unwrapNextConfig(cwd: string): string[] {
   if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression) || call.expression.text !== 'withPatchstackProbes' || call.arguments.length !== 1) return [];
   let out = source.slice(0, call.getStart(tree)) + call.arguments[0]!.getText(tree) + source.slice(call.end);
   for (const line of [
+    "\r\nimport { withPatchstackProbes } from '@patchstack/connect/probes';",
+    "\r\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');",
     "\nimport { withPatchstackProbes } from '@patchstack/connect/probes';",
     "\nconst { withPatchstackProbes } = require('@patchstack/connect/probes');",
+    "import { withPatchstackProbes } from '@patchstack/connect/probes';\r\n",
+    "const { withPatchstackProbes } = require('@patchstack/connect/probes');\r\n",
     "import { withPatchstackProbes } from '@patchstack/connect/probes';\n",
     "const { withPatchstackProbes } = require('@patchstack/connect/probes');\n",
   ]) {
@@ -1575,6 +2127,23 @@ function unwireOriginals(cwd: string): string[] {
     return [ORIGINALS_CONFIG_FILE];
   }
   return unwireArrayConfig(cwd, ORIGINALS_PLUGIN);
+}
+
+/**
+ * `source` with `cuts` taken out, and the plugin's import: found in the syntax tree however it is
+ * formatted, an import or require of Connect's module that brings in `name` alone, with the line it is on.
+ */
+function removeImport(ts: Compiler, tree: tsType.SourceFile, source: string, name: string, cuts: Array<[number, number]>): string {
+  const statement = tree.statements.find((st) => importsOnly(ts, st, name));
+  const all = [...cuts];
+  if (statement) {
+    const start = statement.getStart(tree);
+    const end = source[statement.end] === '\n' ? statement.end + 1 : source.slice(statement.end, statement.end + 2) === '\r\n' ? statement.end + 2 : statement.end;
+    all.push([start, end]);
+  }
+  let out = source;
+  for (const [a, b] of all.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + out.slice(b);
+  return out;
 }
 
 /** Whether `st` imports or requires Connect's probes module for `name` and nothing else. */
@@ -1606,7 +2175,10 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
   const ts = sourceCompiler(cwd);
   if (!ts) return [];
   const changed: string[] = [];
-  const all = [['vite.config', 'patchstackProbes', 'vite'], ['vite.config', ORIGINALS_PLUGIN, 'vite'], ['nuxt.config', 'patchstackProbesNuxt', 'nuxt']] as const;
+  const all = [
+    ['vite.config', 'patchstackProbes', 'vite'], ['vite.config', ORIGINALS_PLUGIN, 'vite'], ['nuxt.config', 'patchstackProbesNuxt', 'nuxt'],
+    ['astro.config', 'patchstackProbes', 'astro'], ['astro.config', ORIGINALS_PLUGIN, 'astro'],
+  ] as const;
   const plugins = all.filter(([, name]) => only === undefined || name === only);
   // Vite: every conventional config that carries the plugin, wherever it sits in Vite's order.
   const files = (base: string): string[] =>
@@ -1617,9 +2189,26 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     const tree = parsedSource(ts, file, source);
     const found = tree && exported(ts, tree);
     if (!tree || !found) continue;
-    const node = configObject(ts, found.node);
+    let node = configObject(ts, tree, found.node);
     if (!node) continue;
-    const key = kind === 'vite' ? 'plugins' : 'modules';
+    // Astro: the `vite` key this added whole goes whole; in one the config had, its `plugins` as for Vite.
+    const vite = kind === 'astro' ? namedProperty(ts, node, 'vite') : null;
+    if (kind === 'astro') {
+      if (!vite) continue;
+      const after = source.slice(vite.end, vite.end + 1) === ',' ? vite.end + 1 : vite.end;
+      if (source.slice(vite.getFullStart(), after) === ` vite: { plugins: [${name}()] },`) {
+        const out = removeImport(ts, tree, source, name, [[vite.getFullStart(), after]]);
+        if (out !== null && !out.includes(name) && parsedSource(ts, file, out)) {
+          writeProjectFileSync(cwd, file, out);
+          changed.push(file);
+        }
+        continue;
+      }
+      const inner = unwrap(ts, vite.initializer);
+      if (!ts.isObjectLiteralExpression(inner)) continue;
+      node = inner;
+    }
+    const key = kind === 'nuxt' ? 'modules' : 'plugins';
     const prop = node.properties.find((p): p is tsType.PropertyAssignment => ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)) && p.name.text === key);
     const array = prop && configArray(ts, prop.initializer);
     if (!prop || !array) continue;
@@ -1640,21 +2229,55 @@ function unwireArrayConfig(cwd: string, only?: string): string[] {
     } else {
       [from, to] = [element.getStart(tree), elements[1]!.getStart(tree)];
     }
-    // Its import, found in the syntax tree however it is formatted: an import or require of Connect's
-    // module that brings in this name alone, with the line it is on.
-    const statement = tree.statements.find((st) => importsOnly(ts, st, name));
-    const cuts: Array<[number, number]> = [[from, to]];
-    if (statement) {
-      const start = statement.getStart(tree);
-      const end = source[statement.end] === '\n' ? statement.end + 1 : source.slice(statement.end, statement.end + 2) === '\r\n' ? statement.end + 2 : statement.end;
-      cuts.push([start, end]);
-    }
-    let out = source;
-    for (const [a, b] of cuts.sort((x, y) => y[0] - x[0])) out = out.slice(0, a) + out.slice(b);
+    const out = removeImport(ts, tree, source, name, [[from, to]]);
     // Only a file that still parses and no longer names the plugin is written.
     if (out.includes(name) || !parsedSource(ts, file, out)) continue;
     writeProjectFileSync(cwd, file, out);
     changed.push(file);
   }
   return changed;
+}
+
+/** Whether `.patchstackrc.json` in `dir` records the opt-out from dormant probes (`"probes": { "enabled": false }`). */
+export function probesOptedOut(dir: string): boolean {
+  const file = join(dir, '.patchstackrc.json');
+  if (!existsSync(file)) return false;
+  try {
+    const data = JSON.parse(read(file)) as { probes?: { enabled?: unknown } } | null;
+    return data?.probes?.enabled === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Record in `.patchstackrc.json` in `dir` that the app opted out of dormant probes (`protect --no-probes`,
+ * `--remove-probes`): `"probes": { "enabled": false }`, which the guard's load-time hooks honour as they
+ * honour `PATCHSTACK_PROBES=0`. With `out` false, a record already there is taken out (a later `protect`
+ * with probes, or `protect --remove`). Other settings in the file are kept; true where it changed.
+ */
+export function recordProbesOptOut(dir: string, out: boolean): boolean {
+  const file = join(dir, '.patchstackrc.json');
+  let data: Record<string, unknown> = {};
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(read(file)) as unknown;
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+      data = parsed as Record<string, unknown>;
+    } catch {
+      return false; // A file this cannot read is left alone.
+    }
+  } else if (!out) {
+    return false;
+  }
+  const probes = data.probes !== null && typeof data.probes === 'object' && !Array.isArray(data.probes) ? { ...(data.probes as Record<string, unknown>) } : {};
+  if (out ? probes.enabled === false : !('enabled' in probes)) return false;
+  if (out) probes.enabled = false;
+  else delete probes.enabled;
+  const next: Record<string, unknown> = { ...data };
+  if (Object.keys(probes).length > 0) next.probes = probes;
+  else delete next.probes;
+  if (Object.keys(next).length === 0 && !out) rmSync(file);
+  else writeProjectFileSync(dir, file, JSON.stringify(next, null, 2) + '\n');
+  return true;
 }

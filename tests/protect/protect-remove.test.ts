@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { runProtect } from '../../src/protect/install/index.js';
+import { runProtect, runVerify } from '../../src/protect/install/index.js';
 import { unwireProbes } from '../../src/protect/install/probes.js';
 import { removeProtection } from '../../src/protect/install/remove.js';
 import { writeBundledRules } from '../../src/bundled-rules.js';
@@ -78,6 +78,33 @@ describe('protect --remove', () => {
     const result = runProtect(dir, { probes: true });
     expect(result.status).toBe('wired');
     expect(readFileSync(join(dir, 'server.js'), 'utf8')).toContain('#region patchstack');
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('gives a fastify-cli app (a plugin entry) back as it was', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { fastify: '^5.0.0', 'fastify-cli': '^7.0.0' }, scripts: { start: 'fastify start -l info app.js' } }, null, 2)}\n`,
+      'app.js': [
+        "'use strict'",
+        '',
+        "const path = require('node:path')",
+        '',
+        'module.exports = async function (fastify, opts) {',
+        '  // Place here your custom code!',
+        "  fastify.get('/', async () => ({ root: true }))",
+        '}',
+        '',
+        'module.exports.options = {}',
+        '',
+      ].join('\n'),
+    }, { typescript: true });
+    const before = tree(dir);
+    const result = runProtect(dir, { probes: true });
+    expect(result.status).toBe('wired');
+    expect(readFileSync(join(dir, 'app.js'), 'utf8')).toContain('  fastify.register(patchstackFastify);');
     const removal = remove(dir);
     expect(removal.manual).toEqual([]);
     expect(tree(dir)).toEqual(before);
@@ -216,6 +243,198 @@ describe('protect --remove', () => {
     const restored = readFileSync(file, 'utf8');
     expect(restored).toContain(`${signature}\n${added}\n  return NextResponse.next();`);
     expect(restored).not.toContain('patchstack');
+  });
+
+  it('gives a React Router app back as it was: the root import and the middleware flag in its config', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', dependencies: { 'react-router': '^7.18.0', '@react-router/node': '^7.18.0' }, devDependencies: { '@react-router/dev': '^7.18.0' } }, null, 2)}\n`,
+      'react-router.config.ts': 'import type { Config } from "@react-router/dev/config";\n\nexport default {\n  ssr: true,\n} satisfies Config;\n',
+      'app/root.tsx': 'import { Outlet } from "react-router";\n\nexport default function Root() {\n  return <Outlet />;\n}\n',
+    }, { typescript: true });
+    const before = tree(dir);
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'react-router.config.ts'), 'utf8')).toContain('v8_middleware: true');
+    expect(readFileSync(join(dir, 'app/root.tsx'), 'utf8')).toContain('patchstackRootMiddleware');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('gives a TanStack Start app back as it was: the server entry protect created goes', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' } }, null, 2)}\n`,
+      'node_modules/@tanstack/react-start/package.json': JSON.stringify({ name: '@tanstack/react-start', exports: { './package.json': './package.json', './server-entry': { import: './server.js' } } }),
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false }).status).toBe('wired');
+    expect(existsSync(join(dir, 'src/server.ts'))).toBe(true);
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('unwraps a TanStack Start server entry the app had', () => {
+    quiet();
+    const entry = "import handler, { createServerEntry } from '@tanstack/react-start/server-entry';\nimport { withErrors } from './errors';\n\nexport default createServerEntry({ fetch: withErrors(handler.fetch.bind(handler)) });\n";
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' } }, null, 2)}\n`,
+      'node_modules/@tanstack/react-start/package.json': JSON.stringify({ name: '@tanstack/react-start', exports: { './package.json': './package.json', './server-entry': { import: './server.js' } } }),
+      'src/server.ts': entry,
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false }).status).toBe('wired');
+    expect(readFileSync(join(dir, 'src/server.ts'), 'utf8')).toContain('protectFetch(withErrors(');
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  describe('vinext on a Cloudflare Worker', () => {
+    const manifest = (deps: Record<string, string>) => `${JSON.stringify({ name: 'site', type: 'module', scripts: { dev: 'vinext dev', build: 'vinext build' }, dependencies: deps, devDependencies: { vinext: '1.1.0', vite: '^8.0.0', '@cloudflare/vite-plugin': '^1.0.0', wrangler: '^4.0.0' } }, null, 2)}\n`;
+
+    it('wraps the Worker entry the config names, not as Next.js, and gives it back', () => {
+      quiet();
+      const worker = [
+        'import handler from "vinext/server/app-router-entry";',
+        '',
+        'const worker = {',
+        '  async fetch(request: Request, env: unknown, ctx: unknown): Promise<Response> {',
+        '    return handler.fetch(request, env, ctx);',
+        '  },',
+        '};',
+        '',
+        'export default worker;',
+        '',
+      ].join('\n');
+      const dir = project({
+        'package.json': manifest({ next: '16.2.6', react: '^19.0.0' }),
+        'next.config.ts': 'export default {};\n',
+        'vite.config.ts': 'import vinext from "vinext";\nimport { cloudflare } from "@cloudflare/vite-plugin";\nimport { defineConfig } from "vite";\nexport default defineConfig({ plugins: [vinext(), cloudflare({ config: { main: "./worker/index.ts" } })] });\n',
+        'worker/index.ts': worker,
+        'app/page.tsx': 'export default function Page() { return null; }\n',
+      }, { typescript: true });
+      const before = tree(dir);
+      expect(runProtect(dir, { probes: false })).toMatchObject({ status: 'wired', adapter: 'vinext' });
+      const wired = readFileSync(join(dir, 'worker/index.ts'), 'utf8');
+      expect(wired).toContain('export default patchstackWorker(worker);');
+      expect(wired).toContain('import { protectFetch } from "../patchstack/guard";');
+      expect(existsSync(join(dir, 'patchstack/guard.ts'))).toBe(true);
+      // Next.js builds nothing here: its config and proxy are left alone.
+      expect(readFileSync(join(dir, 'next.config.ts'), 'utf8')).toBe('export default {};\n');
+      expect(existsSync(join(dir, 'proxy.ts'))).toBe(false);
+      expect(runVerify(dir).wired).toBe(true);
+      runProtect(dir, { probes: false });
+      expect(readFileSync(join(dir, 'worker/index.ts'), 'utf8')).toBe(wired);
+      expect(removeProtection(dir).manual).toEqual([]);
+      expect(tree(dir)).toEqual(before);
+    });
+
+    it('puts an entry in front of vinext\'s own handler, adds the build plugin to a config function, and gives both back', () => {
+      quiet();
+      const config = [
+        "import vinext from 'vinext';",
+        "import { defineConfig } from 'vite';",
+        '',
+        'export default defineConfig(async () => {',
+        "  const { cloudflare } = await import('@cloudflare/vite-plugin');",
+        '  return {',
+        "    plugins: [vinext(), cloudflare({ config: { main: 'vinext/server/fetch-handler' } })],",
+        '  };',
+        '});',
+        '',
+      ].join('\n');
+      const dir = project({
+        'package.json': manifest({ react: '^19.0.0' }),
+        'vite.config.ts': config,
+        'app/page.tsx': 'export default function Page() { return null; }\n',
+      }, { typescript: true });
+      const before = tree(dir);
+      expect(runProtect(dir, { probes: true })).toMatchObject({ status: 'wired', adapter: 'vinext' });
+      const entry = readFileSync(join(dir, 'worker/index.ts'), 'utf8');
+      expect(entry).toContain('import handler from "vinext/server/fetch-handler";');
+      expect(entry).toContain('export * from "vinext/server/fetch-handler";');
+      expect(entry).toContain('fetch: protectFetch(handler.fetch.bind(handler))');
+      const wiredConfig = readFileSync(join(dir, 'vite.config.ts'), 'utf8');
+      expect(wiredConfig).toContain("main: './worker/index.ts'");
+      expect(wiredConfig).toContain('patchstackProbes()');
+      expect(runVerify(dir).wired).toBe(true);
+      expect(remove(dir).manual).toEqual([]);
+      expect(tree(dir)).toEqual(before);
+    });
+  });
+
+  it('wires a TanStack Start app whose Worker entry is the platform\'s through src/start.js, and gives it back', () => {
+    quiet();
+    const start = [
+      'import { createStart } from "@tanstack/react-start";',
+      'import { errorCaptureFunctionMiddleware, errorCaptureRequestMiddleware } from "@/lib/error-capture";',
+      'import { appMiddleware } from "@/lib/app";',
+      '',
+      'export const startInstance = createStart(() => ({',
+      '  requestMiddleware: [errorCaptureRequestMiddleware, appMiddleware],',
+      '  functionMiddleware: [errorCaptureFunctionMiddleware],',
+      '}));',
+      '',
+    ].join('\n');
+    const server = 'import { createStartHandler, defaultStreamHandler } from "@tanstack/react-start/server";\nexport default { fetch: createStartHandler(defaultStreamHandler) };\n';
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' }, devDependencies: { '@cloudflare/vite-plugin': '^1', wrangler: '^4' } }, null, 2)}\n`,
+      'wrangler.jsonc': '{ "name": "app", "main": "src/server.js", "compatibility_flags": ["nodejs_compat"] }\n',
+      'src/server.js': server,
+      'src/start.js': start,
+    }, { typescript: true });
+    const before = tree(dir);
+    expect(runProtect(dir, { probes: false })).toMatchObject({ status: 'wired', adapter: 'tanstack-start-middleware' });
+    const wired = readFileSync(join(dir, 'src/start.js'), 'utf8');
+    expect(wired).toContain('requestMiddleware: [errorCaptureRequestMiddleware, patchstackGuard, appMiddleware]');
+    expect(wired).toContain('import { protectFetch } from "./patchstack/guard";');
+    // The platform's entry is left as it is.
+    expect(readFileSync(join(dir, 'src/server.js'), 'utf8')).toBe(server);
+    expect(runVerify(dir).wired).toBe(true);
+    // A second run changes nothing.
+    runProtect(dir, { probes: false });
+    expect(readFileSync(join(dir, 'src/start.js'), 'utf8')).toBe(wired);
+    const removal = removeProtection(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
+  });
+
+  describe('TanStack Start deployed as a Cloudflare Worker', () => {
+    const VITE = 'import { defineConfig } from "vite";\nimport { cloudflare } from "@cloudflare/vite-plugin";\nimport { tanstackStart } from "@tanstack/react-start/plugin/vite";\nexport default defineConfig({ plugins: [cloudflare({ viteEnvironment: { name: "ssr" } }), tanstackStart()] });\n';
+    const WRANGLER = (main: string) => `{\n\t"name": "app",\n\t"main": "${main}",\n\t"compatibility_flags": ["nodejs_compat"]\n}\n`;
+    const workerApp = (files: Record<string, string> = {}) => project({
+      'package.json': `${JSON.stringify({ name: 'app', type: 'module', dependencies: { '@tanstack/react-start': '^1.168.0' } }, null, 2)}\n`,
+      'node_modules/@tanstack/react-start/package.json': JSON.stringify({ name: '@tanstack/react-start', exports: { './package.json': './package.json', './server-entry': { import: './server.js' } } }),
+      'vite.config.ts': VITE,
+      'wrangler.jsonc': WRANGLER('@tanstack/react-start/server-entry'),
+      ...files,
+    }, { typescript: true });
+
+    it('gives wrangler.jsonc back with the entry protect created', () => {
+      quiet();
+      const dir = workerApp();
+      const before = tree(dir);
+      expect(runProtect(dir, { probes: false }).status).toBe('wired');
+      expect(readFileSync(join(dir, 'wrangler.jsonc'), 'utf8')).toBe(WRANGLER('./src/server.ts'));
+      const removal = removeProtection(dir);
+      expect(removal.manual).toEqual([]);
+      expect(removal.changed).toContain('wrangler.jsonc');
+      expect(tree(dir)).toEqual(before);
+    });
+
+    it('lists the `main` change where the server entry is the app\'s own', () => {
+      quiet();
+      const entry = "import handler, { createServerEntry } from '@tanstack/react-start/server-entry';\nimport { withErrors } from './errors';\n\nexport default createServerEntry({ fetch: withErrors(handler.fetch.bind(handler)) });\n";
+      const dir = workerApp({ 'src/server.ts': entry });
+      expect(runProtect(dir, { probes: false }).status).toBe('wired');
+      expect(readFileSync(join(dir, 'wrangler.jsonc'), 'utf8')).toBe(WRANGLER('./src/server.ts'));
+      const removal = removeProtection(dir);
+      expect(readFileSync(join(dir, 'src/server.ts'), 'utf8')).toBe(entry);
+      expect(readFileSync(join(dir, 'wrangler.jsonc'), 'utf8')).toBe(WRANGLER('./src/server.ts'));
+      expect(removal.manual).toEqual(['wrangler.jsonc: `main` runs src/server.ts; protect set it there in place of `@tanstack/react-start/server-entry`: set it back if that was the Worker\'s entry before']);
+    });
   });
 
   it('gives a Hono TypeScript app back as it was: tsconfig, the guard, and its compiled copy in dist', () => {
@@ -592,5 +811,20 @@ describe('protect --remove', () => {
     writeFileSync(join(dir, 'src/app/rules-count.ts'), 'import rules from "../patchstack.rules.json";\nexport const count = rules.firewall.length;\n');
     removeProtection(dir);
     expect(existsSync(join(dir, 'src/patchstack.rules.json'))).toBe(true);
+  });
+
+  it('gives a Dockerfile back as it was', () => {
+    quiet();
+    const dir = project({
+      'package.json': `${JSON.stringify({ name: 'api', dependencies: { express: '^5.0.0' }, scripts: { start: 'node server.js' } }, null, 2)}\n`,
+      'server.js': "const express = require('express');\nconst app = express();\napp.use(express.json());\napp.listen(3000);\n",
+      Dockerfile: 'FROM node:22 AS build\nWORKDIR /app\nCOPY . .\nRUN npm ci\n\nFROM node:22-slim\nWORKDIR /app\nCOPY package*.json ./\nRUN npm ci --omit=dev --ignore-scripts\nCOPY --from=build /app/server.js ./\nCMD ["node", "server.js"]\n',
+    });
+    const before = tree(dir);
+    runProtect(dir, { probes: true });
+    expect(readFileSync(join(dir, 'Dockerfile'), 'utf8')).toContain('probes instrument');
+    const removal = remove(dir);
+    expect(removal.manual).toEqual([]);
+    expect(tree(dir)).toEqual(before);
   });
 });

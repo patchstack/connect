@@ -321,6 +321,13 @@ describe('classifyArchitecture: a single-page app a bundler builds', () => {
     expect(classifyArchitecture(cwd).requestPath).toBe('server');
   });
 
+  it('has its request path elsewhere when only a builder platform\'s Deno functions folder serves', () => {
+    write('base44/functions/greet/entry.ts', 'Deno.serve(async (req) => new Response(await req.text()));\n');
+    const verdict = classifyArchitecture(cwd);
+    expect(verdict.requestPath).toBe('elsewhere');
+    expect(verdict.separate).toEqual(['base44/functions']);
+  });
+
   it('runs only a client bundler: the build steps and the deployment scripts', () => {
     expect(scriptsOnlyBuildClient({ build: 'vite build', dev: 'vite', lint: 'eslint .' })).toBe(true);
     // A client bundler whose root or config the shell expands is still that bundler's build or preview;

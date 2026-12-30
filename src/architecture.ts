@@ -7,6 +7,7 @@ import {
   clientOnlyBundle,
   CONDITIONAL_SERVER_DEPENDENCIES,
   nodeHttpServerEntries,
+  noSourceTakesRequests,
   PLAIN_HTML_LABEL,
   plainHtmlSite,
   SERVER_DEPENDENCIES,
@@ -75,9 +76,9 @@ interface Manifest {
  * Function directories deployed apart from the project's build, on a runtime of their own. Supabase edge
  * functions run on Deno: the Supabase CLI deploys each from its own source and imports (`npm:`, `jsr:`,
  * URLs), never from this build's output or its node_modules, so a guard or probes added to the build do
- * not reach them.
+ * not reach them. A builder platform's functions folder (`PLATFORM_FUNCTIONS_DIR`) is deployed on Deno the same way.
  */
-const SEPARATE_RUNTIME_SHAPES = new Set(['supabase-functions']);
+const SEPARATE_RUNTIME_SHAPES = new Set(['supabase-functions', 'platform-functions']);
 
 /** What may stand before a script's command: a package runner, its flags, an environment assignment. */
 const SCRIPT_RUNNER = /^(?:npx|pnpx|bunx|pnpm|yarn|bun|npm|node|exec|run|x|dlx|cross-env|--yes|-y|--|[A-Za-z_][A-Za-z0-9_]*=\S*)$/;
@@ -451,6 +452,15 @@ export function serverSigns(cwd: string): string[] {
   } catch {
     return ['the project could not be read'];
   }
+}
+
+/**
+ * Whether nothing in the project takes HTTP requests: no server sign, and every source file read with none
+ * that serves or exports a request handler (a queue worker, a script). A request guard has nothing to
+ * screen there.
+ */
+export function noRequestEntry(cwd: string): boolean {
+  return serverSigns(cwd).length === 0 && noSourceTakesRequests(cwd);
 }
 
 export function classifyArchitecture(cwd: string): ArchitectureVerdict {

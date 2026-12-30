@@ -34,20 +34,31 @@ export interface RuntimeCheckOptions {
   timeoutMs?: number;
   settleMs?: number;
   platform?: string;
+  /** A log line to wait for, after one plain request where it has not appeared (see `ProbeOptions`). */
+  awaitOutput?: RegExp;
 }
+
+/** The probe self-test's line in the app's log, which `probeProof` reads. */
+export const SELF_TEST_LINE = /\[patchstack\] probe self-test: [a-z_]+\b/;
 
 /** What `--check --runtime` says in a Next.js app, whose server it cannot start as one process. */
 export const NEXT_RUNTIME_NOTE =
   'not available for Next.js, whose server this cannot start as one process. Check the running app instead: build and start it (for example `npm run build && npm start`), then run `npx @patchstack/connect protect --check --runtime-url http://localhost:3000`.';
 
-function nextApp(cwd: string): boolean {
+function dependsOn(cwd: string, name: string): boolean {
   try {
     const manifest = JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { dependencies?: Record<string, unknown>; devDependencies?: Record<string, unknown> };
-    return manifest.dependencies?.next !== undefined || manifest.devDependencies?.next !== undefined;
+    return manifest.dependencies?.[name] !== undefined || manifest.devDependencies?.[name] !== undefined;
   } catch {
     return false;
   }
 }
+
+const nextApp = (cwd: string): boolean => dependsOn(cwd, 'next');
+
+/** Why an Astro app's answer without the sentinel is not a failure. */
+export const ASTRO_PRERENDERED_NOTE =
+  'an Astro app serves a prerendered page as a static file, which never reaches the middleware, and the guard logged nothing: check a route rendered on demand on the running app (`npx @patchstack/connect protect --check --runtime-url http://localhost:4321/<route>`)';
 
 export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions = {}): Promise<RuntimeCheckReport> {
   const entry = resolveEntry(cwd);
@@ -65,9 +76,19 @@ export async function runRuntimeCheck(cwd: string, options: RuntimeCheckOptions 
     timeoutMs: options.timeoutMs,
     settleMs: options.settleMs,
     platform: options.platform,
+    awaitOutput: options.awaitOutput,
   });
 
-  return { ...result, entry: { file: relative(cwd, entry.file).replace(/\\/g, '/'), from: entry.from } };
+  const launched = { file: relative(cwd, entry.file).replace(/\\/g, '/'), from: entry.from };
+  // Astro serves a prerendered `/` before its middleware runs. Where the guard logged nothing, the request
+  // did not reach it: that answers nothing about the routes rendered on demand.
+  if (result.outcome === 'not-traversed' && !SELF_TEST_LINE.test(result.output) && dependsOn(cwd, 'astro')) {
+    const listeners = result.listeners.map((listener): ListenerResult => listener.outcome === 'answered-without-sentinel'
+      ? { ...listener, outcome: 'unreachable', detail: 'answered from a prerendered page, before the middleware' }
+      : listener);
+    return { ...result, outcome: 'unavailable', reason: ASTRO_PRERENDERED_NOTE, listeners, entry: launched };
+  }
+  return { ...result, entry: launched };
 }
 
 /**
@@ -81,6 +102,23 @@ export function runtimeExitCode(report: RuntimeCheckReport): 0 | 1 | 2 {
   if (report.outcome === 'proven' || report.notApplicable !== undefined) return 0;
 
   return report.outcome === 'not-traversed' ? 1 : 2;
+}
+
+/** Under `--strict`: a probe self-test the started app logged that is not `working` fails the check. */
+export function selfTestFailsStrict(output: string): boolean {
+  const { selfTest } = probeProof(output);
+  return selfTest !== null && selfTest !== 'working';
+}
+
+/**
+ * What the started app's guard said about its dormant probes, read from its log: the probe self-test's
+ * result and how many instrumented packages are stale. Null for either the app did not print.
+ */
+export function probeProof(output: string): { selfTest: string | null; stale: number | null; preloaded: number | null } {
+  const selfTest = /\[patchstack\] probe self-test: ([a-z_]+)\b/.exec(output)?.[1] ?? null;
+  const stale = /\[patchstack\] probes stale: (\d+) package/.exec(output)?.[1];
+  const preloaded = /\[patchstack\] probes: (\d+) packages? loaded before the guard/.exec(output)?.[1];
+  return { selfTest, stale: stale === undefined ? null : Number(stale), preloaded: preloaded === undefined ? null : Number(preloaded) };
 }
 
 /** The lines the CLI prints. Kept here so what the command says is covered by tests. */
@@ -112,6 +150,20 @@ export function formatRuntimeCheck(report: RuntimeCheckReport): string[] {
     // is the kind of line people learn to scroll past.
     lines.push(`? runtime traversal could not be established — ${report.reason ?? 'no reason given'}`);
     lines.push('  This is not a failure. The structural checks above still stand on their own.');
+  }
+
+  // The probe self-test runs as the guard starts; it says nothing where the guard did not start, or
+  // where probes are off.
+  const proof = probeProof(report.output);
+  if (proof.selfTest !== null) {
+    const mark = proof.selfTest === 'working' ? '✓' : '✗';
+    lines.push(`probe self-test: ${proof.selfTest} ${mark}`);
+  }
+  if (proof.preloaded !== null && proof.preloaded > 0) {
+    lines.push(`probes preloaded: ${proof.preloaded} package${proof.preloaded === 1 ? '' : 's'} loaded before the guard without probes (an ES module entry's static imports); run \`probes instrument\` after install, or start with \`node --import @patchstack/connect/probes/register\` ✗`);
+  }
+  if (proof.stale !== null && proof.stale > 0) {
+    lines.push(`probes stale: ${proof.stale} package${proof.stale === 1 ? '' : 's'} changed or added since \`probes instrument\` ran ✗`);
   }
 
   if (report.outcome !== 'proven' && report.output.trim() !== '') {

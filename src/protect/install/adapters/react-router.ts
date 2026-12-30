@@ -16,6 +16,7 @@ import { matchesGuardTemplate } from '../template-match.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
+import { recordConfigEdit } from '../remove.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 
 const TEMPLATE = 'react-router-guard.server.ts';
@@ -125,9 +126,13 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   // need it (v8 has it on by default); report the one line to add when the config cannot be edited blind.
   const flag = middlewareFlagFor(cwd);
   if (flag !== null) {
+    const configBefore = reactRouterConfigFile(cwd);
+    const before = configBefore !== null ? read(join(cwd, configBefore)) : null;
     const outcome = ensureMiddlewareFlagEnabled(cwd, flag);
     const configRel = reactRouterConfigFile(cwd);
     if (outcome === 'enabled' && configRel !== null) {
+      // Recorded beside the guard, so `protect --remove` turns it off again while it is as protect wrote it.
+      if (before !== null) recordConfigEdit(cwd, dirname(guardRel(rootRel)), configRel, before, read(join(cwd, configRel)));
       changed.push(configRel);
       log(`enabled React Router middleware (future.${flag}) in ${configRel}; without it the guard is wired but never runs.`);
     } else if (outcome === 'no-config') {

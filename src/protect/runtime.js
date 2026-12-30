@@ -23,12 +23,14 @@ import { matchValue, walkLeaves, safeRegExp, jwtClaimSpans } from './engine/engi
 import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
-import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { drainAfterResponse, evaluateNodeRequest, fromNodeRequest, readRequestBody, shapeNodeRequest, unsupportedCharset } from './engine/node.js';
+import { evaluateFetchRequest, fromFetchRequest, malformedMultipartResponse } from './engine/fetch.js';
+import { drainAfterResponse, evaluateNodeRequest, fromNodeRequest, malformedMultipart, readRequestBody, shapeNodeRequest, unsupportedCharset } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
-import { installEgressGuard } from './egress.js';
+import { credentialHeaderNames, installEgressGuard } from './egress.js';
+import { parseCredentialOrigins } from './credential-origins.js';
 import { serviceFetch } from './unscreened-fetch.js';
+import { outsideRender } from './outside-render.js';
 import { DEFAULT_RESPONSE_RULES, DEFAULT_EGRESS_RULES } from './defaults.js';
 import { renderBlockPage } from './block-page.js';
 // Rule lifecycle (source / tiered store / refresh) lives in ./rules/ — this file stays focused on
@@ -50,7 +52,9 @@ import { activationResponse, ACTIVATION_HEADER } from './activation.js';
 import { requestRefresh, SYNC_HEADER } from './rules/request-refresh.js';
 import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
-import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
+import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
+import { startStalenessCheck } from './probes/staleness.js';
+import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probeCanaryRegistered, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
 import { refuseResponse } from './probes/refuse.js';
@@ -739,11 +743,20 @@ export async function createProtection(options = {}) {
     }
   };
   await installSeam();
-  // Instrumented code that loaded after this guard was built (a route imported lazily, a worker that
-  // requires its dependencies on first use) links probes at the next refresh, with the rules held so far.
+  // Instrumented code that loaded after this guard was built (a route imported lazily, a Worker that
+  // loads a dependency with its route) links probes on the next request, or the next refresh, whichever
+  // comes first, with the rules held so far.
+  //
+  // Where the guard holds probe rules and the app instruments its dependencies (the self-test's canary
+  // carries a probe), or runs off Node (a Worker, an edge function: only a build puts probes there), it
+  // links as soon as it holds them, before any request: a dependency that loads with the first request's
+  // route is probed in that request, which runs as a probe request from its start.
+  const heldProbeRules = () => Array.isArray(appliedBundle?.probes) && appliedBundle.probes.length > 0 && appliedBundle.probes_off !== true;
+  const offNode = () => typeof globalThis.process?.versions?.node !== 'string' || globalThis.navigator?.userAgent === 'Cloudflare-Workers';
+  const linkReady = () => instrumentedCodePresent() || (!probesSwitchedOff() && heldProbeRules() && (probeCanaryRegistered() || offNode()));
   const linkAwaitedProbes = async () => {
     if (!probesAwaited || probes || refreshStopped) return;
-    if (!instrumentedCodePresent()) return;
+    if (!linkReady()) return;
     probesAwaited = false;
     if (linkedProbeOwners() > 0) {
       // Another protection in this process runs probe rules: this one stops claiming and holding them, and
@@ -762,8 +775,14 @@ export async function createProtection(options = {}) {
     await loadSiteMerge();
     if (probes || refreshStopped) return;
     probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
+    // The probe rules of the bundle held so far apply now, not at the next refresh.
+    applyBundle(appliedBundle);
     await installSeam();
   };
+  // Run before a request is screened: null unless instrumented code has loaded since the guard was built.
+  const linkOnRequest = () => (probesAwaited && !probes && !refreshStopped && linkReady()
+    ? linkAwaitedProbes().catch((err) => notify(onError, err, 'onError'))
+    : null);
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
   // on the platform, and nothing on the platform shows that it did.
   const warnedModeOverrides = new Set();
@@ -901,6 +920,8 @@ export async function createProtection(options = {}) {
   };
 
   applyBundle(bundle);
+  await linkAwaitedProbes();
+  if (options.probes !== false) runProbeSelfTest();
   // Where instrumented code loaded with probe rules switched off, nothing links them: said here instead.
   if (probesSwitchedOff() && instrumentedCodeRegistered() && await loadProbeRuntime().then(() => true, () => false)) announceProbes();
 
@@ -1265,12 +1286,23 @@ export async function createProtection(options = {}) {
   const screenFetchRequest = async (request, hostArgs = []) => {
     let result;
     let shaped;
+    // What runs before the screen (the activation answer, a due rule refresh) failing is reported, and the
+    // request is screened all the same.
     try {
+      await linkOnRequest();
       const activated = await answerActivation(request);
       if (activated) return {blocked:activated, client:undefined};
+    } catch (err) {
+      notify(onError, err, 'onError');
+    }
+    try {
       const refresh = requestRefresher?.check(Boolean(request?.headers?.get?.(SYNC_HEADER)));
       if (refresh?.wait) await refresh.promise;
       else if (refresh) hostWaitUntil(request, hostArgs)?.(refresh.promise);
+    } catch (err) {
+      notify(onError, err, 'onError');
+    }
+    try {
       await noteLive(request);
       shaped = await fromFetchRequest(request, {
         peer: peerOf(request, hostArgs),
@@ -1287,6 +1319,8 @@ export async function createProtection(options = {}) {
           ...(shaped._bodyEncoding ? { encoding: shaped._bodyEncoding } : {}),
         });
       }
+      if (shaped?._bodyCharset) recordSkip('request', 'body-charset', { charset: shaped._bodyCharset });
+      if (shaped?._multipartHeaders) recordSkip('request', 'multipart-headers');
       result = evaluateFetchRequest(engine, shaped);
       recordEvaluationSkips(result);
     } catch (err) {
@@ -1298,7 +1332,16 @@ export async function createProtection(options = {}) {
       'request',
       result,
       () => blockResponse(result, request),
-      () => null,
+      // A JSON, form or text body in a charset the guard does not read, sent to Next.js: a Pages Router API
+      // route reads it in that charset, and the guard cannot tell which route a request ends at (a rewrite,
+      // a basePath or a locale changes the path after it). Refused when blocking; elsewhere a Fetch handler
+      // reads the body as UTF-8, which was screened, and the skip is only reported.
+      () => {
+        if (mode !== 'block') return null;
+        if (shaped?._bodyCharset && isNextRequest(request) && PARSED_AS_TEXT.test(shaped.headers?.['content-type'] ?? '')) return unsupportedCharsetResponse();
+        // A multipart body whose part headers the parsers could read differently: refused when blocking.
+        return shaped?._multipartHeaders ? malformedMultipartResponse() : null;
+      },
       () => requestMeta(shaped, request),
     );
 
@@ -1706,8 +1749,11 @@ export async function createProtection(options = {}) {
       }
     }
 
-    // Everything else the application can observe answers as it would once a head had been sent.
-    Object.defineProperty(res, 'headersSent', {
+    // Everything else the application can observe answers as it would once a head had been sent. Not where
+    // the response defines the flag as its own and fixed (an adapter's response object): that one keeps
+    // answering for the real head, and the header operations below still refuse while one is held.
+    const ownSent = Object.getOwnPropertyDescriptor(res, 'headersSent');
+    if (!ownSent || ownSent.configurable) Object.defineProperty(res, 'headersSent', {
       configurable: true,
       enumerable: true,
       get: () => pendingHead !== null || reallySent(),
@@ -2191,6 +2237,11 @@ export async function createProtection(options = {}) {
     ...runtimeStatus(), manifestChecksum: options.manifestChecksum ?? null,
   }));
   const withRequestSync = handler => (req, res, next) => {
+    const linking = linkOnRequest();
+    if (linking) {
+      linking.then(() => withRequestSync(handler)(req, res, next));
+      return;
+    }
     const screen = () => {
       const refresh = requestRefresher?.check(Boolean(req.headers?.[SYNC_HEADER]));
       if (refresh?.wait) refresh.promise.then(() => handler(req, res, next)).catch(next);
@@ -2475,8 +2526,9 @@ export async function createProtection(options = {}) {
         // content-encoded body is decoded first, the cap counting decoded bytes.
         readRequestBody(req, maxBytes, (err, read) => {
           if (err) {
+            // The body could not be read: the rest of the request is screened without it.
             notify(onError, err, 'onError');
-            probeRequest(req.method, req.originalUrl || req.url, next, res, false, null, req);
+            screenNodeRequest(req, res, next, '', undefined, true);
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
@@ -2500,6 +2552,7 @@ export async function createProtection(options = {}) {
             ? shapeNodeRequest(req, read, { trustedProxy: options.trustedProxy })
             : fromNodeRequest(req, body, { trustedProxy: options.trustedProxy });
           if (parsedBody !== undefined && parsedBody !== null) shaped.body = parsedBody;
+          if (shaped?._multipartHeaders) recordSkip('request', 'multipart-headers');
           result = evaluateNodeRequest(engine, shaped, { inspectBody, passOver: alreadyReportedFor(req) });
           recordEvaluationSkips(result);
         } catch (err) {
@@ -2528,6 +2581,11 @@ export async function createProtection(options = {}) {
             if (read?.unreadCharset && mode === 'block') {
               if (typeof req.resume === 'function') req.resume();
               return unsupportedCharset(res);
+            }
+            // So is a multipart body whose part headers the parsers could read differently.
+            if (shaped?._multipartHeaders && mode === 'block') {
+              if (typeof req.resume === 'function') req.resume();
+              return malformedMultipart(res);
             }
             // This guard consumed the request stream to screen it; re-expose the parsed
             // body so a downstream handler (without its own body-parser) can read it. A body cut off at
@@ -2592,7 +2650,16 @@ export async function createProtection(options = {}) {
   if (egressOff) {
     // Nothing is installed.
   } else if (options.egress) {
-    protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
+    // The outbound guard failing to install leaves the request screen in place: a protection that failed
+    // here would leave the guard templates passing every request through unscreened. A configuration it
+    // refuses still fails the protection, before anything is installed.
+    credentialHeaderNames(options.redirectSensitiveHeaders);
+    parseCredentialOrigins(options.egressCredentialOrigins);
+    try {
+      protection.uninstallEgress = await installEgressGuard(egressGuardOptions());
+    } catch (err) {
+      notify(onError, new Error(`Patchstack: outbound calls are not screened, the outbound guard could not be installed (${err?.message ?? err})`), 'onError');
+    }
   } else if (options.egress === undefined) {
     let installing = null;
     let uninstall = null;
@@ -2681,7 +2748,11 @@ export async function createProtection(options = {}) {
   // only the one due request per interval (single-flight), and a warm host returns well under it.
   const requestBudget = Number.isFinite(options.requestRefreshTimeoutMs) ? Math.max(50, Math.min(options.requestRefreshTimeoutMs, 3000)) : 2500;
   let activeRefresh = null;
-  const performRefresh = async (fromRequest = false) => {
+  // Which refresh is the current one. One the settle bound below gave up on can still finish later; it
+  // must not apply or store what it read, or it would put back rules older than a refresh started since.
+  let refreshGeneration = 0;
+  const performRefresh = async (fromRequest = false, generation = refreshGeneration) => {
+    const superseded = () => generation !== refreshGeneration;
     if (refreshStopped) return {ok:false};
     if (reporter && !fromRequest) {
       try {
@@ -2701,8 +2772,9 @@ export async function createProtection(options = {}) {
       pulseAuth: rulesAuth,
       egress: !egressOff,
       detectionState: declaredState,
+      superseded,
     });
-    if (refreshStopped) return {ok:false};
+    if (refreshStopped || superseded()) return {ok:false};
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
     rulesFetchedAt = typeof next.fetchedAt === 'number' ? next.fetchedAt : null;
@@ -2710,6 +2782,7 @@ export async function createProtection(options = {}) {
     mode = resolveMode(options, next);
     noteModeOverride(next);
     applyBundle(next);
+    await linkAwaitedProbes();
     noteRuleSource(next.source);
     if (next.source?.ok !== false) recovery?.stop();
     // Recomputed from the origin this refresh resolved. Within one process the reachable changes are a
@@ -2730,9 +2803,21 @@ export async function createProtection(options = {}) {
     if (!fromRequest) requestRefresher?.note(next.source?.ok !== false);
     return next.source ?? { ok: true };
   };
+  // How long one refresh may hold the single flight. Its fetches have their own timeouts, but a fetch a
+  // framework holds open ignores them, and a refresh that never settled would stop every later one: no new
+  // rules and no switch-off for the life of the process.
+  const refreshSettleMs = Math.max(60_000, 2 * (Number(options.refreshTimeoutMs) > 0 ? Number(options.refreshTimeoutMs) : 30_000));
   const runRefreshTick = (fromRequest = false) => {
     if (activeRefresh) return fromRequest ? activeRefresh : activeRefresh.catch(() => {}).then(() => runRefreshTick());
-    activeRefresh = performRefresh(fromRequest).finally(() => { activeRefresh = null; });
+    // From outside any render this one started in: Next.js holds a fetch made inside a prerender open.
+    const generation = ++refreshGeneration;
+    const work = outsideRender(() => performRefresh(fromRequest, generation));
+    let timer;
+    const expired = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false }), refreshSettleMs);
+      timer?.unref?.();
+    });
+    activeRefresh = Promise.race([work, expired]).finally(() => { clearTimeout(timer); activeRefresh = null; });
     return activeRefresh;
   };
 
@@ -2853,6 +2938,22 @@ function headersSentError(verb) {
  * Resolve runtime enforcement mode.
  * Precedence: PATCHSTACK_MODE env > Patchstack for JavaScript `enforcement` on the rules bundle > options.mode > dry-run.
  */
+// The bodies Next.js's API routes parse as text in their declared charset: JSON, forms and text.
+const PARSED_AS_TEXT = /^\s*(?:application\/(?:[\w.+-]*\+)?json|application\/x-www-form-urlencoded|text\/[\w.+-]+)\s*(?:;|$)/i;
+
+/** Whether `request` is a Next.js request (a `NextRequest`, which carries `nextUrl`). */
+function isNextRequest(request) {
+  return typeof request === 'object' && request !== null && 'nextUrl' in request;
+}
+
+/** The answer to a request whose body is in a charset the guard does not read. */
+function unsupportedCharsetResponse() {
+  return new Response(JSON.stringify({ error: 'Unsupported charset', message: 'The request body charset is not supported.' }), {
+    status: 415,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
 function resolveMode(options, bundle) {
   const env = typeof process !== 'undefined' ? process.env?.PATCHSTACK_MODE : undefined;
   if (env === 'block' || env === 'dry-run') return env;
@@ -3973,15 +4074,27 @@ const BLOCK_MESSAGE = 'This request has been blocked by Patchstack.';
 const PROBES_ANNOUNCED = Symbol.for('@patchstack/connect.probesAnnounced');
 
 /**
+ * Whether this process is a framework's production build, which renders pages before the build's
+ * `probes instrument` step has run: a Next.js build, or `astro build` (its prerendering runs the
+ * middleware).
+ */
+function inFrameworkBuild() {
+  const proc = globalThis.process;
+  if (proc?.env?.NEXT_PHASE === 'phase-production-build') return true;
+  const argv = Array.isArray(proc?.argv) ? proc.argv : [];
+  return /[\\/]astro(?:\.m?js)?$/.test(String(argv[1] ?? '')) && argv.slice(2).includes('build');
+}
+
+/**
  * One line in the app's log, once per process, the first time probe rules are active on instrumented code
  * that has loaded, or where instrumented code has loaded with probe rules switched off: either is
  * otherwise visible nowhere in the app. Nothing where no instrumented code has loaded, and nothing during a
- * Next.js build.
+ * Next.js or Astro build.
  */
 function announceProbes() {
   const g = globalThis;
   if (g[PROBES_ANNOUNCED]) return;
-  if (typeof process !== 'undefined' && process.env?.NEXT_PHASE === 'phase-production-build') return;
+  if (inFrameworkBuild()) return;
   let status;
   try {
     status = probeRuntime({ load: false })?.status() ?? null;
@@ -4005,6 +4118,46 @@ function announceProbes() {
     // A global scope that takes no new property says it each time a guard is created: still rare.
   }
   console.info(`[patchstack] probe rules active (${modules} instrumented module${modules === 1 ? '' : 's'})`);
+}
+
+const SELF_TEST_NOTES = {
+  working: 'dormant probes in dependency code can fire',
+  partial: 'dormant probes can fire, but packages loaded before the guard, or targeted by probe rules, have none (see the `probes:` line)',
+  not_instrumented: "no dormant probes in this app's dependency code: run the install or build step `protect` added, or `npx @patchstack/connect probes instrument`",
+  hooks_missing: 'dependency code carries probes, but they cannot reach the probe runtime in this process',
+};
+
+/**
+ * The probe self-test, once per Node process, with one line in the app's log, then the check for
+ * dependency code installed since `probes instrument` ran, with a line where it found any. Not during a
+ * Next.js or Astro build, and not off Node.
+ */
+function runProbeSelfTest() {
+  // Through `globalThis`: Next.js reports a bare `process.versions` in code its Edge bundle includes.
+  const proc = globalThis.process;
+  if (typeof proc?.versions?.node !== 'string') return;
+  if (inFrameworkBuild() || recordedSelfTest() !== null) return;
+  let result = probeSelfTest();
+  // The guard's load-time hooks count the packages that loaded before them, with no probes.
+  const countPreloaded = globalThis[Symbol.for('@patchstack/connect.countProbesPreloaded')];
+  if (result === 'working' && typeof countPreloaded === 'function' && countPreloaded() > 0) result = 'partial';
+  // And those the probe rules target that loaded without probes.
+  if (result === 'working' && globalThis[Symbol.for('@patchstack/connect.unprobedRulePackages')] > 0) result = 'partial';
+  // And the code that serves requests, where it runs from a bundle the canary is not in.
+  const bundle = result === 'working' ? uninstrumentedEntryBundle() : null;
+  if (bundle !== null) result = 'partial';
+  if (!recordSelfTest(result)) return;
+  console.info(`[patchstack] probe self-test: ${result} (${bundle === null ? SELF_TEST_NOTES[result] : `the start entry ${bundle} bundles dependency code with no probes: build it with the Connect build plugin, or run \`probes instrument\` before the bundler`})`);
+  // The guard's load-time hooks instrument dependencies as they load: nothing on disk is stale for them.
+  if (globalThis[Symbol.for('@patchstack/connect.probeHooksInstalled')] === true) return;
+  startStalenessCheck(typeof proc.cwd === 'function' ? proc.cwd() : undefined).then((found) => {
+    const count = found === null ? 0 : found.stale + found.missing;
+    if (count === 0) return;
+    console.warn(
+      `[patchstack] probes stale: ${count} package${count === 1 ? '' : 's'} changed or added since \`probes instrument\` ran (${found.names.join(', ')}${count > found.names.length ? ', …' : ''}); ` +
+        'probe rules do not reach them until the install or build step runs again, or `npx @patchstack/connect probes instrument`',
+    );
+  }, () => {});
 }
 
 /** The answer to a request a probe rule blocked, with no detail. */
