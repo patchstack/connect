@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { createProtection, type Protection } from '@patchstack/connect/protect';
 import { readHostedDeployment } from './deployment-metadata.js';
@@ -34,8 +35,21 @@ if (probes) {
   for (const problem of settings.problems) console.warn(`[patchstack] dormant probes: ${problem}`);
   const hooks = installProbeHooks({ include: settings.include, exclude: settings.exclude, returnProbes: settings.returnProbes, patchSites: settings.patchSites });
   if (!hooks.installed) console.warn(`[patchstack] dormant probes are not installed: ${hooks.reason}`);
-  // Every request and upgrade runs as a probe request, whatever framework serves it.
-  else (await import('./probes/next-server.js')).installNodeServerSeam();
+  else {
+    // Every request and upgrade runs as a probe request, whatever framework serves it.
+    (await import('./probes/next-server.js')).installNodeServerSeam();
+    // The self-test's canary loaded with Connect above, before the hooks: load it again through them, so
+    // the self-test calls a copy that carries a probe as the dependencies loading from now on do.
+    try {
+      const load = createRequire(import.meta.url);
+      const file = load.resolve('@patchstack/connect/probe-canary');
+      delete load.cache[file];
+      const fn = (load(file) as { patchstackProbeCanary?: unknown }).patchstackProbeCanary;
+      if (typeof fn === 'function') Object.defineProperty(globalThis, Symbol.for('@patchstack/connect.probeCanary'), { value: fn, configurable: true });
+    } catch {
+      // The self-test calls the canary Connect loaded.
+    }
+  }
 }
 
 const deploymentFile = process.env.PATCHSTACK_DEPLOYMENT_FILE;
