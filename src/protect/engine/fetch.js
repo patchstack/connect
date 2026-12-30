@@ -14,6 +14,7 @@ import { appendOwn, setOwn } from './own.js';
 import { MULTIPART_PARTS, REQUEST_TARGET, requestField } from './normalizer.js';
 import { decodeRequestBody, requestCodings } from './content-encoding.js';
 import { bodyReadings } from './charset.js';
+import { formPairs } from './urlencoded.js';
 import { base64Bytes, decodeInPartCharset, legacyParameter, otherDecoder, ownPartCharset, readPartHeaders } from './multipart.js';
 
 // Cap how much request body we buffer for inspection. A larger body is left UNSCANNED
@@ -270,7 +271,7 @@ export function parseBody(rawBody, contentType, { partCharsets = false } = {}) {
       const boundaries = multipartBoundaries(contentType);
       if (boundaries.length > 0) parsed = { ...parseMultipartReadings(rawBody, boundaries, partCharsets), parts: partHeadersRecord(rawBody, boundaries) };
     } else {
-      for (const [k, v] of new URLSearchParams(rawBody)) appendOwn(parsed.body, k, v);
+      for (const [k, v] of formPairs(rawBody)) appendOwn(parsed.body, k, v);
     }
     // A handler that reads the body as JSON whatever its declared type still gets these fields, so
     // they are screened alongside whatever the declared format yielded.

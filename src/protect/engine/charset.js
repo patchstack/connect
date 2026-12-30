@@ -1,6 +1,7 @@
 // A request body read in the charset its Content-Type declares, as the body parsers read it. Express's
 // parsers decode through iconv-lite in the declared charset, so a body screened as UTF-8 alone is not
 // the text the application parses. Runs on Node and on the edge: TextDecoder only, no Buffer.
+import { formPairs, formText } from './urlencoded.js';
 
 /**
  * Every `charset` parameter value of a Content-Type value, in order, parsed the way the `content-type`
@@ -222,14 +223,13 @@ export function bodyReadings(bytes, utf8Text, contentType) {
 // with `interpretNumericEntities`; null when no value holds one.
 function withCharacterReferences(text) {
   if (!text.includes('#')) return null;
-  const out = new URLSearchParams();
   let changed = false;
-  for (const [key, value] of new URLSearchParams(text)) {
+  const pairs = formPairs(text).map(([key, value]) => {
     const read = value.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(parseInt(code, 10)));
     if (read !== value) changed = true;
-    out.append(key, read);
-  }
-  return changed ? out.toString() : null;
+    return [key, read];
+  });
+  return changed ? formText(pairs) : null;
 }
 
 // The bytes as latin1, one character per byte. TextDecoder's `latin1` is windows-1252, which reads
