@@ -258,8 +258,8 @@ jobs:
 
       # Before the tests. Several of them only run once `dist/` exists — the edge export-resolution and
       # edge-safe checks among them — and in the other order they skip, which is indistinguishable from
-      # passing. Two dist-dependent checks are rerun explicitly below with a flag that refuses to skip;
-      # the rest rely on this ordering, so it is the ordering that has to be right.
+      # passing. Three files refuse to skip, by the flags on the test step; the rest rely on this ordering,
+      # so it is the ordering that has to be right.
       - name: Build
         run: npm run build
 
@@ -608,6 +608,7 @@ jobs:
       - next-consumers
       - tanstack-consumer
       - fastify-startup
+      - setup-consumer
       - nuxt-consumer
       - vite-framework-consumers
     runs-on: ubuntu-latest
