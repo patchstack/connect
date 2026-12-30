@@ -64,7 +64,7 @@ import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 export const INSTRUMENTED_HEADER = ['/*patchstack', 'instrumented*/'].join(':');
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 13;
+export const TRANSFORM_VERSION = 14;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -124,6 +124,8 @@ export interface ArrowWrap {
   params: number;
   length: number;
   rest: boolean;
+  /** The arrow is async, so its wrapper is. */
+  async: boolean;
 }
 
 /** How a function's entry check passes the call. */
@@ -489,7 +491,7 @@ export function checkPlan(
     }
     if (site.wrap !== undefined) {
       const w = site.wrap;
-      if (!w || !Number.isSafeInteger(w.params) || !Number.isSafeInteger(w.length) || typeof w.rest !== 'boolean') return 'bad wrapper';
+      if (!w || !Number.isSafeInteger(w.params) || !Number.isSafeInteger(w.length) || typeof w.rest !== 'boolean' || typeof w.async !== 'boolean') return 'bad wrapper';
       if (w.params < 1 || w.params > MAX_WRAP_PARAMS || w.length < 0 || w.length > w.params || (w.rest && w.length === w.params)) return 'bad wrapper';
     }
   }
@@ -584,7 +586,9 @@ function opText(plan: ProbePlan, kind: Op, k: number): string {
     case Op.ReturnClose:
       return `),__psf?__psf.r(__psv,${self}):__psv)`;
     case Op.WrapOpen:
-      return `(${wrapperNames(site.wrap!, true)})=>(`;
+      // The wrapper of an async arrow is async too: libraries tell the two apart (async's `map` waits for a
+      // callback from a function that is not), and `await` hands on the value or the rejection.
+      return site.wrap!.async ? `async (${wrapperNames(site.wrap!, true)})=>await (` : `(${wrapperNames(site.wrap!, true)})=>(`;
     case Op.WrapClose:
       return `)(${wrapperNames(site.wrap!, false)})`;
   }
@@ -1675,7 +1679,7 @@ class Planner {
     const parameters = this.passedParameters(fn);
     let length = parameters.findIndex((p) => p.initializer !== undefined || p.dotDotDotToken !== undefined);
     if (length === -1) length = parameters.length;
-    return { params: parameters.length, length, rest: parameters[parameters.length - 1]?.dotDotDotToken !== undefined };
+    return { params: parameters.length, length, rest: parameters[parameters.length - 1]?.dotDotDotToken !== undefined, async: isAsyncFunction(this.ts, fn) };
   }
 
   /** The parameters by name, for a patch's new values: `void 0` for one that cannot be assigned. */
