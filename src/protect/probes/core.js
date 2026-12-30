@@ -55,6 +55,20 @@ export function instrumentedCodeRegistered() {
 }
 
 /**
+ * Whether the probe self-test's canary has registered with a probe: the app instruments its dependencies
+ * (a build plugin, the load-time hooks, `probes instrument`), whether or not any of them has loaded yet.
+ * Reads the registry without creating it.
+ */
+export function probeCanaryRegistered() {
+  try {
+    const p = currentRegistry();
+    return Boolean(p && Array.isArray(p.m) && p.m.some((entry) => Array.isArray(entry) && entry[3] !== -1 && isProbeCanary(entry[2])));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Whether a registration's prefix (`name@version:file:`) is the probe self-test's canary: Connect's own
  * file, which counts as no instrumented module and takes no probe rule.
  */

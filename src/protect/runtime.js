@@ -53,7 +53,7 @@ import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
 import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
 import { startStalenessCheck } from './probes/staleness.js';
-import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probesSwitchedOff } from './probes/core.js';
+import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probeCanaryRegistered, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
 import { refuseResponse } from './probes/refuse.js';
@@ -745,9 +745,17 @@ export async function createProtection(options = {}) {
   // Instrumented code that loaded after this guard was built (a route imported lazily, a Worker that
   // loads a dependency with its route) links probes on the next request, or the next refresh, whichever
   // comes first, with the rules held so far.
+  //
+  // Where the guard holds probe rules and the app instruments its dependencies (the self-test's canary
+  // carries a probe), or runs off Node (a Worker, an edge function: only a build puts probes there), it
+  // links as soon as it holds them, before any request: a dependency that loads with the first request's
+  // route is probed in that request, which runs as a probe request from its start.
+  const heldProbeRules = () => Array.isArray(appliedBundle?.probes) && appliedBundle.probes.length > 0 && appliedBundle.probes_off !== true;
+  const offNode = () => typeof globalThis.process?.versions?.node !== 'string' || globalThis.navigator?.userAgent === 'Cloudflare-Workers';
+  const linkReady = () => instrumentedCodePresent() || (!probesSwitchedOff() && heldProbeRules() && (probeCanaryRegistered() || offNode()));
   const linkAwaitedProbes = async () => {
     if (!probesAwaited || probes || refreshStopped) return;
-    if (!instrumentedCodePresent()) return;
+    if (!linkReady()) return;
     probesAwaited = false;
     if (linkedProbeOwners() > 0) {
       // Another protection in this process runs probe rules: this one stops claiming and holding them, and
@@ -771,7 +779,7 @@ export async function createProtection(options = {}) {
     await installSeam();
   };
   // Run before a request is screened: null unless instrumented code has loaded since the guard was built.
-  const linkOnRequest = () => (probesAwaited && !probes && !refreshStopped && instrumentedCodePresent()
+  const linkOnRequest = () => (probesAwaited && !probes && !refreshStopped && linkReady()
     ? linkAwaitedProbes().catch((err) => notify(onError, err, 'onError'))
     : null);
   // Said once per pairing, in the app's own log: a mode set in the environment wins over the one chosen
@@ -911,6 +919,7 @@ export async function createProtection(options = {}) {
   };
 
   applyBundle(bundle);
+  await linkAwaitedProbes();
   if (options.probes !== false) runProbeSelfTest();
   // Where instrumented code loaded with probe rules switched off, nothing links them: said here instead.
   if (probesSwitchedOff() && instrumentedCodeRegistered() && await loadProbeRuntime().then(() => true, () => false)) announceProbes();
@@ -2747,6 +2756,7 @@ export async function createProtection(options = {}) {
     mode = resolveMode(options, next);
     noteModeOverride(next);
     applyBundle(next);
+    await linkAwaitedProbes();
     noteRuleSource(next.source);
     if (next.source?.ok !== false) recovery?.stop();
     // Recomputed from the origin this refresh resolved. Within one process the reachable changes are a

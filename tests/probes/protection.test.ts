@@ -24,6 +24,18 @@ function loadLib(): { parse(s: string): string } {
   return module.exports;
 }
 
+/** The self-test's canary as an app that instruments its dependencies carries it. */
+function loadCanary(): void {
+  const out = transformProbes('exports.patchstackProbeCanary = function patchstackProbeCanary(v) { return v; };', {
+    file: '/app/node_modules/@patchstack/connect/dist/probe-canary.cjs',
+    package: { name: '@patchstack/connect', version: '0.6.1', dir: '/app/node_modules/@patchstack/connect' },
+    prelude: 'inline',
+    trivialFunctions: true,
+  })!;
+  const module = { exports: {} as any };
+  runInThisContext(`(function (module, exports) {${out.code}\n})`)(module, module.exports);
+}
+
 const probeRule = {
   id: 'P1',
   kind: 'probe',
@@ -653,6 +665,30 @@ describe('probe rule delivery', () => {
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
+  });
+
+  it('block in the first request to a fresh process a dependency that loads with that request', async () => {
+    // The app instruments its dependencies (the canary carries a probe), and none has loaded yet.
+    loadCanary();
+    const protection = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
+    expect((await inRequest(protection, () => loadLib().parse('too long'))).status).toBe(403);
+    await protection.stop();
+    // Off Node (a Worker), where only a build puts probes in place, without the canary.
+    resetProbeGlobals();
+    configureProbes({ report: () => {} });
+    vi.stubGlobal('navigator', { userAgent: 'Cloudflare-Workers' });
+    try {
+      const worker = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
+      expect((await inRequest(worker, () => loadLib().parse('too long'))).status).toBe(403);
+      await worker.stop();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    // On Node with nothing instrumented and no canary, held probe rules still wait for instrumented code.
+    resetProbeGlobals();
+    const plain = await createProtection({ rules: { firewall: [], probes: [probeRule] }, mode: 'block' });
+    expect(plain.probeStatus()).toBeNull();
+    await plain.stop();
   });
 
   it('do not revalidate a cache fetched without the same probe claim', async () => {
