@@ -173,6 +173,8 @@ console.log(`bundling an edge guard from ${path.basename(tarball)} with esbuild 
 // runtime growth (request body Content-Encoding decoding, deep_key matching, raw request sources,
 // credential handling on cross-origin redirects). Its ceiling was raised to 250 kB, about 25% over that
 // size, so it stays a tripwire for unexpected growth rather than a budget that normal feature work hits.
+// It measured 254.5 kB at startup after the request body was read as each multipart parser and each declared
+// charset reads it, and the ceiling was raised to 300 kB, again about 25% over the size before that change.
 // Node-only code must stay out of the edge graph: put it behind a module with an edge twin, as
 // `node-servers.js` does with `node-servers.edge.js` (swapped in by `scripts/build-edge.mjs`).
 //
@@ -181,7 +183,7 @@ console.log(`bundling an edge guard from ${path.basename(tarball)} with esbuild 
 // arrive. A bundler that writes one file, as esbuild and wrangler do for a Worker, inlines it, so it is in
 // the edge guard: probes on an edge runtime need it there, since nothing else in such a build brings it.
 // Its own ceiling, about 25% over what it measured in December 2026, keeps it a tripwire too.
-const CEILING = { 'root-import': 8 * 1024, 'edge-guard': 250 * 1024 };
+const CEILING = { 'root-import': 8 * 1024, 'edge-guard': 300 * 1024 };
 const LAZY_CEILING = 200 * 1024;
 
 const CONFIGS = [
