@@ -7,9 +7,8 @@ import { describe, expect, it } from 'vitest';
  * A coding tool can refuse to execute this CLI until the person adds a permission rule for it, and the
  * shipped docs carry the way through: the agent stops and hands the command over, and the person runs it,
  * approves it once, or adds the rule. That path holds only while every copy of the rule is the same text
- * and the docs tell the agent to write the command in the form the rule matches. A rule the README
- * recommends and AGENT-INSTALL.md spells differently sends the person to configure one thing while the
- * agent runs another, and the refusal comes back with no explanation.
+ * and AGENT-INSTALL.md writes the command in the form the rule matches. What a tool may run without asking
+ * is the person's setting, so the rules themselves are only in the docs written for the person.
  */
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (relative: string): string => readFileSync(path.join(root, relative), 'utf8');
@@ -41,6 +40,7 @@ describe('the permission handoff', () => {
     'README.md': read('README.md'),
     'GETTING-STARTED.md': read('GETTING-STARTED.md'),
   };
+  const personDocs = { 'README.md': docs['README.md'], 'GETTING-STARTED.md': docs['GETTING-STARTED.md'] };
   const handoff = section(docs['AGENT-INSTALL.md'], HANDOFF_HEADING);
   const readmeSection = section(docs['README.md'], README_HEADING);
 
@@ -52,9 +52,9 @@ describe('the permission handoff', () => {
     expect(handoff).toMatch(/do not add\s+the `postinstall` \/ `prebuild` hooks first/i);
   });
 
-  it('hands the person the shell-mode command and the rules', () => {
+  it('hands the person the shell-mode command, and leaves the allow rules to the README', () => {
     expect(handoff).toContain('! npx @patchstack/connect setup');
-    for (const rule of RULES) expect(handoff).toContain(rule);
+    expect(docs['AGENT-INSTALL.md']).not.toMatch(/Bash\(|\.claude\/settings/);
   });
 
   it('names the command forms the rules do not cover', () => {
@@ -80,8 +80,8 @@ describe('the permission handoff', () => {
     expect(handoff).toMatch(/Never construct a dashboard link yourself/);
   });
 
-  it('carries the same rules in every copy', () => {
-    for (const [name, text] of Object.entries(docs)) {
+  it('carries the same rules in every copy written for the person', () => {
+    for (const [name, text] of Object.entries(personDocs)) {
       for (const rule of RULES) expect(text, `${name} must carry ${rule}`).toContain(rule);
     }
   });
@@ -89,7 +89,7 @@ describe('the permission handoff', () => {
   it('recommends no other Bash rule shape anywhere', () => {
     // A broader rule such as Bash(npx *) approves every npx command; a narrower or differently spelled one
     // does not match what the docs tell the agent to run. Either drift is a rule outside RULES.
-    for (const [name, text] of Object.entries(docs)) {
+    for (const [name, text] of Object.entries(personDocs)) {
       const found = [...text.matchAll(/Bash\([^)]*\)/g)].map((m) => m[0]);
       expect(found.length, `${name} should carry the rules at all`).toBeGreaterThan(0);
       expect(new Set(found), `${name} recommends a rule that is not one of these`).toEqual(new Set(RULES));
