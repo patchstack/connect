@@ -107,7 +107,7 @@ app.post('/submit', handler);
     const previous = template
       .replace(/ {2}\/\/ The dependency manifest is reported at install and build time;[^\n]*\n[^\n]*\n/, '')
       .replace(', reportManifest: false }', ' }')
-      .replace(/\(typeof process === "undefined" \? undefined : process.env.(PATCHSTACK_\w+)\)/g, 'process.env.$1')
+      .replace(/\(typeof process === "undefined" \? undefined : process\.env\["(PATCHSTACK_\w+)"\]\)/g, 'process.env.$1')
       .replace(/  const refreshMs =[^\n]*\n/, '').replace('mode, egress: true, refreshMs','mode, egress: true')
       .replace(/\/\/ Middleware and route handlers both run[\s\S]*?(?=\/\/ The handler's expression)/, '')
       .replace('__PATCHSTACK_SITE_UUID__','00000000-0000-4000-8000-000000000001');

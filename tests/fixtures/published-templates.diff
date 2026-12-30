@@ -1,7 +1,16 @@
 diff --git a/src/protect/templates/astro-middleware.ts b/src/protect/templates/astro-middleware.ts
-index 47d6e5e..5b6867c 100644
+index 47d6e5e..183b135 100644
 --- a/src/protect/templates/astro-middleware.ts
 +++ b/src/protect/templates/astro-middleware.ts
+@@ -32,4 +32,4 @@ async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 @@ -77 +77,2 @@ export const onRequest: MiddlewareHandler = async (context, next) => {
 -  return protection.screenResponse(await next(), context.request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
@@ -87,17 +96,25 @@ index 0493753..6dbdb0f 100644
 +psStart.unref?.();
 +
 diff --git a/src/protect/templates/express-guard.ts b/src/protect/templates/express-guard.ts
-index e3f05e4..76eda8d 100644
+index e3f05e4..3864248 100644
 --- a/src/protect/templates/express-guard.ts
 +++ b/src/protect/templates/express-guard.ts
 @@ -3 +3 @@
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -29 +29,3 @@ async function getProtection() {
+@@ -29,5 +29,7 @@ async function getProtection() {
 -async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 @@ -37 +39 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
@@ -209,17 +226,27 @@ index 27d542f..9961dd2 100644
 @@ -110,0 +130 @@ export async function patchstackFastify(fastify, options = {}) {
 +    if (protection) probing = protection;
 diff --git a/src/protect/templates/fastify-plugin.ts b/src/protect/templates/fastify-plugin.ts
-index dca4483..4aa90f9 100644
+index dca4483..bfcd3fc 100644
 --- a/src/protect/templates/fastify-plugin.ts
 +++ b/src/protect/templates/fastify-plugin.ts
 @@ -5 +5 @@
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
+@@ -32 +32 @@ function psMode() {
+-  return (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
++  return (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
 @@ -47 +47,3 @@ function psScreeningUrl(target: string | undefined) {
 -async function buildProtection() {
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
+@@ -49,3 +51,3 @@ async function buildProtection() {
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 @@ -55 +57 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
@@ -460,17 +487,25 @@ index 175d516..1a65809 100644
 -      (active) => active.node({ screenResponses: true })(req, res, carryOn),
 +      (active) => active.node(nodeOptions)(req, res, carryOn),
 diff --git a/src/protect/templates/generic-guard.ts b/src/protect/templates/generic-guard.ts
-index ed50fff..f017bd7 100644
+index ed50fff..fe499db 100644
 --- a/src/protect/templates/generic-guard.ts
 +++ b/src/protect/templates/generic-guard.ts
 @@ -7 +7 @@
 -import { createProtection, sentinelAnswer, VERIFY_HEADER } from "@patchstack/connect/protect";
 +import { createProtection, sentinelAnswer, startGuardProbeRules, VERIFY_HEADER } from "@patchstack/connect/protect";
-@@ -37 +37,3 @@ export async function getProtection() {
+@@ -37,5 +37,7 @@ export async function getProtection() {
 -async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
 +// The options the protection is built with; the probe rules applied as this file loads are read with
 +// them too, so both come from the same rules source.
 +function psOptions() {
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 @@ -45 +47 @@ async function buildProtection() {
 -  return createProtection(
 +  return (
@@ -580,9 +615,25 @@ index ed50fff..f017bd7 100644
 -      (protection) => (protection.node({ screenResponses: true }) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
 +      (protection) => (protection.node(nodeOptions) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
 diff --git a/src/protect/templates/guard.ts b/src/protect/templates/guard.ts
-index 4d06fad..e0d1788 100644
+index 4d06fad..5eaf771 100644
 --- a/src/protect/templates/guard.ts
 +++ b/src/protect/templates/guard.ts
+@@ -52,3 +52,3 @@ async function buildProtection() {
+-  const mode: "block" | "dry-run" = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
++  const mode: "block" | "dry-run" = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
+@@ -59 +59 @@ async function buildProtection() {
+-    if (process.env.SUPABASE_URL) allowHosts = [new URL(process.env.SUPABASE_URL).host];
++    if (process.env["SUPABASE_URL"]) allowHosts = [new URL(process.env["SUPABASE_URL"]).host];
+@@ -63 +63 @@ async function buildProtection() {
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
+@@ -102 +102 @@ export async function handleGuardRequest(request: Request): Promise<Response> {
+-      supabaseUrl: process.env.SUPABASE_URL,
++      supabaseUrl: process.env["SUPABASE_URL"],
 @@ -143,0 +144,9 @@ export async function screenResponse<T>(response: T, request?: Request): Promise
 +// Dormant probes: run the rest of a request (the route) as a probe request, so a probe rule that blocks
 +// inside it answers 403. Without a protection, or without probes, `fn` runs as it is.
@@ -593,18 +644,75 @@ index 4d06fad..e0d1788 100644
 +  return protection.probeRequest(request, fn);
 +}
 +
+diff --git a/src/protect/templates/next-guard.ts b/src/protect/templates/next-guard.ts
+index 68e7ac1..b611417 100644
+--- a/src/protect/templates/next-guard.ts
++++ b/src/protect/templates/next-guard.ts
+@@ -21,4 +21,4 @@ async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
+diff --git a/src/protect/templates/next-middleware.ts b/src/protect/templates/next-middleware.ts
+index 29cbba6..de35b8e 100644
+--- a/src/protect/templates/next-middleware.ts
++++ b/src/protect/templates/next-middleware.ts
+@@ -32,4 +32,4 @@ async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
+diff --git a/src/protect/templates/nuxt-middleware.ts b/src/protect/templates/nuxt-middleware.ts
+index 47d50e4..82a6413 100644
+--- a/src/protect/templates/nuxt-middleware.ts
++++ b/src/protect/templates/nuxt-middleware.ts
+@@ -32,4 +32,4 @@ async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 diff --git a/src/protect/templates/react-router-guard.server.ts b/src/protect/templates/react-router-guard.server.ts
-index 2eb0fc6..dfe3808 100644
+index 2eb0fc6..c19feea 100644
 --- a/src/protect/templates/react-router-guard.server.ts
 +++ b/src/protect/templates/react-router-guard.server.ts
+@@ -32,4 +32,4 @@ async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 @@ -83 +83,2 @@ export async function patchstackRootMiddleware(
 -  return protection.screenResponse(await next(), request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.
 +  return protection.screenResponse(await protection.probeRequest(request, next), request);
 diff --git a/src/protect/templates/sveltekit-hooks.ts b/src/protect/templates/sveltekit-hooks.ts
-index c266ba7..e3f59c2 100644
+index c266ba7..52c61ca 100644
 --- a/src/protect/templates/sveltekit-hooks.ts
 +++ b/src/protect/templates/sveltekit-hooks.ts
+@@ -32,4 +32,4 @@ async function buildProtection() {
+-  const mode = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
+-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
+-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
++  const mode = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
++  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
++  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
++  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
 @@ -77 +77,2 @@ export const handle: Handle = async ({ event, resolve }) => {
 -  return protection.screenResponse(await resolve(event), event.request);
 +  // The route runs as a probe request: a probe rule that blocks inside it answers 403.

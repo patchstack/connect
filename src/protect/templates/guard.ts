@@ -49,18 +49,18 @@ async function getProtection() {
 
 async function buildProtection() {
   // Always-on: block by default. An explicit PATCHSTACK_MODE=dry-run downgrades to log-only.
-  const mode: "block" | "dry-run" = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_MODE) === "dry-run" ? "dry-run" : "block";
-  const token = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_WAF_TOKEN);
-  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_SITE_UUID) : PS_SITE_UUID;
+  const mode: "block" | "dry-run" = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_MODE"]) === "dry-run" ? "dry-run" : "block";
+  const token = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_WAF_TOKEN"]);
+  const siteUuid = PS_SITE_UUID.startsWith("__") ? (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_SITE_UUID"]) : PS_SITE_UUID;
   // Egress SSRF screening: block the app's outbound calls to internal / metadata addresses,
   // but never its own Supabase project.
   let allowHosts: string[] = [];
   try {
-    if (process.env.SUPABASE_URL) allowHosts = [new URL(process.env.SUPABASE_URL).host];
+    if (process.env["SUPABASE_URL"]) allowHosts = [new URL(process.env["SUPABASE_URL"]).host];
   } catch {
     /* ignore a malformed SUPABASE_URL — just don't add an allow entry */
   }
-  const refreshMs = (typeof process === "undefined" ? undefined : process.env.PATCHSTACK_ENVIRONMENT) === "sandbox" ? 15000 : 300000;
+  const refreshMs = (typeof process === "undefined" ? undefined : process.env["PATCHSTACK_ENVIRONMENT"]) === "sandbox" ? 15000 : 300000;
   // The dependency manifest is reported at install and build time; re-posting it from every worker on every
   // rule refresh would repeat the same report, so a refresh fetches rules only.
   const common = { mode, egress: true, allowHosts, refreshMs, reportManifest: false };
@@ -99,7 +99,7 @@ export async function handleGuardRequest(request: Request): Promise<Response> {
   if (!_handle) {
     _handle = createSupabaseGuard({
       protection: await getProtection(),
-      supabaseUrl: process.env.SUPABASE_URL,
+      supabaseUrl: process.env["SUPABASE_URL"],
     });
   }
   return _handle(request);
