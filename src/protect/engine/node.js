@@ -19,10 +19,15 @@ import { decodeRequestBody, requestCodings } from './content-encoding.js';
 /**
  * Read a Node request body, keeping at most `maxBytes` of it.
  *
- * The whole stream is consumed; bytes past the cap are counted and dropped rather than retained. `done`
- * receives `(error)` or `(null, { text, bytes, overflow, size })`, where `text` is the retained prefix —
- * the part that is screened, as on the Fetch path — `bytes` is that prefix as received, and `overflow`
- * says the body was longer than it.
+ * `done` receives `(error)` or `(null, { text, bytes, overflow, size })`, where `text` is the retained
+ * prefix — the part that is screened, as on the Fetch path — `bytes` is that prefix as received, and
+ * `overflow` says the body was longer than it.
+ *
+ * A body within the cap is read to its end. A longer one is read up to the cap and no further: what was
+ * read is put back at the front of the request, which is left to be read from the start by whatever reads
+ * it next (a body parser, an upload handler), with the request's own backpressure, errors and aborts.
+ * `size` is then the bytes read so far. A stream that cannot be put back (one switched to text by
+ * `setEncoding`, or without `unshift`) is read to its end instead, bytes past the cap counted and dropped.
  *
  * The cap and `size` are in bytes. A stream something upstream switched to text (`setEncoding`) delivers
  * strings, which are measured and retained as the bytes they encode. A prefix that ends partway through a
@@ -42,31 +47,55 @@ export function readBodyPrefix(req, maxBytes, done) {
     finished = true;
     done(error, read);
   };
-  req.on('data', (chunk) => {
+  const handBack = !req.readableEncoding && typeof req.unshift === 'function' && typeof req.pause === 'function';
+  // Every chunk read, whole, while the body can still be handed back: the cap is crossed partway through one.
+  const received = [];
+  const result = () => {
+    const prefix = Buffer.concat(chunks);
+    const overflow = size > maxBytes;
+    const text = (overflow ? prefix.subarray(0, completeUtf8Length(prefix)) : prefix).toString('utf8');
+    return { text, bytes: prefix, overflow, size, failed: false };
+  };
+  const onData = (chunk) => {
     if (failed) return;
     try {
       const bytes = typeof chunk === 'string' ? Buffer.from(chunk, req.readableEncoding || 'utf8') : chunk;
+      if (!(bytes instanceof Uint8Array)) throw new TypeError('not a body chunk');
       size += bytes.length;
+      if (handBack) received.push(bytes);
       const take = Math.min(bytes.length, maxBytes - retained);
-      if (take <= 0) return;
-      chunks.push(take === bytes.length ? bytes : bytes.subarray(0, take));
-      retained += take;
+      if (take > 0) {
+        chunks.push(take === bytes.length ? bytes : bytes.subarray(0, take));
+        retained += take;
+      }
+      if (handBack && size > maxBytes) {
+        req.pause();
+        req.removeListener('data', onData);
+        req.removeListener('error', onError);
+        req.removeListener('end', onEnd);
+        req.unshift(Buffer.concat(received));
+        received.length = 0;
+        // Paused here, the request would stay paused for a parser that only listens for data.
+        req.readableFlowing = null;
+        finish(null, result());
+      }
     } catch {
       failed = true;
       chunks.length = 0;
+      received.length = 0;
     }
-  });
-  req.on('error', (error) => finish(error));
-  req.on('end', () => {
+  };
+  const onError = (error) => finish(error);
+  const onEnd = () => {
     if (failed) {
       finish(null, { text: '', overflow: false, size, failed: true });
       return;
     }
-    const prefix = Buffer.concat(chunks);
-    const overflow = size > maxBytes;
-    const text = (overflow ? prefix.subarray(0, completeUtf8Length(prefix)) : prefix).toString('utf8');
-    finish(null, { text, bytes: prefix, overflow, size, failed: false });
-  });
+    finish(null, result());
+  };
+  req.on('data', onData);
+  req.on('error', onError);
+  req.on('end', onEnd);
 }
 
 // The events and methods through which a stream's data is read, as opposed to the request's own events
@@ -313,6 +342,9 @@ export function createNodeMiddleware(rulesData, options = {}) {
           message: result.message,
           request: { method: shaped.method, url: shaped.url, ip: shaped.ip }
         }, 'onBlock');
+        // A body over the cap was left unread past it; it is read off and dropped, so the connection
+        // is not held by a request nobody will read.
+        if (read.overflow) req.resume();
         return (options.response || defaultBlock)(res, result);
       }
 

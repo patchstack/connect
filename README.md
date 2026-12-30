@@ -1446,9 +1446,10 @@ far is still screened, and the limit reached is reported through `onSkip` and `c
 | `encoded-body` | a coding this runtime cannot decode, or more than three; the bytes as received are screened |
 | `decode-failed` | the body is not valid in its declared coding; what decoded, or else the bytes as received, is screened |
 
-`node()` does not hand any of these bodies on as `req.body`, as with a body over the byte limit. A body read in full
-is also handed on as the request stream: a body parser or handler after `node()` reads the bytes as they were sent; a
-body over the byte limit is not. The rules service must
+`node()` does not hand any of these bodies on as `req.body`, as with a body over the byte limit. The body is also
+handed on as the request stream: a body parser or handler after `node()` reads the bytes as they were sent. A body over
+the byte limit is read only up to the limit and handed on with the rest still to come, so a large upload reaches its
+parser whole. The rules service must
 withhold rules that name `response.body_framing` from clients without this capability and vary its
 response and ETag accordingly.
 

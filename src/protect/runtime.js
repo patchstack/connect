@@ -2507,6 +2507,9 @@ export async function createProtection(options = {}) {
           'request',
           result,
           () => {
+            // A body over the cap was left unread past it; it is read off and dropped, so the connection
+            // is not held by a request nobody will read.
+            if (truncated && typeof req.resume === 'function') req.resume();
             res.statusCode = 403;
             if (isDocumentNavigation((n) => req.headers?.[n])) {
               res.setHeader('content-type', 'text/html; charset=utf-8');
