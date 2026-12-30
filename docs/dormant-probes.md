@@ -597,6 +597,7 @@ what skips them.
 | Next.js before 16 under `next build --turbopack` without nested rules | The build script, after the build | Everything |
 | Vite SSR: React Router, SvelteKit, TanStack Start | `patchstackProbes()` in vite.config | Dependencies the server build leaves external: the build script |
 | Qwik City with its Express adapter | As Express, with the guard in `src/entry.express.tsx`; `patchstackProbes()` in vite.config, which the adapter's server build (`vite build -c adapters/express/vite.config.ts`) extends, for Qwik City itself, which that build bundles | Dependencies the server build leaves external: the build script |
+| Angular SSR | None reaches the server: `ng build` bundles the server and its dependencies into its own output, which no step reaches and no build plugin can be added to. `probes verify` and `protect --check --strict` fail, saying so; the request guard still screens requests | — |
 | Vite SPA with a server package | The server package's own mechanism; the SPA gets `patchstackProbeOriginals()` | As the server |
 | Astro | `patchstackProbes()` in the `vite` key of astro.config, for the runtime Astro bundles into its server output | Dependencies the server build leaves external: the build script |
 | Nuxt, Nitro | `patchstackProbesNuxt()` in nuxt.config: it also instruments the dependencies Nitro copies beside its output | Nothing |

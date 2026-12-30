@@ -62,6 +62,12 @@ export interface ProbeVerifyReport {
    * Node's load-time hooks do not run: probes must be on disk, or added by a build plugin.
    */
   runtime: 'bun' | 'deno' | 'workers' | null;
+  /**
+   * The Angular project in `dir` whose `ng build` makes a server (the `ssr` build option): it bundles the
+   * server's dependencies into its own output, which `probes instrument` does not reach and no Connect
+   * build plugin can be added to, so probe rules do not apply to that server.
+   */
+  angularServer?: string;
 }
 
 const JS_FILE = /\.(?:[cm]?js)$/;
@@ -319,6 +325,22 @@ function includedDependencies(dir: string): string[] {
   return includedPackageNames(entries).filter((name) => Object.hasOwn(deps, name));
 }
 
+/** The first Angular project in `dir` whose build makes a server: `ssr` set, and an output mode other than static. */
+export function angularServerBuild(dir: string): string | null {
+  try {
+    const config = JSON.parse(readFileSync(join(dir, 'angular.json'), 'utf8')) as { projects?: Record<string, { architect?: { build?: { options?: { ssr?: unknown; outputMode?: unknown } } } }> };
+    for (const [name, project] of Object.entries(config.projects ?? {})) {
+      const options = project?.architect?.build?.options;
+      if (options?.ssr && options.outputMode !== 'static') return name;
+    }
+  } catch { /* no readable angular.json */ }
+  return null;
+}
+
+/** What `probes verify` and `protect --check` say about an Angular server build. */
+export const angularServerGap = (name: string): string =>
+  `\`ng build\` bundles the server of the Angular project ${name} and its dependencies into its own output, which \`probes instrument\` does not reach and no Connect build plugin can be added to: probe rules do not apply to that server. The request guard still screens its requests`;
+
 /** `maxFiles`: where the walk stops (`truncated`). */
 export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyReport {
   const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
@@ -496,6 +518,8 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
   report.includedMissing = includedDependencies(dir).filter((name) => !report.packages.has(name));
   const bundle = entryBundle(dir);
   if (bundle !== null) report.entryBundle = bundle;
+  const angular = angularServerBuild(dir);
+  if (angular !== null) report.angularServer = angular;
   return report;
 }
 
@@ -506,7 +530,7 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
  * the probes: only `working` passes, whatever is on disk.
  */
 export function probeVerifyOutcome(report: ProbeVerifyReport, selfTest?: string | null): 'passed' | 'failed' | 'unknown' {
-  if (report.missing === true || (report.files === 0 && report.zips.length === 0)) return 'failed';
+  if (report.missing === true || (report.files === 0 && report.zips.length === 0) || report.angularServer !== undefined) return 'failed';
   // A bundled entry without probes fails whatever else passes: the canary the self-test calls can come
   // from node_modules while the server runs the bundle.
   const bundle = report.entryBundle;
@@ -554,6 +578,7 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
       ? '  ✗ the app runs on Cloudflare Workers, where the load-time hooks do not run: the probes must be in the build — add the Connect build plugin, or run `npx @patchstack/connect probes instrument` before wrangler bundles'
       : `  ✗ the start command runs ${report.runtime === 'bun' ? 'Bun' : 'Deno'}, where the load-time hooks do not run: the probes must be on disk — run \`npx @patchstack/connect probes instrument\` after the final install`);
   }
+  if (report.angularServer !== undefined) lines.push(`  ✗ ${angularServerGap(report.angularServer)}`);
   if (report.includedMissing.length > 0) {
     lines.push(`  ! named by the app's --include, with no probes here: ${report.includedMissing.join(', ')} (bundled away, or not instrumented)`);
   }

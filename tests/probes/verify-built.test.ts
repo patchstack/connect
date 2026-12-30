@@ -145,6 +145,33 @@ describe.skipIf(!built)('probes verify on a built artefact', () => {
     }
   });
 
+  it('fails on an Angular app whose build makes a server, which bundles its dependencies where no probes reach', () => {
+    const { dir, remove } = scratchDir('verify-angular');
+    try {
+      app(dir, GUARD_BESIDE);
+      instrumentOnDisk(dir, {});
+      expect(probeVerifyPassed(verifyProbes(dir))).toBe(true);
+      const angular = (options: Record<string, unknown>) => writeFileSync(join(dir, 'angular.json'), JSON.stringify({
+        projects: { shop: { architect: { build: { builder: '@angular/build:application', options: { browser: 'src/main.ts', ...options } } } } },
+      }));
+      angular({ server: 'src/main.server.ts', outputMode: 'server', ssr: { entry: 'src/server.ts' } });
+      const report = verifyProbes(dir);
+      expect(report.angularServer).toBe('shop');
+      expect(probeVerifyPassed(report)).toBe(false);
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.status).toBe(1);
+      expect(run.stdout).toContain('✗ `ng build` bundles the server of the Angular project shop');
+      // Prerendered only: no server to run.
+      angular({ outputMode: 'static', ssr: true });
+      expect(probeVerifyPassed(verifyProbes(dir))).toBe(true);
+      // Nor without SSR.
+      angular({});
+      expect(probeVerifyPassed(verifyProbes(dir))).toBe(true);
+    } finally {
+      remove();
+    }
+  });
+
   it('passes on an unbundled app after `probes instrument`, and fails once its rules file is gone', () => {
     const { dir, remove } = scratchDir('verify-disk');
     try {

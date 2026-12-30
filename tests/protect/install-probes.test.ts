@@ -24,6 +24,18 @@ const require = createRequire(import.meta.url);
 const text = (dir: string, file: string) => readFileSync(path.join(dir, file), 'utf8');
 
 describe('protect --probes', () => {
+  it('fail the deploy check for an Angular app whose build makes a server', () => {
+    const angular = JSON.stringify({ projects: { shop: { architect: { build: { options: { browser: 'src/main.ts', outputMode: 'server', ssr: { entry: 'src/server.ts' } } } } } } });
+    const dir = app({ 'angular.json': angular }, { express: '5', '@angular/ssr': '22' }, { build: 'ng build && patchstack-connect probes instrument --best-effort', 'serve:ssr:shop': 'node dist/shop/server/server.mjs' });
+    try {
+      expect(probeChecks(dir, true).find((c) => c.label === "Angular's server build carries probes")).toMatchObject({ ok: false, deploy: true });
+      writeFileSync(path.join(dir, 'angular.json'), angular.replace('"server"', '"static"'));
+      expect(probeChecks(dir, true).some((c) => c.label === "Angular's server build carries probes")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('wire a Qwik City Express app: the guard in its .tsx entry, the build plugin in the config its server build extends', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const base = "import { defineConfig, type UserConfig } from 'vite';\nimport { qwikVite } from '@builder.io/qwik/optimizer';\nimport { qwikCity } from '@builder.io/qwik-city/vite';\n\nexport default defineConfig(({ command, mode }): UserConfig => {\n  return {\n    plugins: [qwikCity(), qwikVite()],\n  };\n});\n";

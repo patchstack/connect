@@ -37,7 +37,7 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
-import { entryBundle, startRuntime } from '../../probes/verify.js';
+import { angularServerBuild, angularServerGap, entryBundle, startRuntime } from '../../probes/verify.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1551,6 +1551,10 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       : []),
     ...mechanismCheck(cwd, scripts, stepIn, pnp && hooks),
     ...runtimeGap,
+    ...((): ProbeCheck[] => {
+      const angular = angularServerBuild(cwd);
+      return angular === null ? [] : [{ group: 'probes', label: "Angular's server build carries probes", ok: false, deploy: true, hint: angularServerGap(angular), said: `${angularServerGap(angular)}.` }];
+    })(),
     // The start script's entry, where it is a bundle of dependencies outside node_modules (an Astro or
     // esbuild server build): the server runs that file, so probes in node_modules do not reach them.
     ...((): ProbeCheck[] => {
