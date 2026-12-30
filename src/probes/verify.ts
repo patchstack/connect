@@ -268,6 +268,12 @@ function startFile(dir: string): string | null {
   return file === undefined ? null : join(dir, file);
 }
 
+/** NODE_ENV as the start script sets it, else as it is here: in production, where the build is checked. */
+function startNodeEnv(dir: string): string | undefined {
+  const { start, serve } = packageScripts(dir);
+  return /(?:^|\s)NODE_ENV=["']?(\w+)/.exec(String(start ?? serve ?? ''))?.[1] ?? process.env.NODE_ENV;
+}
+
 /**
  * The file the start script runs as a program of its own (`./server`), where that is a file in `dir` with no
  * JavaScript or TypeScript extension: an executable a bundler compiled (`bun build --compile`). Null otherwise.
@@ -316,7 +322,7 @@ export function entryBundle(dir: string): ProbeVerifyReport['entryBundle'] | nul
     const imports = dependencyImports(path, isBuiltin, dir, manifest);
     // The first file with dependency code and no probes of its own: another file's say nothing about it.
     let bare: { file: string; packages: string[] } | null = null;
-    for (const part of entryFiles(fs, path, file)) {
+    for (const part of entryFiles(fs, path, file, startNodeEnv(dir))) {
       // The server Next.js writes for standalone output holds the app's config on one long line, and loads the
       // build and node_modules beside it.
       if (part.entry && part.text.includes('__NEXT_PRIVATE_STANDALONE_CONFIG')) return null;

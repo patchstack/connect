@@ -170,6 +170,38 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"*,profile:hono\\" --best-effort"}}')).toBe('query.js');
   });
 
+  it('is none in a file only another NODE_ENV loads, and still one behind any other condition', () => {
+    const preview = '// node_modules/qs/lib/parse.js\nmodule.exports = function (s) { return decode(s); };\n';
+    const server = (line: string, env?: string) => {
+      vi.stubEnv('NODE_ENV', env);
+      try {
+        return start({ 'server.js': `require('express');\n${line}\n`, 'preview.cjs': preview });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    };
+    const dev = "if (process.env.NODE_ENV === 'development')";
+    for (const line of [`${dev} require('./preview.cjs')`, `${dev}\n  require('./preview.cjs');`, `${dev} {\n  const p = require('./preview.cjs');\n  p('x');\n}`]) {
+      expect(server(line, 'production')).toBeNull();
+      expect(server(line)).toBeNull();
+      expect(server(line, 'development')).toBe('preview.cjs');
+    }
+    expect(server('if (process.env.NODE_ENV !== "production") await import("./preview.cjs");', 'production')).toBeNull();
+    expect(server('if (process.env.NODE_ENV !== "production") await import("./preview.cjs");')).toBe('preview.cjs');
+    for (const line of [
+      "if (process.env.PREVIEW) require('./preview.cjs');",
+      "if (process.env.NODE_ENV === 'development' || process.env.PREVIEW) require('./preview.cjs');",
+      "app.get('/', () => require('./preview.cjs'));",
+      "if (process.env.NODE_ENV === 'production') require('./preview.cjs');",
+      `${dev} start();\nrequire('./preview.cjs');`,
+      `${dev} start()\nrequire('./preview.cjs');`,
+      `${dev} { start(); } else { require('./preview.cjs'); }`,
+      `// ${dev}\nrequire('./preview.cjs');`,
+      `/*\n${dev}\n*/ require('./preview.cjs');`,
+      `${dev} require('./preview.cjs');\nrequire('./preview.cjs');`,
+    ]) expect(server(line, 'production'), line).toBe('preview.cjs');
+  });
+
   it('is none where any of its files carries a probe, or it only loads its own code', () => {
     expect(start({ 'server.js': "import './a.js'; import './b.js';\n", 'a.js': big, 'b.js': FLAG })).toBeNull();
     expect(start({ 'server.js': "import './a.js'; import './missing.js'; import 'qs';\n", 'a.js': "import './server.js';\n" })).toBeNull();

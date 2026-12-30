@@ -451,7 +451,9 @@ none), that bundle must carry probes too, since the server runs it and not node_
 canary. The local files that entry loads (`import`, `import()`, `require` with a relative path) are read
 with it, as a bundler that splits its output leaves the dependency code in chunks beside a small entry. Each
 file whose notes place dependency functions in it is judged by its own probes and named where it has none,
-as one built apart without the plugin has none; not where the app's `probes instrument` step names only some packages. A bundle with no notes to read (minified or webpack production output, or a compiled executable
+as one built apart without the plugin has none; not where the app's `probes instrument` step names only some packages. A file loaded only under another
+`NODE_ENV` (`if (process.env.NODE_ENV === 'development') require('./preview.cjs')`) is left out: the value is the one
+the start script sets, else the environment's. One behind any other condition counts, as production may load it. A bundle with no notes to read (minified or webpack production output, or a compiled executable
 the start script runs, as `bun build --compile` makes) and no probes is a `?`
 line: the result cannot be established, exit 2. So is an entry whose files carry no probes and import none
 of the dependencies package.json lists, as a small split build without notes does: probes in node_modules

@@ -3,15 +3,18 @@
 // and puts the dependency code in chunks beside it, so what the entry holds says nothing about them.
 
 const SPECIFIER = /(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'`](\.\.?\/[^"'`\n]+)["'`]/g;
+/** What an `if` on NODE_ENV and nothing else guards, up to a specifier: its one statement, or its block so far. */
+const NODE_ENV_IF = /[\n;{}][ \t]*if\s*\(\s*process\.env\.NODE_ENV\s*(===?|!==?)\s*["'](\w+)["']\s*\)\s*(?:\{[^{}]*|[^;{}\n]*)$/;
 const SCRIPT = /\.[cm]?js$/;
 export const MAX_FILES = 200;
 const MAX_TOTAL = 64 * 1024 * 1024;
 
 /**
  * Yields `{ file, size, text, entry }`, the entry first, nothing from node_modules. Stops at 200 files or
- * 64 MB, which an entry on its own may pass. `fs` and `path` are Node's modules. Throws only for the entry.
+ * 64 MB, which an entry on its own may pass. A file loaded only where NODE_ENV has another value than
+ * `nodeEnv` is left out; any other condition may hold, and does not leave one out. `fs` and `path` are Node's modules. Throws only for the entry.
  */
-export function* entryFiles(fs, path, entry) {
+export function* entryFiles(fs, path, entry, nodeEnv) {
   const seen = new Set([entry]);
   const queue = [entry];
   let total = 0;
@@ -29,11 +32,13 @@ export function* entryFiles(fs, path, entry) {
     }
     total += size;
     yield { file, size, text, entry: i === 0 };
-    for (const [, specifier] of text.matchAll(SPECIFIER)) {
+    for (const { 1: specifier, index } of text.matchAll(SPECIFIER)) {
       if (seen.size >= MAX_FILES) break;
       const path0 = path.resolve(path.dirname(file), specifier.split(/[?#]/)[0]);
       const found = [path0, `${path0}.js`, `${path0}.cjs`, path.join(path0, 'index.js')].find((candidate) => SCRIPT.test(candidate) && fs.existsSync(candidate));
       if (found === undefined || seen.has(found) || /[\\/]node_modules[\\/]/.test(found)) continue;
+      const guard = NODE_ENV_IF.exec(index > 1000 ? text.slice(index - 1000, index) : `\n${text.slice(0, index)}`);
+      if (guard !== null && !guard[0].includes('*/') && (guard[1][0] === '=') !== (guard[2] === nodeEnv)) continue;
       seen.add(found);
       queue.push(found);
     }

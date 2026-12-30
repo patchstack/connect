@@ -139,7 +139,7 @@ export function uninstrumentedEntryBundle() {
     let bundle = null;
     let probed = false;
     let bare = null;
-    for (const part of entryFiles(fs, path, file)) {
+    for (const part of entryFiles(fs, path, file, proc.env?.NODE_ENV)) {
       if (ENTRY_FLAG.test(part.text)) {
         probed = true;
         continue;
