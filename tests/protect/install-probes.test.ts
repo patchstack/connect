@@ -215,6 +215,23 @@ describe('protect --probes', () => {
     expect(JSON.parse(text(member, 'package.json')).scripts.build).toContain('--exclude next');
   });
 
+  it('say on OpenNext that probe rules block in route handlers and only report in pages and server actions', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const files = { 'next.config.ts': 'export default {};\n', 'app/page.tsx': 'export default function Page() { return null; }\n' };
+    const dir = app(files, { next: '16.0.0', '@opennextjs/cloudflare': '1.21.2' }, { build: 'next build' });
+    const plain = app(files, { next: '16.0.0' }, { build: 'next build' });
+    try {
+      wireProbes(dir, 'nextjs');
+      expect(log.mock.calls.flat().join('\n')).toContain('in pages and server actions, which OpenNext runs after the proxy has handed the request on, a match is reported');
+      const line = probeChecks(dir, false).find((check) => check.label === 'on OpenNext, probe rules block in route handlers only');
+      expect(line).toMatchObject({ ok: true, info: true });
+      wireProbes(plain, 'nextjs');
+      expect(probeChecks(plain, false).some((check) => check.label.includes('OpenNext'))).toBe(false);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('add the Nuxt module', () => {
     const dir = app({ 'nuxt.config.ts': "export default defineNuxtConfig({\n  modules: ['@nuxt/ui'],\n});\n" });
     wireProbes(dir, 'nuxt');

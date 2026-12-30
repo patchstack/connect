@@ -1583,6 +1583,9 @@ function from mock versions of a vulnerable and a fixed function.
   first `next()`, not at the call.
 - Blocking needs a request context. Without `AsyncLocalStorage` (it is global on Workers with Node
   compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so.
+- Next.js on Cloudflare through OpenNext: a probe rule blocks in the route handlers the guard wraps. Pages
+  and server actions render after the proxy has handed the request on, outside a request a rule could
+  answer, so a match there is reported and the call goes on. `protect` and `protect --check` say so.
 - Each probe is a global of its own, about 115-120 bytes of heap. A bundle with tens of thousands of functions in
   `node_modules` holds megabytes of them; `include` limits that to the packages that matter.
 - Where the global object is frozen or does not accept new properties, the stub leaves everything dormant

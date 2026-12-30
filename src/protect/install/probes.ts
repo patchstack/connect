@@ -474,7 +474,7 @@ function wireServerProbes(cwd: string, stack: string, noServer: 'client' | 'unsu
   // Yarn Plug'n'Play keeps packages in zip archives, which no step can change: a Node server gets the
   // load-time hooks in its start script instead.
   const pnp = include !== null && !plugin && yarnPnp(cwd);
-  if (include !== null && kind === 'next' && openNextCloudflare(cwd)) log(`dormant probes: ${OPENNEXT_NOTE}`);
+  if (include !== null && kind === 'next' && openNextCloudflare(cwd)) for (const note of [OPENNEXT_NOTE, OPENNEXT_PAGES]) log(`dormant probes: ${note}`);
   const parts = [
     ...(config ? [config] : []),
     ...(include !== null ? [pnp ? wirePnpStart(cwd, stack) : wireInstrumentScript(cwd, include, worker ? { afterInstall: true } : { beforeBuild: plugin, ...(kind === 'next' && openNextCloudflare(cwd) ? { exclude: 'next' } : {}) })] : []),
@@ -904,6 +904,13 @@ export function openNextCloudflare(cwd: string): boolean {
 }
 
 const OPENNEXT_NOTE = 'OpenNext rewrites Next.js\'s server files by matching their source, which probes would change, so the `probes instrument` step leaves `next` out (`--exclude next`): probe rules on Next.js itself do not apply in this deploy; those on the app\'s other dependencies do';
+
+/**
+ * What probe rules do in a Next.js app OpenNext deploys to Cloudflare: its worker renders pages and runs
+ * server actions after the proxy's guard has handed the request on, outside a request a probe rule could
+ * answer.
+ */
+const OPENNEXT_PAGES = 'a probe rule blocks in the route handlers the guard wraps; in pages and server actions, which OpenNext runs after the proxy has handed the request on, a match is reported ("outside a request it could answer, so not blocked") and the call goes on';
 
 /** Whether a relative path leaves the package. */
 const outside = (file: string) => file === '..' || file.startsWith('../') || isAbsolute(file);
@@ -1525,7 +1532,8 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     ...(openNextCloudflare(cwd) && hasDependency(cwd, 'next')
       ? [step && typeof scripts[stepIn!] === 'string' && !/ --exclude next\b/.test(scripts[stepIn!] as string)
         ? { group: 'probes' as const, label: 'the probe step leaves next out on OpenNext', ok: false, hint: `${OPENNEXT_NOTE}. Add \`--exclude next\` to the \`${stepIn}\` script's \`probes instrument\` step: without it every route of the deployed worker fails` }
-        : { group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE }]
+        : { group: 'probes' as const, label: 'Next.js itself carries no probes on OpenNext', ok: true, info: true, hint: OPENNEXT_NOTE },
+        { group: 'probes' as const, label: 'on OpenNext, probe rules block in route handlers only', ok: true, info: true, hint: OPENNEXT_PAGES }]
       : []),
     pnp && !plugin
       ? { group: 'probes' as const, label: 'the build or install adds dormant probes', ok: hooks,
