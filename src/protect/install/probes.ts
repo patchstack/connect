@@ -694,6 +694,7 @@ const VITE_SUBCOMMANDS = new Set(['build', 'preview', 'optimize', 'serve', 'dev'
  */
 function viteCommandsWithOwnConfig(cwd: string): string[] {
   const scripts = (readPackageJson(cwd)?.data.scripts ?? {}) as Record<string, unknown>;
+  const usual = conventionalViteConfigs(cwd)[0];
   const found = new Set<string>();
   for (const value of Object.values(scripts)) {
     if (typeof value !== 'string') continue;
@@ -703,8 +704,12 @@ function viteCommandsWithOwnConfig(cwd: string): string[] {
       const args = VITE_SUBCOMMANDS.has(command.args[0] ?? '') ? command.args.slice(1) : command.args;
       // A word that follows a flag is that flag's value (`--mode production`), not a root.
       const root = args.some((arg, i) => !arg.startsWith('-') && (i === 0 || !args[i - 1]!.startsWith('-')));
+      // A `--config` that names the file Vite reads without it is the conventional config.
+      const at = args.findIndex((arg) => /^(?:--config|-c)(?:=|$)/.test(arg));
+      const config = at < 0 ? null : args[at]!.includes('=') ? args[at]!.slice(args[at]!.indexOf('=') + 1) : (args[at + 1] ?? '');
+      const own = config !== null && config.replace(/^["']|["']$/g, '').replace(/^\.\//, '') !== usual;
       if (step.dir !== '.') found.add(value.trim());
-      else if (root || args.some((arg) => /^(?:--config|-c)(?:=|$)/.test(arg))) found.add(step.text.trim());
+      else if (root || own) found.add(step.text.trim());
     }
   }
   return [...found];

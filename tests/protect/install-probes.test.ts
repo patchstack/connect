@@ -1112,6 +1112,14 @@ describe('protect --probes: the Vite config Vite reads', () => {
       expect(result.changed).toContain('vite.config.ts');
       expect(result.manual ?? []).toEqual([]);
       rmSync(dir, { recursive: true, force: true });
+      // A `--config` naming the file Vite reads anyway is the conventional config: it is wired.
+      for (const command of ['vite build --config vite.config.ts', 'vite build -c ./vite.config.ts', 'vite build --config=vite.config.ts']) {
+        const named = app({ 'vite.config.ts': esm }, { vite: '5' }, { dev: 'vite --config vite.config.ts --host 0.0.0.0', build: command });
+        const wired = wireProbes(named, 'react-router');
+        expect(wired.changed, command).toContain('vite.config.ts');
+        expect(wired.manual ?? [], command).toEqual([]);
+        rmSync(named, { recursive: true, force: true });
+      }
     } finally {
       log.mockRestore();
     }

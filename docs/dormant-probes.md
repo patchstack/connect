@@ -1490,7 +1490,7 @@ function from mock versions of a vulnerable and a fixed function.
   each later run tries again.
 - The installer wires the conventional Vite configs (`vite.config.*` in the app folder) only. A `vite`
   script that names its own config (`--config`, `-c`) or project root, or runs after a `cd`, is left as a
-  manual step.
+  manual step; one whose `--config` names the conventional config Vite reads anyway is not.
 - Code a build writes outside `node_modules` is not instrumented by the build plugins or `probes
   instrument`. Two such places matter: SvelteKit adapter-node's `build/handler.js`, which bundles
   `@sveltejs/kit/node` from `node_modules`, so `probes instrument` before the build reaches it (the
