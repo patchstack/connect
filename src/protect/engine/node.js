@@ -83,7 +83,7 @@ export function readBodyPrefix(req, maxBytes, done) {
     received.length = 0;
     // Put back before the request's `end`: it ends once this has been read again.
     if (whole.length > 0) req.unshift(whole);
-    finish(null, result());
+    finish(null, { ...result(), handedBack: true });
   };
   function onReadable() {
     let chunk;
@@ -109,6 +109,20 @@ export function readBodyPrefix(req, maxBytes, done) {
   else req.on('data', take);
   req.on('error', onError);
   req.on('end', onEnd);
+}
+
+/**
+ * Read off, once the response is sent, a body handed back that nothing read.
+ *
+ * Node reads off what is left of a request when its response ends, but not of a request something has
+ * read from, and the guard has. A body the application never reads would otherwise hold the request open,
+ * and the connection with it, until the server's keep-alive timeout.
+ */
+export function drainAfterResponse(req, res) {
+  if (typeof res?.once !== 'function' || typeof req.resume !== 'function') return;
+  res.once('finish', () => {
+    if (!req.readableEnded) req.resume();
+  });
 }
 
 /**
@@ -267,6 +281,7 @@ export function createNodeMiddleware(rulesData, options = {}) {
   return function guard(req, res, next) {
     readRequestBody(req, maxBytes, (error, read) => {
       if (error) return next(error);
+      if (read.handedBack) drainAfterResponse(req, res);
 
       let result;
       let shaped;

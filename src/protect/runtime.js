@@ -24,7 +24,7 @@ import { requestField, REQUEST_TARGET } from './engine/normalizer.js';
 import { captureValues, createPlanCache, permitsAnything } from './capture-plan.js';
 import { PulseRuleClient } from './engine/pulse-client.js';
 import { evaluateFetchRequest, fromFetchRequest } from './engine/fetch.js';
-import { bodyTextOf, fromNodeRequest, readRequestBody } from './engine/node.js';
+import { bodyTextOf, drainAfterResponse, fromNodeRequest, readRequestBody } from './engine/node.js';
 import { RequestResolver } from './engine/request.js';
 import { appendOwn, setOwn } from './engine/own.js';
 import { installEgressGuard } from './egress.js';
@@ -2480,6 +2480,7 @@ export async function createProtection(options = {}) {
             return;
           }
           if (read.skip) recordSkip('request', read.skip, requestBodySkipDetail(read.skip, read, maxBytes));
+          if (read.handedBack) drainAfterResponse(req, res);
           screenNodeRequest(req, res, next, bodyTextOf(read), undefined, read.skip !== null);
         });
       });

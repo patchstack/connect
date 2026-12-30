@@ -1446,12 +1446,16 @@ far is still screened, and the limit reached is reported through `onSkip` and `c
 | `encoded-body` | a coding this runtime cannot decode, or more than three; the bytes as received are screened |
 | `decode-failed` | the body is not valid in its declared coding; what decoded, or else the bytes as received, is screened |
 
-`node()` does not hand any of these bodies on as `req.body`, as with a body over the byte limit. The body is also
-handed on as the request stream: a body parser or handler after `node()` reads the bytes as they were sent. A body over
-the byte limit is read only up to the limit and handed on with the rest still to come, so a large upload reaches its
-parser whole. The rules service must
+`node()` does not hand any of these bodies on as `req.body`, as with a body over the byte limit. The rules service must
 withhold rules that name `response.body_framing` from clients without this capability and vary its
 response and ETag accordingly.
+
+`node()` hands the body on in the request stream: a body parser or handler after it reads the bytes as they were sent.
+A body over the byte limit is read only up to the limit, and the rest is left in the request for the next reader, so a
+large upload reaches its parser whole. Only the first `maxBodyBytes` of a body are screened; the rest reaches the
+application unscreened. To screen more, raise the limit where the middleware is created:
+`protection.node({ maxBodyBytes })` or `createNodeMiddleware(rules, { maxBodyBytes })`. To refuse larger bodies, set the
+limit in the application's own parser, such as `express.json({ limit: '1mb' })`, which answers 413.
 
 ### Key paths anywhere in a request body
 
