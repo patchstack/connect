@@ -11,6 +11,7 @@ import { bakeSiteUuid, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
+import { soundSource } from '../sound-source.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
 import { matchesGuardTemplate, usesConnect } from '../template-match.js';
 import { missingRules } from '../seam.js';
@@ -263,7 +264,7 @@ function patchStart(ts: Compiler, original: string): string | null {
     }
   }
 
-  return parsedSource(ts, 'start.ts', s) ? s : null;
+  return soundSource(ts, 'start.ts', s) ? s : null;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {
@@ -321,14 +322,16 @@ function verify(cwd: string): VerifyResult {
   const client = existsSync(clientPath) ? read(clientPath) : '';
   const start = existsSync(startPath) ? read(startPath) : '';
   const ts = sourceCompiler(cwd);
+  // A middleware block whose import is gone, or is there twice, does not run.
+  const sound = !!ts && soundSource(ts, 'start.ts', start) !== null;
 
   const checks = [
     { label: 'guard.ts scaffolded', ok: guard.length > 0, hint: 'run `patchstack-connect protect`' },
     { label: 'guard helper implementation verified', ok: matchesGuardTemplate(cwd, GUARD_FILE, 'guard.ts'), ...(usesConnect(guardPath) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review before redirecting browser traffic' },
     ...(guard.length > 0 ? missingRules(cwd, 'src/integrations/patchstack/rules.json') : []),
     { label: 'Supabase browser traffic tunnels through the guard', optional: true, repair: 'add' as const, ok: !!ts && client.includes('x-ps-target') && patchClient(ts, client) === client, hint: 'requests and server functions are screened without it; run `patchstack-connect protect` to re-patch src/integrations/supabase/client.ts, or screen Supabase on its own side' },
-    { label: 'request middleware defined + registered', ok: start.includes('const patchstackGuard =') && start.includes('requestMiddleware: [patchstackGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
-    { label: 'server-function middleware defined + registered', ok: start.includes('const patchstackFunctionGuard =') && start.includes('functionMiddleware: [patchstackFunctionGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
+    { label: 'request middleware defined + registered', ok: sound && start.includes('const patchstackGuard =') && start.includes('requestMiddleware: [patchstackGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
+    { label: 'server-function middleware defined + registered', ok: sound && start.includes('const patchstackFunctionGuard =') && start.includes('functionMiddleware: [patchstackFunctionGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
   ];
   return { wired: checks.every((c) => c.ok || c.optional), checks };
 }

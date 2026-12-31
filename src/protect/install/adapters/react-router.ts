@@ -6,6 +6,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js';
 import { sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
+import { mendGuardImport, soundSource } from '../sound-source.js';
 import {
   ensureMiddlewareFlagEnabled,
   hasMiddlewareFlag,
@@ -56,7 +57,7 @@ function exportsMiddleware(ts: Compiler, tree: import('typescript').SourceFile):
 
 /** Whether the root route wires OUR middleware — the import and a `middleware` export that names it. */
 function wiredRoot(ts: Compiler, source: string, rootRel: string): boolean {
-  const tree = parsedSource(ts, rootRel, source);
+  const tree = soundSource(ts, rootRel, source);
   if (!tree) return false;
   const imported = tree.statements.some(node => ts.isImportDeclaration(node)
     && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === guardSpecifier(rootRel)
@@ -69,7 +70,15 @@ function wiredRoot(ts: Compiler, source: string, rootRel: string): boolean {
       && d.initializer !== undefined && new RegExp(`\\b${IMPORT_NAME}\\b`).test(d.initializer.getText(tree))));
 }
 
-/** Add the import and a `middleware` export to a root route that has neither. Null if it cannot be done safely. */
+/** Whether the root imports our middleware, under its own name, from the guard beside it. */
+function importsMiddleware(ts: Compiler, tree: import('typescript').SourceFile, rootRel: string): boolean {
+  return tree.statements.some(node => ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
+    && node.moduleSpecifier.text === guardSpecifier(rootRel) && !node.importClause?.isTypeOnly
+    && !!node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)
+    && node.importClause.namedBindings.elements.some(e => !e.isTypeOnly && !e.propertyName && e.name.text === IMPORT_NAME));
+}
+
+/** Add a `middleware` export, and its import where that is not there, to a root route. Null if it cannot be done safely. */
 function composeRoot(ts: Compiler, source: string, rootRel: string): string | null {
   const tree = parsedSource(ts, rootRel, source);
   if (!tree) return null;
@@ -80,8 +89,9 @@ function composeRoot(ts: Compiler, source: string, rootRel: string): string | nu
   const exportLine = `export const middleware = [${IMPORT_NAME}];`;
   const lastImport = tree.statements.filter(ts.isImportDeclaration).at(-1);
   const at = lastImport?.end ?? 0;
-  const next = `${source.slice(0, at)}\n${importLine}${source.slice(at)}\n\n${exportLine}\n`;
-  return parsedSource(ts, rootRel, next) ? next : null;
+  const imported = importsMiddleware(ts, tree, rootRel) ? '' : `\n${importLine}`;
+  const next = `${source.slice(0, at)}${imported}${source.slice(at)}\n\n${exportLine}\n`;
+  return soundSource(ts, rootRel, next) ? next : null;
 }
 
 function detect(cwd: string): boolean {
@@ -148,9 +158,11 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   if (wiredRoot(ts, source, rootRel)) {
     return { ok: true, changed: [...new Set(changed)] };
   }
-  const composed = composeRoot(ts, source, rootRel);
+  // A `middleware` export that names ours without the import gets the import back.
+  const mended = mendGuardImport(ts, cwd, rootRel, source, { names: [IMPORT_NAME], specifier: guardSpecifier(rootRel), guard: /patchstack\/guard\.server$/ });
+  const composed = wiredRoot(ts, mended, rootRel) ? mended : composeRoot(ts, source, rootRel);
   if (composed === null) {
-    log(`existing ${rootRel} already defines middleware — add \`${IMPORT_NAME}\` to its \`middleware\` array by hand: `
+    log(`existing ${rootRel} already defines middleware, or uses a name this adds — add \`${IMPORT_NAME}\` to its \`middleware\` array by hand: `
       + `import { ${IMPORT_NAME} } from "${guardSpecifier(rootRel)}"; then: npx @patchstack/connect protect --check`);
     return { ok: false, changed: [...new Set(changed)] };
   }
@@ -169,7 +181,9 @@ function verify(cwd: string): VerifyResult {
     && existsSync(join(cwd, rulesRel(rootRel)));
 
   // The root passes requests to a guard someone edited, or in a shape of its own.
-  const byHand = rootRel !== null && stripComments(read(join(cwd, rootRel))).split(IMPORT_NAME).length > 2
+  const byHand = !!ts && rootRel !== null && soundSource(ts, rootRel, read(join(cwd, rootRel))) !== null
+    && stripComments(read(join(cwd, rootRel))).split(IMPORT_NAME).length > 2
+    && /patchstack\/guard\.server/.test(read(join(cwd, rootRel)))
     && usesConnect(join(cwd, guardRel(rootRel))) && existsSync(join(cwd, rulesRel(rootRel)));
 
   // A wired middleware export does nothing until React Router's middleware future flag is on, so the flag

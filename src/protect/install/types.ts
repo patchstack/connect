@@ -58,6 +58,8 @@ export interface VerifyCheck {
    * something is beside it, which only a person can change. `leave`: a person's own wiring, or a known limit.
    */
   repair?: 'add' | 'warn' | 'leave';
+  /** What the build says of a failed `warn` check, in place of the start of its hint. */
+  warning?: string;
 }
 
 export interface VerifyResult {

@@ -22,6 +22,7 @@ import {
 import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, statementPosition, type Compiler } from './syntax.js';
+import { followGuard, soundSource } from './sound-source.js';
 import { matchesGuardTemplate, usesConnect } from './template-match.js';
 import { guardInsertLine, hoistGuardBinding, loadsBeforeGuard } from './guard-first.js';
 import { guardInstallsHooks } from './probes.js';
@@ -350,6 +351,18 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
     changed.push(entry.relPath);
     log(`${entry.relPath}: the guard's import now names guard.ts, the file Node loads when it runs the TypeScript itself`);
   }
+  const importLine = target.importLine(
+    spec.importName,
+    importSpecifier(entry.relPath, `${dir}/${target.file}`, target.preserveExtension),
+  );
+  // An entry moved to another folder keeps an import that names the guard from the old one.
+  const followed = followGuard(compiler, cwd, entry.relPath, s, { names: [spec.importName], specifier: /["']([^"']+)["']/.exec(importLine)![1]!, guard: /patchstack\/guard(?:\.[cm]?[jt]s)?$/ });
+  if (followed !== s && soundSource(compiler, entry.relPath, followed)) {
+    writeProjectFileSync(cwd, p, followed, { encoding: 'utf8' });
+    s = followed;
+    changed.push(entry.relPath);
+    log(`${entry.relPath}: the guard's import now names ${dir}/${target.file} from where the file is`);
+  }
   const state = wiringState(s, spec, entry.appVar, entry.relPath, { cwd, guardDir: dir });
   const isGuard = (specifier: string): boolean => namesGuardModule(specifier, entry.relPath, { cwd, guardDir: dir });
   if (state.importAtTopLevel && state.callInAppScope) {
@@ -405,10 +418,6 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
     source = isolated;
   }
 
-  const importLine = target.importLine(
-    spec.importName,
-    importSpecifier(entry.relPath, `${dir}/${target.file}`, target.preserveExtension),
-  );
   const lines = source.split('\n');
 
   // The guard binding has to land at MODULE scope. A `require()` inside a helper reads the same as one at
@@ -455,8 +464,8 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   }
 
   const patched = lines.join('\n');
-  if (!parsedSource(compiler, entry.relPath, patched)) {
-    log(`${entry.relPath} would not parse after patching — left untouched; ${spec.manualHint}`);
+  if (!soundSource(compiler, entry.relPath, patched)) {
+    log(`${entry.relPath} would not parse after patching, or uses a name this adds — left untouched; ${spec.manualHint}`);
     return { ok: false, changed };
   }
   writeProjectFileSync(cwd, p, patched, { encoding: 'utf8' });
@@ -591,6 +600,7 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
               label: 'every route registered after the guard',
               ok: noEarlyRoutes,
               repair: 'warn' as const,
+              warning: `routes registered above the guard in ${entry?.relPath} are not covered`,
               hint: noEarlyRoutes
                 ? 'nothing to do'
                 : earlyRouteAdvice(early, entry ? spec.call(entry.appVar).trim() : ''),
