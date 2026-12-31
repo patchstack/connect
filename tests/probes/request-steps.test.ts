@@ -258,6 +258,6 @@ describe('Express 4, whose router ignores a handler\'s promise', () => {
   it.each([['exits', ['route failure']], ['none', []]])('keeps a block in an async handler from ending the process (listener: %s)', (listener, others) => {
     const run = spawnSync(process.execPath, [fileURLToPath(new URL('./express4-rejections.mjs', import.meta.url)), listener], { encoding: 'utf8', timeout: 20_000 });
     expect(run.status, run.stderr).toBe(0);
-    expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 403, sync: 403, async: 403, late: 403, release: 403, unawaited: 403, others });
+    expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 403, sync: 403, async: 403, late: 403, release: 403, unawaited: 403, child: [403], same: true, others });
   });
 });

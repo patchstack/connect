@@ -1519,25 +1519,44 @@ export function installProbeRuntime() {
   // stays unaware), and Node counts it as handled. A handler may reject long after the block (`finally {
   // await release() }`), so this stays, from the first call a rule would block. Every other event, and
   // every other rejection, passes as it came.
+  //
+  // `emit` becomes an accessor, because others replace it too and put their copy back (signal-exit, around each
+  // child process execa starts): what they assign goes beneath this, at any time and in any order, and what
+  // they read is this over what was there, so nothing piles up. Defined anew or deleted, it is put in place again.
   const takesRejections = () => {
-    if (state.takesRejections !== undefined) return state.takesRejections;
-    state.takesRejections = false;
     if (!isNode() || state.rejectionMode === 'strict') return false;
     try {
       const proc = nodeProcess();
-      const emit = proc.emit;
-      const takes = function (...args) {
-        if (args[0] === 'unhandledRejection' && isBlocked(args[1])) {
-          answerBlocked(blockedResponses.get(args[1]));
-          return true;
-        }
-        return Reflect.apply(emit, this, args);
-      };
-      state.takesRejections = Reflect.defineProperty(proc, 'emit', { value: takes, writable: true, enumerable: false, configurable: true });
+      const layer = state.emitLayer ??= emitLayer();
+      if (Object.getOwnPropertyDescriptor(proc, 'emit')?.get === layer.get) return true;
+      layer.set(proc.emit);
+      return Reflect.defineProperty(proc, 'emit', { get: layer.get, set: layer.set, enumerable: false, configurable: true });
     } catch {
       // The listener below does it, where it is the only one.
+      return false;
     }
-    return state.takesRejections;
+  };
+  const emitLayer = () => {
+    /** The functions handed out: one put back is in place as it is. */
+    const own = new WeakSet();
+    let current;
+    return {
+      get: () => current,
+      set(emit) {
+        if (typeof emit !== 'function' || own.has(emit)) {
+          current = emit;
+          return;
+        }
+        current = function (...args) {
+          if (args[0] === 'unhandledRejection' && isBlocked(args[1])) {
+            answerBlocked(blockedResponses.get(args[1]));
+            return true;
+          }
+          return Reflect.apply(emit, this, args);
+        };
+        own.add(current);
+      },
+    };
   };
   const guardBlock = (error, frame) => {
     if (!state.fatalUncaught) return;
@@ -1546,9 +1565,10 @@ export function installProbeRuntime() {
       if (frame?.response) blockedResponses.set(error, frame.response);
       else if (frame?.open === true) blockedResponses.set(error, null);
       watching.holds++;
+      const taken = takesRejections();
       if (!watching.listening) {
         // First, so the block's request is answered before the application's own listeners run.
-        if (!takesRejections()) nodeProcess().prependListener('unhandledRejection', onRejection);
+        if (!taken) nodeProcess().prependListener('unhandledRejection', onRejection);
         nodeProcess().prependListener('uncaughtException', onUncaught);
         watching.listening = true;
       }
