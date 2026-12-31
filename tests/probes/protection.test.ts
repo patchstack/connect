@@ -296,11 +296,15 @@ describe('probe rules delivered with the rule bundle', () => {
     await protection.stop();
   });
 
-  it('hand the report of a block in a route to the host, which the 403 does not wait for', async () => {
+  it.each([
+    ['its request context', true],
+    ['the execution context the screen was given', false],
+  ])('hand the report of a block in a route to the host through %s, which the 403 does not wait for', async (_name, global) => {
     const lib = loadLib();
     const context = Symbol.for('@vercel/request-context');
     const kept: Promise<unknown>[] = [];
-    (globalThis as any)[context] = { get: () => ({ waitUntil: (work: Promise<unknown>) => { kept.push(work); } }) };
+    const ctx = { waitUntil: (work: Promise<unknown>) => { kept.push(work); } };
+    if (global) (globalThis as any)[context] = { get: () => ctx };
     let release!: () => void;
     const released = new Promise<void>((resolve) => { release = resolve; });
     const fetchImpl = vi.fn(async (url: string) => {
@@ -311,7 +315,12 @@ describe('probe rules delivered with the rule bundle', () => {
     });
     try {
       const protection: any = await createProtection({ siteUuid: '11111111-1111-4111-8111-111111111111', pulseAuth: '1-synthetic', mode: 'block', probes: true, cache: false, reportManifest: false, fetchImpl, ruleFetchImpl: fetchImpl, onError: () => {} } as any);
-      const blocked = await protection.probeRequest(new Request('https://app.test/x'), async () => new Response(lib.parse('too long')));
+      const request = new Request('https://app.test/x');
+      if (!global) expect(await protection.fetchGuard()(request, {}, ctx)).toBeNull();
+      // What the start announced goes along with the first request, or it would be cut off with it.
+      expect(kept).toHaveLength(global ? 0 : 1);
+      kept.length = 0;
+      const blocked = await protection.probeRequest(request, async () => new Response(lib.parse('too long')));
       expect(blocked.status).toBe(403);
       expect(kept).toHaveLength(1);
       release();

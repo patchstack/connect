@@ -1269,6 +1269,8 @@ async function buildProtection(options) {
   // The address resolved for each screened Fetch request, so a later response screen for the same request
   // names the same client rather than resolving again without the host's arguments.
   const clientByRequest = new WeakMap();
+  // The host's arguments each Fetch request was screened with, for a probe rule that blocks later in it.
+  const hostArgsByRequest = new WeakMap();
   // The client for a response screened on its own: the request phase's answer when there was one,
   // otherwise resolved here the same way the request phase would have.
   const clientForResponse = (request, hostArgs) => {
@@ -1293,6 +1295,7 @@ async function buildProtection(options) {
   const screenFetchRequest = async (request, hostArgs = []) => {
     let result;
     let shaped;
+    if (hostArgs.length > 0) hostArgsByRequest.set(request, hostArgs);
     // What runs before the screen (the activation answer, a due rule refresh) failing is reported, and the
     // request is screened all the same.
     try {
@@ -2279,7 +2282,7 @@ async function buildProtection(options) {
     if (!probeRunner()) return fn();
     let probeBlocked = false;
     const refused = async () => {
-      await deliverReports(true, request, []);
+      await deliverReports(true, request, hostArgsByRequest.get(request) ?? []);
       return probeBlockedResponse();
     };
     let result;
@@ -2330,10 +2333,11 @@ async function buildProtection(options) {
   /**
    * Hand this request's detections to the host where it offers `waitUntil`: a middleware that only screens
    * (Next.js on Vercel) is frozen once the route answers, so a queued detect-only report would wait for a timer
-   * that never runs. Elsewhere they are delivered within the request.
+   * that never runs. So is a send already on its way, such as the state announced at startup: cut off with the
+   * request, it would hold up every report after it. Elsewhere they are delivered within the request.
    */
   const deliverReports = async (blocked, request, hostArgs) => {
-    const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
+    const keep = detections && (blocked || detections.pending() || detections.sending()) ? hostWaitUntil(request, hostArgs) : null;
     if (!keep) return deliverInRequest(blocked);
     keep(detections.settle());
     detectPendingSince = null;
@@ -3280,8 +3284,7 @@ function workerContext() {
  * request (a Worker's own `fetch(request, env, ctx)`), on the request itself, where Nitro and srvx put
  * it (`request.waitUntil`, `request.runtime.cloudflare.context`) because they call the app with the
  * request alone, in the Workers runtime itself, in Vercel's request context, or on Supabase's `EdgeRuntime`
- * global. A host that refuses the
- * work is treated as offering none.
+ * global. A host that refuses the work is treated as offering none.
  */
 function hostWaitUntil(request, hostArgs) {
   const ctx = hostArgs.find((arg) => arg && typeof arg === 'object' && typeof arg.waitUntil === 'function')
