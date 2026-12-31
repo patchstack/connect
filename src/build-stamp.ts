@@ -15,10 +15,12 @@
 // A retained value would let a later build present an identity its coordinates did not earn.
 
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 
 import { BUILD_STAMP_KEY, hasRawBuildStamp, readBuildStamp } from './build-id.js';
 import { stripComments } from './protect/install/source-scope.js';
+import { findSiteUuidUp } from './protect/install/util.js';
+import { siteUuidIn, workspacePackageDirs } from './protect/install/workspaces.js';
 import { writeProjectFileSync } from './safe-file.js';
 
 /** File names a scaffolded guard imports its bundle from. */
@@ -112,7 +114,7 @@ const JSON_IMPORT = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bnew\s+URL
  * any name. The same ownership test as for a scaffolded guard applies: a source file that imports the
  * public protection runtime and imports that exact file. Only files holding a rule bundle are returned.
  */
-function importedRulesFiles(root: string, contained: (path: string) => boolean): string[] {
+function importedRulesFiles(root: string, contained: (path: string) => boolean, elsewhere: (path: string) => boolean): string[] {
   const found: string[] = [];
   const walk = (dir: string, depth: number): void => {
     if (depth > MAX_DEPTH || found.length > 8) return;
@@ -133,7 +135,7 @@ function importedRulesFiles(root: string, contained: (path: string) => boolean):
       }
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        if (!SKIP_DIRECTORIES.has(name)) walk(path, depth + 1);
+        if (!SKIP_DIRECTORIES.has(name) && !elsewhere(path)) walk(path, depth + 1);
         continue;
       }
       if (!entry.isFile() || !GUARD_SOURCE.test(name) || entry.size > MAX_GUARD_SOURCE_BYTES) continue;
@@ -148,7 +150,7 @@ function importedRulesFiles(root: string, contained: (path: string) => boolean):
       if (!source.includes('@patchstack/connect/protect')) continue;
       for (const match of source.matchAll(JSON_IMPORT)) {
         const target = resolve(dir, match[1]!);
-        if (!contained(target)) continue;
+        if (!contained(target) || elsewhere(target)) continue;
         try {
           const file = lstatSync(target);
           if (!file.isFile() || file.isSymbolicLink()) continue;
@@ -162,6 +164,28 @@ function importedRulesFiles(root: string, contained: (path: string) => boolean):
   walk(root, 0);
 
   return found;
+}
+
+/**
+ * Whether a path under `cwd` lies in another application: a folder that records another site than `cwd`'s or,
+ * with `alone`, a package of the workspace `cwd` declares or a folder with a site where `cwd` has none.
+ */
+export function otherApplication(cwd: string, alone = false): (path: string) => boolean {
+  const top = resolve(cwd);
+  const own = findSiteUuidUp(top);
+  const members = new Set(alone ? workspacePackageDirs(top) : []);
+  const known = new Map<string, boolean>();
+  const other = (path: string): boolean => {
+    if (path === top || !path.startsWith(top.endsWith(sep) ? top : top + sep)) return false;
+    let answer = known.get(path);
+    if (answer === undefined) {
+      const site = siteUuidIn(path);
+      answer = members.has(path) || (site !== null && (own.found === 'uuid' ? site !== own.uuid : alone)) || other(dirname(path));
+      known.set(path, answer);
+    }
+    return answer;
+  };
+  return (path) => other(resolve(path));
 }
 
 export type RulesFileLocation =
@@ -188,8 +212,13 @@ export type RulesFileLocation =
  *
  * A project with no guard gets `none`. This never creates the file: an unprotected project has no
  * bundle to stamp, and writing one would be this package scaffolding a guard nobody asked for.
+ *
+ * A workspace root finds the guard of the package it was set up for. One in a folder with another site than
+ * `cwd`'s belongs to that site: its rules, credential and stamp are not this project's. With `alone`, only
+ * the files of the application in `cwd` itself count (`otherApplication`).
  */
-export function findRulesFile(cwd: string): RulesFileLocation {
+export function findRulesFile(cwd: string, alone = false): RulesFileLocation {
+  const elsewhere = otherApplication(cwd, alone);
   const found: string[] = [];
   const unreadable: string[] = [];
 
@@ -235,7 +264,7 @@ export function findRulesFile(cwd: string): RulesFileLocation {
       }
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
-        if (!SKIP_DIRECTORIES.has(name)) walk(path, depth + 1);
+        if (!SKIP_DIRECTORIES.has(name) && !elsewhere(path)) walk(path, depth + 1);
         continue;
       }
       if (!entry.isFile() || !RULES_FILE_NAMES.has(name)) continue;
@@ -261,7 +290,7 @@ export function findRulesFile(cwd: string): RulesFileLocation {
     }
   };
   const seen = new Set(found.map(real));
-  for (const path of importedRulesFiles(cwd, contained)) {
+  for (const path of importedRulesFiles(cwd, contained, elsewhere)) {
     if (!seen.has(real(path))) {
       seen.add(real(path));
       found.push(path);

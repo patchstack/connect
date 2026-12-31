@@ -155,7 +155,7 @@ function ownedByThisUser(path: string): boolean {
 
 const SITE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function siteUuidIn(dir: string): string | null {
+export function siteUuidIn(dir: string): string | null {
   try {
     const uuid: unknown = JSON.parse(readFileSync(join(dir, '.patchstackrc.json'), 'utf8')).siteUuid;
     return typeof uuid === 'string' && SITE_UUID.test(uuid) ? uuid : null;

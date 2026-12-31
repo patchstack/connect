@@ -81,20 +81,24 @@ function mainScript(proc) {
   return null;
 }
 
+/** The package in a folder, by its package.json or a `.patchstackrc.json`, else null. A package.json that only says `type`, as build output has, marks none. */
+function packageIn(proc, dir) {
+  const found = readObject(proc, dir, 'package.json');
+  return (found !== null && Object.keys(found).some((key) => key !== 'type')) || readObject(proc, dir, '.patchstackrc.json') !== null ? found ?? {} : null;
+}
+
 /**
  * The application this process runs: `{ dir, name }` of the nearest package from the main script up, else
  * from the working directory up. `base`, the folder of a node_modules, counts as one where it is reached
- * first. Null where there is none. A package.json that only says `type`, as build output has, marks no package.
+ * first. Null where there is none.
  */
 export function runningApp(proc, base = null) {
   const path = proc.getBuiltinModule('node:path');
   const top = base === null ? null : real(proc, base);
   for (const from of [mainScript(proc), real(proc, proc.cwd())]) {
     for (let dir = from; dir !== null; dir = dir === path.dirname(dir) ? null : path.dirname(dir)) {
-      const found = readObject(proc, dir, 'package.json');
-      if ((found !== null && Object.keys(found).some((key) => key !== 'type')) || readObject(proc, dir, '.patchstackrc.json') !== null) {
-        return { dir, ...(typeof found?.name === 'string' ? { name: found.name } : {}) };
-      }
+      const found = packageIn(proc, dir);
+      if (found !== null) return { dir, ...(typeof found.name === 'string' ? { name: found.name } : {}) };
       if (dir === top) return { dir };
     }
   }
@@ -104,12 +108,13 @@ export function runningApp(proc, base = null) {
 /** The guard's rules files a generated guard keeps, where nothing was recorded: Connect's own starter, or a preload. */
 const RULES_FILES = ['patchstack.rules.json', 'src/patchstack.rules.json', 'server/middleware/patchstack.rules.json', ...['', 'src/', 'server/', 'src/integrations/'].map((dir) => `${dir}patchstack/rules.json`)];
 
-/** The probe rules in the project's own rules file, and its read-only credential for more, where that ships. */
+/** The probe rules in the project's own rules file, not one of a package in it, and its read-only credential for more, where that ships. */
 function projectRules(proc, dir) {
   for (const file of RULES_FILES) {
     try {
       const bundle = readObject(proc, dir, file);
-      if (bundle === null) continue;
+      const top = file.split('/')[0];
+      if (bundle === null || (top !== file && packageIn(proc, proc.getBuiltinModule('node:path').join(dir, top)) !== null)) continue;
       const { site, probes_off, enforcement } = bundle;
       const reader = bundledRulesReader(bundle);
       const probes = Array.isArray(bundle.probes) ? bundle.probes : [];

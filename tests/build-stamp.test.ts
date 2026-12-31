@@ -63,6 +63,23 @@ describe('finding the file to stamp', () => {
     }
   });
 
+  it('leaves the file of a package with another site alone, and finds one that uses the site here', () => {
+    const site = (first: string) => JSON.stringify({ siteUuid: `${first}0b0f0c8-1111-4222-8333-944445555666` });
+    const rel = 'apps/web/patchstack/rules.json';
+    const shared = { 'package.json': '{"workspaces":["apps/*"]}', 'apps/web/package.json': '{}', '.patchstackrc.json': site('a') };
+    const none = protectedProject(rel, bundleText(), shared);
+    expect(findRulesFile(none)).toEqual({ kind: 'one', path: join(none, rel) });
+    expect(findRulesFile(none, true)).toEqual({ kind: 'none' });
+    const same = protectedProject(rel, bundleText(), { ...shared, 'apps/web/.patchstackrc.json': site('a') });
+    expect(findRulesFile(same)).toEqual({ kind: 'one', path: join(same, rel) });
+    const other = protectedProject(rel, bundleText(), { ...shared, 'apps/web/.patchstackrc.json': site('b') });
+    expect(findRulesFile(other)).toEqual({ kind: 'none' });
+    expect(applyBuildStamp(other, 'a'.repeat(64)).kind).toBe('skipped');
+    // Nor where the root imports it itself.
+    writeFileSync(join(other, 'server.js'), `import { createProtection } from "@patchstack/connect/protect"; import rules from "./${rel}";`);
+    expect(findRulesFile(other)).toEqual({ kind: 'none' });
+  });
+
   it.each([
     ['ES module import', 'import rules from "./rules.json";'],
     ['CommonJS require', 'const rules = require("./rules.json");'],

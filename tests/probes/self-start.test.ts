@@ -253,6 +253,15 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     expect([...credentials]).toEqual([own.slice(0, 51)]);
   }, 30_000);
 
+  it('never take the rules file of a package in the project where nothing was recorded for it', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    rmSync(join(app, 'patchstack'), { recursive: true });
+    write('server/package.json', '{"name":"api"}');
+    write('server/patchstack/rules.json', JSON.stringify(bundle([patch('api')])));
+    instrumentOnDisk(join(app, 'node_modules'), { include: '*', appDir: join(app, 'server'), trivialFunctions: true } as Parameters<typeof instrumentOnDisk>[1]);
+    expect(await (await start()).get('42')).toBe('got 42');
+  }, 30_000);
+
   it('leave a recorded site for the one the project has now', async () => {
     write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
     write('patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: READER } }));
@@ -600,6 +609,40 @@ describe('what the starter records', () => {
     rmSync(join(app, 'server'), { recursive: true });
     write('instrumentation.ts', 'await import("./patchstack.next");');
     expect(recordedApps([app], app)[0]).toMatchObject({ dir: '.', guard: true });
+  });
+
+  it('holds no rules or credential of another package of the workspace', () => {
+    const OTHER = SITE.replace('0b0f', '1c1f');
+    const guarded = (dir: string, rules: object) => {
+      write(`${dir}/package.json`, JSON.stringify({ name: dir }));
+      write(`${dir}/patchstack/rules.json`, JSON.stringify({ ...rules, _patchstack: { rules_reader: READER } }));
+      write(`${dir}/patchstack/guard.js`, "import { createProtection } from '@patchstack/connect/protect'; import rules from './rules.json';");
+      write(`${dir}/instrumentation.ts`, "import './patchstack.next';");
+    };
+    write('package.json', '{"name":"app","workspaces":["apps/*","server"]}');
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    guarded('apps/api', bundle([patch('api')]));
+    guarded('server', bundle([patch('server')]));
+    const at = (dir: string) => recordedApps([join(app, dir)], app)[0]!;
+    // The root's guard is gone, its rules file is left; then that is gone too.
+    expect(at('.')).toEqual({ dir: '.', name: 'app', siteUuid: SITE, rules: { probes: [patch('patched')] } });
+    rmSync(join(app, 'patchstack'), { recursive: true });
+    expect(at('.')).toEqual({ dir: '.', name: 'app', siteUuid: SITE });
+    // A member without a site of its own uses the root's, with one its own.
+    expect(at('apps/api')).toMatchObject({ siteUuid: SITE, rules: { probes: [patch('api')], _patchstack: { rules_reader: READER } } });
+    write('apps/api/.patchstackrc.json', JSON.stringify({ siteUuid: OTHER }));
+    expect(at('apps/api')).toMatchObject({ siteUuid: OTHER, rules: { probes: [patch('api')] } });
+    // Undeclared: a folder with a site is another application, one that is only a package is part of this one.
+    write('package.json', '{"name":"app"}');
+    rmSync(join(app, 'server'), { recursive: true });
+    expect(at('.')).not.toHaveProperty('rules');
+    rmSync(join(app, '.patchstackrc.json'));
+    expect(at('.')).not.toHaveProperty('rules');
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    guarded('server', bundle([patch('server')]));
+    expect(at('.').rules!.probes).toEqual([patch('server')]);
+    write('patchstack/rules.json', JSON.stringify(bundle([patch('patched')])));
+    expect(at('.').rules!.probes).toEqual([patch('patched')]);
   });
 
   it('goes to the application it was recorded for, or a copy of it, and to no other', () => {

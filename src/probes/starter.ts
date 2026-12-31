@@ -8,7 +8,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findRulesFile, ruleBundleOf } from '../build-stamp.js';
+import { findRulesFile, otherApplication, ruleBundleOf } from '../build-stamp.js';
 import { someSourceFile } from '../protect/install/source-files.js';
 import { stripComments } from '../protect/install/source-scope.js';
 import { findSiteUuidUp } from '../protect/install/util.js';
@@ -43,9 +43,10 @@ export function guardWired(dir: string): boolean {
   return someSourceFile(dir, (path, code) => code !== null && (GUARD_IMPORT.test(code) || (CONNECT_IMPORT.test(code) && !GUARD_FILE.test(path)))) === true;
 }
 
-/** Whether that guard loads once the server already listens: Next.js's, and one in a Nuxt or Astro middleware file. */
+/** Whether that guard, not one of another workspace package, loads once the server already listens: Next.js's, and one in a Nuxt or Astro middleware file. */
 function guardLoadsLate(dir: string): boolean {
-  return someSourceFile(dir, (path, code) => code !== null && (NEXT_GUARD_IMPORT.test(code) || (/[\\/]middleware[.\\/]/.test(relative(dirname(dir), path)) && CONNECT_IMPORT.test(code)))) === true;
+  const elsewhere = otherApplication(dir, true);
+  return someSourceFile(dir, (path, code) => code !== null && !elsewhere(path) && (NEXT_GUARD_IMPORT.test(code) || (/[\\/]middleware[.\\/]/.test(relative(dirname(dir), path)) && CONNECT_IMPORT.test(code)))) === true;
 }
 
 /**
@@ -63,10 +64,24 @@ export function instrumentationGuard(dir: string): boolean {
   })));
 }
 
+/**
+ * The guard's rules files of the application in `dir`, the one its guard imports first. None of another
+ * workspace package: its rules and credential go with its own site. A folder that is a package without being
+ * one of the workspace's (`server/`) is part of the application, after the application's own files.
+ */
+function rulesFilesOf(dir: string): string[] {
+  const elsewhere = otherApplication(dir, true);
+  const found = findRulesFile(dir, true);
+  const usual = RULES_FILES.map((name) => join(dir, name)).filter((file) => existsSync(file) && !elsewhere(file));
+  if (found.kind !== 'one') return usual;
+  let up = dirname(found.path);
+  while (up !== dir && up !== dirname(up) && !existsSync(join(up, 'package.json'))) up = dirname(up);
+  return up === dir ? [found.path, ...usual] : [...usual, found.path];
+}
+
 /** The probe rules in the guard's rules file, which can outlast the guard, and what applies to them; nothing else of it. */
 function fallbackProbeRules(dir: string, credential: boolean): RecordedApp['rules'] {
-  const found = findRulesFile(dir);
-  for (const file of [...(found.kind === 'one' ? [found.path] : []), ...RULES_FILES.map((name) => join(dir, name))]) {
+  for (const file of rulesFilesOf(dir)) {
     try {
       const value = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
       const bundle = ruleBundleOf(value) ?? value;
