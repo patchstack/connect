@@ -335,11 +335,12 @@ async function buildProtection(options) {
       return undefined;
     };
     // The 403 goes out when the probe blocks, before Express or the app can answer the error with a page
-    // of its own. A block in a promise continuation throws only where the router awaits the handler
-    // (`awaited`: Express 5), so its rejection reaches the router rather than the process.
+    // of its own. Where the router does not await the handler (`awaited`), a block in a promise continuation
+    // throws only where its rejection can be kept from ending the process (`contained`), as in the server
+    // seam's own request. The request that builds the guard has no other: the seam goes in with the guard.
     let result;
     try {
-      result = runner.run({ ...described, response, awaited, onBlock: () => refuseResponse(response) }, fn, req);
+      result = runner.run({ ...described, response, awaited: true, contained: !awaited, onBlock: () => refuseResponse(response) }, fn, req);
     } catch (err) {
       return answered(err);
     }

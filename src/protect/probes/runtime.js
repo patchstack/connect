@@ -2210,7 +2210,7 @@ export function installProbeRuntime() {
   // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
   define('runInRequest', function runInRequest(request, fn, ...args) {
     if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0)) return fn(...args);
-    const { response, awaited, signal } = request ?? {};
+    const { response, awaited, contained, signal } = request ?? {};
     // The same response already has an open request around this call (the server seam's, with a guard's
     // middleware inside it): `fn` runs in that one, so what it knows — that a rejection in the request's
     // promise chain is answered — still holds in what `fn` starts. A narrower request opened here would
@@ -2220,7 +2220,7 @@ export function installProbeRuntime() {
     if (outer !== null && frames.has(outer) && outer.open === true && outer.response === response) {
       // A caller whose router does not await its handlers (Express 4, `node()`) leaves a rejection in the
       // request's promise chain to the runtime's guard alone, which is safe only while nothing else listens.
-      if (awaited !== true) outer.contained = true;
+      if (awaited !== true || contained === true) outer.contained = true;
       const sync = outer.sync;
       outer.sync = true;
       try {

@@ -166,7 +166,8 @@ async function patchstackKoa(ctx, next) {
 
     return;
   }
-  return next();
+  // The rest of the request runs as a probe request: a probe rule that blocks inside it answers 403.
+  return protection.probeRequest(ctx.req, () => next(), ctx.res);
 }
 
 function screenNode(req, res, next, nodeOptions) {

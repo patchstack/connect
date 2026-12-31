@@ -224,8 +224,9 @@ body parsing that run before any guard are part of the request too. A block must
   promise, such a block becomes an unhandled rejection, which the runtime takes (below), also where the
   application has `unhandledRejection` listeners of its own. Under `--unhandled-rejections=strict` it is
   thrown only while the runtime's `uncaughtException` listener is the only one, and reported otherwise. A plain Node handler with no guard, which Node does not await either, keeps
-  the seam's request and throws there. Without the seam (`serverSeam: false`), `node()` and Express 4's `express()`
-  report there. A throw there rejects that promise, never stops the process. A timer or
+  the seam's request and throws there. The same holds
+  where a guard's own middleware opens the request: the one that builds the guard, or without the seam
+  (`serverSeam: false`). A throw there rejects that promise, never stops the process. A timer or
   stream callback the request started, an event listener, code still running after the response went
   out, and a promise nobody awaits get a report instead, unless a framework's own dispatch runs in it
   (next point).

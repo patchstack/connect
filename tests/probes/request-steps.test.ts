@@ -261,3 +261,17 @@ describe('Express 4, whose router ignores a handler\'s promise', () => {
     expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 403, sync: 403, async: 403, late: 403, release: 403, unawaited: 403, child: [403], same: true, others });
   });
 });
+
+describe('the first request of a process, which builds the guard', () => {
+  const run = (...args: string[]) => {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./first-request.mjs', import.meta.url)), ...args], { encoding: 'utf8', timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+    return JSON.parse(child.stdout.trim().split('\n').pop()!);
+  };
+  it.each(['node', 'express', 'express4', 'express4-own', 'scope'])('answers a block after an await with 403, as every later one (%s)', (kind) => {
+    expect(run(kind)).toEqual([403, 403, 200]);
+  });
+  it('keeps it from a rejection listener of the application, which would end the process', () => {
+    expect(run('express4', 'listener')).toEqual([403, 403, 200]);
+  });
+});

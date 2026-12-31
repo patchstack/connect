@@ -135,7 +135,8 @@ interface KoaContext {
   request: { rawBody?: unknown; body?: unknown };
   path: string;
   search: string;
-  req: unknown;
+  req: { method?: string; url?: string };
+  res: object;
   status: number;
   type: string;
   body: unknown;
@@ -192,7 +193,8 @@ export async function patchstackKoa(ctx: KoaContext, next: () => Promise<unknown
 
     return;
   }
-  return next();
+  // The rest of the request runs as a probe request: a probe rule that blocks inside it answers 403.
+  return protection.probeRequest(ctx.req, () => next(), ctx.res);
 }
 
 function screenNode(req: unknown, res: unknown, next: (err?: unknown) => void, nodeOptions: { screenResponses: boolean; inspectBody?: boolean }) {
