@@ -4,17 +4,26 @@ import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { read, templatesDir } from './util.js';
 import { stripComments } from './source-scope.js';
 
-/** What an earlier release wrote in place of a line that only a type check tells apart: still verified as it is. */
-const SAME_AT_RUNTIME: Record<string, { now: string; before: string }> = {
-  'generic-guard.ts': { now: 'headers as Record<string, string>, body: body ?? null }', before: 'headers as Record<string, string>, body }' },
-  'nuxt-middleware.ts': { now: 'body: body ?? null }', before: 'body: body ?? undefined }' },
+/** Koa's middleware, which 0.6.5 wrote without a probe request: its guard works, and `protect` upgrades it. */
+const KOA = { now: 'return protection.probeRequest(ctx.req, () => next(), ctx.res);', before: 'return next();' };
+
+/** The lines the last release wrote differently, for a guard that still works as it is: verified, not reported. */
+const LAST_RELEASE: Record<string, { now: string; before: string }[]> = {
+  'generic-guard.ts': [
+    KOA,
+    { now: 'req: { method?: string; url?: string };\n  res: object;', before: 'req: unknown;' },
+    { now: 'headers as Record<string, string>, body: body ?? null }', before: 'headers as Record<string, string>, body }' },
+  ],
+  'generic-guard.js': [KOA],
+  'generic-guard.cjs': [KOA],
+  'nuxt-middleware.ts': [{ now: 'body: body ?? null }', before: 'body: body ?? undefined }' }],
 };
 
 /** The sources a file written from `template` is compared with. */
 export function verifiedSources(template: string): string[] {
   const current = read(join(templatesDir(), template));
-  const same = SAME_AT_RUNTIME[template];
-  return same ? [current, current.replace(same.now, same.before)] : [current];
+  const lines = LAST_RELEASE[template];
+  return lines ? [current, lines.reduce((source, { now, before }) => source.replace(now, before), current)] : [current];
 }
 
 /**

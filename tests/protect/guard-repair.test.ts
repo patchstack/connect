@@ -7,6 +7,7 @@ import path from 'node:path';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
 import { removeProtection } from '../../src/protect/install/remove.js';
 import { repairGuard } from '../../src/protect/install/repair.js';
+import { matchesGuardTemplate } from '../../src/protect/install/template-match.js';
 import { readGuardRecord } from '../../src/protect/install/rules-record.js';
 import { checksGuard } from '../../src/build-hook.js';
 import { trackChanges, writeProjectFileSync } from '../../src/safe-file.js';
@@ -804,7 +805,10 @@ describe('an app with the guard 0.6.5 wrote', () => {
   ])('%s: passes the check, is left alone by install and build, and is upgraded by protect', (_name, files, guard, { template, now, before, digest }) => {
     quiet();
     const current = readFileSync(path.resolve(import.meta.dirname, '../../src/protect/templates', template), 'utf8');
-    const published = current.replace(now, before);
+    // It also passed a Koa request on as it was.
+    const published = current.replace(now, before)
+      .replace('  req: { method?: string; url?: string };\n  res: object;\n', '  req: unknown;\n')
+      .replace(/ {2}\/\/ The rest of the request runs as a probe request:[^\n]*\n[^\n]*ctx\.res\);\n/, '  return next();\n');
     expect(createHash('sha256').update(published).digest('hex')).toBe(digest);
     const dir = project(files);
     runProtect(dir);
@@ -823,6 +827,19 @@ describe('an app with the guard 0.6.5 wrote', () => {
     runProtect(dir);
     expect(read(dir, guard)).toBe(current);
     expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it.each([
+    ['generic-guard.js', 'd84e33466a4ea2e2d2db6e98a2e035f445397b745a2f7dc1a92f64855f6da463'],
+    ['generic-guard.cjs', 'c5fdc3e1e4626a8283251064b1d924a3af507c7dd017afeeab6f2cf176cd54a9'],
+  ])('%s is verified as it is', (template, digest) => {
+    const current = readFileSync(path.resolve(import.meta.dirname, '../../src/protect/templates', template), 'utf8');
+    const published = current.replace(/ {2}\/\/ The rest of the request runs as a probe request:[^\n]*\n[^\n]*ctx\.res\);\n/, '  return next();\n');
+    expect(createHash('sha256').update(published).digest('hex')).toBe(digest);
+    const dir = project({ [template]: published });
+    expect(matchesGuardTemplate(dir, template, template)).toBe(true);
+    put(dir, template, published.replace('protection.fetchGuard()', 'protection.other()'));
+    expect(matchesGuardTemplate(dir, template, template)).toBe(false);
   });
 });
 
