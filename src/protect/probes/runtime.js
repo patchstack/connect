@@ -1561,6 +1561,8 @@ export function installProbeRuntime() {
   /** Stops the call: counts and throws the block, and tells a server that answers errors itself. */
   const throwBlocked = (compiled, q, frame) => {
     state.stats.blocked++;
+    // Read by `request-steps.js`, to know a block in the call it made.
+    if (frame !== null) frame.blocks = (frame.blocks ?? 0) + 1;
     const error = new Blocked(compiled.id, idOf(q));
     guardBlock(error, frame);
     // A server that catches errors itself (Next.js renders its own 500) is told, so it answers 403: where

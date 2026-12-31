@@ -12,6 +12,7 @@ import {
   probeCapability,
 } from './link-table.js';
 import { probeRuntime } from './load.js';
+import { runFollowed } from './request-steps.js';
 import { noteProbeRulePackages } from './rule-packages.js';
 import { environmentValue, switchSetting } from './switch.js';
 
@@ -158,14 +159,9 @@ export function linkProbes(config, { onError, record, now = wallClock } = {}) {
       if (before.length > 0) last = { ...last, rejected: [...before, ...last.rejected] };
       return last;
     },
-    /** Run part of a request — a downstream handler — where a blocking probe rule may throw. */
-    run(request, fn, ...args) {
-      return ps ? ps.runInRequest(request, fn, ...args) : fn(...args);
-    },
-    /** Run a step of the open request whose caller catches what it throws (an Express layer). */
-    dispatch(fn) {
-      const frame = ps && typeof ps.requestFrame === 'function' ? ps.requestFrame() : null;
-      return frame !== null && typeof ps.resumeRequest === 'function' ? ps.resumeRequest(frame, fn) : fn();
+    /** Run part of a request — a downstream handler — where a blocking probe rule may throw. `req` is Node's request, where there is one. */
+    run(request, fn, req) {
+      return ps ? runFollowed(ps, request, fn, req) : fn();
     },
     status: () => probeRuntime({ load: false })?.status() ?? null,
     capability: probeCapability,

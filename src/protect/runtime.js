@@ -58,18 +58,13 @@ import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROB
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
 import { refuseResponse } from './probes/refuse.js';
+import { runFollowed } from './probes/request-steps.js';
 
 /** A request opened on the probe runtime the process shares, for a protection whose rules another holds. */
 const sharedProbeRequests = {
-  run(request, fn) {
+  run(request, fn, req) {
     const ps = probeRuntime({ load: false });
-    return ps ? ps.runInRequest(request, fn) : fn();
-  },
-  /** A step of the open request whose caller catches what it throws (an Express layer). */
-  dispatch(fn) {
-    const ps = probeRuntime({ load: false });
-    const frame = ps && typeof ps.requestFrame === 'function' ? ps.requestFrame() : null;
-    return frame !== null && typeof ps.resumeRequest === 'function' ? ps.resumeRequest(frame, fn) : fn();
+    return ps ? runFollowed(ps, request, fn, req) : fn();
   },
 };
 
@@ -218,32 +213,6 @@ export function createVitePlugin(options = {}) {
   return vitePlugin(createProtection, options);
 }
 
-// Express calls each middleware and route through its Layer, in a try/catch that hands the error to
-// `next`. Where a middleware calls `next` from a callback (express.static, a session store), the route
-// runs outside the guard's own call, where a block could only report. Each Layer call is marked as one
-// whose caller catches, so a block there throws to Express and the request is answered 403.
-const expressLayers = new WeakSet();
-let expressDispatch = null;
-function catchExpressDispatch(req, link) {
-  expressDispatch = link;
-  let proto = null;
-  try {
-    const stack = req.app?._router?.stack ?? req.app?.router?.stack;
-    proto = Array.isArray(stack) && stack.length > 0 ? Object.getPrototypeOf(stack[0]) : null;
-  } catch {
-    proto = null;
-  }
-  if (!proto || expressLayers.has(proto)) return;
-  expressLayers.add(proto);
-  for (const name of ['handle_request', 'handleRequest']) {
-    const original = proto[name];
-    if (typeof original !== 'function') continue;
-    proto[name] = function (...args) {
-      return expressDispatch ? expressDispatch.dispatch(() => Reflect.apply(original, this, args)) : Reflect.apply(original, this, args);
-    };
-  }
-}
-
 export async function createProtection(options = {}) {
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
   if (options.rules && !Array.isArray(options.rules) && !Array.isArray(options.rules.firewall)
@@ -331,7 +300,6 @@ export async function createProtection(options = {}) {
   const probeRequest = (method, url, fn, response, awaited = false, onBlock = null, req = null) => {
     const runner = probeRunner();
     if (!runner) return fn();
-    if (req) catchExpressDispatch(req, runner);
     let path = null;
     try {
       path = typeof url === 'string' ? (url.startsWith('/') ? url : new URL(url).pathname).split('?')[0].slice(0, 512) : null;
@@ -350,7 +318,7 @@ export async function createProtection(options = {}) {
     // (`awaited`: Express 5), so its rejection reaches the router rather than the process.
     let result;
     try {
-      result = runner.run({ ...described, response, awaited, onBlock: () => refuseResponse(response) }, fn);
+      result = runner.run({ ...described, response, awaited, onBlock: () => refuseResponse(response) }, fn, req);
     } catch (err) {
       return answered(err);
     }

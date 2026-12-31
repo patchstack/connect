@@ -25,6 +25,7 @@
 // given Node's modules or takes them from `process.getBuiltinModule`.
 import { installProbeRuntime, PROBE_BLOCKED_CODE } from './runtime.js';
 import { refuseResponse, refuseUpgrade } from './refuse.js';
+import { followRequest, stopFollowing } from './request-steps.js';
 
 const MARK = Symbol.for('@patchstack/connect.probeServerSeam');
 const BODY_EVENTS = new Set(['data', 'end', 'readable']);
@@ -106,8 +107,15 @@ function wrapServer(proto, seam) {
     try {
       return ps.runInRequest(request, () => {
         const frame = typeof ps.requestFrame === 'function' ? ps.requestFrame() : null;
-        if (frame !== null) seam.frames.set(req, frame);
-        return own.call(this, type, ...args);
+        if (frame === null) {
+          stopFollowing();
+          return own.call(this, type, ...args);
+        }
+        seam.frames.set(req, frame);
+        followRequest(ps, req);
+        const result = own.call(this, type, ...args);
+        followRequest(ps, req);
+        return result;
       });
     } catch (error) {
       if (!isBlock(error)) throw error;
