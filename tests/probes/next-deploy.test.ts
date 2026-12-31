@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { cpSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fixturesRoot, scratchDir } from './helpers.js';
@@ -162,4 +162,34 @@ describe.skipIf(why !== null)(why ? `a Next.js app deployed without a preload (s
     }));
     expect(statuses).toEqual({ '/': '403,200,403', '/api/echo': '403,200,403', '/api/legacy': '403,200,403' });
   }, 120_000);
+});
+
+describe.skipIf(why !== null)('static route handlers in a real build', () => {
+  const scratch = scratchDir('next-static');
+  const app = join(scratch.dir, 'app');
+  afterAll(() => scratch.remove());
+
+  it('stay static, and the build passes, once protect has run', () => {
+    cpSync(join(fixturesRoot, 'next-deploy'), app, { recursive: true, filter: (from) => !from.endsWith('README.md') });
+    execFileSync('cp', [process.platform === 'darwin' ? '-Rc' : '-R', modules!, join(app, 'node_modules')]);
+    cpSync(join(app, 'lib'), join(app, 'node_modules', 'lib'), { recursive: true });
+    const body = (async: boolean) => `export ${async ? 'async ' : ''}function GET() { return Response.json({ at: Date.now() }); }\n`;
+    const routes: Record<string, string> = {
+      forced: `export const dynamic = 'force-static';\n${body(true)}`,
+      error: `export const dynamic = 'error';\n${body(false)}`,
+      kept: `export const revalidate = 60;\n${body(false)}`,
+      mixed: `export const dynamic = 'force-static';\nexport async function POST(request) { return Response.json(await request.json()); }\n`,
+      live: `export async function GET(request) { return new Response(request.url); }\n`,
+    };
+    for (const [name, source] of Object.entries(routes)) {
+      mkdirSync(join(app, 'app', name), { recursive: true });
+      writeFileSync(join(app, 'app', name, 'route.js'), source);
+    }
+    runProtect(app, { probes: true });
+    execFileSync('npm', ['run', 'build'], { cwd: app, env: environment(), stdio: 'pipe' });
+    const prerendered = Object.keys(JSON.parse(readFileSync(join(app, '.next', 'prerender-manifest.json'), 'utf8')).routes);
+    expect(prerendered).toEqual(expect.arrayContaining(['/forced', '/error', '/kept']));
+    expect(readFileSync(join(app, 'app', 'mixed', 'route.js'), 'utf8')).toBe(routes.mixed);
+    expect(readFileSync(join(app, 'app', 'live', 'route.js'), 'utf8')).toContain('psProtection');
+  }, 300_000);
 });

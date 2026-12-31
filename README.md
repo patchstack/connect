@@ -331,7 +331,12 @@ instance, retries a failed initialization, and imports the same fallback rules f
 Supported handlers are directly exported functions or block-bodied arrows, `async` or not. One that is not
 `async` becomes it, and a return type of `Response` or `NextResponse` (or a promise of one) is widened to
 `Promise<Response | (…)>`; removal puts both back. A handler with another return type, or one that is not
-`async` or has a return type and is used elsewhere in its file, is not supported. Re-run `protect` after adding routes. Unsupported handlers remain unchanged;
+`async` or has a return type and is used elsewhere in its file, is not supported. Nor is one whose
+signature would change while another file of the app imports it. Route files Next.js serves as static stay
+as they are, since reading the request would end that or fail the build: `dynamic` set to `force-static` or
+`error`, a `GET` beside `revalidate` or `generateStaticParams`, and, before Next.js 15 or with
+`cacheComponents`, a `GET` that does not read the request. The middleware screens their requests, and
+running `protect` again takes the wrapper of an earlier version off them. Re-run `protect` after adding routes. Unsupported handlers remain unchanged;
 `protect --check` lists the gaps (marked `!`) instead of reporting complete route coverage. They do not
 fail the check: the middleware screens every request, and route-level response filtering is the extra
 coverage they miss.

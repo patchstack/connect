@@ -289,12 +289,81 @@ function probeScopeEdits(ts: Compiler, sf: tsType.SourceFile, fn: tsType.Functio
   return [{ start, end: start, text: (start === prelude.end ? '\n' : '') + PROBE_OPEN }, { start: closing, end: closing, text: probeClose(request) }];
 }
 
+/** The literal a route's segment config exports as `name`; undefined where it exports none, null for anything else. */
+function segmentConfig(ts: Compiler, sf: tsType.SourceFile, name: string): string | null | undefined {
+  for (const s of sf.statements) {
+    if (!exported(ts, s)) continue;
+    if (ts.isFunctionDeclaration(s) && s.name?.text === name) return null;
+    if (!ts.isVariableStatement(s)) continue;
+    const found = s.declarationList.declarations.find(d => ts.isIdentifier(d.name) && d.name.text === name);
+    if (!found) continue;
+    let value = found.initializer;
+    while (value && (ts.isAsExpression(value) || ts.isSatisfiesExpression(value))) value = value.expression;
+    return value && (ts.isStringLiteralLike(value) || ts.isNumericLiteral(value)) ? value.text : null;
+  }
+  return undefined;
+}
+
+/** Whether `fn` reads its first parameter, or any argument in a way that does not name it. */
+function readsRequest(ts: Compiler, fn: tsType.FunctionLikeDeclaration): boolean {
+  const name = fn.parameters[0]?.name;
+  if (!name) return false;
+  if (!ts.isIdentifier(name)) return true;
+  const visit = (node: tsType.Node): boolean => (ts.isIdentifier(node) && node.text === name.text) || (ts.forEachChild(node, visit) ?? false);
+  return fn.body !== undefined && visit(fn.body);
+}
+
+/**
+ * The route handlers Next.js may answer from a response made at build time or kept since. The guard's
+ * wrapper reads the request, which fails such a build or makes the route run on every request, so these stay
+ * as they are; the middleware screens their requests. `staticByDefault`: a GET is static unless it reads the
+ * request (before Next.js 15, and with Cache Components).
+ */
+function staticHandlers(ts: Compiler, file: string, sf: tsType.SourceFile, staticByDefault: boolean) {
+  const all = handlers(ts, sf, METHODS);
+  const dynamic = segmentConfig(ts, sf, 'dynamic');
+  if (dynamic === 'force-dynamic') return new Set<tsType.Node>();
+  // Every method of such a file is given a request without its headers, which cannot be read as one.
+  if (dynamic !== undefined && dynamic !== 'auto') return new Set<tsType.Node>(all);
+  const gets = handlers(ts, sf, new Set(['GET', 'HEAD']));
+  const revalidate = segmentConfig(ts, sf, 'revalidate');
+  const generated = segmentConfig(ts, sf, 'generateStaticParams') !== undefined;
+  if (generated || (revalidate !== undefined && revalidate !== '0')) return new Set<tsType.Node>(gets);
+  // Next.js runs a route on every request where the file has another method, or the path a parameter.
+  if (!staticByDefault || revalidate === '0' || gets.length !== all.length || /[\\/]\[/.test(file)) return new Set<tsType.Node>();
+  return new Set<tsType.Node>(gets.filter(fn => !readsRequest(ts, fn)));
+}
+
+/** The handlers the guard wraps: all but the static ones nothing has wrapped. */
+function guardedHandlers(ts: Compiler, file: string, sf: tsType.SourceFile, route: boolean, staticByDefault: boolean) {
+  if (!route) return handlers(ts, sf, new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
+  const kept = staticHandlers(ts, file, sf, staticByDefault);
+  return handlers(ts, sf, METHODS).filter(fn => !kept.has(fn) || /\bpsProtection\b/.test(fn.getText(sf)));
+}
+
+/** Whether every handler of the route file is a static one that is rightly not wrapped. */
+export function nextRouteStatic(ts: Compiler, file: string, source: string, staticByDefault: boolean): boolean {
+  const sf = parse(ts, file, source);
+  if (!sf || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return false;
+  const count = methodExportCount(ts, sf);
+  return count > 0 && handlers(ts, sf, METHODS).length === count && guardedHandlers(ts, file, sf, true, staticByDefault).length === 0;
+}
+
+/** The source with the wrapper an earlier version put on a static handler taken off, or null: `source` has none, or one edited since. */
+export function unwrapStaticNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked: boolean, staticByDefault: boolean): string | null {
+  const plain = unwireNextSource(ts, file, source, true);
+  const sf = plain === null ? null : parse(ts, file, plain);
+  if (plain === null || !sf || staticHandlers(ts, file, sf, staticByDefault).size === 0) return null;
+  const next = composeNextRoute(ts, file, plain, guardImport, marked, { staticByDefault }) ?? plain;
+  return next === source ? null : next;
+}
+
 /** A handler `protect` wired before its body ran as a probe request, now run as one; null when there is none. */
-export function scopeNextProbes(ts: Compiler, file: string, source: string, guardImport: string, route: boolean): string | null {
-  if (!nextSourceWired(ts, file, source, guardImport, route)) return null;
+export function scopeNextProbes(ts: Compiler, file: string, source: string, guardImport: string, route: boolean, staticByDefault = false): string | null {
+  if (!nextSourceWired(ts, file, source, guardImport, route, staticByDefault)) return null;
   const sf = parse(ts, file, source);
   if (!sf) return null;
-  const found = handlers(ts, sf, route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
+  const found = guardedHandlers(ts, file, sf, route, staticByDefault);
   const edits: Edit[] = [];
   for (const fn of found) {
     if (probeScoped(ts, sf, fn)) continue;
@@ -307,11 +376,11 @@ export function scopeNextProbes(ts: Compiler, file: string, source: string, guar
 }
 
 /** Whether every handler in the file runs its body as a probe request. */
-export function nextProbesScoped(ts: Compiler, file: string, source: string, route: boolean): boolean {
+export function nextProbesScoped(ts: Compiler, file: string, source: string, route: boolean, staticByDefault = false): boolean {
   const sf = parse(ts, file, source);
   if (!sf) return false;
-  const found = handlers(ts, sf, route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
-  return found.length > 0 && found.every(fn => probeScoped(ts, sf, fn));
+  const found = guardedHandlers(ts, file, sf, route, staticByDefault);
+  return (found.length > 0 || nextRouteStatic(ts, file, source, staticByDefault)) && found.every(fn => probeScoped(ts, sf, fn));
 }
 
 function forward(expr: string, request: string): string {
@@ -421,14 +490,18 @@ function ownResponse(ts: Compiler, sf: tsType.SourceFile): boolean {
   return own;
 }
 
-/** Keep exported handlers and their input/sink expressions in place for source mapping. */
-export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true): string | null {
+/**
+ * Keep exported handlers and their input/sink expressions in place for source mapping. `imported`: other
+ * source of the app imports this file, so a handler whose signature the wrapper would change is not wired.
+ */
+export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true, { staticByDefault = false, imported = false } = {}): string | null {
   const sf = parse(ts, file, source);
   if (!sf || /\b(?:psProtection|psBlocked|psRequest|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse)\b/.test(source)) return null;
-  const found = handlers(ts, sf, METHODS);
+  const all = handlers(ts, sf, METHODS);
+  const found = guardedHandlers(ts, file, sf, true, staticByDefault);
   if (!found.length || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return null;
   // Unrecognized method exports must remain visible as a coverage gap, not a partial success.
-  if (methodExportCount(ts, sf) !== found.length) return null;
+  if (methodExportCount(ts, sf) !== all.length) return null;
   const edits: Edit[] = [];
   for (const fn of found) {
     const request = requestName(ts, fn);
@@ -443,6 +516,7 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
     // `Promise<Response>` already says what a wired handler returns.
     const type = fn.type && compact(fn.type.getText(sf)) !== 'Promise<Response>' ? wiredReturnType(ts, sf, fn.type, isAsync) : undefined;
     if (type === null || (fn.type && ownResponse(ts, sf))) return null;
+    if (imported && (!isAsync || type !== undefined || !fn.parameters.length)) return null;
     const returns: tsType.ReturnStatement[] = [];
     const visit = (node: tsType.Node) => {
       if (ts.isFunctionLike(node)) return;
@@ -470,9 +544,10 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
   return apply(source, edits);
 }
 
-export function nextSourceWired(ts: Compiler, file: string, source: string, guardImport: string, route = false): boolean {
+export function nextSourceWired(ts: Compiler, file: string, source: string, guardImport: string, route = false, staticByDefault = false): boolean {
   const sf = parse(ts, file, source);
   if (!sf) return false;
+  if (route && nextRouteStatic(ts, file, source, staticByDefault)) return true;
   const imported = sf.statements.some(s => ts.isImportDeclaration(s) && ts.isStringLiteral(s.moduleSpecifier)
     && s.moduleSpecifier.text === guardImport && s.importClause?.namedBindings && ts.isNamedImports(s.importClause.namedBindings)
     && s.importClause.namedBindings.elements.some(e => !e.propertyName && e.name.text === 'getPatchstackProtection'));
@@ -480,9 +555,9 @@ export function nextSourceWired(ts: Compiler, file: string, source: string, guar
   if (route && !sf.statements.some(s => ts.isImportDeclaration(s) && ts.isStringLiteral(s.moduleSpecifier)
     && s.moduleSpecifier.text === guardImport && s.importClause?.namedBindings && ts.isNamedImports(s.importClause.namedBindings)
     && s.importClause.namedBindings.elements.some(e => !e.propertyName && e.name.text === 'screenPatchstackResponse'))) return false;
-  const found = handlers(ts, sf, route ? METHODS : new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
+  const found = guardedHandlers(ts, file, sf, route, staticByDefault);
   if (!found.length || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return false;
-  if (route && methodExportCount(ts, sf) !== found.length) return false;
+  if (route && methodExportCount(ts, sf) !== handlers(ts, sf, METHODS).length) return false;
   for (const fn of found) {
     const request = requestName(ts, fn);
     if (!request || !fn.body || !ts.isBlock(fn.body)) return false;
