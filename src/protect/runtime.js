@@ -55,7 +55,7 @@ import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } f
 import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
 import { startStalenessCheck } from './probes/staleness.js';
 import { bundledRulesReader } from './rules/reader.js';
-import { noteGuardBuild, SELF_STARTED } from './probes/start-state.js';
+import { functionGuard, inFunction as runsInFunction, noteGuardBuild, SELF_STARTED } from './probes/start-state.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probeCanaryRegistered, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
@@ -218,7 +218,11 @@ export function createVitePlugin(options = {}) {
 /** What a protection built for its probe rules alone is asked before each request (`probes/self-start.js`). */
 export const REQUEST_REFRESH = Symbol.for('@patchstack/connect.requestRefresh');
 
-export async function createProtection(options = {}) {
+export function createProtection(options = {}) {
+  return functionGuard(options, () => createGuard(options));
+}
+
+async function createGuard(options) {
   // A guard runs the probe rules from here: any that started themselves without one give way to it.
   const built = noteGuardBuild(options);
   let protection = null;
@@ -423,7 +427,7 @@ async function buildProtection(options) {
   // check is slow, and the guard can always boot from last-known-good / the bundled fallback. Refreshes
   // keep the full budget. Override with { bootTimeoutMs }. In a hosted function a visitor's request waits
   // for it, and one more in each function the request passes (a proxy, then the route): less there.
-  const inFunction = typeof process !== 'undefined' && Boolean(process.env?.VERCEL || process.env?.AWS_LAMBDA_FUNCTION_NAME);
+  const inFunction = runsInFunction();
   const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : inFunction ? 2_000 : 5_000;
   // One deadline for everything boot waits on: the credential exchange, the rules request, and the second
   // attempt with the bundled reader when the key is refused. Each resolution gets what is left of it.
@@ -2274,7 +2278,7 @@ async function buildProtection(options) {
     if (!probeRunner()) return fn();
     let probeBlocked = false;
     const refused = async () => {
-      await deliverInRequest(true);
+      await deliverReports(true, request, []);
       return probeBlockedResponse();
     };
     let result;
@@ -2320,6 +2324,18 @@ async function buildProtection(options) {
     } else {
       detectPendingSince = null;
     }
+  };
+
+  /**
+   * Hand this request's detections to the host where it offers `waitUntil`: a middleware that only screens
+   * (Next.js on Vercel) is frozen once the route answers, so a queued detect-only report would wait for a timer
+   * that never runs. Elsewhere they are delivered within the request.
+   */
+  const deliverReports = async (blocked, request, hostArgs) => {
+    const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
+    if (!keep) return deliverInRequest(blocked);
+    keep(detections.settle());
+    detectPendingSince = null;
   };
 
   // Detections a metadata-only `node({ inspectBody: false })` pass reported and let through, so a later
@@ -2385,16 +2401,7 @@ async function buildProtection(options) {
     fetchGuard() {
       return async (request, ...hostArgs) => {
         const { blocked } = await screenFetchRequest(request, hostArgs);
-        // A middleware that only screens (Next.js on Vercel) is frozen once the route answers, so a queued
-        // detect-only report would wait for a timer that never runs. Where the host offers `waitUntil`, the
-        // report is handed to it, as `fetch` does; otherwise it is delivered within the request.
-        const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
-        if (keep) {
-          keep(detections.settle());
-          detectPendingSince = null;
-        } else {
-          await deliverInRequest(blocked);
-        }
+        await deliverReports(blocked, request, hostArgs);
 
         return blocked;
       };

@@ -45,11 +45,37 @@ export const nextEntrySource = (starter: string | null = null, late = false): st
 export const NEXT_ENTRY_SOURCE = nextEntrySource();
 
 /**
+ * Added to the compiled `instrumentation` file: in a hosted function, whose first request runs `register()`, that
+ * request waits for a guard `register()` starts and does not wait for, as the one `protect` wrote before 0.6.6 does.
+ * A server listens at once, and a guard in it is ready by the time requests come.
+ */
+export const INSTRUMENTATION_SOURCE = ';/* @patchstack/connect: Next.js instrumentation */(function(){try{' +
+  'function w(m){var f=m&&m.register,d;if(typeof f!="function")return m;d=Object.getOwnPropertyDescriptors(m);' +
+  'd.register={enumerable:true,configurable:true,value:function(){var v=f.apply(this,arguments),E=process.env;' +
+  'if(!E.VERCEL&&!E.AWS_LAMBDA_FUNCTION_NAME)return v;' +
+  'return Promise.resolve(v).then(function(r){var k=globalThis[Symbol.for("@patchstack/connect.probeStart")];function t(){return r}' +
+  'return k&&k.pending?k.pending.then(t,t):r})}};return Object.create(m,d)}' +
+  'var m=module.exports;module.exports=m&&typeof m.then=="function"?m.then(w):w(m)}catch(e){}})();\n';
+
+/** Add that to the build's compiled `instrumentation` file, where it has one. */
+function wrapInstrumentation(server: string): void {
+  const file = join(server, 'instrumentation.js');
+  try {
+    if (!existsSync(file)) return;
+    const source = readFileSync(file, 'utf8');
+    if (!source.includes(INSTRUMENTATION_SOURCE)) writeFileSync(file, `${source}\n${INSTRUMENTATION_SOURCE}`);
+  } catch (error) {
+    console.warn(`[patchstack] dormant probes: could not add to instrumentation.js (${(error as Error)?.message ?? error}); in a hosted function the first request may pass before the rules arrive.`);
+  }
+}
+
+/**
  * Add the snippet to every server entry of the build in `<dist>/server`: the files its manifests list that
  * run on Node, which are the ones Next.js traced (an edge route has no trace). After the starter is
  * written, which it names; `late` as for the snippet. Returns how many carry it.
  */
 export function wrapNextEntries(server: string, late = false): number {
+  wrapInstrumentation(server);
   const files = new Set<string>();
   for (const manifest of ['app-paths-manifest.json', 'pages-manifest.json']) {
     try {

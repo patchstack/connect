@@ -253,7 +253,8 @@ body parsing that run before any guard are part of the request too. A block must
   Node it goes no further: from the first call a rule would block, the runtime wraps `process.emit` and
   takes the `unhandledRejection` event of a block, and only of a block, before any listener sees it. So a
   listener that ends the process, a process manager or an error tracker (Sentry adds one by default) is
-  not told of blocks, however late the promise rejects (`finally { await release() }`). Every other
+  not told of blocks, however late the promise rejects (`finally { await release() }`), also where another
+  library replaces `process.emit` and puts its own copy back (signal-exit, which execa loads). Every other
   rejection reaches the application's listeners or, without any, Node's `--unhandled-rejections` mode, as
   before. `--unhandled-rejections=strict` raises before that event, so under it such a block can stop the
   process: do not combine it with blocking probe rules.
@@ -573,7 +574,8 @@ and `protect --check` say it too.
   detections, nothing else. No other credential is ever written. Each `probes instrument` and each build
   writes the starter again, so a credential or rules `setup` changed since are in the next one, also when no file needed
   instrumenting. With no credential at all the recorded rules apply as they were, and nothing updates them or
-  switches them off from the service. With neither a site nor probe rules it does nothing.
+  switches them off from the service. With a site but no credential and no recorded rules no probe rule runs: the
+  app's log says so once, and `protect --check` says a key is needed. With neither a site nor probe rules it does nothing.
 - **Whose it is.** A shared `node_modules` never lends one application another's site. The running package is the
   nearest `package.json` above the main script, also under pm2, or above the working directory for a tool such as
   `next start`. The starter runs where the folder it was recorded for holds that package (a project's own `server/`,
@@ -677,7 +679,10 @@ preload, which many hosts do not let an app set:
   The second line creates the guard in the server's own process, where Next.js's instrumented files
   run, so probe rules apply to them. A server does not wait for its first rules fetch. A hosted function,
   which a request starts, does (2 seconds at most, then it runs on its fallback rules while the fetch is
-  made again in the background), so that first request has the live rules.
+  made again in the background), so that first request has the live rules. An `instrumentation.ts` without the
+  last line, as versions before 0.6.6 wrote it, needs no change there: the build (`withPatchstackProbes`, Next.js
+  15.4 or later) makes the compiled file wait in a function. There the guard this file loads and the one a
+  route loads are one, so the rules are fetched once.
   `protect` writes all three for a Next.js app (see the installer row below).
 
 The seam is the Node server seam above. Next.js catches what its handlers throw and would answer a block with its own 500

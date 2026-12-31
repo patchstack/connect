@@ -207,4 +207,45 @@ describe('the build step', () => {
       remove();
     }
   });
+
+  it('makes a function wait for a guard its instrumentation file starts, and a server not', async () => {
+    const { dir, remove } = scratchDir('next-instrumentation');
+    const state = Symbol.for('@patchstack/connect.probeStart');
+    try {
+      const file = join(dir, 'instrumentation.js');
+      const guard = 'globalThis[Symbol.for("@patchstack/connect.probeStart")] = { pending: new Promise((done) => setTimeout(() => { globalThis.guardReady = true; done(); }, 20)) }';
+      const plain = `Object.defineProperty(exports, 'register', { enumerable: true, get: () => async () => { ${guard}; return 'registered'; } }); exports.onRequestError = 'kept';`;
+      const load = (text: string) => {
+        writeFileSync(file, text);
+        wrapNextEntries(dir);
+        const once = readFileSync(file, 'utf8');
+        wrapNextEntries(dir);
+        expect(readFileSync(file, 'utf8')).toBe(once);
+        const require = createRequire(join(dir, 'x.js'));
+        delete require.cache[require.resolve('./instrumentation.js')];
+        return require('./instrumentation.js');
+      };
+      const ready = async (register: () => unknown) => {
+        (globalThis as any).guardReady = false;
+        expect(await register()).toBe('registered');
+        return (globalThis as any).guardReady;
+      };
+      for (const name of ['VERCEL', 'AWS_LAMBDA_FUNCTION_NAME']) {
+        vi.stubEnv('VERCEL', '');
+        vi.stubEnv('AWS_LAMBDA_FUNCTION_NAME', '');
+        const loaded = load(plain);
+        expect(loaded.onRequestError).toBe('kept');
+        expect(await ready(loaded.register)).toBe(false);
+        vi.stubEnv(name, '1');
+        expect(await ready(loaded.register)).toBe(true);
+        expect(await ready((await load(`module.exports = (async () => { const exports = {}; ${plain} return exports; })();`)).register)).toBe(true);
+      }
+      expect(load('exports.other = 1;')).toEqual({ other: 1 });
+    } finally {
+      vi.unstubAllEnvs();
+      delete (globalThis as any)[state];
+      delete (globalThis as any).guardReady;
+      remove();
+    }
+  });
 });
