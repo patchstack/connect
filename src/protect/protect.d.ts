@@ -722,7 +722,10 @@ export interface ProbeActivation {
 export interface ProbeStatus {
   runtime: number;
   disabled: boolean;
-  /** Whether blocks can be tied to requests here (an `AsyncLocalStorage` is available). */
+  /**
+   * Whether blocks can be tied to requests here: false without an `AsyncLocalStorage`, and in a hosted
+   * function whose requests reached a blocking rule outside every request seam, so it could only report.
+   */
   requestContext: boolean;
   modules: number;
   probes: number;

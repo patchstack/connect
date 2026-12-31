@@ -411,7 +411,8 @@ canary once with an observer on its probe and logs one line, `[patchstack] probe
 - `not_instrumented`: it carries none. The build or install that should add probes did not run on this
   path (no build plugin in the server bundle, no `probes instrument`, no load-time hooks).
 - `hooks_missing`: it carries a probe, but the probe globals were never set up in this process.
-- `partial`: working, but the guard's load-time hooks counted packages that loaded before them and carry
+- `partial`: working, but this hosted function's requests pass no request seam, so a block only reports
+  (see Next.js in hosted functions), or the guard's load-time hooks counted packages that loaded before them and carry
   no probes, or that probe rules target and loaded without probes (see "How probes get into the
   production build"): the guard's import is not first in the entry, an ES module entry imports them
   statically, or a rule arrived after its package loaded. Also where the start entry (`node <file>`) is a
@@ -653,7 +654,8 @@ that came through Node's HTTP server already has one, so `next start` and `serve
 - Before a request's handler the guard brings rules up to date that are older than the refresh interval,
   as it does for a request it screens.
 - It needs Next.js 15.4 or later. On an earlier one a rule blocks in the route handlers the guard wraps
-  and only reports elsewhere.
+  and only reports elsewhere. The guard notices requests that reach a blocking rule with no seam around
+  them on Vercel: it says so once, the self-test is `partial`, and `probeStatus().requestContext` is false.
 
 ### How probes get into the production build
 
@@ -1664,7 +1666,8 @@ function from mock versions of a vulnerable and a fixed function.
 - A blocked call throws. In an async function that is a rejected promise; in a generator it surfaces on the
   first `next()`, not at the call.
 - Blocking needs a request context. Without `AsyncLocalStorage` (it is global on Workers with Node
-  compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so.
+  compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so. It says so too in a hosted function whose
+  requests reach a blocking rule with no seam around them.
 - Next.js on Cloudflare through OpenNext: a probe rule blocks in the route handlers the guard wraps. Pages
   and server actions render after the proxy has handed the request on, outside a request a rule could
   answer, so a match there is reported and the call goes on. `protect` and `protect --check` say so.

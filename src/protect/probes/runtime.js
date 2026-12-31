@@ -26,6 +26,7 @@ import { instrumentedCodePresent, isProbeCanary, isProxyValue, PROBE_BLOCKED_COD
 import { PROVIDED_RUNTIME } from './stub.js';
 import { activationHeader, describeProbeEvent } from './state.js';
 import { entryRequest, nodeRequest } from './entry-requests.js';
+import { partialSelfTest } from './self-test-result.js';
 
 export { instrumentedCodePresent, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff };
 
@@ -705,6 +706,9 @@ export function installProbeRuntime() {
     forceMonitor: false,
     blockOutsideRequests: false,
     context: createRequestContext(),
+    // A host's request that reached a blocking rule with no probe request around it, then whether a second did.
+    bareRequest: null,
+    bareRequests: false,
     tracking: null,
     // Node's AsyncResource: a resource a library made and runs code in (see `throwReaches`).
     asyncResource: typeof builtinAsyncHooks()?.AsyncResource === 'function' ? builtinAsyncHooks().AsyncResource : null,
@@ -1196,6 +1200,28 @@ export function installProbeRuntime() {
     }
     kept.frame = frame;
     return frame;
+  };
+
+  /**
+   * Notice requests a hosted function handles without a seam around them: a blocking rule can only report
+   * there, which the self-test cannot see. Vercel's request context shows that a request runs. The first such
+   * request is let pass: the rules may have arrived while it ran.
+   */
+  const noteBareRequest = () => {
+    if (state.bareRequests) return;
+    let host;
+    try {
+      host = globalThis[Symbol.for('@vercel/request-context')]?.get?.();
+    } catch {
+      return;
+    }
+    if (typeof host?.waitUntil !== 'function') return;
+    state.bareRequest ??= host;
+    if (state.bareRequest === host) return;
+    state.bareRequests = true;
+    state.bareRequest = null;
+    const why = 'this function handles requests outside Patchstack\'s request seam, so blocking probe rules only report there';
+    if (!partialSelfTest(why)) console.warn(`[patchstack] dormant probes: ${why}`);
   };
 
   /**
@@ -1711,6 +1737,7 @@ export function installProbeRuntime() {
       return;
     }
     const frame = currentFrame();
+    if (frame === null && state.context !== null && canBlock(compiled, state.forceMonitor)) noteBareRequest();
     // In a request, an object a check that reads it alone has passed passes again: a recursive function
     // handed the same object on every nested call has it walked once, not once per call.
     const root = compiled.readsArg !== null && args != null && frame !== null && frames.has(frame) ? args[compiled.readsArg] ?? null : null;
@@ -2269,7 +2296,7 @@ export function installProbeRuntime() {
     return {
       runtime: PROBE_RUNTIME_VERSION,
       disabled: disabledByEnvironment(),
-      requestContext: state.context !== null,
+      requestContext: state.context !== null && !state.bareRequests,
       modules: state.modules.size,
       probes,
       conflicts: state.conflicts.size,

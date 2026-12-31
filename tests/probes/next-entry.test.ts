@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { IncomingMessage, ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
@@ -9,7 +9,8 @@ import { NEXT_ENTRY_SOURCE, wrapNextEntries } from '../../src/probes/next-entry.
 import { installNodeServerSeam } from '../../src/probes/next-server.js';
 import { transformProbes } from '../../src/probes/transform.js';
 import { holdEntryRequests } from '../../src/protect/probes/entry-requests.js';
-import { activateProbeRules, configureProbes } from '../../src/protect/probes/runtime.js';
+import { activateProbeRules, configureProbes, probeStatus } from '../../src/protect/probes/runtime.js';
+import { recordSelfTest } from '../../src/protect/probes/self-test-result.js';
 import { resetProbeGlobals, scratchDir } from './helpers.js';
 
 // A hosting platform's function calls a compiled Next.js entry's `handler(req, res, context)` itself: no
@@ -48,6 +49,11 @@ beforeEach(() => {
   reports = [];
   configureProbes({ report: (event: any) => reports.push(event) });
   lib = library();
+});
+
+afterEach(() => {
+  delete (globalThis as any)[Symbol.for('@vercel/request-context')];
+  vi.restoreAllMocks();
 });
 
 describe('a Next.js entry a hosted function calls', () => {
@@ -149,6 +155,25 @@ describe('a Next.js entry a hosted function calls', () => {
     const next = pair();
     outer.handler(next.req, next.res, {});
     expect(order).toHaveLength(4);
+  });
+});
+
+describe('a hosted function with no request seam', () => {
+  it('is said once, from the second request on, and in the status', () => {
+    recordSelfTest({ status: 'working' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    activateProbeRules([rule]);
+    const request = () => {
+      const context = { waitUntil() {} };
+      (globalThis as any)[Symbol.for('@vercel/request-context')] = { get: () => context };
+      expect(lib.parse(LONG)).toBe(LONG);
+    };
+    const said = () => warn.mock.calls.filter(([line]) => String(line).includes('outside Patchstack\'s request seam'));
+    request();
+    expect([probeStatus().requestContext, said().length]).toEqual([true, 0]);
+    request();
+    request();
+    expect([probeStatus().requestContext, said().length]).toEqual([false, 1]);
   });
 });
 
