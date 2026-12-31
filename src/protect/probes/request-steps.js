@@ -11,7 +11,6 @@
 // Only the handler call itself is marked, since only that sits in the framework's `try`: what the framework
 // runs around it (its final handler, reply hooks) reports, as any other callback does. Nothing here is
 // touched until a request runs with a rule that can block. No Node imports, as in `runtime.js`.
-import { PROBE_BLOCKED_CODE } from './core.js';
 
 const MARK = Symbol.for('@patchstack/connect.probeRequestSteps');
 const FASTIFY_HANDLER = 'tracing:fastify.request.handler:start';
@@ -20,32 +19,56 @@ const FASTIFY_HANDLER = 'tracing:fastify.request.handler:start';
 function steps() {
   const g = globalThis;
   if (!Object.prototype.hasOwnProperty.call(g, MARK)) {
-    Object.defineProperty(g, MARK, { value: { ps: null, frames: new WeakMap(), done: new WeakSet(), fastify: null }, configurable: true });
+    Object.defineProperty(g, MARK, { value: { ps: null, frames: new WeakMap(), done: new WeakSet(), putBack: null, fastify: null }, configurable: true });
   }
   return g[MARK];
 }
 
 /** `fn` as a step of the request `requestOf` finds in its arguments. Same name and arity: frameworks read both. */
-function marked(state, fn, requestOf, promiseIgnored) {
+function marked(state, fn, requestOf) {
   const step = function (...args) {
+    state.putBack?.();
     const req = requestOf(args);
     const frame = req !== null && typeof req === 'object' ? state.frames.get(req) : undefined;
     if (frame === undefined || frame.open !== true) return Reflect.apply(fn, this, args);
-    const blocks = frame.blocks;
-    const result = state.ps.resumeRequest(frame, Reflect.apply, fn, this, args);
-    // Express 4 ignores a handler's promise. One a block rejected is settled here, so that no
-    // `unhandledRejection` listener of the application's sees it; any other rejection stays unhandled.
-    if (promiseIgnored && frame.blocks !== blocks && typeof result?.then === 'function') {
-      result.then(undefined, (error) => {
-        if (error?.code !== PROBE_BLOCKED_CODE) throw error;
-      });
-    }
-    return result;
+    return state.ps.resumeRequest(frame, Reflect.apply, fn, this, args);
   };
   Object.defineProperty(step, 'name', { value: fn.name, configurable: true });
   Object.defineProperty(step, 'length', { value: fn.length, configurable: true });
   state.done.add(step);
   return step;
+}
+
+/**
+ * Call `original` on the layer with `step` in place of its handler. The method reads the handler first and
+ * calls it; the layer has its own back before the handler's code runs, so a handler that lists the routes,
+ * or reaches this layer again, finds it as it was. It must be the layer itself, not a copy: tracers keep
+ * their data by layer. And its own property, not a plain assignment where it has none:
+ * express-async-errors puts a setter for `handle` on the prototype, which would wrap the step once more.
+ */
+function callWith(state, layer, step, original, args) {
+  const own = Object.getOwnPropertyDescriptor(layer, 'handle');
+  const plain = own?.writable === true;
+  if (plain) layer.handle = step;
+  else if (!Reflect.defineProperty(layer, 'handle', { value: step, writable: true, enumerable: own?.enumerable ?? true, configurable: true })) {
+    // A frozen layer: its handler runs as it is, and a block in it reports.
+    return Reflect.apply(original, layer, args);
+  }
+  let away = true;
+  const putBack = () => {
+    if (!away) return;
+    away = false;
+    if (state.putBack === putBack) state.putBack = null;
+    if (plain) layer.handle = own.value;
+    else if (own) Reflect.defineProperty(layer, 'handle', own);
+    else delete layer.handle;
+  };
+  state.putBack = putBack;
+  try {
+    return Reflect.apply(original, layer, args);
+  } finally {
+    putBack();
+  }
 }
 
 /** An Express 4 layer, whose caller never looks at a handler's promise. Express 5's method is `handleRequest`. */
@@ -67,17 +90,17 @@ function followLayers(state, proto) {
     const marks = new WeakMap();
     proto[name] = function (...args) {
       const handler = this?.handle;
+      const frame = state.frames.get(requestOf(args));
       // A handler of the other kind is passed over with a bare `next()`, outside the try.
-      if (typeof handler !== 'function' || !state.frames.has(requestOf(args)) || (forErrors ? handler.length !== 4 : handler.length > 3)) {
+      if (frame === undefined || typeof handler !== 'function' || (forErrors ? handler.length !== 4 : handler.length > 3)) {
         return Reflect.apply(original, this, args);
       }
       if (Array.isArray(handler.stack)) followRouter(state, handler);
+      // Called by a step already, or by the server's own event: what catches there is on the stack.
+      if (state.done.has(handler) || (frame.sync === true && state.ps.requestFrame() === frame)) return Reflect.apply(original, this, args);
       let step = marks.get(handler);
-      if (step === undefined) marks.set(handler, (step = marked(state, handler, requestOf, ignoresPromises(this))));
-      // A copy, so the application's own router keeps the handlers it was given.
-      const layer = Object.assign(Object.create(Object.getPrototypeOf(this)), this);
-      layer.handle = step;
-      return Reflect.apply(original, layer, args);
+      if (step === undefined) marks.set(handler, (step = marked(state, handler, requestOf)));
+      return callWith(state, this, step, original, args);
     };
   }
 }
@@ -90,7 +113,7 @@ function followRouter(state, router) {
   for (const callbacks of Object.values(router.params ?? {})) {
     if (!Array.isArray(callbacks)) continue;
     callbacks.forEach((fn, i) => {
-      if (typeof fn === 'function' && !state.done.has(fn)) callbacks[i] = marked(state, fn, firstArgument, ignoresPromises(router.stack[0]));
+      if (typeof fn === 'function' && !state.done.has(fn)) callbacks[i] = marked(state, fn, firstArgument);
     });
   }
 }
@@ -112,7 +135,7 @@ function followFastify(state) {
         const key = Object.getOwnPropertySymbols(request).find((symbol) => symbol.description === 'fastify.context');
         const context = key === undefined ? null : request[key];
         if (typeof context?.handler !== 'function' || state.done.has(context.handler)) return;
-        context.handler = marked(state, context.handler, (args) => args[0]?.raw, false);
+        context.handler = marked(state, context.handler, (args) => args[0]?.raw);
       } catch {
         // A Fastify that keeps its routes elsewhere: a block in a callback there reports.
       }
@@ -142,8 +165,8 @@ export function followRequest(ps, req) {
     if (!app) return;
     const router = app._router ?? app.router;
     followRouter(state, router);
-    // Express 4 ignores what a handler's promise rejects with, after an `await` too, whoever opened the
-    // request: a block there throws only while no listener of the application's could end the process.
+    // Express 4 ignores what a handler's promise rejects with, whoever opened the request: a block after an
+    // `await` throws only where its rejection can be kept from ending the process.
     if (ignoresPromises(router?.stack?.[0])) frame.contained = true;
   } catch {
     // Not an Express application, or one that keeps its router elsewhere.

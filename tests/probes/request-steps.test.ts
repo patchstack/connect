@@ -78,7 +78,16 @@ describe.each(['express', 'express4'])('%s routes reached from a callback', (nam
     router.use(() => {});
     return Object.getPrototypeOf(router.stack[0]);
   };
+  const stackOf = (app: any) => (app._router ?? app.router).stack;
   const method = name === 'express' ? 'handleRequest' : 'handle_request';
+
+  // A tracer patched the method first, and finds its data by the layer the method is called on.
+  const traced = new Set<unknown>();
+  beforeAll(() => {
+    const proto = layerOf();
+    const own = proto[method];
+    proto[method] = function (this: unknown, ...args: unknown[]) { traced.add(this); return own.apply(this, args); };
+  });
 
   it('leaves the router alone while no rule can block', async () => {
     const before = layerOf()[method];
@@ -114,8 +123,6 @@ describe.each(['express', 'express4'])('%s routes reached from a callback', (nam
     expect((await get('/static/sync?q=too-long')).status).toBe(403);
     for (const base of ['/static', '/fs', '/timer', '/database', '/fs/nested', '/timer/nested', '/database/nested']) {
       for (const path of ['sync', 'async', 'param/1', 'error', 'late']) {
-        // Express 4's `late` rests on the process's rejection listeners, and this test runner has its own.
-        if (path === 'late' && name === 'express4') continue;
         expect(await get(`${base}/${path}?q=ok`), `${base}/${path}`).toEqual({ status: 200, body: 'ok' });
         expect((await get(`${base}/${path}?q=too-long`)).status, `${base}/${path}`).toBe(403);
       }
@@ -138,8 +145,78 @@ describe.each(['express', 'express4'])('%s routes reached from a callback', (nam
     expect((await get('/?q=too-long')).status).toBe(403);
     expect(await get('/?fail=1')).toEqual({ status: 500, body: 'error page' });
     expect(seen).toEqual(['Blocked by Patchstack', 'route failure']);
-    const stack = (app._router ?? app.router).stack;
-    expect(stack.find((layer: any) => layer.route).route.stack[0].handle).toBe(route);
+    expect(stackOf(app).find((layer: any) => layer.route).route.stack[0].handle).toBe(route);
+  });
+
+  it('calls a layer\'s method on that layer, with its own handler back by the time the handler runs', async () => {
+    activateProbeRules([rule] as never);
+    const app = express();
+    const reached: string[] = [];
+    // One router mounted twice, which its own handler enters again before it returns.
+    const shared = express.Router();
+    let handles: unknown[] = [];
+    shared.get('/', (req: any, res: any, next: any) => {
+      handles.push(...shared.stack.map((layer: any) => layer.handle), ...stackOf(app).map((layer: any) => layer.handle));
+      reached.push(req.baseUrl);
+      if (req.baseUrl === '/a' && !req.again) { req.again = true; return shared(req, res, next); }
+      return next();
+    });
+    app.use((_q: any, _s: any, next: any) => setTimeout(next, 1));
+    app.use('/a', shared);
+    app.use('/b', shared);
+    app.use((req: any, res: any) => res.send(input(req)));
+    const layers = [...stackOf(app), ...shared.stack];
+    const before = layers.map((layer: any) => Object.getOwnPropertyDescriptors(layer).handle);
+    const get = await serve(app);
+    expect((await get('/a?q=ok')).body).toBe('ok');
+    traced.clear();
+    handles = [];
+    expect((await get('/a?q=ok')).body).toBe('ok');
+    expect((await get('/b?q=too-long')).status).toBe(403);
+    expect(reached).toEqual(['/a', '/a', '/a', '/a', '/b']);
+    expect(traced.size).toBeGreaterThan(3);
+    expect([...traced].every((layer) => layers.includes(layer) || shared.stack[0].route.stack.includes(layer))).toBe(true);
+    const original = new Set(before.map((d) => d.value));
+    expect(handles.every((handle) => original.has(handle))).toBe(true);
+    expect(layers.map((layer: any) => Object.getOwnPropertyDescriptors(layer).handle)).toEqual(before);
+    // Express 4 writes to its layers as it matches them; one with a handler nobody can replace runs as it is.
+    for (const layer of layers) Object.defineProperty(layer, 'handle', { writable: false, configurable: false });
+    expect((await get('/a?q=ok')).body).toBe('ok');
+  });
+
+  it('works with a patch that wraps each handler in a setter on the prototype, and calls next once', async () => {
+    activateProbeRules([rule] as never);
+    const proto = layerOf();
+    const kept = new WeakMap<object, any>();
+    const calls: string[] = [];
+    // What express-async-errors does: the handler is wrapped as it is set, and a rejection goes to `next`.
+    Object.defineProperty(proto, 'handle', {
+      configurable: true, enumerable: true,
+      get() { return kept.get(this); },
+      set(fn: any) {
+        const wrapped = (...args: any[]) => {
+          const result = fn(...args);
+          result?.catch?.((error: Error) => { calls.push(error.message); args.at(-1)(error); });
+          return name === 'express' ? undefined : result;
+        };
+        const step = fn.length > 3 ? (a: any, b: any, c: any, d: any) => wrapped(a, b, c, d) : (a: any, b: any, c: any) => wrapped(a, b, c);
+        kept.set(this, step);
+      },
+    });
+    try {
+      const app = express();
+      app.use((_q: any, _s: any, next: any) => setTimeout(next, 1));
+      app.get('/', async (req: any, res: any) => { if (req.query.fail) throw new Error('route failure'); res.send(input(req)); });
+      app.use((_error: any, _req: any, res: any, _next: any) => { setTimeout(() => res.status(404).send('not found'), 1); });
+      const get = await serve(app);
+      expect(await get('/?q=ok')).toEqual({ status: 200, body: 'ok' });
+      expect(await get('/?fail=1')).toEqual({ status: 404, body: 'not found' });
+      expect(calls).toEqual(['route failure']);
+      expect((await get('/?q=too-long')).status).toBe(403);
+      expect(stackOf(app).every((layer: any) => !Object.hasOwn(layer, 'handle'))).toBe(true);
+    } finally {
+      delete proto.handle;
+    }
   });
 
   it('only reports in a callback the route started, with its request', async () => {
@@ -177,10 +254,10 @@ describe('Fastify handlers reached from a callback hook', () => {
   });
 });
 
-describe('Express 4 with an unhandledRejection listener that ends the process', () => {
-  it('never reaches it: a block in an async handler is settled, and one after an await only reports', () => {
-    const run = spawnSync(process.execPath, [fileURLToPath(new URL('./express4-rejections.mjs', import.meta.url))], { encoding: 'utf8', timeout: 20_000 });
+describe('Express 4, whose router ignores a handler\'s promise', () => {
+  it.each([['exits', ['route failure']], ['none', []]])('keeps a block in an async handler from ending the process (listener: %s)', (listener, others) => {
+    const run = spawnSync(process.execPath, [fileURLToPath(new URL('./express4-rejections.mjs', import.meta.url)), listener], { encoding: 'utf8', timeout: 20_000 });
     expect(run.status, run.stderr).toBe(0);
-    expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 200, sync: 403, async: 403, late: 200, others: ['route failure'] });
+    expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 403, sync: 403, async: 403, late: 403, release: 403, unawaited: 403, others });
   });
 });
