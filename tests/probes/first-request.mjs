@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { runInThisContext } from 'node:vm';
 import { transformProbes } from '../../dist/probes.js';
+import nitroRequests from '../../dist/probes-nitro-runtime.js';
 import { createProtection } from '../../dist/protect.js';
 
 const [kind, listener] = process.argv.slice(2);
@@ -40,10 +41,23 @@ const servers = {
     await null;
     await new AsyncResource('route').runInAsyncScope(async () => res.end(parse(req))).catch(next);
   }),
+  // Nitro's handler, wrapped before the guard's middleware inside it runs. Its public files come first.
+  nitro() {
+    const nitro = { h3App: { async handler(event) {
+      if (event.path.startsWith('/_nuxt')) return 'file';
+      await protection();
+      await null;
+      return parse(event.node.req);
+    } } };
+    nitroRequests(nitro);
+    const handle = (req, res) => nitro.h3App.handler({ method: req.method, path: req.url, node: { req, res } });
+    return createServer((req, res) => handle(req, res).then((body) => res.end(body), (error) => res.writeHead(error.statusCode ?? error.status ?? 500).end()));
+  },
 };
 
 const server = servers[kind]().listen(0, '127.0.0.1', async () => {
   const get = async (q) => (await fetch(`http://127.0.0.1:${server.address().port}/?q=${q}`, { signal: AbortSignal.timeout(5000) })).status;
+  if (kind === 'nitro') await fetch(`http://127.0.0.1:${server.address().port}/_nuxt/entry.js`);
   console.log(JSON.stringify([await get('too-long'), await get('too-long'), await get('ok')]));
   process.exit(0);
 });

@@ -710,6 +710,7 @@ export function installProbeRuntime() {
     bareRequest: null,
     bareRequests: false,
     tracking: null,
+    earlyRequests: false,
     // Node's AsyncResource: a resource a library made and runs code in (see `throwReaches`).
     asyncResource: typeof builtinAsyncHooks()?.AsyncResource === 'function' ? builtinAsyncHooks().AsyncResource : null,
     continuation: null,
@@ -1165,7 +1166,7 @@ export function installProbeRuntime() {
 
   /** A probe request, not yet running. `entry` is the resource it begins in (see `throwReaches`). */
   const newFrame = (request, entry) => {
-    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, signal: _signal, ...described } = request ?? {};
+    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, signal: _signal, early: _early, ...described } = request ?? {};
     // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
     // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
     // peer }` so a request whose rules never compare with its host costs nothing.
@@ -2207,9 +2208,19 @@ export function installProbeRuntime() {
   // `awaited` says the caller awaits `fn`'s promise, so a rejection in its promise chain reaches it. It
   // defaults to true without a `response`: then what `fn` returns is the only way the request ends, so the
   // caller takes it. With a response (Node, Express) the caller may ignore the promise.
-  // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
+  // Without a rule that may block, `fn` runs as it is: no request context, no listeners. Except with `early`:
+  // a guard may start inside this request, and its rules then find the request open.
   define('runInRequest', function runInRequest(request, fn, ...args) {
-    if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0)) return fn(...args);
+    if (!state.context) return fn(...args);
+    if ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0) {
+      if (request?.early !== true) {
+        // Before Node 24 a context once used slows every await (see `rebuild`).
+        if (state.earlyRequests) state.context.disable?.();
+        state.earlyRequests = false;
+        return fn(...args);
+      }
+      state.earlyRequests = true;
+    }
     const { response, awaited, contained, signal } = request ?? {};
     // The same response already has an open request around this call (the server seam's, with a guard's
     // middleware inside it): `fn` runs in that one, so what it knows — that a rejection in the request's
