@@ -712,6 +712,13 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       const run = cli(['probes', 'verify', dir]);
       expect(run.stdout).toContain("✗ release/query.cjs, which the start script's entry loads, bundles tiny-dep without probes");
       expect(run.status).toBe(1);
+      // Nuxt's own code, as in the self-test; with a dependency beside it the file still fails.
+      const nuxt = '// node_modules/nuxt/dist/app/components/nuxt-link.js\nfunction link(to) {\n  return resolve(to);\n}\n';
+      const query = readFileSync(join(dir, 'release', 'query.cjs'), 'utf8');
+      writeFileSync(join(dir, 'release', 'query.cjs'), nuxt);
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      writeFileSync(join(dir, 'release', 'query.cjs'), nuxt + query);
+      expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/query.cjs', packages: ['tiny-dep'], instrumented: false });
       await build('query.cjs', true);
       expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/server.cjs', instrumented: true });
     } finally {

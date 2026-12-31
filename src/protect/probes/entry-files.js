@@ -119,14 +119,24 @@ const PROBE_WORTHY = new RegExp([
   `^\\s+(?:static |async |get |set |\\*)*#?(?!(?:if|for|while|switch|catch|with)\\b)[\\w$]+\\([^()]*\\) \\{${TRIVIAL_BODY}`,
 ].join('|'), 'm');
 
+/**
+ * Nuxt's own code in the app (NuxtLink, its error pages) and the packages it always builds in with it. Its Vite
+ * build runs before Nitro's, which the probes are in and which takes the result as the app's own code. Nitro
+ * notes these files only where Nuxt's cache was there, so the same app would pass on its first build alone.
+ */
+const NUXT_APP = /(?:^|\/)node_modules\/nuxt\/dist\/(?:app|head|pages)\//;
+const BUILT_WITH_NUXT = ['nuxt', '@unhead/vue', 'mocked-exports', 'std-env'];
+
 /** The packages whose code a bundler's notes place in this file, where that code has functions a probe goes in. */
 export function notedPackages(text) {
   const starts = [...text.matchAll(FILE_START)];
+  const nuxt = starts.some((start) => NUXT_APP.test(start[1] ?? start[2]));
   const names = new Set();
   starts.forEach((start, i) => {
     const file = start[1] ?? start[2];
     const name = /^(?!\.)((?:@[^/]+\/)?[^/]+)\//.exec(file.slice(file.lastIndexOf('node_modules/') + 13))?.[1];
     if (!file.includes('node_modules/') || name === undefined || names.has(name) || NOT_THE_APPS.includes(name) || FRAMEWORK_PACKAGES.includes(name)) return;
+    if (nuxt && BUILT_WITH_NUXT.includes(name)) return;
     if (PROBE_WORTHY.test(text.slice(start.index + start[0].length, starts[i + 1]?.index))) names.add(name);
   });
   return [...names];
