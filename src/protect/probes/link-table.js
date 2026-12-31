@@ -9,6 +9,7 @@ import { PROBE_CONTRACT_VERSION } from './probe-version.js';
 import { currentRegistry } from './stub.js';
 import { recordedSelfTest } from './self-test.js';
 import { recordedStaleness } from './staleness.js';
+import { startState } from './start-state.js';
 
 /** Sent on rule fetches while probes are installed and enabled: the probe rule format this guard reads. */
 export const PROBE_CAPABILITY = PROBE_CONTRACT_VERSION;
@@ -50,7 +51,8 @@ function digest(text) {
  * are the probe self-test's result and the stale package count, once known. `legacy=N` counts modules
  * an earlier version instrumented, and `blockonly=N` modules the build left out of its patch set: the
  * probes of either take no patch rules until a rebuild. `sourceread=N` counts modules with functions left
- * without a probe because the file reads their source text (the probe map lists them). Null while probes
+ * without a probe because the file reads their source text (the probe map lists them). `start=self` says that
+ * no guard runs here, so request rules do not apply (`self-start.js`). Null while probes
  * are switched off.
  * Per-fetch state, never a capability. Installs nothing where no instrumented code has loaded.
  */
@@ -64,7 +66,7 @@ export function probeCoverage({ list: withList = true, site: siteSources = null 
   const preloaded = globalThis[Symbol.for('@patchstack/connect.probesPreloaded')];
   // And how many packages the probe rules target loaded without probes (`unprobed_rule_pkgs=N`).
   const unprobed = globalThis[Symbol.for('@patchstack/connect.unprobedRulePackages')];
-  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}${typeof preloaded === 'number' ? `;preloaded=${preloaded}` : ''}${typeof unprobed === 'number' ? `;unprobed_rule_pkgs=${unprobed}` : ''}`;
+  const proof = `${selfTest !== null ? `;selftest=${selfTest}` : ''}${staleness !== null ? `;stale=${staleness.stale + staleness.missing}` : ''}${typeof preloaded === 'number' ? `;preloaded=${preloaded}` : ''}${typeof unprobed === 'number' ? `;unprobed_rule_pkgs=${unprobed}` : ''}${startState().stop !== null ? ';start=self' : ''}`;
   if (!instrumentedCodePresent()) return `modules=0;reason=no-instrumented-code${proof}`;
   let found = null;
   try {
@@ -125,11 +127,12 @@ export function linkTable(registry, make) {
 
 /**
  * How many protections have linked to the probe runtime in this global scope and not stopped, counted on
- * the shared registry, so every copy of this module sees the same count.
+ * the shared registry, so every copy of this module sees the same count. Not the one that started itself
+ * without a guard: a guard takes its rules over.
  */
 export function linkedProbeOwners() {
   let count = 0;
-  for (const owner of linkTable(currentRegistry()).keys()) if (owner !== STARTUP_OWNER && owner !== STARTUP_PATCH_OWNER) count++;
+  for (const [owner, link] of linkTable(currentRegistry())) if (owner !== STARTUP_OWNER && owner !== STARTUP_PATCH_OWNER && link?.selfStarted !== true) count++;
   return count;
 }
 

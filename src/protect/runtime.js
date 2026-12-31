@@ -54,6 +54,7 @@ import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
 import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
 import { startStalenessCheck } from './probes/staleness.js';
+import { noteGuardBuild, SELF_STARTED } from './probes/start-state.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probeCanaryRegistered, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
@@ -213,7 +214,22 @@ export function createVitePlugin(options = {}) {
   return vitePlugin(createProtection, options);
 }
 
+/** What a protection built for its probe rules alone is asked before each request (`probes/self-start.js`). */
+export const REQUEST_REFRESH = Symbol.for('@patchstack/connect.requestRefresh');
+
 export async function createProtection(options = {}) {
+  // A guard runs the probe rules from here: any that started themselves without one give way to it.
+  const built = noteGuardBuild(options);
+  let protection = null;
+  try {
+    protection = await buildProtection(options);
+    return protection;
+  } finally {
+    built(protection !== null);
+  }
+}
+
+async function buildProtection(options) {
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
   if (options.rules && !Array.isArray(options.rules) && !Array.isArray(options.rules.firewall)
     && options.rules.bundle && Array.isArray(options.rules.bundle.firewall)) {
@@ -700,7 +716,7 @@ export async function createProtection(options = {}) {
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
-  probes = options.probes && probeRuntimeLoaded && !(autoProbes && linkedProbeOwners() > 0) ? probeLink.linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection) }) : null;
+  probes = options.probes && probeRuntimeLoaded && !(autoProbes && linkedProbeOwners() > 0) ? probeLink.linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), selfStarted: options[SELF_STARTED] === true }) : null;
   // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
   // rules (on its first bundle), and end here where this one applies none, unless a protection of this
   // process is linked already: they are that one's to take over, so they stay on without a break.
@@ -757,7 +773,7 @@ export async function createProtection(options = {}) {
     options = { ...options, probes: true };
     await loadSiteMerge();
     if (probes || refreshStopped) return;
-    probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
+    probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection), selfStarted: options[SELF_STARTED] === true });
     // The probe rules of the bundle held so far apply now, not at the next refresh.
     applyBundle(appliedBundle);
     await installSeam();
@@ -2811,6 +2827,13 @@ export async function createProtection(options = {}) {
   });
   if (ruleSource.interrupted === true) requestRefresher.expire();
 
+  if (options[SELF_STARTED] === true) {
+    protection[REQUEST_REFRESH] = (sync) => {
+      const refresh = requestRefresher.check(sync);
+      return refresh?.wait ? refresh.promise : null;
+    };
+  }
+
   // Explicit triggers queue one follow-up tick. Requests instead share any active work, without
   // queuing another fetch for every visitor. Both paths use the same underlying single flight.
   const refreshTick = serialise(runRefreshTick);
@@ -3173,7 +3196,7 @@ function bundledRulesReader(rules) {
   return typeof reader === 'string' && /^rr_[0-9a-f]{48}-\d+$/.test(reader) ? reader : undefined;
 }
 
-async function resolvePulseAuth(options) {
+export async function resolvePulseAuth(options) {
   if (typeof options?.pulseAuth === 'string' && options.pulseAuth.length > 0) return options.pulseAuth;
   if (typeof process !== 'undefined') {
     const fromEnv = process.env?.PATCHSTACK_PULSE_AUTH;

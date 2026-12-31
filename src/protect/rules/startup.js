@@ -15,6 +15,7 @@ import { probesSwitchedOff } from '../probes/core.js';
 import { startProbeRules, startProbeRulesAfter } from '../probes/link-startup.js';
 import { loadGuardHooks, loadProbeRuleValidator } from '../probes/load.js';
 import { noteProbeRulePackages } from '../probes/rule-packages.js';
+import { startState } from '../probes/start-state.js';
 import { localSite, mergeSite, platformHosts, siteConfigIn } from '../probes/site-merge.js';
 import { heldProbeRules } from './source.js';
 import { nodeBuiltin } from './store.js';
@@ -28,6 +29,7 @@ import { nodeBuiltin } from './store.js';
  */
 export function startGuardProbeRules(options = {}) {
   try {
+    startState().loaded = true;
     if (probesSwitchedOff()) return false;
     const opts = options && typeof options === 'object' ? options : {};
     // As the protection decides it (`startProbeRules` reads the environment and the bundle first): a
