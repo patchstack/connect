@@ -426,6 +426,24 @@ describe.skipIf(!built)('a guard beside them', () => {
     expect(run.log).not.toContain(STARTED);
   }, 30_000);
 
+  it('runs no handler for a client that left while it fetched its first rules', async () => {
+    slow = 1_000;
+    served = bundle([]);
+    write('server.js', `${GUARD}
+const http = require('node:http');
+http.createServer((req, res) => exports.protection.then((guard) => guard.node()(req, res, () => { console.log('handled ' + req.url); res.end('ok'); })))
+  .listen(0, '127.0.0.1', function () { console.log('port ' + this.address().port); });`);
+    const run = await start({ PATCHSTACK_API_KEY: KEY });
+    const port = Number(/port (\d+)/.exec(run.log)![1]);
+    await new Promise<void>((resolve) => {
+      const left = http.get({ port, host: '127.0.0.1', path: '/?x=gone', agent: false }).on('error', () => resolve());
+      setTimeout(() => left.destroy(), 200);
+    });
+    expect(await run.get('41')).toBe('ok');
+    expect(run.log).toContain('handled /?x=41');
+    expect(run.log).not.toContain('handled /?x=gone');
+  }, 30_000);
+
   it('takes over when it is built later', async () => {
     instrument();
     const run = await start({ PATCHSTACK_API_KEY: KEY });

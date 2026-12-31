@@ -2242,10 +2242,13 @@ async function buildProtection(options) {
       linking.then(() => withRequestSync(handler)(req, res, next));
       return;
     }
+    // A client that left while the guard started or fetched its rules gets no handler: the request's
+    // `close` is past, and nothing would end what a handler starts.
+    const run = () => (res?.destroyed === true ? undefined : handler(req, res, next));
     const screen = () => {
       const refresh = requestRefresher?.check(Boolean(req.headers?.[SYNC_HEADER]));
-      if (refresh?.wait) refresh.promise.then(() => handler(req, res, next)).catch(next);
-      else handler(req, res, next);
+      if (refresh?.wait) refresh.promise.then(run).catch(next);
+      else run();
     };
     // Screened in the same tick unless there is a live report to send first: at most one a minute, and
     // a bounded number per origin each day (see live-report.js).
