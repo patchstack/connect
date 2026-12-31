@@ -304,13 +304,15 @@ function segmentConfig(ts: Compiler, sf: tsType.SourceFile, name: string): strin
   return undefined;
 }
 
-/** Whether `fn` reads its request, or any argument in a way that does not name it. The method alone keeps a route static. */
+/** Whether `fn` reads its request, or any argument in a way that does not name it. The method and `nextUrl.pathname` keep a route static. */
 function readsRequest(ts: Compiler, fn: tsType.FunctionLikeDeclaration): boolean {
   const name = fn.parameters[0]?.name;
   if (!name) return false;
   if (!ts.isIdentifier(name)) return true;
+  const member = (node: tsType.Node, key: string): node is tsType.PropertyAccessExpression => ts.isPropertyAccessExpression(node) && node.name.text === key;
   const visit = (node: tsType.Node): boolean => {
-    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name.text && node.name.text === 'method') return false;
+    const object = member(node, 'method') ? node.expression : member(node, 'pathname') && member(node.expression, 'nextUrl') ? node.expression.expression : null;
+    if (object && ts.isIdentifier(object) && object.text === name.text) return false;
     return (ts.isIdentifier(node) && node.text === name.text) || (ts.forEachChild(node, visit) ?? false);
   };
   return fn.body !== undefined && visit(fn.body);

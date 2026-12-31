@@ -334,9 +334,9 @@ Supported handlers are directly exported functions or block-bodied arrows, `asyn
 `async` or has a return type and is used elsewhere in its file, is not supported. Nor is one whose
 signature would change while another file of the app imports it. Route files Next.js serves as static stay
 as they are, since reading the request would end that or fail the build: `dynamic` set to `force-static` or
-`error`, and a `GET` alone in its file that does not read the request, beside `generateStaticParams` or
-`revalidate`, in a static export, before Next.js 15 or with `cacheComponents`. The middleware screens their
-requests. Where only something the handler calls could tell (a helper that reads cookies), `protect` says the
+`error`, and a `GET` alone in its file that reads no more of the request than its method and
+`nextUrl.pathname`, beside `generateStaticParams` or `revalidate`, in a static export, before Next.js 15 or
+with `cacheComponents`. The middleware screens their requests. Where only something the handler calls could tell (a helper that reads cookies), `protect` says the
 route may be static: `export const dynamic = "force-dynamic"` has it wired. Running `protect` again takes the
 wrapper of an earlier version off a file that says it is static (`force-static`, `error`, `generateStaticParams`,
 a static export), and off no other. Re-run `protect` after adding routes. Unsupported handlers remain unchanged;

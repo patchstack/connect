@@ -259,7 +259,8 @@ function wire(cwd: string, opts: WireOptions): WireResult {
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, file), composed);
       changed.push(file);
-      log(`wired ${file} (request checks + response filtering)`);
+      const uncached = /\bexport const revalidate\s*=\s*[1-9]/.test(source) ? '; it runs on every request, whatever its `revalidate` says' : '';
+      log(`wired ${file} (request checks + response filtering)${uncached}`);
     } else {
       log(`left ${file} untouched: wrap its request and final Response manually; protect --check reports this response-filtering gap.`);
     }

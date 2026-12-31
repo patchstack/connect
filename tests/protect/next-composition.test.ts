@@ -531,6 +531,7 @@ export declare function screenPatchstackResponse(response: Response | Promise<Re
       ['maybe', 'a dynamic nobody can read', `export const dynamic = MODE;\n${GET}`],
       ['maybe', 'revalidate', `export const revalidate = 60;\n${GET}`],
       ['maybe', 'revalidate = false, reading the method alone', `export const revalidate = false;\nexport async function GET(request: Request) { return new Response(request.method); }\n`],
+      ['maybe', 'revalidate, reading the method and the path', `export const revalidate = 60;\nexport async function GET(request: NextRequest) { return Response.json([request.method, request.nextUrl.pathname]); }\n`],
     ])('leaves them (%s): %s', (kind, _name, source) => {
       expect(wired('app/a/route.ts', source)).toBeNull();
       expect(nextSourceWired(ts, 'app/a/route.ts', source, './guard', true)).toBe(true);
@@ -543,6 +544,8 @@ export declare function screenPatchstackResponse(response: Response | Promise<Re
       ['revalidate = 0', `export const revalidate = 0;\n${GET}`],
       ['a GET that reads the request', `export async function GET(request: Request) { return new Response(request.url); }\n`],
       ['revalidate on a GET that reads the request', `export const revalidate = 60;\nexport async function GET(request: Request) { return new Response(request.url); }\n`],
+      ['revalidate on a GET that reads the query', `export const revalidate = 60;\nexport async function GET(request: NextRequest) { return Response.json([request.nextUrl.pathname, request.nextUrl.search]); }\n`],
+      ['revalidate on a GET that hands its request on', `export const revalidate = 60;\nexport async function GET(request: Request) { return new Response(log(request)); }\n`],
       ['generateStaticParams on a GET that reads the request', `export function generateStaticParams() { return []; }\nexport async function GET(request: Request) { return new Response(request.url); }\n`],
       ['cookies', `import { cookies } from 'next/headers';\nexport async function GET() { return Response.json((await cookies()).get('u')); }\n`],
       ['revalidate beside headers', `import { headers } from "next/headers";\nexport const revalidate = 60;\nexport async function GET() { return new Response((await headers()).get('x')); }\n`],
@@ -568,6 +571,14 @@ export declare function screenPatchstackResponse(response: Response | Promise<Re
       return dir;
     };
     const check = (dir: string, label: string) => runVerify(dir).checks.find((c) => c.label.startsWith(label));
+
+    it('says which wired route loses its cache', () => {
+      const said = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const handsOn = `export async function GET(request: Request) { return new Response(log(request)); }\n`;
+      runProtect(project({ 'app/a/route.ts': `export const revalidate = 60;\n${handsOn}`, 'app/b/route.ts': handsOn }));
+      const lines = said.mock.calls.flat().filter((line) => /wired app\//.test(String(line)));
+      expect(lines).toEqual([expect.stringMatching(/app\/a\/route\.ts .*runs on every request/), expect.stringMatching(/app\/b\/route\.ts .*filtering\)$/)]);
+    });
 
     /** The file as a version that wrapped every handler left it: its first statement hidden, then put back. */
     const earlier = (dir: string, file: string, source: string) => {
