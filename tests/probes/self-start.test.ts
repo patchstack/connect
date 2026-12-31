@@ -1,7 +1,7 @@
 // Probe rules without a guard: the code `probes instrument` writes starts them with the server
 // (`src/protect/probes/self-start.js`). Each case runs a small server as a process of its own, on the built
 // starter.
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -204,6 +204,22 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     await keyed.get('42');
     expect([...credentials]).toEqual([KEY.slice(0, 40)]);
   }, 60_000);
+
+  it('start from a call to the starter alone, with no HTTP server, once', () => {
+    write('patchstack/rules.json', JSON.stringify(bundle([block])));
+    instrument();
+    const file = join(app, 'node_modules', '.patchstack-probes', 'start.cjs');
+    const code = `const starter = require(${JSON.stringify(file)});
+      const again = starter.start();
+      const until = Date.now() + 5000;
+      const poll = setInterval(() => {
+        const protection = globalThis[Symbol.for('@patchstack/connect.probesStarted')] === true;
+        if (protection || Date.now() > until) { clearInterval(poll); setTimeout(() => { console.log(JSON.stringify({ protection, again })); process.exit(); }, 500); }
+      }, 20);`;
+    const run = spawnSync(process.execPath, ['-e', code], { cwd: app, encoding: 'utf8', env: { PATH: process.env.PATH } });
+    expect(run.stdout).toContain('{"protection":true,"again":false}');
+    expect(run.stdout).toMatch(STARTED);
+  }, 20_000);
 
   it('get a new credential with the next `probes instrument`, though no file changes', () => {
     const starter = () => readFileSync(join(app, 'node_modules', '.patchstack-probes', 'start.cjs'), 'utf8');
@@ -426,7 +442,7 @@ describe.skipIf(!built)('probes verify', () => {
   it('says that probe rules apply without a guard, and request rules do not', () => {
     instrument();
     const report = verifyProbes(app);
-    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with the server: probe rules active, request rules not');
+    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not');
     // A guard nothing imports still fails, with what holds meanwhile.
     write('patchstack/guard.js', "import { createProtection } from '@patchstack/connect/protect';");
     const dropped = verifyProbes(app);

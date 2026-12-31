@@ -89,7 +89,7 @@ const SOURCE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const IN_NODE_MODULES = /(?:^|[\\/])node_modules[\\/]/;
 /** Said where no guard runs, but the probes start their own rules. */
-const STARTS_ITSELF = 'the probes start themselves with the server: probe rules active, request rules not';
+const STARTS_ITSELF = 'the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not';
 /** The starter `probes instrument` and the build plugins write. */
 const STARTER = new RegExp(`(?:^|/)(?:${DISK_STARTER}|${STARTER_FILE})$`.replace(/\./g, '\\.'));
 /** A guard `protect` generates, by its path. */

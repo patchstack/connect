@@ -116,8 +116,8 @@ function protectionOptions(config, proc) {
 
 /**
  * The same without the site where there is no credential for it, neither in the environment nor, as for a
- * guard, the read-only one of the rules file: rules cannot be fetched then,
- * and the recorded ones apply as in a guard with no site. Null where that leaves none.
+ * guard, the read-only one of the rules file: rules cannot be fetched then, and the recorded ones apply as
+ * in a guard with no site. Null where that leaves none.
  */
 async function reachable(options) {
   if (options.siteUuid === undefined || bundledRulesReader(options.rules) || await resolvePulseAuth(options)) return options;
@@ -161,7 +161,8 @@ function begin(options) {
 /**
  * Start the probe rules, unless a guard runs them or this process serves nothing. `config` is what was
  * recorded when the code was instrumented: `{ base, apps: [{ dir, siteUuid, rules }] }`. Once per process,
- * whichever copy is loaded first. Never throws.
+ * whichever copy is loaded first. Takes no HTTP server, so another seam than the snippet's can call it.
+ * Never throws.
  */
 export function start(config = null) {
   if (asked) return false;

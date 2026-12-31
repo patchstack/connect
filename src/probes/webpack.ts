@@ -646,7 +646,7 @@ export function gatherProbeMap(server: string, records: string, project = proces
       writeFileSync(beside[1]!, starter);
     }
     // Turbopack traced each route's files while it compiled, before these existed: list them in every
-    // route's trace, so standalone and serverless output carry them.
+    // route's trace, so standalone and traced output carry them.
     for (const trace of traces) {
       try {
         const data = JSON.parse(readFileSync(trace, 'utf8')) as { files?: unknown };

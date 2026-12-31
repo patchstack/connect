@@ -589,8 +589,9 @@ and `protect --check` say it too.
 - **It stays off** with `PATCHSTACK_PROBES=0` or `"probes": { "enabled": false }` (`protect --no-probes`), after
   `protect --remove-probes` or `probes restore`, under `NODE_ENV=test` and Node's, Vitest's and Jest's test
   runners, in a `build` or `test` package script, and in `next build`.
-- **It does not cover** Cloudflare Workers and other edge runtimes, Bun and Deno, functions called without a
-  Node HTTP server, HTTP/2 servers, code that runs before the first connection, and a bundle made from
+- **It does not cover** Vercel, Netlify, AWS Lambda and other function hosts, whose launchers may call the
+  handler without a request on a Node HTTP server (connect the guard there), Cloudflare Workers and other edge
+  runtimes, Bun and Deno, HTTP/2 servers, code that runs before the first connection, and a bundle made from
   dependencies instrumented on disk without a Connect build plugin, where it is deployed without
   `node_modules`: add the plugin for your bundler.
 

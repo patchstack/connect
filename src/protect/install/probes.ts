@@ -1493,7 +1493,7 @@ function yarnClassic(cwd: string): boolean {
   }
 }
 
-const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with the server (probe rules active, request rules not)';
+const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, not in hosted functions (probe rules active there, request rules not)';
 
 /**
  * The dormant probes lines of `protect --check`: whether the app's build adds them, whether its
