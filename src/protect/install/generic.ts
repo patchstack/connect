@@ -10,6 +10,7 @@ import type { WireOptions, VerifyResult } from './types.js';
 import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { matchesGuardTemplate, usesConnect } from './template-match.js';
+import { workerEntry } from './worker-entry.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
@@ -210,6 +211,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     `  • Node http:        http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))`,
     '    (patchstackHeadersMiddleware leaves the body to the app: rule conditions on the request body do not apply there;',
     '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
+    ...workerSteps(cwd, dir),
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
     ...nitroSteps(cwd, dir, target.specifier),
     ...directusSteps(cwd, dir, target.specifier),
@@ -222,6 +224,12 @@ export function wiringPlan(cwd: string, dir: string): string {
     ...workerEnvNote(cwd),
   ];
   return lines.join('\n');
+}
+
+/** A Cloudflare Worker whose entry `protect` leaves to a person, and what to write in it. */
+function workerSteps(cwd: string, dir: string): string[] {
+  const entry = workerEntry(cwd);
+  return entry?.problem ? [`  • Cloudflare Worker: ${entry.problem}`, `                      (protectFetch is exported by ${dir}/guard)`] : [];
 }
 
 /**
@@ -465,6 +473,7 @@ export function genericVerify(cwd: string): VerifyResult {
   const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
   const rulesLoad = present === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${present}`) : null;
   const workerEnv = workerEnvNote(cwd);
+  const workerProblem = imported ? null : workerEntry(cwd)?.problem;
   // Nothing takes HTTP requests (a queue worker): there is no request path to put the guard in.
   if (scaffolded && helperVerified && !imported && noRequestEntry(cwd)) {
     return {
@@ -486,7 +495,7 @@ export function genericVerify(cwd: string): VerifyResult {
       {
         label: 'guard imported and called in a server entry',
         ok: imported,
-        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
+        hint: workerProblem ? `${workerProblem} (protectFetch is exported by ${dir}/guard)` : `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
       },
       ...(workerEnv.length > 0
         ? [{ label: "the Worker's process.env carries the guard's settings", ok: false, optional: true, hint: workerEnv.map((line) => line.trim()).join(' ').replace(/^Warning: /, '') }]

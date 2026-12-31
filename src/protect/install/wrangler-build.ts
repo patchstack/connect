@@ -213,6 +213,9 @@ const manual = (file: string, step: string) => {
   return { changed: [], hint };
 };
 
+/** Whether wrangler's build command runs the instrument step. */
+export const instrumentsInWrangler = (cwd: string): boolean => STEP.test(wranglerBuildCommand(cwd) ?? '');
+
 /** Put the instrument step in front of wrangler's build command, or make it the command. */
 export function wireWranglerBuild(cwd: string, include: string): { changed: string[]; hint: string | null } {
   const file = wranglerConfig(cwd);

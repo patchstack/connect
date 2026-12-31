@@ -42,7 +42,7 @@ import { guardWired, startNeedsKey, startsHere } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
-import { deploysWorker, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
+import { deploysWorker, instrumentsInWrangler, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, scriptExpander, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 /** Whether a build-script step in `cwd` bundles the server for Node: esbuild and ncc by their flags, webpack and rollup by their config. */
@@ -433,7 +433,10 @@ export function wireBrowserMember(cwd: string): ProbeWiring {
  * Add dormant probes to the build of the app at `cwd`, which the adapter `stack` wired. `workspaceRoot`,
  * where the caller knows it, is the root of the workspace the app is a member of.
  */
-export function wireProbes(cwd: string, stack: string, workspaceRoot?: string): ProbeWiring {
+export function wireProbes(cwd: string, adapter: string, workspaceRoot?: string): ProbeWiring {
+  // A Worker that Vite builds takes the build plugin, one wrangler bundles the steps the generic guard gets.
+  const stack = adapter !== 'cloudflare-worker' ? adapter
+    : hasDependency(cwd, '@cloudflare/vite-plugin') && conventionalViteConfigs(cwd).length > 0 ? 'vinext' : 'generic';
   const noServer = clientBuildWithoutServer(cwd, stack);
   if (noServer === 'client') {
     // In a workspace, another package's `probes instrument` may change the node_modules its bundler reads.
@@ -981,6 +984,7 @@ export function probeParts(cwd: string): string[] {
     ...(/\b(patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(configs) ? ['plugin'] : []),
     ...(configs.includes(ORIGINALS_PLUGIN) ? ['originals'] : []),
     ...(esbuildBuildFiles(cwd).some((file) => read(join(cwd, file)).includes(ESBUILD_PLUGIN)) ? ['esbuild'] : []),
+    ...(instrumentsInWrangler(cwd) ? ['wrangler'] : []),
     ...(/\binstall(?:Next|Node)ServerSeam\b/.test(text(HOOKS)) ? ['hook'] : []),
   ];
 }
@@ -1688,7 +1692,8 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
     // A Worker: whether `wrangler deploy` bundles instrumented dependencies.
     ...((): ProbeCheck[] => {
       const found = workerCheck(cwd, instrumented, /--include\s+["']?([^"'\s]+)/.exec(String(stepIn !== undefined ? scripts[stepIn] ?? '' : ''))?.[1] ?? '*,profile:advisories');
-      if (found === null) return [];
+      // Vite builds this Worker, and the plugin in its config adds the probes.
+      if (found === null || (plugin && hasDependency(cwd, '@cloudflare/vite-plugin'))) return [];
       if (found.unknown) return [{ group: 'probes', label: found.label, ok: false, deploy: true, unverifiable: true, hint: found.hint }];
       return [found.ok ? { group: 'probes', label: found.label, ok: true }
         : { group: 'probes', label: found.label, ok: false, deploy: true, hint: found.hint, said: `A Worker deploy ships no probes: ${found.hint}.` }];

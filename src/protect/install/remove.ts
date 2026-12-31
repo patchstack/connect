@@ -19,7 +19,9 @@ import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SC
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
 import { unwireTanstackEntry, unwireWorkerMain } from './adapters/tanstack.js';
 import { unwireVinext } from './adapters/vinext.js';
+import { unwireWorker } from './adapters/worker.js';
 import { matchesGuardTemplate } from './template-match.js';
+import { workspacePackageDirs } from './workspaces.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
 import { nextRouteFiles } from './adapters/next.js';
 
@@ -278,6 +280,12 @@ export function removeProtection(cwd: string): RemovalResult {
   result.removed.push(...vinext.removed);
   result.manual.push(...vinext.manual);
   if (vinext.removed.length > 0) removeEmptyDir(join(cwd, 'worker'));
+  for (const dir of [cwd, ...workspacePackageDirs(cwd)]) {
+    const worker = unwireWorker(dir);
+    const at = (text: string) => join(relative(cwd, dir), text).split(sep).join('/');
+    result.changed.push(...worker.changed.map(at));
+    result.manual.push(...worker.manual.map(at));
+  }
   const ts = sourceCompiler(cwd);
   const walked = walk(cwd);
   const dirs = walked.dirs;

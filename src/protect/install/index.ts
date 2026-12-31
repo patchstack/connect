@@ -24,6 +24,7 @@ import { nuxtAdapter } from './adapters/nuxt.js';
 import { nestjsAdapter } from './adapters/nestjs.js';
 import { fastifyAdapter } from './adapters/fastify.js';
 import { expressAdapter } from './adapters/express.js';
+import { workerAdapter } from './adapters/worker.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
 import { bundledRulesReader, reportingChecks } from './reporting.js';
 import { browserOnlyWorkspaceMember, enclosingWorkspaceRoot, hasInstrumentStep, probeParts, removeInstrumentStep, wireBrowserMember, wireProbes } from './probes.js';
@@ -49,7 +50,10 @@ const ADAPTERS: Adapter[] = [
   nestjsAdapter,
   fastifyAdapter,
   expressAdapter,
+  workerAdapter,
 ];
+/** The servers a Worker's package may list without running them; any other adapter's app is that adapter's. */
+const BESIDE_WORKER = new Set<Adapter>([nestjsAdapter, fastifyAdapter, expressAdapter, workerAdapter]);
 
 /**
  * Wire the first adapter that recognises the app at `cwd`. Returns the wired result, a
@@ -85,7 +89,10 @@ export function wireAdapters(cwd: string, opts: WireOptions): ProtectResult | nu
 }
 
 /** The adapters that recognise the app at `cwd`, most specific first. */
-export const matchingAdapters = (cwd: string): Adapter[] => ADAPTERS.filter((a) => a.detect(cwd));
+export function matchingAdapters(cwd: string): Adapter[] {
+  const matching = ADAPTERS.filter((a) => a !== workerAdapter && a.detect(cwd));
+  return matching.every((a) => BESIDE_WORKER.has(a)) && workerAdapter.detect(cwd) ? [...matching, workerAdapter] : matching;
+}
 
 /** The checks that fail because the guard is not connected, rather than for something beside it. */
 export const brokenChecks = (result: VerifyResult): VerifyCheck[] =>
@@ -310,7 +317,7 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
  * an environment variable in the deployment. Without it the guard runs on the rules it shipped with: it
  * screens every request, reports healthy, and never receives another rule.
  */
-const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'tanstack-start-middleware', 'vinext', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'generic']);
+const RUNTIMES_WITHOUT_CONFIG_FILE = new Set(['tanstack-start', 'tanstack-start-middleware', 'vinext', 'nextjs', 'sveltekit', 'astro', 'nuxt', 'react-router', 'cloudflare-worker', 'generic']);
 
 /**
  * A note about the deployment credential, when the stack needs one and this machine cannot confirm it.
@@ -390,7 +397,7 @@ function guardSiteCheck(cwd: string): VerifyCheck | null {
  * half-finished wiring still reports against the right framework.
  */
 function verifyAt(cwd: string): VerifyReport | null {
-  const matching = ADAPTERS.filter((a) => a.detect(cwd));
+  const matching = matchingAdapters(cwd);
   const adapter = matching.find((a) => a.verify(cwd).wired) ?? matching[0];
   if (!adapter) return null;
 

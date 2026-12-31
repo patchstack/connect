@@ -141,8 +141,8 @@ describe("wrangler's build command", () => {
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'protect', ...args], {
       cwd: dir, encoding: 'utf8', env: { ...process.env, HOME: dir, PATCHSTACK_ENDPOINT: 'http://127.0.0.1:1/monitor/pulse/manifest', PATCHSTACK_TELEMETRY: 'off' },
     });
-    // The generic guard is left to wire by hand (exit 1); the build command gets the step either way.
-    expect(run().status).toBe(1);
+    // The Worker's default export is wrapped (exit 0), and the build command gets the step.
+    expect(run().status).toBe(0);
     expect(wranglerBuildCommand(dir)).toContain('probes instrument');
     const wired = run('--check', '--strict');
     expect(wired.stdout).toContain('✓ `wrangler deploy` bundles instrumented dependencies (wrangler.toml)');

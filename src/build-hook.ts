@@ -57,7 +57,10 @@ export function isPreBundleBuildHook(env: NodeJS.ProcessEnv = process.env, cwd =
  * the bundler, else the first `probes` step. A direct run never does: it was not asked to change a file.
  */
 export function checksGuard(command: string, action: string | undefined, env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): boolean {
+  // wrangler names itself to the build command it runs ahead of its bundler, on each deploy and dev run.
+  const wrangler = env.WRANGLER_COMMAND !== undefined && command === 'probes' && action === 'instrument';
   const trigger = reportTrigger(env);
+  if (wrangler && trigger === 'other') return true;
   if (trigger === 'other' || env.npm_lifecycle_event === 'postbuild') return false;
   if (command === 'scan') return true;
   if (command !== 'probes' || (action !== 'restore' && action !== 'instrument')) return false;
