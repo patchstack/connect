@@ -14,7 +14,8 @@ import { formatProbeVerify, probeVerifyPassed, verifyProbes } from '../../src/pr
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { ON_DISK_START } from '../../src/probes/webpack-loader.js';
 import { startSource } from '../../src/protect/probes/stub.js';
-import { recordedApps } from '../../src/probes/starter.js';
+import { recordedApps, startsHere } from '../../src/probes/starter.js';
+import { probeChecks } from '../../src/protect/install/probes.js';
 import { recordedApp, runningApp } from '../../src/protect/probes/self-start.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
@@ -593,11 +594,30 @@ describe.skipIf(!built)('probes verify', () => {
   it('says that probe rules apply without a guard, and request rules do not', () => {
     instrument();
     const report = verifyProbes(app);
-    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not');
+    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not; set up for "app", and off in any other package');
     // A guard nothing imports still fails, with what holds meanwhile.
     write('patchstack/guard.js', "import { createProtection } from '@patchstack/connect/protect';");
     const dropped = verifyProbes(app);
     expect(formatProbeVerify(dropped).join('\n')).toMatch(/patchstack\/guard\.js is not imported .*until then the probes start themselves/);
     expect(probeVerifyPassed(dropped)).toBe(false);
+    // Nothing recorded, nothing started.
+    rmSync(join(app, 'patchstack'), { recursive: true });
+    instrument();
+    expect(formatProbeVerify(verifyProbes(app)).join('\n')).toContain('no site or probe rules are recorded for the probes to start themselves with');
+  });
+
+  it('and `protect --check` say so only for a package they are set up for', () => {
+    write('apps/a/package.json', '{"name":"a"}');
+    write('apps/a/.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('apps/b/package.json', '{"name":"b"}');
+    expect(startsHere(join(app, 'apps', 'a'))).toBeNull();
+    instrumentOnDisk(join(app, 'node_modules'), { include: '*', appDir: join(app, 'apps', 'a'), trivialFunctions: true } as Parameters<typeof instrumentOnDisk>[1]);
+    expect(startsHere(join(app, 'apps', 'a'))).toEqual({ apps: ['a'], here: true });
+    expect(startsHere(join(app, 'apps', 'b'))).toEqual({ apps: ['a'], here: false });
+    const lines = (dir: string) => probeChecks(join(app, 'apps', dir), true).map((c) => c.label).join('\n');
+    write('apps/a/package.json', '{"name":"a","scripts":{"postinstall":"patchstack-connect probes instrument"}}');
+    write('apps/b/package.json', '{"name":"b","scripts":{"postinstall":"patchstack-connect probes instrument"}}');
+    expect(lines('a')).toContain('the probes start themselves with a Node HTTP server');
+    expect(lines('b')).toContain('the probes do not start themselves for this package');
   });
 });

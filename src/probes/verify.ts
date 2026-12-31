@@ -21,6 +21,7 @@ import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY
 import { ownInstrumentStep } from './workspace.js';
 import { BUNDLER_RUNTIME, dependencyImports, entryFiles, LONG_LINE, narrowedBuild, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
 import { DISK_STARTER, STARTER_FILE } from '../protect/probes/stub.js';
+import { startedApps } from './starter.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
@@ -60,6 +61,8 @@ export interface ProbeVerifyReport {
   unimportedGuards: string[];
   /** The starter is here (`starter.ts`): the probe rules start with the server where no guard runs. */
   startsItself: boolean;
+  /** The packages the starters found are set up for; null where one does not say. */
+  startsFor: string[] | null;
   /**
    * No dependency code here: no probes, no node_modules, no bundler notes (a `tsc` output, a server build
    * that leaves its dependencies external). The app runs them from a node_modules this folder does not hold.
@@ -90,6 +93,11 @@ const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const IN_NODE_MODULES = /(?:^|[\\/])node_modules[\\/]/;
 /** Said where no guard runs, but the probes start their own rules. */
 const STARTS_ITSELF = 'the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not';
+/** The same, for the packages the starter is set up for: it stays off for any other. */
+const startsItself = (apps: string[] | null): string =>
+  apps === null ? STARTS_ITSELF
+    : apps.length === 0 ? 'no site or probe rules are recorded for the probes to start themselves with: neither probe rules nor request rules are active'
+      : `${STARTS_ITSELF}; set up for ${apps.map((name) => (name === '.' ? 'the project itself' : `"${name}"`)).join(', ')}, and off in any other package`;
 /** The starter `probes instrument` and the build plugins write. */
 const STARTER = new RegExp(`(?:^|/)(?:${DISK_STARTER}|${STARTER_FILE})$`.replace(/\./g, '\\.'));
 /** A guard `protect` generates, by its path. */
@@ -414,7 +422,7 @@ export const angularServerGap = (name: string): string =>
 
 /** `maxFiles`: where the walk stops (`truncated`). */
 export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyReport {
-  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], startsItself: false, dependenciesElsewhere: false, runtime: startRuntime(dir) };
+  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], startsItself: false, startsFor: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
   let canaryInstrumented = false;
   let canarySeen = false;
   // A copy of the canary in built output (a server bundle that inlines Connect) is the one that server calls.
@@ -455,6 +463,8 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
     // Its code is Connect's own, inlined.
     if (STARTER.test(rel)) {
       report.startsItself = true;
+      const apps = startedApps(source);
+      report.startsFor = apps === null || report.startsFor === null ? null : [...new Set([...report.startsFor, ...apps.map((app) => app.name ?? app.dir)])];
       return;
     }
     if (rel.endsWith(HOOKS_FILE)) hooksShipped = true;
@@ -701,13 +711,13 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
   );
   if (report.rules.length === 0) {
     lines.push(report.startsItself
-      ? `  ! no Patchstack guard found here: ${STARTS_ITSELF}`
+      ? `  ! no Patchstack guard found here: ${startsItself(report.startsFor)}`
       : '  ? no Patchstack guard found here: the fallback rules were not checked');
   } else {
     for (const rules of report.rules) lines.push(`  ${rules.ok ? '✓' : '✗'} fallback rules for ${rules.file}: ${rules.how}`);
   }
   for (const guard of report.unimportedGuards) {
-    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)${report.startsItself ? `; until then ${STARTS_ITSELF}` : ''}`);
+    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)${report.startsItself ? `; until then ${startsItself(report.startsFor)}` : ''}`);
   }
   const bundle = report.entryBundle;
   if (bundle !== undefined) {

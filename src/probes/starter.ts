@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { findRulesFile, ruleBundleOf } from '../build-stamp.js';
 import { someSourceFile } from '../protect/install/source-files.js';
 import { findSiteUuidUp } from '../protect/install/util.js';
+import { DISK_STARTER } from '../protect/probes/stub.js';
 import { bundledRulesReader } from '../protect/rules/reader.js';
 import { RULES_FILES } from './rule-files.js';
 
@@ -129,4 +130,31 @@ export function starterSource(dirs: readonly string[], at: string, up: string): 
   // In a build's output, its node_modules included, the starter is this application's own.
   const output = basename(dirname(at)) !== 'node_modules' || relative(resolve(at, up), resolve(dirs[0] ?? at)).startsWith('..');
   return `${readFileSync(file, 'utf8').replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '')}\nmodule.exports.start({ base: require("node:path").resolve(__dirname, ${JSON.stringify(up)}),${output ? ' output: __dirname,' : ''} apps: JSON.parse(${JSON.stringify(apps)}) });\n`;
+}
+
+/** The applications a starter holds a site or probe rules for, from its text; null where that does not read. */
+export function startedApps(source: string): Array<Pick<RecordedApp, 'dir' | 'name'>> | null {
+  try {
+    const recorded = /apps: JSON\.parse\((".*")\) \}\);\s*$/.exec(source.slice(source.lastIndexOf('\nmodule.exports.start(')))![1]!;
+    return (JSON.parse(JSON.parse(recorded) as string) as RecordedApp[]).filter((app) => app.siteUuid !== undefined || app.rules !== undefined);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the starter that serves the application in `cwd` starts its probe rules: the packages it is set up
+ * for, and whether that is one of them. Null where nothing is instrumented yet, or the starter does not read.
+ */
+export function startsHere(cwd: string): { apps: string[]; here: boolean } | null {
+  for (let base = resolve(cwd); ; base = dirname(base)) {
+    const file = join(base, DISK_STARTER);
+    if (existsSync(file)) {
+      const apps = startedApps(readFileSync(file, 'utf8'));
+      if (apps === null) return null;
+      const holds = (dir: string) => !/^\.\.(?:[\\/]|$)/.test(relative(resolve(base, dir), resolve(cwd)));
+      return { apps: apps.map((app) => app.name ?? app.dir), here: apps.some((app) => holds(app.dir)) };
+    }
+    if (base === dirname(base)) return null;
+  }
 }

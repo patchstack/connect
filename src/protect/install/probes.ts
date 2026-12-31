@@ -38,7 +38,7 @@ import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, UNSEEN } from '../../probes/verify.js';
-import { guardWired } from '../../probes/starter.js';
+import { guardWired, startsHere } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1495,6 +1495,15 @@ function yarnClassic(cwd: string): boolean {
 
 const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, not in hosted functions (probe rules active there, request rules not)';
 
+/** The line where no guard runs: whether the probes start themselves for the application in `cwd`, as far as its starter says. */
+function noGuardCheck(cwd: string): ProbeCheck {
+  const starts = startsHere(cwd);
+  if (starts === null || starts.here) return { group: 'probes', label: NO_GUARD_NOTE, ok: true, info: true };
+  const other = starts.apps.length === 0 ? 'no site or probe rules are recorded in node_modules' : `node_modules is set up for ${starts.apps.map((name) => `"${name}"`).join(', ')}`;
+  return { group: 'probes', label: 'no source file imports the guard, and the probes do not start themselves for this package', ok: false, optional: true,
+    hint: `${other}: run \`npx @patchstack/connect probes instrument\` here, where the site or the guard's rules file is` };
+}
+
 /**
  * The dormant probes lines of `protect --check`: whether the app's build adds them, whether its
  * `node_modules` carries them now, and whether this shell switches them off. None decides the verdict.
@@ -1681,7 +1690,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
       : []),
     ...(runtime === null && !off && !guardWired(cwd)
-      ? [{ group: 'probes' as const, label: NO_GUARD_NOTE, ok: true, info: true as const }]
+      ? [noGuardCheck(cwd)]
       : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),
