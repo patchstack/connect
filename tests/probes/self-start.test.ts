@@ -1,0 +1,349 @@
+// Probe rules without a guard: the code `probes instrument` writes starts them with the server
+// (`src/protect/probes/self-start.js`). Each case runs a small server as a process of its own, on the built
+// starter.
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { dirname, join } from 'node:path';
+import { nodeFileTrace } from '@vercel/nft';
+import { build } from 'esbuild';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
+import { formatProbeVerify, probeVerifyPassed, verifyProbes } from '../../src/probes/verify.js';
+import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
+import { ON_DISK_START } from '../../src/probes/webpack-loader.js';
+import { startSource } from '../../src/protect/probes/stub.js';
+import { recordedApps } from '../../src/probes/starter.js';
+import { recordedApp } from '../../src/protect/probes/self-start.js';
+import { repoRoot, scratchDir } from './helpers.js';
+
+const built = existsSync(join(repoRoot, 'dist', 'probes-start.cjs')) && existsSync(join(repoRoot, 'dist', 'protect.cjs'));
+const SITE = '0b0f0c8e-1111-4222-8333-944445555666';
+const KEY = `${'0123456789abcdef'.repeat(2)}01234567-1`;
+const STARTED = 'probe rules started without a guard';
+
+const patch = (value: string) => ({
+  id: 'R1', kind: 'probe', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'equals', value: '42' },
+  action: 'patch', mode: 'block', patch: [{ op: 'set', at: 'arg:0', value }],
+});
+const block = { id: 'R2', kind: 'probe', probe: { package: 'lib', function: 'exports.parse' }, check: { on: 'arg:0', type: 'equals', value: '42' }, action: 'block', mode: 'block' };
+const bundle = (probes: unknown[], more: object = {}) => ({ firewall: [], whitelists: [], whitelist_keys: {}, probes, ...more });
+
+const SERVER = `
+const http = require('node:http'); const lib = require('lib');
+http.createServer((req, res) => {
+  const x = new URL(req.url, 'http://x').searchParams.get('x');
+  if (x === 'late') { res.end('late'); require('./guard.js'); return; }
+  if (x === 'throw') throw new Error('from the app');
+  res.end(lib.parse(x));
+}).listen(0, '127.0.0.1', function () { console.log('port ' + this.address().port); });
+process.on('uncaughtException', (error) => console.log('uncaught ' + error.message));
+`;
+const GUARD = `
+const { createProtection } = require(${JSON.stringify(join(repoRoot, 'dist', 'protect.cjs'))});
+exports.protection = createProtection({ siteUuid: ${JSON.stringify(SITE)}, rules: { firewall: [] }, mode: 'block', egress: false, reportManifest: false });
+exports.protection.then(() => console.log('guard ready'), (error) => console.log('guard failed ' + error.message));
+`;
+
+let root: string;
+let app: string;
+let remove: () => void;
+let children: ChildProcess[] = [];
+let api: http.Server;
+let served: object | null;
+let fetched: number;
+
+const write = (file: string, text: string, dir = app) => {
+  mkdirSync(dirname(join(dir, file)), { recursive: true });
+  writeFileSync(join(dir, file), text);
+};
+
+function environment(more: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  // What the test run sets for itself says "a test": the starter stays silent there.
+  for (const [name, value] of Object.entries(process.env)) if (!/^(?:PATCHSTACK_|VITEST|NODE_ENV$|NODE_TEST|JEST_|TEST$|npm_)/.test(name)) env[name] = value;
+  const url = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+  for (const name of ['PULSE_RULES_URL', 'API_URL', 'API_BASE', 'WAF_API_URL', 'ENDPOINT', 'PULSE_TOKEN_URL']) env[`PATCHSTACK_${name}`] = url;
+  return { ...env, ...more };
+}
+
+const instrument = () => instrumentOnDisk(join(app, 'node_modules'), { include: '*', appDir: app, trivialFunctions: true } as Parameters<typeof instrumentOnDisk>[1]);
+
+async function start(env: Record<string, string> = {}, dir = app) {
+  const child = spawn(process.execPath, ['server.js'], { cwd: dir, env: environment(env), stdio: ['ignore', 'pipe', 'pipe'] });
+  children.push(child);
+  const run = { log: '', get: (x: string, headers: Record<string, string> = {}) => request(port, x, headers), until: async (text: string) => {
+    for (let i = 0; i < 400 && !run.log.includes(text); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(run.log).toContain(text);
+  } };
+  child.stdout!.on('data', (chunk) => (run.log += chunk));
+  child.stderr!.on('data', (chunk) => (run.log += chunk));
+  await run.until('port ');
+  const port = Number(/port (\d+)/.exec(run.log)![1]);
+  return run;
+}
+
+function request(port: number, x: string, headers: Record<string, string>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    http.get({ port, host: '127.0.0.1', path: `/?x=${x}`, headers, agent: false }, (res) => {
+      let text = '';
+      res.on('data', (chunk) => (text += chunk));
+      res.on('end', () => resolve(res.statusCode === 200 ? text : String(res.statusCode)));
+    }).on('error', reject);
+  });
+}
+
+beforeEach(async () => {
+  ({ dir: root, remove } = scratchDir('self-start'));
+  app = join(root, 'app');
+  write('package.json', '{"name":"app","version":"1.0.0"}');
+  write('server.js', SERVER);
+  write('guard.js', GUARD);
+  write('node_modules/lib/package.json', '{"name":"lib","version":"1.0.0"}');
+  write('node_modules/lib/index.js', 'exports.parse = function (value) { return "got " + value; };\n');
+  write('patchstack/rules.json', JSON.stringify(bundle([patch('patched')])));
+  served = null;
+  fetched = 0;
+  api = http.createServer((req, res) => {
+    if (req.method === 'GET') fetched++;
+    res.statusCode = req.method === 'GET' && served === null ? 503 : 200;
+    res.setHeader('content-type', 'application/json');
+    res.end(req.method === 'GET' && served !== null ? JSON.stringify(served) : '{}');
+  });
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve));
+});
+
+afterEach(async () => {
+  for (const child of children) child.kill('SIGKILL');
+  children = [];
+  await new Promise((resolve) => api.close(resolve));
+  remove();
+});
+
+describe.skipIf(!built)('probe rules with no guard', () => {
+  it('apply the recorded fallback rules from the first request, wherever the app is copied to', async () => {
+    instrument();
+    // The rules file and Connect need not ship: the starter has what it needs.
+    const elsewhere = join(root, 'deployed');
+    cpSync(app, elsewhere, { recursive: true });
+    rmSync(join(elsewhere, 'patchstack'), { recursive: true });
+    const run = await start({}, elsewhere);
+    expect(await run.get('42')).toBe('got patched');
+    expect(await run.get('41')).toBe('got 41');
+    await run.until(STARTED);
+  }, 30_000);
+
+  it('are in a deployment a file tracer made', async () => {
+    instrument();
+    const { fileList } = await nodeFileTrace([join(app, 'server.js')], { base: app });
+    expect([...fileList]).toContain('node_modules/.patchstack-probes/start.cjs');
+  }, 30_000);
+
+  it('block with 403, and an error of the app stays an uncaught exception', async () => {
+    write('patchstack/rules.json', JSON.stringify(bundle([block])));
+    instrument();
+    const run = await start();
+    // The first request waited for the rules: what its listener throws is still not a rejection.
+    const thrown = run.get('throw').catch(() => 'closed');
+    await run.until('uncaught from the app');
+    expect(await run.get('42')).toBe('403');
+    expect(await run.get('41')).toBe('got 41');
+    for (const child of children) child.kill('SIGKILL');
+    await thrown;
+  }, 30_000);
+
+  it('come live from the API with one fetch, change with an update, and obey the kill switch', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    instrument();
+    served = bundle([patch('live')]);
+    const run = await start({ PATCHSTACK_API_KEY: KEY });
+    expect(await Promise.all([run.get('42'), run.get('42')])).toEqual(['got live', 'got live']);
+    expect(fetched).toBe(1);
+    served = bundle([block]);
+    expect(await run.get('42', { 'x-patchstack-sync': '1' })).toBe('403');
+    served = bundle([block], { probes_off: true });
+    await new Promise((resolve) => setTimeout(resolve, 15_500));
+    expect(await run.get('42', { 'x-patchstack-sync': '1' })).toBe('got 42');
+  }, 60_000);
+
+  it('apply the recorded rules where the environment has no credential, and say nothing where there are none', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    instrument();
+    const run = await start();
+    expect(await run.get('42')).toBe('got patched');
+    expect(run.log).not.toContain('credential');
+    rmSync(join(app, 'patchstack'), { recursive: true });
+    instrument();
+    const none = await start();
+    expect(await none.get('42')).toBe('got 42');
+    expect(none.log).not.toMatch(/patchstack/i);
+    expect(fetched).toBe(0);
+  }, 30_000);
+
+  it('serve the app where the API and the rules are missing or unreadable', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', '{');
+    instrument();
+    const run = await start({ PATCHSTACK_API_KEY: KEY });
+    expect(await run.get('42')).toBe('got 42');
+    rmSync(join(app, 'node_modules', '.patchstack-probes', 'start.cjs'));
+    const without = await start();
+    expect(await without.get('42')).toBe('got 42');
+    expect(without.log).not.toContain('patchstack');
+  }, 30_000);
+
+  it.each<[string, Record<string, string>]>([
+    ['PATCHSTACK_PROBES=0', { PATCHSTACK_PROBES: '0' }],
+    ['a test run', { NODE_ENV: 'test' }],
+    ['a test script', { npm_lifecycle_event: 'test:e2e' }],
+    ['a build', { npm_lifecycle_event: 'build' }],
+  ])('stay off under %s', async (_name, env) => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    instrument();
+    served = bundle([block]);
+    const run = await start({ PATCHSTACK_API_KEY: KEY, ...env });
+    expect(await run.get('42')).toBe('got 42');
+    expect(run.log).not.toContain('patchstack');
+    expect(fetched).toBe(0);
+  }, 30_000);
+
+  it('only report in dry-run mode, and stay off where the project switched probes off', async () => {
+    write('patchstack/rules.json', JSON.stringify(bundle([block])));
+    instrument();
+    expect(await (await start({ PATCHSTACK_MODE: 'dry-run' })).get('42')).toBe('got 42');
+    write('.patchstackrc.json', JSON.stringify({ probes: { enabled: false } }));
+    const off = await start();
+    expect(await off.get('42')).toBe('got 42');
+    expect(off.log).not.toContain('patchstack');
+  }, 30_000);
+
+  it('do nothing in a script that serves nothing', () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    instrument();
+    // Its own HTTP request opens a client socket, which is no server's.
+    write('script.js', `const lib = require('lib'); const net = require('node:net');
+const s = net.createServer((c) => c.end()).listen(0, () => net.connect(s.address().port).on('close', () => { s.close(); console.log(lib.parse('42')); }).resume());
+process.on('exit', () => console.log(Object.hasOwn(globalThis, Symbol.for('@patchstack/connect.probesStarted'))));`);
+    expect(execFileSync(process.execPath, ['script.js'], { cwd: app, env: environment({ PATCHSTACK_API_KEY: KEY }), encoding: 'utf8', timeout: 20_000 })).toBe('got 42\nfalse\n');
+    expect(fetched).toBe(0);
+  }, 30_000);
+
+  it('go with `probes restore`', () => {
+    instrument();
+    restoreOnDisk(join(app, 'node_modules'));
+    expect(existsSync(join(app, 'node_modules', '.patchstack-probes'))).toBe(false);
+    expect(readFileSync(join(app, 'node_modules', 'lib', 'index.js'), 'utf8')).not.toContain('patchstack');
+  });
+});
+
+describe.skipIf(!built)('a guard beside them', () => {
+  it('runs the rules alone when it loads first: one fetch, and nothing started without it', async () => {
+    write('server.js', `require('./guard.js');${SERVER}`);
+    instrument();
+    served = bundle([patch('live')]);
+    const run = await start({ PATCHSTACK_API_KEY: KEY });
+    await run.get('41');
+    await run.until('guard ready');
+    expect(await run.get('42')).toBe('got live');
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+    expect(fetched).toBe(1);
+    expect(run.log).not.toContain(STARTED);
+  }, 30_000);
+
+  it('takes over when it is built later', async () => {
+    instrument();
+    const run = await start({ PATCHSTACK_API_KEY: KEY });
+    expect(await run.get('42')).toBe('got patched');
+    await run.until(STARTED);
+    served = bundle([patch('from the guard')]);
+    await run.get('late');
+    await run.until('guard ready');
+    expect(await run.get('42')).toBe('got from the guard');
+    // The rules that started themselves are gone, with their refresh: a sync asks once, for the guard's own.
+    const before = fetched;
+    await run.get('42', { 'x-patchstack-sync': '1' });
+    expect(fetched).toBe(before);
+  }, 30_000);
+
+  it('leaves the rules to them when it cannot be built', async () => {
+    write('guard.js', GUARD.replace("mode: 'block'", "get mode() { throw new Error('no'); }"));
+    write('server.js', `try { require('./guard.js'); } catch {}${SERVER}`);
+    instrument();
+    const run = await start();
+    await run.get('41');
+    await run.until('guard failed');
+    await run.until(STARTED);
+    expect(await run.get('42')).toBe('got patched');
+  }, 30_000);
+});
+
+describe('what the starter records', () => {
+  it('holds the site and the probe rules, and no credential', () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([block], { probes_off: true }), _patchstack: { rules_reader: 'secret' }, firewall: [{ id: 1 }] }));
+    expect(recordedApps([app], root)).toEqual([{ dir: 'app', siteUuid: SITE, rules: { probes: [block], probes_off: true } }]);
+    // Only the Next.js guard loads after the server listens; a leftover import of another delays nothing.
+    write('src/old.ts', "import { protection } from './patchstack/guard.js';");
+    expect(recordedApps([app], app)[0]).not.toHaveProperty('guard');
+    write('instrumentation.ts', 'await import("./patchstack.next");');
+    expect(recordedApps([app], app)[0]).toMatchObject({ dir: '.', guard: true });
+  });
+
+  it('gives each app of a workspace its own, and an unknown one none', () => {
+    const proc = (cwd: string, script: string) => ({ cwd: () => cwd, argv: ['node', script], getBuiltinModule: process.getBuiltinModule });
+    const apps = [{ dir: 'apps/one' }, { dir: 'apps/two' }];
+    expect(recordedApp(apps, '/ws', proc('/ws', '/ws/apps/two/server.js'))).toBe(apps[1]);
+    expect(recordedApp(apps, '/ws', proc('/ws/apps/one', '/ws/node_modules/.bin/serve'))).toBe(apps[0]);
+    expect(recordedApp(apps, '/ws', proc('/ws', '/ws/tool.js'))).toBeNull();
+    expect(recordedApp([apps[0]], '/ws', proc('/elsewhere', '/elsewhere/server.js'))).toBe(apps[0]);
+  });
+});
+
+describe.skipIf(!built)('a bundle built with a Connect plugin', () => {
+  const bundleWith = async (platform: 'node' | 'browser') => {
+    write('entry.mjs', "import lib from 'lib'; import http from 'node:http'; http.createServer((req, res) => res.end(lib.parse(new URL(req.url, 'http://x').searchParams.get('x')))).listen(0, '127.0.0.1', function () { console.log('port ' + this.address().port); });");
+    await build({
+      absWorkingDir: app, entryPoints: ['entry.mjs'], bundle: true, platform, format: 'esm', outfile: join(app, 'dist', 'out', 'server.js'), logLevel: 'silent',
+      external: ['node:*'], plugins: [patchstackProbesEsbuild({ include: '*', trivialFunctions: true, client: true } as Parameters<typeof patchstackProbesEsbuild>[0])],
+    });
+    return readFileSync(join(app, 'dist', 'out', 'server.js'), 'utf8');
+  };
+
+  it('starts the rules from its output folder alone, which a file tracer ships whole', async () => {
+    write('patchstack/rules.json', JSON.stringify(bundle([block])));
+    await bundleWith('node');
+    const { fileList } = await nodeFileTrace([join(app, 'dist', 'out', 'server.js')], { base: app });
+    // The probe map too: without it no probe in the bundle has a name.
+    expect([...fileList]).toEqual(expect.arrayContaining(['dist/out/patchstack-probes-start.cjs', 'dist/out/patchstack-probes.json']));
+    const elsewhere = join(root, 'deployed');
+    cpSync(join(app, 'dist', 'out'), elsewhere, { recursive: true });
+    write('package.json', '{"type":"module"}', elsewhere);
+    const run = await start({}, elsewhere);
+    expect(await run.get('42')).toBe('403');
+    expect(await run.get('41')).toBe('got 41');
+    await run.until(STARTED);
+  }, 30_000);
+
+  it('carries none of it for a browser', async () => {
+    expect(await bundleWith('browser')).not.toContain('diagnostics_channel');
+    expect(existsSync(join(app, 'dist', 'out', 'patchstack-probes-start.cjs'))).toBe(false);
+  });
+
+  it('drops the way to the starter from a file instrumented on disk', () => {
+    for (const locate of ['cjs', 'esm'] as const) expect(`a;${startSource(locate, '../.patchstack-probes/start.cjs')}b`.replace(ON_DISK_START, '')).toBe('a;b');
+  });
+});
+
+describe.skipIf(!built)('probes verify', () => {
+  it('says that probe rules apply without a guard, and request rules do not', () => {
+    instrument();
+    const report = verifyProbes(app);
+    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with the server: probe rules active, request rules not');
+    // A guard nothing imports still fails, with what holds meanwhile.
+    write('patchstack/guard.js', "import { createProtection } from '@patchstack/connect/protect';");
+    const dropped = verifyProbes(app);
+    expect(formatProbeVerify(dropped).join('\n')).toMatch(/patchstack\/guard\.js is not imported .*until then the probes start themselves/);
+    expect(probeVerifyPassed(dropped)).toBe(false);
+  });
+});

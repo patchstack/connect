@@ -38,6 +38,7 @@ import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, UNSEEN } from '../../probes/verify.js';
+import { guardWired } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1492,6 +1493,8 @@ function yarnClassic(cwd: string): boolean {
   }
 }
 
+const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with the server (probe rules active, request rules not)';
+
 /**
  * The dormant probes lines of `protect --check`: whether the app's build adds them, whether its
  * `node_modules` carries them now, and whether this shell switches them off. None decides the verdict.
@@ -1677,6 +1680,9 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       ? [{ group: 'probes' as const, label: 'Yarn 1 runs postinstall only on an install that changes something', ok: false, optional: true,
         hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
       : []),
+    ...(runtime === null && !off && !guardWired(cwd)
+      ? [{ group: 'probes' as const, label: NO_GUARD_NOTE, ok: true, info: true as const }]
+      : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),
     { group: 'probes', label: 'a TypeScript compiler the probe transform can use', ok: compiler() !== null, hint: NO_COMPILER,
@@ -1759,7 +1765,7 @@ function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: s
  */
 export function probeSetupLines(cwd: string, instrumented: boolean): string[] {
   const checks = probeChecks(cwd, instrumented);
-  if (checks.some((c) => c.info)) return [];
+  if (checks.some((c) => c.info && c.label !== NO_GUARD_NOTE)) return [];
   const failing = checks.filter((c) => !c.ok && c.said !== undefined);
   if (failing.length === 0) return ['dormant probes: ready. Your dependencies carry them now.'];
   return failing.map((c) => `dormant probes: ${c.said}`);

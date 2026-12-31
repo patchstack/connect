@@ -20,6 +20,7 @@ import { isInstrumented } from './transform.js';
 import { ALWAYS_EXCLUDED, FRAMEWORK_PACKAGES, includedPackageNames, PROBE_CANARY } from './include.js';
 import { ownInstrumentStep } from './workspace.js';
 import { BUNDLER_RUNTIME, dependencyImports, entryFiles, LONG_LINE, narrowedBuild, narrowStep, notedPackages } from '../protect/probes/entry-files.js';
+import { DISK_STARTER, STARTER_FILE } from '../protect/probes/stub.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
 import { wranglerConfig } from '../protect/install/wrangler-build.js';
 
@@ -57,6 +58,8 @@ export interface ProbeVerifyReport {
   zips: Array<{ file: string; read: boolean }>;
   /** Generated guards (`patchstack/guard.*` importing the protect build) that no file or package script here imports. */
   unimportedGuards: string[];
+  /** The starter is here (`starter.ts`): the probe rules start with the server where no guard runs. */
+  startsItself: boolean;
   /**
    * No dependency code here: no probes, no node_modules, no bundler notes (a `tsc` output, a server build
    * that leaves its dependencies external). The app runs them from a node_modules this folder does not hold.
@@ -85,6 +88,10 @@ const JS_FILE = /\.(?:[cm]?js)$/;
 const SOURCE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const IN_NODE_MODULES = /(?:^|[\\/])node_modules[\\/]/;
+/** Said where no guard runs, but the probes start their own rules. */
+const STARTS_ITSELF = 'the probes start themselves with the server: probe rules active, request rules not';
+/** The starter `probes instrument` and the build plugins write. */
+const STARTER = new RegExp(`(?:^|/)(?:${DISK_STARTER}|${STARTER_FILE})$`.replace(/\./g, '\\.'));
 /** A guard `protect` generates, by its path. */
 const GUARD_FILE = /(?:^|\/)patchstack\/guard(?:\.server)?\.[cm]?[jt]sx?$/;
 /** A module specifier naming such a guard (`./patchstack/guard`, `@/integrations/patchstack/guard.js`). */
@@ -407,7 +414,7 @@ export const angularServerGap = (name: string): string =>
 
 /** `maxFiles`: where the walk stops (`truncated`). */
 export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyReport {
-  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], dependenciesElsewhere: false, runtime: startRuntime(dir) };
+  const report: ProbeVerifyReport = { dir, files: 0, packages: new Map(), canary: 'absent', includedMissing: [], rules: [], truncated: false, loadTimeHooks: false, zips: [], unimportedGuards: [], startsItself: false, dependenciesElsewhere: false, runtime: startRuntime(dir) };
   let canaryInstrumented = false;
   let canarySeen = false;
   // A copy of the canary in built output (a server bundle that inlines Connect) is the one that server calls.
@@ -445,6 +452,11 @@ export function verifyProbes(dir: string, maxFiles = MAX_FILES): ProbeVerifyRepo
   /** The checks on one JavaScript file; `sibling` gives the text of a file beside it, or null. */
   const examine = (rel: string, source: string, sibling: (name: string) => string | null): void => {
     report.files++;
+    // Its code is Connect's own, inlined.
+    if (STARTER.test(rel)) {
+      report.startsItself = true;
+      return;
+    }
     if (rel.endsWith(HOOKS_FILE)) hooksShipped = true;
     // Dependency code: a node_modules, or a bundle whose bundler noted the packages in it.
     if (!dependencyCode && (IN_NODE_MODULES.test(rel) || BUNDLED_NOTE.test(source))) dependencyCode = true;
@@ -688,12 +700,14 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
         : '  ? self-test canary not in this output (no guard bundled here, or an older Connect)',
   );
   if (report.rules.length === 0) {
-    lines.push('  ? no Patchstack guard found here: the fallback rules were not checked');
+    lines.push(report.startsItself
+      ? `  ! no Patchstack guard found here: ${STARTS_ITSELF}`
+      : '  ? no Patchstack guard found here: the fallback rules were not checked');
   } else {
     for (const rules of report.rules) lines.push(`  ${rules.ok ? '✓' : '✗'} fallback rules for ${rules.file}: ${rules.how}`);
   }
   for (const guard of report.unimportedGuards) {
-    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)`);
+    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)${report.startsItself ? `; until then ${STARTS_ITSELF}` : ''}`);
   }
   const bundle = report.entryBundle;
   if (bundle !== undefined) {

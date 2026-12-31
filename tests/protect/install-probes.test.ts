@@ -619,6 +619,8 @@ describe('protect --probes', () => {
     expect(probeChecks(bare, true).map((c) => [c.label, c.ok])).toEqual([
       ['the build or install adds dormant probes', false],
       ['node_modules carries probes now', true],
+      // No guard is wired: said, as request rules need it.
+      ['no source file imports the guard: the probes start themselves with the server (probe rules active, request rules not)', true],
       ['a TypeScript compiler the probe transform can use', true],
     ]);
     wireProbes(bare, 'express');

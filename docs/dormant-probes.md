@@ -550,6 +550,39 @@ servers created before it also use, so it can be installed after the server has 
 HTTP/2 servers (`http2.createServer`), and data that arrives on a socket after its upgrade (socket.io
 packets), which belongs to no request: rules there need `scope: "caller"` (below).
 
+### Without a guard: probes that start themselves
+
+An application can lose its guard: the server file is written again without it, or it was never connected.
+Its probe rules then start themselves. Each file `probes instrument` writes, and each chunk of a Node
+server bundle a build plugin writes, carries a short snippet after the registry stub. The first one to
+load listens on two of Node's diagnostics channels (`net.server.socket`, `http.server.request.start`), and
+at the first connection to an HTTP server of the process it loads the *starter*: one self-contained file,
+`node_modules/.patchstack-probes/start.cjs`, or `patchstack-probes-start.cjs` beside the probe map of a
+bundle. Until then nothing is opened, fetched, timed or logged, so a script, a CLI or a build runs as before.
+
+The starter builds what a guard builds, for the probe rules alone: the same fetch and refresh, mode
+(`PATCHSTACK_MODE=dry-run`), `probes_off` and reports. The first requests wait for the first rules, as they do behind
+a guard (5 seconds at most); a block answers 403. **Request rules do not apply**: they need the guard. The app's log
+says `probe rules started without a guard`, the coverage header carries `start=self`, and `probes verify`
+and `protect --check` say it too.
+
+- **What it knows.** `.patchstackrc.json` and the guard's rules file may not ship, so the site UUID and the
+  fallback probe rules are written into the starter when the code is instrumented. No credential is: the running
+  app needs `PATCHSTACK_API_KEY` in its environment to fetch rules. Without one the recorded rules apply, as they were at the
+  last build or install, and nothing updates them or switches them off from the service. With neither a site nor
+  probe rules it does nothing.
+- **A guard always wins.** Where one is built already, nothing starts. Where a guard's module has loaded, or
+  the app is a Next.js app that imports one (it loads once the server already listens), the starter waits
+  two seconds for it, and starts only if none came: a Next.js app whose guard fails has no probe rules for
+  those two seconds. A guard built later
+  takes the rules over and the starter stops; that costs one more rule fetch.
+- **It stays off** with `PATCHSTACK_PROBES=0` or `"probes": { "enabled": false }` (`protect --no-probes`), after
+  `protect --remove-probes` or `probes restore`, under `NODE_ENV=test` and Node's, Vitest's and Jest's test
+  runners, in a `build` or `test` package script, and in `next build`.
+- **It does not cover** Cloudflare Workers and other edge runtimes, Bun and Deno, functions called without a
+  Node HTTP server, HTTP/2 servers, code that runs before the first connection, and, in a deployment
+  traced to single files, a bundle made from dependencies instrumented on disk without a Connect build plugin.
+
 ### Fetch-style frameworks, edge and serverless
 
 The guard templates for Astro, SvelteKit and React Router screen the request with `fetchGuard()` and then
