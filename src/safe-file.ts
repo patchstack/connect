@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -56,6 +57,69 @@ export function ignoreUnsupportedSync(error: unknown): void {
   throw error;
 }
 
+interface Journal {
+  /** Each file written or deleted: its content before the first change and after the last, null where there is none. */
+  files: Map<string, { before: Buffer | null; after: Buffer | null }>;
+  /** Folders created, outermost first. */
+  dirs: string[];
+}
+
+let journal: Journal | null = null;
+
+function noteChange(target: string, content: FileContent | null, encoding?: BufferEncoding): void {
+  if (journal === null) return;
+  const before = journal.files.get(target)?.before ?? (journal.files.has(target) || existingEntry(target) === null ? null : readFileSync(target));
+  journal.files.set(target, { before, after: content === null ? null : typeof content === 'string' ? Buffer.from(content, encoding) : Buffer.from(content) });
+}
+
+export interface Changes {
+  /** Absolute paths of the files that now differ from what they were. */
+  files: string[];
+  /** Put every one back. A file somebody else changed since is left as it is. */
+  undo(): void;
+}
+
+/** Run `fn` with the writes made through this module noted, so the caller can take back all of them or none. */
+export function trackChanges<T>(fn: () => T): { result: T } & Changes {
+  const own: Journal = { files: new Map(), dirs: [] };
+  const undo = (): void => {
+    for (const [file, { before, after }] of own.files) {
+      try {
+        const now = existingEntry(file) === null ? null : readFileSync(file);
+        if (!same(now, after) || same(now, before)) continue;
+        if (before === null) unlinkSync(file);
+        else atomicWriteFileSync(file, before);
+      } catch {
+        // The others still go back.
+      }
+    }
+    for (const dir of [...own.dirs].reverse()) {
+      try { rmdirSync(dir); } catch { /* in use */ }
+    }
+  };
+  const previous = journal;
+  journal = own;
+  let result: T;
+  try {
+    result = fn();
+  } catch (error) {
+    journal = previous;
+    undo();
+    throw error;
+  } finally {
+    journal = previous;
+  }
+  return { result, files: [...own.files].filter(([, { before, after }]) => !same(before, after)).map(([file]) => file), undo };
+}
+
+const same = (a: Buffer | null, b: Buffer | null): boolean => (a === null || b === null ? a === b : a.equals(b));
+
+/** Delete a file, noted where `trackChanges` runs. */
+export function removeFileSync(target: string): void {
+  noteChange(target, null);
+  unlinkSync(target);
+}
+
 /** Replace one regular file from a randomized sibling, preserving its current mode by default. */
 export function atomicWriteFileSync(
   target: string,
@@ -63,6 +127,7 @@ export function atomicWriteFileSync(
   options: AtomicWriteOptions = {},
 ): void {
   const current = assertWritableTarget(target);
+  noteChange(target, content, options.encoding);
   const preserveMode = options.preserveMode !== false;
   const exactMode = options.mode
     ?? (preserveMode && current ? current.mode & 0o7777 : options.createMode);
@@ -145,6 +210,7 @@ export function ensureProjectDirectorySync(cwd: string, target: string): string 
     let entry = existingEntry(current);
     if (entry === null) {
       mkdirSync(current);
+      journal?.dirs.push(current);
       entry = lstatSync(current);
     }
     if (entry.isSymbolicLink() || !entry.isDirectory()) {
