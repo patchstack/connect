@@ -8,7 +8,7 @@ import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { nodeFileTrace } from '@vercel/nft';
 import { build } from 'esbuild';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { formatProbeVerify, probeVerifyPassed, verifyProbes } from '../../src/probes/verify.js';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
@@ -21,6 +21,7 @@ import { repoRoot, scratchDir } from './helpers.js';
 const built = existsSync(join(repoRoot, 'dist', 'probes-start.cjs')) && existsSync(join(repoRoot, 'dist', 'protect.cjs'));
 const SITE = '0b0f0c8e-1111-4222-8333-944445555666';
 const KEY = `${'0123456789abcdef'.repeat(2)}01234567-1`;
+const READER = `rr_${'fedcba9876543210'.repeat(3)}-7`;
 const STARTED = 'probe rules started without a guard';
 
 const patch = (value: string) => ({
@@ -53,6 +54,7 @@ let children: ChildProcess[] = [];
 let api: http.Server;
 let served: object | null;
 let fetched: number;
+let credentials: Set<string>;
 
 const write = (file: string, text: string, dir = app) => {
   mkdirSync(dirname(join(dir, file)), { recursive: true });
@@ -105,7 +107,11 @@ beforeEach(async () => {
   write('patchstack/rules.json', JSON.stringify(bundle([patch('patched')])));
   served = null;
   fetched = 0;
-  api = http.createServer((req, res) => {
+  credentials = new Set();
+  api = http.createServer(async (req, res) => {
+    let sent = '';
+    for await (const chunk of req) sent += chunk;
+    for (const found of (sent + JSON.stringify(req.headers)).match(/rr_[0-9a-f]{48}|(?:0123456789abcdef){2}01234567/g) ?? []) credentials.add(found);
     if (req.method === 'GET') fetched++;
     res.statusCode = req.method === 'GET' && served === null ? 503 : 200;
     res.setHeader('content-type', 'application/json');
@@ -167,7 +173,50 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     expect(await run.get('42', { 'x-patchstack-sync': '1' })).toBe('got 42');
   }, 60_000);
 
-  it('apply the recorded rules where the environment has no credential, and say nothing where there are none', async () => {
+  it('come live with the read-only credential of the rules file where the environment has no key', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('.patchstackrc.local.json', JSON.stringify({ apiKey: KEY }));
+    // Nothing to fall back to: only the credential makes these rules apply.
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([]), _patchstack: { rules_reader: READER } }));
+    process.env.PATCHSTACK_API_KEY = KEY;
+    try {
+      instrument();
+    } finally {
+      delete process.env.PATCHSTACK_API_KEY;
+    }
+    expect(readFileSync(join(app, 'node_modules', '.patchstack-probes', 'start.cjs'), 'utf8')).not.toContain(KEY.slice(0, 40));
+    const elsewhere = join(root, 'deployed');
+    cpSync(app, elsewhere, { recursive: true });
+    for (const name of ['patchstack', '.patchstackrc.json', '.patchstackrc.local.json']) rmSync(join(elsewhere, name), { recursive: true });
+    served = bundle([patch('live')]);
+    const run = await start({}, elsewhere);
+    expect(await run.get('42')).toBe('got live');
+    expect(fetched).toBe(1);
+    served = bundle([block]);
+    expect(await run.get('42', { 'x-patchstack-sync': '1' })).toBe('403');
+    served = bundle([block], { probes_off: true });
+    await new Promise((resolve) => setTimeout(resolve, 15_500));
+    expect(await run.get('42', { 'x-patchstack-sync': '1' })).toBe('got 42');
+    expect([...credentials]).toEqual([READER.slice(0, 51)]);
+    // A key in the environment goes first, as in a guard.
+    credentials.clear();
+    const keyed = await start({ PATCHSTACK_API_KEY: KEY }, elsewhere);
+    await keyed.get('42');
+    expect([...credentials]).toEqual([KEY.slice(0, 40)]);
+  }, 60_000);
+
+  it('get a new credential with the next `probes instrument`, though no file changes', () => {
+    const starter = () => readFileSync(join(app, 'node_modules', '.patchstack-probes', 'start.cjs'), 'utf8');
+    instrument();
+    expect(starter()).not.toContain('rr_fe');
+    for (const reader of [READER, READER.replace('-7', '-8')]) {
+      write('patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: reader } }));
+      expect(instrument().instrumented).toBe(0);
+      expect(starter()).toContain(reader);
+    }
+  });
+
+  it('apply the recorded rules where there is no credential at all, and say nothing where there are none', async () => {
     write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
     instrument();
     const run = await start();
@@ -279,10 +328,12 @@ describe.skipIf(!built)('a guard beside them', () => {
 });
 
 describe('what the starter records', () => {
-  it('holds the site and the probe rules, and no credential', () => {
+  it('holds the site and the probe rules, and no credential but the read-only one', () => {
     write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
     write('patchstack/rules.json', JSON.stringify({ ...bundle([block], { probes_off: true }), _patchstack: { rules_reader: 'secret' }, firewall: [{ id: 1 }] }));
     expect(recordedApps([app], root)).toEqual([{ dir: 'app', siteUuid: SITE, rules: { probes: [block], probes_off: true } }]);
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([]), _patchstack: { rules_reader: READER, other: KEY } }));
+    expect(recordedApps([app], app)[0]!.rules).toEqual({ probes: [], _patchstack: { rules_reader: READER } });
     // Only the Next.js guard loads after the server listens; a leftover import of another delays nothing.
     write('src/old.ts', "import { protection } from './patchstack/guard.js';");
     expect(recordedApps([app], app)[0]).not.toHaveProperty('guard');
@@ -323,6 +374,21 @@ describe.skipIf(!built)('a bundle built with a Connect plugin', () => {
     expect(await run.get('42')).toBe('403');
     expect(await run.get('41')).toBe('got 41');
     await run.until(STARTED);
+  }, 30_000);
+
+  it('leaves the credential out where the output looks served to browsers', async () => {
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: READER } }));
+    const starter = () => readFileSync(join(app, 'dist', 'out', 'patchstack-probes-start.cjs'), 'utf8');
+    await bundleWith('node');
+    expect(starter()).toContain(READER);
+    write('dist/index.html', '<p>the client build</p>');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await bundleWith('node');
+    expect(starter()).not.toContain('rr_fe');
+    expect(starter()).toContain('"R2'.replace('"', '\\"'));
+    expect(warn.mock.calls.flat().join()).toMatch(/served to browsers/);
+    expect(warn.mock.calls.flat().join()).not.toContain('rr_fe');
+    warn.mockRestore();
   }, 30_000);
 
   it('carries none of it for a browser', async () => {

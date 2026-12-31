@@ -2,14 +2,16 @@
 // it where no guard runs the probe rules (`src/protect/probes/self-start.js`).
 //
 // `.patchstackrc.json` and the guard's rules file may not ship, so the site and the fallback probe rules are
-// recorded here, when the code is instrumented. No credential is: the read-only one in the rules file is
-// left out, and the running app takes its own from the environment.
+// recorded here, when the code is instrumented. So is the read-only rules credential `setup` keeps in that
+// file (`_patchstack.rules_reader`), which a guard falls back to where the environment has no key. No other
+// credential is ever read here.
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findRulesFile, ruleBundleOf } from '../build-stamp.js';
 import { someSourceFile } from '../protect/install/source-files.js';
 import { findSiteUuidUp } from '../protect/install/util.js';
+import { bundledRulesReader } from '../protect/rules/reader.js';
 import { RULES_FILES } from './rule-files.js';
 
 interface RecordedApp {
@@ -21,7 +23,7 @@ interface RecordedApp {
    * other: those load first, and a leftover file that imports a lost one must not delay the rules.
    */
   guard?: true;
-  rules?: { probes: unknown[]; site?: unknown; probes_off?: true; enforcement?: string };
+  rules?: { probes: unknown[]; site?: unknown; probes_off?: true; enforcement?: string; _patchstack?: { rules_reader: string } };
 }
 
 /** An import of a guard `protect` generated. */
@@ -35,18 +37,21 @@ export function guardWired(dir: string, by = GUARD_IMPORT): boolean {
 }
 
 /** The probe rules in the guard's rules file, which can outlast the guard, and what applies to them; nothing else of it. */
-function fallbackProbeRules(dir: string): RecordedApp['rules'] {
+function fallbackProbeRules(dir: string, credential: boolean): RecordedApp['rules'] {
   const found = findRulesFile(dir);
   for (const file of [...(found.kind === 'one' ? [found.path] : []), ...RULES_FILES.map((name) => join(dir, name))]) {
     try {
       const value = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
       const bundle = ruleBundleOf(value) ?? value;
-      if (!Array.isArray(bundle.probes) || bundle.probes.length === 0) return undefined;
+      const reader = credential ? bundledRulesReader(bundle) : undefined;
+      const probes = Array.isArray(bundle.probes) ? bundle.probes : [];
+      if (probes.length === 0 && reader === undefined) return undefined;
       return {
-        probes: bundle.probes,
+        probes,
         ...(bundle.site !== undefined ? { site: bundle.site } : {}),
         ...(bundle.probes_off === true ? { probes_off: true as const } : {}),
         ...(typeof bundle.enforcement === 'string' ? { enforcement: bundle.enforcement } : {}),
+        ...(reader ? { _patchstack: { rules_reader: reader } } : {}),
       };
     } catch {
       // Not there, or not readable.
@@ -55,11 +60,11 @@ function fallbackProbeRules(dir: string): RecordedApp['rules'] {
   return undefined;
 }
 
-/** What to record for the applications in `dirs`, their folders relative to `base`. */
-export function recordedApps(dirs: readonly string[], base: string): RecordedApp[] {
+/** What to record for the applications in `dirs`, their folders relative to `base`; the read-only credential with `credential`. */
+export function recordedApps(dirs: readonly string[], base: string, credential = true): RecordedApp[] {
   return [...new Set(dirs.map((dir) => resolve(dir)))].sort().map((dir) => {
     const site = findSiteUuidUp(dir);
-    const rules = fallbackProbeRules(dir);
+    const rules = fallbackProbeRules(dir, credential);
     return {
       dir: relative(base, dir).split(sep).join('/') || '.',
       ...(site.found === 'uuid' ? { siteUuid: site.uuid } : {}),
@@ -67,6 +72,19 @@ export function recordedApps(dirs: readonly string[], base: string): RecordedApp
       ...(rules ? { rules } : {}),
     };
   });
+}
+
+/**
+ * Whether the folder `at` of a build's output looks served to browsers: it, or a folder between it and the
+ * project, has an `index.html` or the name of one that is. The starter there holds no credential.
+ */
+function served(at: string, root: string): boolean {
+  const inside = relative(resolve(root), resolve(at)).split(sep);
+  for (let dir = resolve(at), left = inside[0] === '..' ? 1 : inside.length; left > 0; left--, dir = dirname(dir)) {
+    if (dir === resolve(root)) break;
+    if (/^(?:public|static|client|www)$/.test(basename(dir)) || existsSync(join(dir, 'index.html'))) return true;
+  }
+  return false;
 }
 
 /** The built starter: beside this build, or in `dist` where the sources run (the tests). */
@@ -82,6 +100,11 @@ function builtStarter(): string | null {
 export function starterSource(dirs: readonly string[], at: string, up: string): string | null {
   const file = builtStarter();
   if (file === null) return null;
-  const apps = JSON.stringify(recordedApps(dirs, resolve(at, up)));
+  // `node_modules` is on disk only; a build's output may not be.
+  const open = basename(dirname(at)) !== 'node_modules' && served(at, dirs[0] ?? resolve(at, up));
+  const apps = JSON.stringify(recordedApps(dirs, resolve(at, up), !open));
+  if (open && JSON.stringify(recordedApps(dirs, resolve(at, up))) !== apps) {
+    console.warn(`[patchstack] ${at} looks like a folder served to browsers, so the server code there gets no rules credential: without a guard it fetches live probe rules only with PATCHSTACK_API_KEY set where it runs. Build the server into a folder of its own.`);
+  }
   return `${readFileSync(file, 'utf8').replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '')}\nmodule.exports.start({ base: require("node:path").resolve(__dirname, ${JSON.stringify(up)}), apps: JSON.parse(${JSON.stringify(apps)}) });\n`;
 }

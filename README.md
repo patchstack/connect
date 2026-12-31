@@ -1377,8 +1377,8 @@ monitor mode.
 
 On Node, probe rules also work where the guard was never connected or got lost: the instrumented code starts them with the
 server, and a guard takes over wherever one runs. Request rules still need the guard, so connect it:
-`probes verify` and `protect --check` say when it is missing. Set `PATCHSTACK_API_KEY` where the app runs,
-or only the rules known at the last build apply.
+`probes verify` and `protect --check` say when it is missing. Live rules need `PATCHSTACK_API_KEY` where the app
+runs, or the read-only credential `setup` keeps in the guard's rules file.
 
 ```bash
 npx @patchstack/connect probes instrument        # instrument node_modules on disk

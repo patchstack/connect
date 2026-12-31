@@ -54,6 +54,7 @@ import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
 import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
 import { startStalenessCheck } from './probes/staleness.js';
+import { bundledRulesReader } from './rules/reader.js';
 import { noteGuardBuild, SELF_STARTED } from './probes/start-state.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probeCanaryRegistered, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
@@ -3177,10 +3178,6 @@ async function resolveApiKey(options) {
  * rules. That is why the caller warns about it at boot rather than treating it as a normal state.
  */
 /**
- * The read-only rules credential a hosted builder's workspace ships in the guard's rules file
- * (`_patchstack.rules_reader`), or undefined. Accepted only in the exact form Patchstack issues it.
- */
-/**
  * The rules refresh interval: `PATCHSTACK_RULES_REFRESH_SECONDS`, when set to a positive number, overrides
  * the one the guard was written with, so a deployment can change it without editing the guard.
  */
@@ -3189,11 +3186,6 @@ function rulesRefreshMs(configured) {
   const seconds = Number(raw);
   if (raw === undefined || raw === '' || !Number.isFinite(seconds) || seconds <= 0) return configured;
   return Math.max(5, seconds) * 1000;
-}
-
-function bundledRulesReader(rules) {
-  const reader = rules?._patchstack?.rules_reader;
-  return typeof reader === 'string' && /^rr_[0-9a-f]{48}-\d+$/.test(reader) ? reader : undefined;
 }
 
 export async function resolvePulseAuth(options) {

@@ -9,6 +9,7 @@
 // It builds the protection a guard builds, for its probe rules alone: the same fetch, refresh, cache, mode,
 // off switch and reports. No request, response or egress rule applies.
 import { createProtection, REQUEST_REFRESH, resolvePulseAuth } from '../runtime.js';
+import { bundledRulesReader } from '../rules/reader.js';
 import { probesSwitchedOff } from './core.js';
 import { holdRequests, installNodeServerSeam } from './server-seam.js';
 import { SELF_STARTED, startState } from './start-state.js';
@@ -45,12 +46,16 @@ function projectConfig(proc) {
 /** The guard's rules files a generated guard keeps, where nothing was recorded: Connect's own starter, or a preload. */
 const RULES_FILES = ['patchstack.rules.json', 'src/patchstack.rules.json', ...['', 'src/', 'server/', 'src/integrations/'].map((dir) => `${dir}patchstack/rules.json`)];
 
-/** The probe rules in the project's own rules file, without its credential, where that ships. */
+/** The probe rules in the project's own rules file, and its read-only credential for more, where that ships. */
 function projectRules(proc) {
   for (const file of RULES_FILES) {
     try {
-      const { probes, site, probes_off, enforcement } = JSON.parse(proc.getBuiltinModule('node:fs').readFileSync(proc.getBuiltinModule('node:path').join(proc.cwd(), file), 'utf8'));
-      if (Array.isArray(probes)) return { probes, ...(site ? { site } : {}), ...(probes_off ? { probes_off } : {}), ...(enforcement ? { enforcement } : {}) };
+      const bundle = JSON.parse(proc.getBuiltinModule('node:fs').readFileSync(proc.getBuiltinModule('node:path').join(proc.cwd(), file), 'utf8'));
+      const { site, probes_off, enforcement } = bundle;
+      const reader = bundledRulesReader(bundle);
+      const probes = Array.isArray(bundle.probes) ? bundle.probes : [];
+      if (probes.length === 0 && reader === undefined) continue;
+      return { probes, ...(site ? { site } : {}), ...(probes_off ? { probes_off } : {}), ...(enforcement ? { enforcement } : {}), ...(reader ? { _patchstack: { rules_reader: reader } } : {}) };
     } catch {
       // Not this one.
     }
@@ -110,11 +115,12 @@ function protectionOptions(config, proc) {
 }
 
 /**
- * The same without the site where the environment holds no credential for it: rules cannot be fetched then,
+ * The same without the site where there is no credential for it, neither in the environment nor, as for a
+ * guard, the read-only one of the rules file: rules cannot be fetched then,
  * and the recorded ones apply as in a guard with no site. Null where that leaves none.
  */
 async function reachable(options) {
-  if (options.siteUuid === undefined || await resolvePulseAuth(options)) return options;
+  if (options.siteUuid === undefined || bundledRulesReader(options.rules) || await resolvePulseAuth(options)) return options;
   const { siteUuid: _, ...rest } = options;
   return rest.rules?.probes?.length > 0 ? rest : null;
 }

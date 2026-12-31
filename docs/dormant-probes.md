@@ -566,22 +566,33 @@ a guard (5 seconds at most); a block answers 403. **Request rules do not apply**
 says `probe rules started without a guard`, the coverage header carries `start=self`, and `probes verify`
 and `protect --check` say it too.
 
-- **What it knows.** `.patchstackrc.json` and the guard's rules file may not ship, so the site UUID and the
-  fallback probe rules are written into the starter when the code is instrumented. No credential is: the running
-  app needs `PATCHSTACK_API_KEY` in its environment to fetch rules. Without one the recorded rules apply, as they were at the
-  last build or install, and nothing updates them or switches them off from the service. With neither a site nor
-  probe rules it does nothing.
+- **What it knows.** `.patchstackrc.json` and the guard's rules file may not ship, so the site UUID, the
+  fallback probe rules and the read-only rules credential in that file (`_patchstack.rules_reader`) are
+  written into the starter when the code is instrumented. As in a guard, `PATCHSTACK_API_KEY` in the running app's
+  environment goes first and the read-only credential serves where there is none: it fetches this site's rules and reports
+  detections, nothing else. No other credential is ever written. Each `probes instrument` and each build
+  writes the starter again, so a credential or rules `setup` changed since are in the next one, also when no file needed
+  instrumenting. With no credential at all the recorded rules apply as they were, and nothing updates them or
+  switches them off from the service. With neither a site nor probe rules it does nothing.
+- **Where it is.** `node_modules/.patchstack-probes/` (also in `.output/server/node_modules` for Nitro and Nuxt),
+  `.next/server/chunks/` (in `.next/standalone` too), and beside the server bundle in the output folder of a
+  Vite, webpack, esbuild or tsup build. Treat it as server code, as the bundle itself: a build for a
+  browser, the edge or `.output/public` never has it. Where the server's output folder looks served to
+  browsers (it, or a folder above it in the project, is named `public`, `static`, `client` or `www`, or holds an
+  `index.html`), the starter gets no credential and the build says so. A client build written there *later* is
+  not seen: build the server into a folder of its own. webpack's cache (`.next/cache`) can hold a copy.
 - **A guard always wins.** Where one is built already, nothing starts. Where a guard's module has loaded, or
-  the app is a Next.js app that imports one (it loads once the server already listens), the starter waits
-  two seconds for it, and starts only if none came: a Next.js app whose guard fails has no probe rules for
-  those two seconds. A guard built later
-  takes the rules over and the starter stops; that costs one more rule fetch.
+  the app is a Next.js app that has one (it loads once the server already listens), the
+  starter waits two seconds for it, and starts only if none came: where that guard fails, there are no
+  probe rules for those two seconds. A guard built later takes the rules over and the starter stops; that
+  costs one more rule fetch.
 - **It stays off** with `PATCHSTACK_PROBES=0` or `"probes": { "enabled": false }` (`protect --no-probes`), after
   `protect --remove-probes` or `probes restore`, under `NODE_ENV=test` and Node's, Vitest's and Jest's test
   runners, in a `build` or `test` package script, and in `next build`.
 - **It does not cover** Cloudflare Workers and other edge runtimes, Bun and Deno, functions called without a
-  Node HTTP server, HTTP/2 servers, code that runs before the first connection, and, in a deployment
-  traced to single files, a bundle made from dependencies instrumented on disk without a Connect build plugin.
+  Node HTTP server, HTTP/2 servers, code that runs before the first connection, and a bundle made from
+  dependencies instrumented on disk without a Connect build plugin, where it is deployed without
+  `node_modules`: add the plugin for your bundler.
 
 ### Fetch-style frameworks, edge and serverless
 
