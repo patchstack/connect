@@ -470,8 +470,9 @@ export interface CreateProtectionOptions {
     isTrusted?: (ip: string) => boolean;
   };
   /** How long boot may wait for its rules before the guard starts on its cache or bundled fallback: the
-   *  credential exchange, the rules request and any retry share this one budget. Default 5000ms. Refreshes
-   *  use `refreshTimeoutMs`. */
+   *  credential exchange, the rules request and any retry share this one budget. Default 5000ms, and
+   *  2000ms in a Vercel or AWS Lambda function, where the first request waits for it. Refreshes use
+   *  `refreshTimeoutMs`. */
   bootTimeoutMs?: number;
   /** How long a refresh's rules fetch may take. Default 30000ms. */
   refreshTimeoutMs?: number;

@@ -404,8 +404,10 @@ export async function createProtection(options = {}) {
   const store = makeStore(options);
   // Startup must not hang on the network: hosted platforms (Replit et al.) fail a deploy whose health
   // check is slow, and the guard can always boot from last-known-good / the bundled fallback. Refreshes
-  // keep the full budget. Override with { bootTimeoutMs }.
-  const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : 5_000;
+  // keep the full budget. Override with { bootTimeoutMs }. In a hosted function a visitor's request waits
+  // for it, and one more in each function the request passes (a proxy, then the route): less there.
+  const inFunction = typeof process !== 'undefined' && Boolean(process.env?.VERCEL || process.env?.AWS_LAMBDA_FUNCTION_NAME);
+  const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : inFunction ? 2_000 : 5_000;
   // One deadline for everything boot waits on: the credential exchange, the rules request, and the second
   // attempt with the bundled reader when the key is refused. Each resolution gets what is left of it.
   const bootDeadline = monotonicNow() + bootTimeoutMs;
@@ -2835,6 +2837,12 @@ export async function createProtection(options = {}) {
   // lengthening schedule until one is clean, rather than serving stale or fallback rules until the next
   // interval or for the life of the process. The default loop's interval is long, so it does not replace this.
   recovery = live && canAsk && (!loop || refreshDefaulted) && ruleSource.ok === false ? startRecovery(refreshTick, { onError }) : null;
+  // A function's boot that ran out of time asks again at once, with a refresh's own timeout, and no request
+  // waits for it.
+  if (inFunction && live && canAsk && ruleSource.reason === 'Request timed out' && ruleSource.interrupted !== true) {
+    const late = Promise.resolve(refreshTick()).catch((err) => notify(onError, err, 'onError'));
+    hostWaitUntil(null, [])?.(late);
+  }
 
   // One method, always present, that reaches everything holding a timer, a buffer or a process-wide
   // hook: the refresh loop, the block log, the detection reporter, the outbound screen. Always present

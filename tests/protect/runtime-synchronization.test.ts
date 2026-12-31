@@ -235,3 +235,35 @@ it('fetches before the handler of a Next.js entry a host calls itself, where no 
   }
   expect(entries().hold).toBeNull();
 });
+
+it('waits 2 seconds for the first rules in a hosted function, asks again in the background, and 5 seconds elsewhere', async () => {
+  vi.useFakeTimers();
+  for (const [name, limit] of [['VERCEL', 2000], ['AWS_LAMBDA_FUNCTION_NAME', 2000], [null, 5000]] as const) {
+    vi.stubEnv('VERCEL', '');
+    vi.stubEnv('AWS_LAMBDA_FUNCTION_NAME', '');
+    if (name) vi.stubEnv(name, '1');
+    clearPulseToken();
+    let hang = true;
+    const fetch = vi.fn((url: string, init?: RequestInit) => {
+      if (url.endsWith('/token')) return Promise.resolve(Response.json({access_token:'synthetic-token',expires_in:3600}));
+      if (!hang) return Promise.resolve(Response.json({firewall:[rule]},{headers:{'X-Patchstack-Build-Match':'match','X-Patchstack-Build-ID':build,'X-Patchstack-Map-Rules':'ready'}}));
+      return new Promise<Response>((_, reject) => init!.signal!.addEventListener('abort',()=>reject(init!.signal!.reason),{once:true}));
+    });
+    vi.stubGlobal('fetch',fetch);
+    const waits: Promise<unknown>[] = [];
+    vi.stubGlobal(Symbol.for('@vercel/request-context') as never, {get:()=>({waitUntil:(p: Promise<unknown>)=>waits.push(p)})});
+    let made: Awaited<ReturnType<typeof createProtection>> | null = null;
+    void createProtection(options).then((p)=>{made=p;});
+    await vi.advanceTimersByTimeAsync(limit-300);
+    expect([name, made]).toEqual([name, null]);
+    hang = false;
+    await vi.advanceTimersByTimeAsync(600);
+    expect([name, made === null]).toEqual([name, false]);
+    expect([name, waits.length]).toEqual([name, name ? 1 : 0]);
+    if (name) {
+      await Promise.all(waits);
+      expect(made!.ruleSource).toMatchObject({ok:true,origin:'api'});
+    }
+    await made!.stop();
+  }
+});

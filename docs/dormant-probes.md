@@ -613,7 +613,8 @@ preload, which many hosts do not let an app set:
 
   The second line creates the guard in the server's own process, where Next.js's instrumented files
   run, so probe rules apply to them. A server does not wait for its first rules fetch. A hosted function,
-  which a request starts, does (a few seconds at most), so that first request has the live rules.
+  which a request starts, does (2 seconds at most, then it runs on its fallback rules while the fetch is
+  made again in the background), so that first request has the live rules.
   `protect` writes all three for a Next.js app (see the installer row below).
 
 The seam is the Node server seam above. Next.js catches what its handlers throw and would answer a block with its own 500
