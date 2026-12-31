@@ -7,6 +7,8 @@ import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync }
 import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRouteKeptWired, nextRouteStatic, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, unwrapStaticNextRoute, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER, type StaticByDefault } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { mendGuardImport, soundSource } from '../sound-source.js';
+import { stripComments } from '../source-scope.js';
+import { parsedSource } from '../syntax.js';
 import { recordRulesFile } from '../rules-record.js';
 import { buildsWithoutServer } from '../../../architecture.js';
 
@@ -150,7 +152,7 @@ const routingReview = (file: string) =>
 
 function sharedGuardPresent(file: string): boolean {
   if (!existsSync(file)) return false;
-  const source = read(file);
+  const source = stripComments(read(file));
   return source.includes('export async function getPatchstackProtection')
     && source.includes('export async function screenPatchstackResponse')
     && source.includes('import { createProtection } from "@patchstack/connect/protect"');
@@ -169,6 +171,24 @@ const GUARD_EXPORTS = ['getPatchstackProtection', 'screenPatchstackRequest', 'sc
 function halfWired(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>, file: string, source: string, guard: string): boolean {
   return GUARD_EXPORTS.some((name) => source.includes(name))
     && (soundSource(ts, file, source) === null || mended(cwd, ts, file, source, guard) !== source);
+}
+
+/** Whether the middleware `protect` writes as a whole file still screens every request: read from its code, not its comments. */
+function generatedMiddleware(ts: ReturnType<typeof nextCompiler>, file: string, source: string): boolean {
+  const tree = ts && parsedSource(ts, file, source);
+  if (!ts || !tree) {
+    const code = stripComments(source);
+    return ['await protection.fetchGuard()(request)', 'if (blocked) return blocked', 'matcher: "/:path*"'].every((part) => code.includes(part));
+  }
+  const found = new Set<string>();
+  const visit = (node: import('typescript').Node): void => {
+    if (ts.isAwaitExpression(node) && node.getText(tree) === 'await protection.fetchGuard()(request)') found.add('screens');
+    if (ts.isIfStatement(node) && /^if \(blocked\) return blocked\b/.test(node.getText(tree))) found.add('refuses');
+    if (ts.isPropertyAssignment(node) && node.name.getText(tree) === 'matcher' && ts.isStringLiteral(node.initializer) && node.initializer.text === '/:path*') found.add('matches');
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  return found.size === 3;
 }
 
 function hasScreenedMarker(source: string): boolean {
@@ -315,9 +335,8 @@ function verify(cwd: string): VerifyResult {
   const ts = nextCompiler(cwd);
   const source = mw.exists ? read(join(cwd, mw.relFile)) : '';
   const shared = sharedGuardPresent(join(cwd, mw.guard));
-  const legacy = source.includes('#region patchstack-next (')
-    && source.includes('await protection.fetchGuard()(request)') && source.includes('if (blocked) return blocked')
-    && source.includes('matcher: "/:path*"');
+  const legacy = source.includes('#region patchstack-next (') && generatedMiddleware(ts, mw.relFile, source);
+  const code = stripComments(source);
   const routing = ts ? nextRouting(cwd, ts) : null;
   const composed = ts && shared && routing?.kind !== 'custom' && nextSourceWired(ts, mw.relFile, source, importFrom(mw.relFile, mw.guard));
   const present = !!(legacy || composed);
@@ -341,7 +360,7 @@ function verify(cwd: string): VerifyResult {
     wired: present && rulesPresent,
     checks: [
       { label: 'Next middleware request guard has a catch-all matcher', ok: present,
-        ...(mw.exists && (existsSync(join(cwd, mw.guard)) || !/patchstack\.next/.test(source)) && /patchstack\.next|@patchstack\/connect\/protect/.test(source)
+        ...(mw.exists && (existsSync(join(cwd, mw.guard)) || !/patchstack\.next/.test(code)) && /patchstack\.next|@patchstack\/connect\/protect/.test(code)
           && !(ts && halfWired(cwd, ts, mw.relFile, source, mw.guard)) ? { repair: 'leave' as const } : {}),
         hint: routing?.kind === 'custom'
           ? `${routing.file} sets ${routing.key}, which changes the paths the middleware sees: wire the guard into ${mw.relFile} by hand for that routing`

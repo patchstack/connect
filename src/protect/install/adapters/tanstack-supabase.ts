@@ -177,6 +177,33 @@ function patchClient(ts: Compiler, s: string): string | null {
   return s.slice(0, anchors[0]) + '\n' + CLIENT_TUNNEL + s.slice(anchors[0]);
 }
 
+/** The list the `createStart` options give as `name`, in the parsed `src/start.ts`. */
+function middlewareList(ts: Compiler, tree: import('typescript').SourceFile, name: string): { property: import('typescript').Node; list: import('typescript').ArrayLiteralExpression } | null {
+  let found: ReturnType<typeof middlewareList> = null;
+  const visit = (node: import('typescript').Node): void => {
+    if (ts.isPropertyAssignment(node) && node.name.getText(tree) === name && ts.isArrayLiteralExpression(node.initializer)) found ??= { property: node, list: node.initializer };
+    ts.forEachChild(node, visit);
+  };
+  for (const node of tree.statements) if (/^export const startInstance\b/.test(node.getText(tree))) visit(node);
+  return found;
+}
+
+/** Whether `guard` is declared in the file and first in the list `name`: read from its code, not its comments. */
+function registered(ts: Compiler, tree: import('typescript').SourceFile, name: string, guard: string): boolean {
+  return middlewareList(ts, tree, name)?.list.elements[0]?.getText(tree) === guard
+    && tree.statements.some((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((d) => d.name.getText(tree) === guard));
+}
+
+/** `source` with `guard` first in the list `name`, which is added beside the request middleware where there is none. */
+function register(ts: Compiler, source: string, name: string, guard: string): string {
+  const tree = parsedSource(ts, 'start.ts', source);
+  if (!tree) return source;
+  const own = middlewareList(ts, tree, name);
+  if (own?.list.elements[0]?.getText(tree) === guard) return source;
+  const at = own ? own.list.getStart(tree) + 1 : middlewareList(ts, tree, 'requestMiddleware')?.property.getStart(tree);
+  return at === undefined ? source : source.slice(0, at) + (own ? `${guard}, ` : `${name}: [${guard}],\n    `) + source.slice(at);
+}
+
 function patchStart(ts: Compiler, original: string): string | null {
   let s = original;
   const importAnchor = 'import { createStart, createMiddleware } from "@tanstack/react-start";';
@@ -250,19 +277,9 @@ function patchStart(ts: Compiler, original: string): string | null {
   s = reconcileBlock(s, 'patchstack-function-guard', FUNCTION_MIDDLEWARE_BLOCK, 'const patchstackFunctionGuard =', exportAnchor);
 
   // Register the browser-tunnel guard in requestMiddleware.
-  if (s.includes(rmAnchor) && !s.includes('requestMiddleware: [patchstackGuard')) {
-    s = s.replace(rmAnchor, rmAnchor + 'patchstackGuard, ');
-  }
-
+  s = register(ts, s, 'requestMiddleware', 'patchstackGuard');
   // Register the server-function guard in functionMiddleware (create the key if the app has none).
-  if (!s.includes('functionMiddleware: [patchstackFunctionGuard')) {
-    const fmAnchor = 'functionMiddleware: [';
-    if (s.includes(fmAnchor)) {
-      s = s.replace(fmAnchor, fmAnchor + 'patchstackFunctionGuard, ');
-    } else if (s.includes(rmAnchor)) {
-      s = s.replace(rmAnchor, 'functionMiddleware: [patchstackFunctionGuard],\n    ' + rmAnchor);
-    }
-  }
+  s = register(ts, s, 'functionMiddleware', 'patchstackFunctionGuard');
 
   return soundSource(ts, 'start.ts', s, original) ? s : null;
 }
@@ -323,15 +340,15 @@ function verify(cwd: string): VerifyResult {
   const start = existsSync(startPath) ? read(startPath) : '';
   const ts = sourceCompiler(cwd);
   // A middleware block whose import is gone, or is there twice, does not run.
-  const sound = !!ts && soundSource(ts, 'start.ts', start) !== null;
+  const sound = ts ? soundSource(ts, 'start.ts', start) : null;
 
   const checks = [
     { label: 'guard.ts scaffolded', ok: guard.length > 0, hint: 'run `patchstack-connect protect`' },
     { label: 'guard helper implementation verified', ok: matchesGuardTemplate(cwd, GUARD_FILE, 'guard.ts'), ...(usesConnect(guardPath) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review before redirecting browser traffic' },
     ...(guard.length > 0 ? missingRules(cwd, 'src/integrations/patchstack/rules.json') : []),
     { label: 'Supabase browser traffic tunnels through the guard', optional: true, repair: 'add' as const, ok: !!ts && client.includes('x-ps-target') && patchClient(ts, client) === client, hint: 'requests and server functions are screened without it; run `patchstack-connect protect` to re-patch src/integrations/supabase/client.ts, or screen Supabase on its own side' },
-    { label: 'request middleware defined + registered', ok: sound && start.includes('const patchstackGuard =') && start.includes('requestMiddleware: [patchstackGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
-    { label: 'server-function middleware defined + registered', ok: sound && start.includes('const patchstackFunctionGuard =') && start.includes('functionMiddleware: [patchstackFunctionGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
+    { label: 'request middleware defined + registered', ok: !!ts && sound !== null && registered(ts, sound, 'requestMiddleware', 'patchstackGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
+    { label: 'server-function middleware defined + registered', ok: !!ts && sound !== null && registered(ts, sound, 'functionMiddleware', 'patchstackFunctionGuard'), hint: 'run `patchstack-connect protect` to re-patch src/start.ts' },
   ];
   return { wired: checks.every((c) => c.ok || c.optional), checks };
 }

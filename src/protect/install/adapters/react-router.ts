@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js';
 import { sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
-import { mendGuardImport, soundSource } from '../sound-source.js';
+import { mendGuardImport, soundSource, usesName } from '../sound-source.js';
 import {
   ensureMiddlewareFlagEnabled,
   hasMiddlewareFlag,
@@ -59,15 +59,14 @@ function exportsMiddleware(ts: Compiler, tree: import('typescript').SourceFile):
 function wiredRoot(ts: Compiler, source: string, rootRel: string): boolean {
   const tree = soundSource(ts, rootRel, source);
   if (!tree) return false;
-  const imported = tree.statements.some(node => ts.isImportDeclaration(node)
+  const imported = tree.statements.flatMap(node => ts.isImportDeclaration(node)
     && ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text === guardSpecifier(rootRel)
     && !node.importClause?.isTypeOnly && !!node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)
-    && node.importClause.namedBindings.elements.some(e => !e.isTypeOnly && (e.propertyName ?? e.name).text === IMPORT_NAME));
-  if (!imported) return false;
+    ? node.importClause.namedBindings.elements.filter(e => !e.isTypeOnly && (e.propertyName ?? e.name).text === IMPORT_NAME).map(e => e.name.text) : []);
   return tree.statements.some(node => ts.isVariableStatement(node)
     && node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
     && node.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'middleware'
-      && d.initializer !== undefined && new RegExp(`\\b${IMPORT_NAME}\\b`).test(d.initializer.getText(tree))));
+      && d.initializer !== undefined && imported.some(name => usesName(ts, d.initializer!, name))));
 }
 
 /** Whether the root imports our middleware, under its own name, from the guard beside it. */
@@ -181,9 +180,9 @@ function verify(cwd: string): VerifyResult {
     && existsSync(join(cwd, rulesRel(rootRel)));
 
   // The root passes requests to a guard someone edited, or in a shape of its own.
-  const byHand = !!ts && rootRel !== null && soundSource(ts, rootRel, read(join(cwd, rootRel))) !== null
-    && stripComments(read(join(cwd, rootRel))).split(IMPORT_NAME).length > 2
-    && /patchstack\/guard\.server/.test(read(join(cwd, rootRel)))
+  const root = ts && rootRel !== null ? soundSource(ts, rootRel, read(join(cwd, rootRel))) : null;
+  const byHand = !!ts && rootRel !== null && root !== null && usesName(ts, root, IMPORT_NAME)
+    && /patchstack\/guard\.server/.test(stripComments(read(join(cwd, rootRel))))
     && usesConnect(join(cwd, guardRel(rootRel))) && existsSync(join(cwd, rulesRel(rootRel)));
 
   // A wired middleware export does nothing until React Router's middleware future flag is on, so the flag

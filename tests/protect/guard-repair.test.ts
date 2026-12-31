@@ -505,6 +505,29 @@ describe('part of the wiring kept by a rewrite or a merge', () => {
     expect(tree(dir)).toEqual(before);
   });
 
+  it.each([
+    ['a comment in the list', 'export const middleware = [\n  // patchstackRootMiddleware\n];\n'],
+    ['a string in the list', "export const middleware = ['patchstackRootMiddleware'];\n"],
+    ['a member of the same name', 'export const middleware = [own.patchstackRootMiddleware];\n'],
+  ])('React Router, %s: not wired, left alone, with a warning', (_name, own) => {
+    const dir = setUp('react-router');
+    put(dir, 'app/root.tsx', read(dir, 'app/root.tsx').replace(RR_EXPORT, own));
+    expect(runVerify(dir).wired).toBe(false);
+    const before = tree(dir);
+    expect(build(dir)).toEqual({ ...NOTHING, warnings: [expect.stringContaining('not connected')] });
+    expect(tree(dir)).toEqual(before);
+    const checked = spawnSync(process.execPath, [cli, 'protect'], { cwd: dir, encoding: 'utf8' });
+    expect(checked.status, checked.stdout + checked.stderr).toBe(1);
+  });
+
+  it('React Router: the guard under a name of the app is wired', () => {
+    const dir = setUp('react-router');
+    put(dir, 'app/root.tsx', read(dir, 'app/root.tsx').replace('import { patchstackRootMiddleware }', 'import { patchstackRootMiddleware as screen }')
+      .replace(RR_EXPORT, 'export const middleware = [screen];\n'));
+    expect(runVerify(dir).wired).toBe(true);
+    expect(build(dir)).toEqual(NOTHING);
+  });
+
   it('React Router: the same import twice is not wired', () => {
     const dir = setUp('react-router');
     put(dir, 'app/root.tsx', read(dir, 'app/root.tsx').replace(RR_IMPORT, (line) => line + line));
@@ -608,6 +631,38 @@ describe('part of the wiring kept by a rewrite or a merge', () => {
     expect(build(dir)).toEqual({ ...NOTHING, repaired: ['src/start.js'] });
     expect(count(dir, 'src/start.js', 'const patchstackGuard =')).toBe(1);
     expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it('TanStack Start: a server entry that only names the guard in a string is wired again', () => {
+    const dir = setUp('tanstack-start');
+    const named = "import { createServerEntry } from '@tanstack/react-start/server-entry';\nconst note = 'protectFetch(';\nexport default { note, fetch: async () => new Response(note) };\n";
+    put(dir, 'src/server.ts', named);
+    expect(runVerify(dir).wired).toBe(false);
+    expect(build(dir).repaired.length + build(dir).warnings.length).toBeGreaterThan(0);
+  });
+
+  it('TanStack Start with Supabase: middleware that only a comment lists is registered again', () => {
+    quiet();
+    const dir = project({
+      'package.json': STACKS['tanstack-start']!.files['package.json']!,
+      'src/integrations/supabase/client.ts': 'export const supabase = 1;\n',
+      'src/start.ts': 'import { createStart, createMiddleware } from "@tanstack/react-start";\nexport const startInstance = createStart(() => ({ functionMiddleware: [], requestMiddleware: [] }));\n',
+    });
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'tanstack-supabase' });
+    put(dir, 'src/start.ts', read(dir, 'src/start.ts').replace('export const startInstance', '// requestMiddleware: [patchstackGuard, ], functionMiddleware: [patchstackFunctionGuard, ]\nexport const startInstance')
+      .replace(/(\n.*createStart\(.*)functionMiddleware: \[patchstackFunctionGuard, \], requestMiddleware: \[patchstackGuard, \]/, '$1functionMiddleware: [], requestMiddleware: []'));
+    expect(read(dir, 'src/start.ts')).toContain('functionMiddleware: [], requestMiddleware: []');
+    expect(runVerify(dir).wired).toBe(false);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['src/start.ts'] });
+    expect(runVerify(dir).wired).toBe(true);
+    expect(build(dir)).toEqual(NOTHING);
+  });
+
+  it('Next.js: a generated middleware that only a comment holds is not wired', () => {
+    const dir = setUp('nextjs');
+    const own = read(dir, 'middleware.ts').replace(/export async function middleware[\s\S]*?\n\}\n/, (text) => `${text.replace(/^/gm, '// ')}\nexport function middleware() {}\n`);
+    put(dir, 'middleware.ts', own);
+    expect(runVerify(dir).checks.find((check) => check.label.includes('middleware'))?.ok).toBe(false);
   });
 
   it.each([

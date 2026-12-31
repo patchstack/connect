@@ -10,10 +10,9 @@ import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js
 import type { Adapter, VerifyResult, WireOptions, WireResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
-import { followGuard, soundSource, type GuardImport } from '../sound-source.js';
+import { followGuard, soundSource, usesName, type GuardImport } from '../sound-source.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
 import { matchesGuardTemplate, usesConnect } from '../template-match.js';
-import { stripComments } from '../source-scope.js';
 import { installTemplate } from '../template-upgrade.js';
 import { readWorkerMain } from './tanstack.js';
 
@@ -224,7 +223,8 @@ function wire(cwd: string, opts: WireOptions): WireResult {
 
 /** Whether the app's own entry passes requests to the guard in a shape of its own, and what it uses of ours is all there. */
 function byHand(ts: Compiler | null, cwd: string, file: string, source: string): boolean {
-  return !!ts && /\bprotectFetch\s*\(/.test(stripComments(source)) && soundSource(ts, file, source) !== null
+  const tree = ts && soundSource(ts, file, source);
+  return !!ts && !!tree && usesName(ts, tree, 'protectFetch')
     && followGuard(ts, cwd, file, source, guardImport(file)) === source && withoutHalf(ts, file, source) === source;
 }
 

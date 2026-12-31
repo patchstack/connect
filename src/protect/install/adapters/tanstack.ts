@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js';
 import { constantValue, sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
-import { mendGuardImport, soundSource } from '../sound-source.js';
+import { mendGuardImport, soundSource, usesName } from '../sound-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
@@ -336,7 +336,8 @@ export const tanstackAdapter: Adapter = {
       && matchesGuardTemplate(cwd,GUARD,'fetch-guard.ts') && existsSync(join(cwd,'src/patchstack/rules.json'));
     // An entry that passes its requests to the guard, or builds its own protection, in a shape of the app's.
     const entry = !workerProblem && existsSync(join(cwd,ENTRY)) && existsSync(join(cwd,'src/patchstack/rules.json')) ? stripComments(read(join(cwd,ENTRY))) : '';
-    const byHand = ownProtection(entry) || (/\bprotectFetch\s*\(/.test(entry) && usesConnect(join(cwd,GUARD)) && !!ts && soundSource(ts,ENTRY,entry) !== null);
+    const tree = ts && entry ? soundSource(ts,ENTRY,entry) : null;
+    const byHand = ownProtection(entry) || (!!ts && !!tree && usesName(ts,tree,'protectFetch') && usesConnect(join(cwd,GUARD)));
     return {wired,checks:[{label:'TanStack server Fetch boundary wired',ok:wired,...(byHand ? {repair:'leave' as const} : {}),hint:problem ?? workerProblem ?? 'run protect; manually review unsupported custom server entries'},
       {label:'browser-direct services and separately deployed functions are not covered by this entry',ok:true,unverifiable:true,hint:'install protection at each independently exposed backend; retain backend authorization and RLS'}]};
   },

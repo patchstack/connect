@@ -75,6 +75,25 @@ function boundTwice(ts: Compiler, tree: tsType.SourceFile): Set<string> {
   return twice;
 }
 
+/** Whether an identifier uses a binding or makes one; null where it only names a member, a type or another module's export. */
+function roleOf(ts: Compiler, node: tsType.Identifier): 'uses' | 'binds' | null {
+  const parent = node.parent;
+  const isName = (parent as { name?: tsType.Node }).name === node;
+  const typeOnly = ts.isImportSpecifier(parent) && (parent.isTypeOnly || parent.parent.parent.isTypeOnly);
+  const elsewhere = ts.isExportSpecifier(parent) && (parent.parent.parent.moduleSpecifier !== undefined || (isName && parent.propertyName !== undefined));
+  const member = isName && (ts.isPropertyAccessExpression(parent) || ts.isJsxAttribute(parent) || ts.isClassElement(parent)
+    || (ts.isObjectLiteralElement(parent) && !ts.isShorthandPropertyAssignment(parent)));
+  if (elsewhere || member || typeOnly || ((ts.isImportSpecifier(parent) || ts.isBindingElement(parent)) && parent.propertyName === node)) return null;
+  return isName && !ts.isShorthandPropertyAssignment(parent) && !ts.isExportSpecifier(parent) ? 'binds' : 'uses';
+}
+
+/** Whether the code under `node` uses the binding `name`: a comment or a string that holds the name does not. */
+export function usesName(ts: Compiler, node: tsType.Node, name: string): boolean {
+  if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return false;
+  if (ts.isIdentifier(node)) return node.text === name && roleOf(ts, node) === 'uses';
+  return ts.forEachChild(node, (child) => usesName(ts, child, name) || undefined) ?? false;
+}
+
 /** The generated names the file uses and binds nowhere, in any scope. */
 function unboundNames(ts: Compiler, tree: tsType.SourceFile): Set<string> {
   const used = new Set<string>();
@@ -83,16 +102,9 @@ function unboundNames(ts: Compiler, tree: tsType.SourceFile): Set<string> {
   const visit = (node: tsType.Node): void => {
     if (ts.isTypeNode(node)) return;
     if (ts.isIdentifier(node) && generated(node.text)) {
-      const parent = node.parent;
-      const isName = (parent as { name?: tsType.Node }).name === node;
-      const typeOnly = ts.isImportSpecifier(parent) && (parent.isTypeOnly || parent.parent.parent.isTypeOnly);
-      const elsewhere = ts.isExportSpecifier(parent) && (parent.parent.parent.moduleSpecifier !== undefined || (isName && parent.propertyName !== undefined));
-      const member = isName && (ts.isPropertyAccessExpression(parent) || ts.isJsxAttribute(parent) || ts.isClassElement(parent)
-        || (ts.isObjectLiteralElement(parent) && !ts.isShorthandPropertyAssignment(parent)));
-      const named = elsewhere || member || typeOnly || ((ts.isImportSpecifier(parent) || ts.isBindingElement(parent)) && parent.propertyName === node);
-      const declares = !named && isName && !ts.isShorthandPropertyAssignment(parent) && !ts.isExportSpecifier(parent);
-      if (declares) bound.add(node.text);
-      else if (!named) used.add(node.text);
+      const role = roleOf(ts, node);
+      if (role === 'binds') bound.add(node.text);
+      else if (role === 'uses') used.add(node.text);
     }
     ts.forEachChild(node, visit);
   };

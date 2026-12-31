@@ -9,10 +9,9 @@ import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js
 import type { Adapter, VerifyResult, WireOptions, WireResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
-import { soundSource } from '../sound-source.js';
+import { soundSource, usesName } from '../sound-source.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
 import { matchesGuardTemplate, usesConnect } from '../template-match.js';
-import { stripComments } from '../source-scope.js';
 import { installTemplate } from '../template-upgrade.js';
 
 const GUARD = 'src/patchstack/guard.ts';
@@ -114,11 +113,12 @@ function verify(cwd: string): VerifyResult {
   const ts = sourceCompiler(cwd);
   const file = startFile(cwd);
   const source = file ? read(join(cwd, file)) : '';
+  const tree = ts && file ? soundSource(ts, file, source) : null;
   const registered = !!ts && !!file && source.includes('// #region patchstack-guard') && patchStart(ts, file, source) === source;
   const checks = [
     { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)),
       ...(usesConnect(join(cwd, GUARD)) && existsSync(join(cwd, RULES)) ? { repair: 'leave' as const } : {}), hint: 'run `patchstack-connect protect`' },
-    { label: `request middleware registered in ${file ?? 'src/start.js'}`, ok: registered, ...(!!ts && !!file && soundSource(ts, file, source) !== null && /\bpatchstackGuard\b/.test(stripComments(source).replace(/const patchstackGuard\b/, '')) ? { repair: 'leave' as const } : {}), hint: `run \`patchstack-connect protect\` to add it to ${file ?? 'src/start.js'}` },
+    { label: `request middleware registered in ${file ?? 'src/start.js'}`, ok: registered, ...(!!ts && !!tree && usesName(ts, tree, 'patchstackGuard') ? { repair: 'leave' as const } : {}), hint: `run \`patchstack-connect protect\` to add it to ${file ?? 'src/start.js'}` },
   ];
   return { wired: checks.every((c) => c.ok), checks };
 }
