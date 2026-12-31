@@ -19,8 +19,8 @@ interface RecordedApp {
   dir: string;
   siteUuid?: string;
   /**
-   * One of its files imports the Next.js guard, which loads once the server already listens. Not said of any
-   * other: those load first, and a leftover file that imports a lost one must not delay the rules.
+   * One of its files holds or imports a guard that loads once the server already listens (`guardLoadsLate`). Not
+   * said of any other: those load first, and a leftover file that imports a lost one must not delay the rules.
    */
   guard?: true;
   rules?: { probes: unknown[]; site?: unknown; probes_off?: true; enforcement?: string; _patchstack?: { rules_reader: string } };
@@ -28,12 +28,20 @@ interface RecordedApp {
 
 /** An import of a guard `protect` generated. */
 const GUARD_IMPORT = /["'`](?:[^"'`\s]*\/)?patchstack(?:\/guard[^"'`\s]*|\.next(?:\.[jt]s)?)["'`]/;
-
 const NEXT_GUARD_IMPORT = /["'`](?:[^"'`\s]*\/)?patchstack\.next(?:\.[jt]s)?["'`]/;
+/** Connect itself, imported by the file a framework loads (`hooks.server.ts`, a middleware file), which then holds the guard. */
+const CONNECT_IMPORT = /["'`]@patchstack\/connect\/(?:protect|register)["'`]/;
+/** A generated guard, which runs only where something imports it. */
+const GUARD_FILE = /[\\/]patchstack(?:[\\/]guard[^\\/]*|\.next\.[jt]s)$/;
 
-/** Whether a source file of the application in `dir` imports a guard `protect` generated. */
-export function guardWired(dir: string, by = GUARD_IMPORT): boolean {
-  return someSourceFile(dir, (_path, code) => code !== null && by.test(code)) === true;
+/** Whether a source file of the application in `dir` imports a guard `protect` generated, or holds one. */
+export function guardWired(dir: string): boolean {
+  return someSourceFile(dir, (path, code) => code !== null && (GUARD_IMPORT.test(code) || (CONNECT_IMPORT.test(code) && !GUARD_FILE.test(path)))) === true;
+}
+
+/** Whether that guard loads once the server already listens: Next.js's, and one in a Nuxt or Astro middleware file. */
+function guardLoadsLate(dir: string): boolean {
+  return someSourceFile(dir, (path, code) => code !== null && (NEXT_GUARD_IMPORT.test(code) || (/[\\/]middleware[.\\/]/.test(relative(dirname(dir), path)) && CONNECT_IMPORT.test(code)))) === true;
 }
 
 /** The probe rules in the guard's rules file, which can outlast the guard, and what applies to them; nothing else of it. */
@@ -68,7 +76,7 @@ export function recordedApps(dirs: readonly string[], base: string, credential =
     return {
       dir: relative(base, dir).split(sep).join('/') || '.',
       ...(site.found === 'uuid' ? { siteUuid: site.uuid } : {}),
-      ...(guardWired(dir, NEXT_GUARD_IMPORT) ? { guard: true as const } : {}),
+      ...(guardLoadsLate(dir) ? { guard: true as const } : {}),
       ...(rules ? { rules } : {}),
     };
   });

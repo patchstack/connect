@@ -10,7 +10,7 @@ const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.sve
 /** Where `protect` puts a guard's rules file. */
 export const RULES_FILES = [
   'patchstack.rules.json', 'src/patchstack.rules.json',
-  'patchstack/rules.json', 'src/patchstack/rules.json', 'server/patchstack/rules.json', 'src/integrations/patchstack/rules.json',
+  'patchstack/rules.json', 'src/patchstack/rules.json', 'server/patchstack/rules.json', 'server/middleware/patchstack.rules.json', 'src/integrations/patchstack/rules.json',
 ];
 /** With the guard's cache: read before the walk, so a large tree cannot hide them. */
 const KNOWN = ['.patchstack/patchstack-rules.json', ...RULES_FILES];

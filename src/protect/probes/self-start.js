@@ -44,7 +44,7 @@ function projectConfig(proc) {
 }
 
 /** The guard's rules files a generated guard keeps, where nothing was recorded: Connect's own starter, or a preload. */
-const RULES_FILES = ['patchstack.rules.json', 'src/patchstack.rules.json', ...['', 'src/', 'server/', 'src/integrations/'].map((dir) => `${dir}patchstack/rules.json`)];
+const RULES_FILES = ['patchstack.rules.json', 'src/patchstack.rules.json', 'server/middleware/patchstack.rules.json', ...['', 'src/', 'server/', 'src/integrations/'].map((dir) => `${dir}patchstack/rules.json`)];
 
 /** The probe rules in the project's own rules file, and its read-only credential for more, where that ships. */
 function projectRules(proc) {

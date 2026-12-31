@@ -582,7 +582,7 @@ and `protect --check` say it too.
   `index.html`), the starter gets no credential and the build says so. A client build written there *later* is
   not seen: build the server into a folder of its own. webpack's cache (`.next/cache`) can hold a copy.
 - **A guard always wins.** Where one is built already, nothing starts. Where a guard's module has loaded, or
-  the app is a Next.js app that has one (it loads once the server already listens), the
+  the app is a Next.js, Nuxt or Astro app that has one (it loads once the server already listens), the
   starter waits two seconds for it, and starts only if none came: where that guard fails, there are no
   probe rules for those two seconds. A guard built later takes the rules over and the starter stops; that
   costs one more rule fetch.

@@ -337,6 +337,9 @@ describe('what the starter records', () => {
     // Only the Next.js guard loads after the server listens; a leftover import of another delays nothing.
     write('src/old.ts', "import { protection } from './patchstack/guard.js';");
     expect(recordedApps([app], app)[0]).not.toHaveProperty('guard');
+    write('server/middleware/patchstack.ts', "import { createProtection } from '@patchstack/connect/protect';");
+    expect(recordedApps([app], app)[0]).toMatchObject({ guard: true });
+    rmSync(join(app, 'server'), { recursive: true });
     write('instrumentation.ts', 'await import("./patchstack.next");');
     expect(recordedApps([app], app)[0]).toMatchObject({ dir: '.', guard: true });
   });
