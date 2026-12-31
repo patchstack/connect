@@ -504,6 +504,7 @@ export async function createProtection(options = {}) {
   let bundle = await resolveRules(options, store, {
     probes: probeFetchState(),
     timeoutMs: bootBudget(),
+    boot: true,
     pulseAuth: rulesAuth,
     egress: !egressOff,
     detectionState: preFetchState,
@@ -526,6 +527,7 @@ export async function createProtection(options = {}) {
     bundle = await resolveRules(options, store, {
       probes: probeFetchState(),
       timeoutMs: bootBudget(),
+      boot: true,
       pulseAuth: rulesAuth,
       egress: !egressOff,
       detectionState: stateFor(await cachedOrigin()).state,
@@ -562,7 +564,7 @@ export async function createProtection(options = {}) {
   const hasLiveSource = Boolean(options.siteUuid || options.token);
   const noteRuleSource = (source) => {
     ruleSource = { ...(source ?? { ok: true, origin: ruleSource.origin }) };
-    if (!hasLiveSource || typeof onError === 'function' || ruleSource.ok !== false) return;
+    if (!hasLiveSource || typeof onError === 'function' || ruleSource.ok !== false || ruleSource.interrupted === true) return;
     const prerenderingInNextBuild = typeof process !== 'undefined' && process.env?.NEXT_PHASE === 'phase-production-build';
     if (prerenderingInNextBuild) return;
     const cause = `${ruleSource.origin}:${ruleSource.reason ?? ''}`;
@@ -2779,7 +2781,7 @@ export async function createProtection(options = {}) {
     // a scheduler that only counts THROWN errors reads a fleet-wide outage as a healthy poll and keeps
     // knocking at the normal interval. Reported, not thrown — a caller's manual `refresh()` must not
     // start failing because the platform is down and the cached rules held.
-    if (!fromRequest) requestRefresher?.note(next.source?.ok !== false);
+    if (!fromRequest && next.source?.interrupted !== true) requestRefresher?.note(next.source?.ok !== false);
     return next.source ?? { ok: true };
   };
   // How long one refresh may hold the single flight. Its fetches have their own timeouts, but a fetch a
@@ -2805,6 +2807,7 @@ export async function createProtection(options = {}) {
     backgroundMs,
     timeoutMs: requestBudget,
   });
+  if (ruleSource.interrupted === true) requestRefresher.expire();
 
   // Explicit triggers queue one follow-up tick. Requests instead share any active work, without
   // queuing another fetch for every visitor. Both paths use the same underlying single flight.

@@ -122,10 +122,10 @@ function reportUnsupported(unsupported, options) {
  * @param {'api'|'cache'|'bundled'|'empty'} origin
  * @param {string} [reason]
  */
-function fromSource(bundle, origin, reason, fetchedAt = null) {
+function fromSource(bundle, origin, reason, fetchedAt = null, interrupted = false) {
   return {
     ...bundle,
-    source: reason === undefined ? { ok: true, origin } : { ok: false, origin, reason },
+    source: reason === undefined ? { ok: true, origin } : { ok: false, origin, reason, ...(interrupted ? { interrupted } : {}) },
     fetchedAt,
   };
 }
@@ -484,6 +484,7 @@ export async function resolveRules(options, store, ctx = {}) {
       buildId: identity.id,
       probes: ctx.probes ?? null,
       egress: ctx.egress === true,
+      boot: ctx.boot === true,
     });
     const res = await client.getRules();
     // A caller that has stopped waiting for this answer (a newer refresh has started) leaves the store as
@@ -542,8 +543,10 @@ export async function resolveRules(options, store, ctx = {}) {
     }
     // A refused update's probe rules, or its switch, hold while the service cannot be reached.
     const held = heldRules(options, prior, standing, scope);
-    notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); ${FELL_BACK[held.origin]}`), 'onError');
-    return fromSource(held.bundle, held.origin, res.error ?? 'no usable response', held.fetchedAt);
+    // The host froze the process during the fetch: no failure to report, and the next request fetches again.
+    const interrupted = res.interrupted === true;
+    if (!interrupted) notify(options.onError, new Error(`Patchstack for JavaScript rule fetch failed (${res.error ?? 'no usable response'}); ${FELL_BACK[held.origin]}`), 'onError');
+    return fromSource(held.bundle, held.origin, res.error ?? 'no usable response', held.fetchedAt, interrupted);
   }
 
   if (options.token) {

@@ -48,7 +48,7 @@ export function requestRefresh(tick, {intervalMs, backgroundMs = 0, timeoutMs, f
   function start(background = false) {
     const settle = background ? noteBackground : note;
     let timer;
-    const work = Promise.resolve().then(tick).then(result => { settle(result?.ok !== false); }, () => { settle(false); });
+    const work = Promise.resolve().then(tick).then(result => { if (result?.interrupted !== true) settle(result?.ok !== false); }, () => { settle(false); });
     // A broken transport or custom store must not hold an application request indefinitely.
     const bounded = new Promise(resolve => { timer = setTimeout(() => { settle(false); resolve(); }, timeoutMs); });
     inflight = Promise.race([work, bounded]).finally(() => { clearTimeout(timer); inflight = null; });
@@ -70,5 +70,7 @@ export function requestRefresh(tick, {intervalMs, backgroundMs = 0, timeoutMs, f
     }
     return null;
   }
-  return {check, note, stop:()=>{stopped=true;}};
+  // The next request fetches: what a boot the host froze never got.
+  const expire = () => { due = now(); };
+  return {check, note, expire, stop:()=>{stopped=true;}};
 }

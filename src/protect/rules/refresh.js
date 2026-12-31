@@ -33,7 +33,8 @@ export function startRefresh(tick, { refreshMs, startupInterval, onError } = {})
     if (stopped) return;
     try {
       const status = await tick();
-      if (status && status.ok === false) failures++;
+      // A tick the host froze (`interrupted`) says nothing about the source.
+      if (status && status.ok === false && status.interrupted !== true) failures++;
       else failures = 0;
     } catch (err) {
       failures++;
