@@ -592,8 +592,9 @@ and `protect --check` say it too.
   not seen: build the server into a folder of its own. webpack's cache (`.next/cache`) can hold a copy.
 - **A guard always wins.** Where one is built already, nothing starts. Where a guard's module has loaded, or
   the app is a Next.js, Nuxt or Astro app that has one (it loads once the server already listens), the
-  starter waits two seconds for it, and starts only if none came: where that guard fails, there are no
-  probe rules for those two seconds. A guard built later takes the rules over and the starter stops; that
+  starter waits two seconds for it, and starts only if none came: where that guard fails, no probe rule
+  blocks a call for those two seconds. The `configuration` and `patch` rules that guard's module held as it loaded can
+  already apply and change calls meanwhile. A guard built later takes the rules over and the starter stops; that
   costs one more rule fetch.
 - **It stays off** with `PATCHSTACK_PROBES=0` or `"probes": { "enabled": false }` (`protect --no-probes`), after
   `protect --remove-probes` or `probes restore`, under `NODE_ENV=test` and Node's, Vitest's and Jest's test
