@@ -1340,8 +1340,8 @@ export function installProbeRuntime() {
     // A throw in a promise continuation rejects that promise; the rejection guard answers it if nothing awaits it.
     if (frame.awaited !== true || !(resource instanceof Promise || isContinuationResource(resource))) return false;
     // A request whose router does not await its handlers (Express 4's, through a guard's middleware in the
-    // server seam's request) relies on that guard alone. Node also calls the application's own `unhandledRejection` listeners, which may end the
-    // process, and `--unhandled-rejections=strict` raises before any listener: there it only reports.
+    // server seam's request) relies on that guard alone. `--unhandled-rejections=strict` raises the rejection as
+    // an uncaught exception, past that guard: there it only reports where the application listens for those.
     return frame.contained !== true || rejectionsContainable();
   };
   // The request is held by a wrapper that awaits the handler and answers with what it returns (no Node
@@ -1354,7 +1354,7 @@ export function installProbeRuntime() {
     try {
       const proc = nodeProcess();
       if (typeof proc.prependListener !== 'function' || typeof proc.listeners !== 'function') return false;
-      return proc.listeners('uncaughtException').every((listener) => listener === onUncaught) && rejectionsContainable();
+      return proc.listeners('uncaughtException').every((listener) => listener === onUncaught) && rejectionsUnwatched();
     } catch {
       return false;
     }
@@ -1378,7 +1378,9 @@ export function installProbeRuntime() {
       return false;
     }
   };
-  const rejectionsContainable = () => {
+  const rejectionsContainable = () => rejectionsUnwatched() || takesRejections();
+  /** No listener of the application's sees a rejection. */
+  const rejectionsUnwatched = () => {
     try {
       if (!state.fatalUncaught) return true;
       // Strict mode raises the rejection as an uncaught exception before any rejection listener runs.
@@ -1446,6 +1448,31 @@ export function installProbeRuntime() {
       throw error;
     });
   }
+  // On Node, a block's rejection nobody handled is taken where Node announces it (`process.emit`), and goes no
+  // further: no listener of the application's ends the process for it (Sentry's or a process manager's
+  // stays unaware), and Node counts it as handled. A handler may reject long after the block (`finally {
+  // await release() }`), so this stays, from the first call a rule would block. Every other event, and
+  // every other rejection, passes as it came.
+  const takesRejections = () => {
+    if (state.takesRejections !== undefined) return state.takesRejections;
+    state.takesRejections = false;
+    if (!isNode() || state.rejectionMode === 'strict') return false;
+    try {
+      const proc = nodeProcess();
+      const emit = proc.emit;
+      const takes = function (...args) {
+        if (args[0] === 'unhandledRejection' && isBlocked(args[1])) {
+          answerBlocked(blockedResponses.get(args[1]));
+          return true;
+        }
+        return Reflect.apply(emit, this, args);
+      };
+      state.takesRejections = Reflect.defineProperty(proc, 'emit', { value: takes, writable: true, enumerable: false, configurable: true });
+    } catch {
+      // The listener below does it, where it is the only one.
+    }
+    return state.takesRejections;
+  };
   const guardBlock = (error, frame) => {
     if (!state.fatalUncaught) return;
     try {
@@ -1455,7 +1482,7 @@ export function installProbeRuntime() {
       watching.holds++;
       if (!watching.listening) {
         // First, so the block's request is answered before the application's own listeners run.
-        nodeProcess().prependListener('unhandledRejection', onRejection);
+        if (!takesRejections()) nodeProcess().prependListener('unhandledRejection', onRejection);
         nodeProcess().prependListener('uncaughtException', onUncaught);
         watching.listening = true;
       }
@@ -1561,8 +1588,6 @@ export function installProbeRuntime() {
   /** Stops the call: counts and throws the block, and tells a server that answers errors itself. */
   const throwBlocked = (compiled, q, frame) => {
     state.stats.blocked++;
-    // Read by `request-steps.js`, to know a block in the call it made.
-    if (frame !== null) frame.blocks = (frame.blocks ?? 0) + 1;
     const error = new Blocked(compiled.id, idOf(q));
     guardBlock(error, frame);
     // A server that catches errors itself (Next.js renders its own 500) is told, so it answers 403: where
