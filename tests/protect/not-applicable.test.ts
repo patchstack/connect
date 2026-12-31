@@ -102,6 +102,18 @@ describe('a decisive static verdict precedes framework wiring', () => {
     expect(report.stack).toBe('static build');
   });
 
+  it('guards the server beside the static site, not the site', () => {
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+      name: 'site', type: 'module',
+      dependencies: { express: '^5.0.0' },
+      devDependencies: { '@sveltejs/kit': '^2.0.0', '@sveltejs/adapter-static': '^3.0.0' },
+    }));
+    writeFileSync(path.join(cwd, 'server.js'), "import express from 'express';\nconst app = express();\napp.use(express.static('build'));\napp.listen(3000);\n");
+
+    expect(runProtect(cwd)).toMatchObject({ status: 'wired', adapter: 'express' });
+    expect(existsSync(path.join(cwd, 'src', 'hooks.server.ts'))).toBe(false);
+  });
+
   it('still wires SvelteKit once the static adapter is gone', () => {
     writeFileSync(
       path.join(cwd, 'package.json'),

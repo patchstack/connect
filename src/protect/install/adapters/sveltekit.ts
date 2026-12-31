@@ -13,7 +13,8 @@ const SPEC: SeamSpec = {
 };
 
 function detect(cwd: string): boolean {
-  return hasDependency(cwd, '@sveltejs/kit');
+  // A static build runs its hooks at prerender time only; a server beside it is what needs the guard.
+  return hasDependency(cwd, '@sveltejs/kit') && !hasDependency(cwd, '@sveltejs/adapter-static');
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {

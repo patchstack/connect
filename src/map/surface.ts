@@ -386,9 +386,25 @@ function nextExportsStatically(cwd: string, manifest: Manifest, ts: TsModule | u
   // Scripts are JSON strings — no comments to be fooled by.
   if (/\bnext\s+export\b/.test(scripts)) return 'next export (build script)';
 
+  return nextExportConfig(cwd, ts);
+}
+
+const NEXT_CONFIGS = ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs'];
+const REACT_ROUTER_CONFIGS = ['react-router.config.ts', 'react-router.config.mts', 'react-router.config.js', 'react-router.config.mjs'];
+
+/** A Next.js static export: middleware never runs, and a route handler that reads its request fails the build. */
+export const nextExportConfig = (cwd: string, ts: TsModule | undefined): string | null =>
+  configSets(cwd, ts, NEXT_CONFIGS, 'output', (value) => ts!.isStringLiteralLike(value) && value.text === 'export', "output: 'export'");
+
+/** React Router's SPA mode: the build has no server, and fails on a `middleware` export in the root route. */
+export const reactRouterSpaConfig = (cwd: string, ts: TsModule | undefined): string | null =>
+  configSets(cwd, ts, REACT_ROUTER_CONFIGS, 'ssr', (value) => value.kind === ts!.SyntaxKind.FalseKeyword, 'ssr: false');
+
+/** `label` and the file, where the object one of `files` exports sets `key` to a value `matches` accepts. */
+function configSets(cwd: string, ts: TsModule | undefined, files: string[], key: string, matches: (value: any) => boolean, label: string): string | null {
   if (ts === undefined) return null; // no compiler available: nothing is claimed from the config
 
-  for (const file of ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs']) {
+  for (const file of files) {
     let text: string;
     try {
       text = readFileSync(join(cwd, file), 'utf8');
@@ -398,7 +414,7 @@ function nextExportsStatically(cwd: string, manifest: Manifest, ts: TsModule | u
 
     try {
       const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-      if (exportedConfigIsStatic(sf, ts)) return `output: 'export' (${file})`;
+      if (exportedConfigSets(sf, ts, key, matches)) return `${label} (${file})`;
     } catch { /* unparseable config claims nothing */ }
   }
 
@@ -406,18 +422,20 @@ function nextExportsStatically(cwd: string, manifest: Manifest, ts: TsModule | u
 }
 
 /**
- * `output: 'export'` on the object this module actually exports.
+ * `key` with a value `matches` accepts, on the object this module actually exports.
  *
  * Alias following is cycle-safe by construction. `const a = b; const b = a; export default a` would
  * otherwise recurse until the stack gave out, and while the surrounding catch turns that into a
  * conservative `unknown`, a malformed config should be an ordinary answer rather than an exception used as
  * control flow — a thrown RangeError also discards any signal found before it.
  */
-function exportedConfigIsStatic(sf: any, ts: TsModule): boolean {
+function exportedConfigSets(sf: any, ts: TsModule, wanted: string, matches: (value: any) => boolean): boolean {
   const objects: any[] = [];
   const followed = new Set<string>();
 
   const collectFrom = (expr: any): void => {
+    // `{...} satisfies Config`, `({...} as Config)`
+    while (expr && (ts.isSatisfiesExpression(expr) || ts.isAsExpression(expr) || ts.isParenthesizedExpression(expr))) expr = expr.expression;
     if (!expr) return;
     if (ts.isObjectLiteralExpression(expr)) { objects.push(expr); return; }
     // `export default withPlugins({...})` / `module.exports = withMDX(config)`
@@ -456,8 +474,7 @@ function exportedConfigIsStatic(sf: any, ts: TsModule): boolean {
       if (!ts.isPropertyAssignment(property)) continue;
       const key = property.name;
       const keyName = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
-      if (keyName !== 'output') continue;
-      if (ts.isStringLiteralLike(property.initializer) && property.initializer.text === 'export') return true;
+      if (keyName === wanted && matches(property.initializer)) return true;
     }
   }
 

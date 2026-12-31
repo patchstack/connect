@@ -7,6 +7,7 @@ import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync }
 import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRouteKeptWired, nextRouteStatic, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, unwrapStaticNextRoute, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER, type StaticByDefault } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { recordRulesFile } from '../rules-record.js';
+import { buildsWithoutServer } from '../../../architecture.js';
 
 function middlewareInfo(cwd: string) {
   const candidates = entryFiles(cwd);
@@ -331,5 +332,5 @@ function verify(cwd: string): VerifyResult {
 }
 
 export const nextAdapter: Adapter = {
-  name: 'nextjs', label: 'Next.js', detect: cwd => hasDependency(cwd, 'next') && !hasDependency(cwd, 'vinext'), wire, verify,
+  name: 'nextjs', label: 'Next.js', detect: cwd => hasDependency(cwd, 'next') && !hasDependency(cwd, 'vinext') && buildsWithoutServer(cwd, 'nextjs') === null, wire, verify,
 };

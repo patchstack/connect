@@ -6,16 +6,19 @@ import {
   CLIENT_BUNDLERS,
   clientOnlyBundle,
   CONDITIONAL_SERVER_DEPENDENCIES,
+  nextExportConfig,
   nodeHttpServerEntries,
   noSourceTakesRequests,
   PLAIN_HTML_LABEL,
   plainHtmlSite,
+  reactRouterSpaConfig,
   SERVER_DEPENDENCIES,
   SERVER_ENTRY_CANDIDATES,
   SSR_ADAPTERS,
   SSR_COMPANIONS,
   STATIC_GENERATORS,
 } from './map/surface.js';
+import { sourceCompiler } from './protect/install/syntax.js';
 
 /**
  * Is there a request path in this project for a runtime guard to attach to?
@@ -463,6 +466,18 @@ export function noRequestEntry(cwd: string): boolean {
   return serverSigns(cwd).length === 0 && noSourceTakesRequests(cwd);
 }
 
+/** Next.js's and React Router's own packages: no server where the config builds without one. */
+const FRAMEWORK_PACKAGES = { nextjs: ['next'], 'react-router': ['@react-router/dev', '@react-router/node', '@react-router/serve'] };
+
+/** The setting that makes this app's framework build files only, with no server in the output. Null: it serves. */
+export function buildsWithoutServer(cwd: string, framework: keyof typeof FRAMEWORK_PACKAGES): string | null {
+  const manifest = readManifest(cwd);
+  const deps = { ...manifest.dependencies, ...manifest.devDependencies };
+  if (!FRAMEWORK_PACKAGES[framework].some((dep) => deps[dep] !== undefined)) return null;
+  const ts = sourceCompiler(cwd) ?? undefined;
+  return framework === 'nextjs' ? nextExportConfig(cwd, ts) : reactRouterSpaConfig(cwd, ts);
+}
+
 export function classifyArchitecture(cwd: string): ArchitectureVerdict {
   let manifest: Manifest;
   let shapes: ReturnType<typeof detectDeploymentShapes>;
@@ -479,11 +494,19 @@ export function classifyArchitecture(cwd: string): ArchitectureVerdict {
   }
 
   const deps = { ...manifest.dependencies, ...manifest.devDependencies };
-  const servers = serverDependencies(deps);
+  const exported = buildsWithoutServer(cwd, 'nextjs');
+  const spa = buildsWithoutServer(cwd, 'react-router');
+  const unused = [...(exported === null ? [] : FRAMEWORK_PACKAGES.nextjs), ...(spa === null ? [] : FRAMEWORK_PACKAGES['react-router'])];
+  const servers = serverDependencies(deps).filter((dep) => !unused.includes(dep));
   const clientOnly = clientOnlyBundle(cwd);
   const statics = plainHtmlSite(cwd)
     ? [PLAIN_HTML_LABEL]
-    : [...staticGenerators(deps), ...(clientOnly === null ? [] : [clientOnly])];
+    : [
+      ...staticGenerators(deps),
+      ...(exported === null ? [] : [`Next.js with ${exported}`]),
+      ...(spa === null ? [] : [`React Router with ${spa}`]),
+      ...(clientOnly === null ? [] : [clientOnly]),
+    ];
 
   // Only a shape that SERVES counts towards `server`: a worker entry, or a provider function directory
   // with source in it. A platform config is not one (see the header); a bare root `api/` folder and a

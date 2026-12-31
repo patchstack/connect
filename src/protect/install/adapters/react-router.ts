@@ -18,6 +18,7 @@ import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
 import { recordConfigEdit } from '../remove.js';
+import { buildsWithoutServer } from '../../../architecture.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 
 const TEMPLATE = 'react-router-guard.server.ts';
@@ -88,7 +89,7 @@ function detect(cwd: string): boolean {
   // creates the root route and server entry this wires into.
   const framework = ['@react-router/dev', '@react-router/node', '@react-router/serve']
     .some(dep => hasDependency(cwd, dep));
-  return framework && rootFile(cwd) !== null;
+  return framework && rootFile(cwd) !== null && buildsWithoutServer(cwd, 'react-router') === null;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {

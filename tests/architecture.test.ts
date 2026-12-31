@@ -38,6 +38,31 @@ describe('classifyArchitecture', () => {
     expect(verdict.note).toContain('no request path');
   });
 
+  it.each([
+    [{ next: '^16.0.0' }, 'next.config.ts', "const nextConfig: NextConfig = { output: 'export' };\nexport default nextConfig;", "Next.js with output: 'export' (next.config.ts)"],
+    [{ next: '^15.0.0' }, 'next.config.mjs', "import { withPatchstackProbes } from '@patchstack/connect/probes';\nexport default withPatchstackProbes({ output: 'export' });", "Next.js with output: 'export' (next.config.mjs)"],
+    [{ '@react-router/node': '^7.0.0', '@react-router/serve': '^7.0.0' }, 'react-router.config.ts', 'export default { ssr: false } satisfies Config;', 'React Router with ssr: false (react-router.config.ts)'],
+  ])('finds no request path in %o built without a server', (deps, file, config, label) => {
+    manifest(deps);
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+    writeFileSync(path.join(cwd, file), config);
+    expect(classifyArchitecture(cwd)).toMatchObject({ requestPath: 'none', evidence: [`static build: ${label}`] });
+    // A server beside the build still is one.
+    manifest({ ...deps, express: '^5.0.0' });
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+  });
+
+  it.each([
+    ['next', 'next.config.mjs', "export default { output: process.env.STATIC ? 'export' : undefined };"],
+    ['next', 'next.config.mjs', "export default { output: 'standalone' };"],
+    ['@react-router/node', 'react-router.config.ts', 'export default { ssr: true };'],
+    ['@react-router/node', 'react-router.config.ts', "export default { ssr: process.env.SPA !== '1' }; // ssr: false"],
+  ])('keeps a request path for %s where %s does not say there is no server: %s', (dep, file, config) => {
+    manifest({ [dep]: '^16.0.0' });
+    writeFileSync(path.join(cwd, file), config);
+    expect(classifyArchitecture(cwd).requestPath).toBe('server');
+  });
+
   it('finds a request path from a server framework', () => {
     manifest({ express: '^4.19.0' });
 

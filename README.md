@@ -805,7 +805,8 @@ files, the dormant-probe build plugin and step. One line in the log names the fi
 nothing is said, while all is well. An app that is already set up gets this by upgrading Connect.
 
 - **Only what Connect connected before.** `protect` records that in `.patchstack-rules.json`: commit it. An app
-  that never had a guard, or had it taken out with `protect --remove`, is not touched.
+  that never had a guard, or had it taken out with `protect --remove`, is not touched. Nor is
+  one that now builds without a server: a Next.js `output: 'export'`, React Router with `ssr: false`.
 - **The change is made where the build runs.** On your machine or in an app builder that is your source: commit
   it. On a hosting platform it is that deploy's own copy, repaired again on each deploy: run
   `npx @patchstack/connect protect` in the project once and commit the result.
@@ -813,7 +814,7 @@ nothing is said, while all is well. An app that is already set up gets this by u
   cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a second server, routes
   registered above the guard, a folder that cannot be written, a stack wired by hand such as Hono. Run
   `npx @patchstack/connect protect --check` for what to do.
-- **To switch it off,** set `"repairGuard": false` in `.patchstackrc.json`, of the app or its workspace root.
+- **To switch it off,** as the log line says, take the guard out with `protect --remove`, or keep it and set `"repairGuard": false` in `.patchstackrc.json`, of the app or its workspace root.
 
 ### Verifying the guard at runtime (opt-in)
 
