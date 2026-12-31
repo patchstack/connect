@@ -221,11 +221,9 @@ body parsing that run before any guard are part of the request too. A block must
   seam: there the guard's middleware keeps the request the seam opened for the same response, so a
   block in an `async` handler's continuation, or in a body parser registered after the guard, is
   answered 403 wherever the guard stands in the middleware order. Since Express 4 ignores a handler's
-  promise, such a block becomes an unhandled rejection that only the runtime's own listener answers; it
-  is thrown only while that listener is the process's only `unhandledRejection` listener and
-  `--unhandled-rejections` is not `strict`, and reported otherwise, since an application's own listener
-  may end the process (under `--unhandled-rejections=strict`, while its own `uncaughtException`
-  listener is the only one). A plain Node handler with no guard, which Node does not await either, keeps
+  promise, such a block becomes an unhandled rejection, which the runtime takes (below), also where the
+  application has `unhandledRejection` listeners of its own. Under `--unhandled-rejections=strict` it is
+  thrown only while the runtime's `uncaughtException` listener is the only one, and reported otherwise. A plain Node handler with no guard, which Node does not await either, keeps
   the seam's request and throws there. Without the seam (`serverSeam: false`), `node()` and Express 4's `express()`
   report there. A throw there rejects that promise, never stops the process. A timer or
   stream callback the request started, an event listener, code still running after the response went
@@ -239,7 +237,7 @@ body parsing that run before any guard are part of the request too. A block must
   hook (`onRequest(request, reply, done)`), and for NestJS on either. The request is known by Node's
   request object, so a connection shared by all requests, whose callbacks carry no request's context,
   changes nothing. Only while a rule can block, the runtime wraps Express's layer methods and `param`
-  callbacks, and listens to Fastify's `tracing:fastify.request.handler` channel to wrap the route's
+  callbacks (a layer keeps its own handler, and tracers and express-async-errors see the layers they know), and listens to Fastify's `tracing:fastify.request.handler` channel to wrap the route's
   handler. Koa, Hono, h3 and Next.js await promises, which the point above covers.
 
   What still only reports, with `outsideRequest: true` (and `request`, where the callback carries the
@@ -250,13 +248,15 @@ body parsing that run before any guard are part of the request too. A block must
   framework reads after the callback is in the request again from there, on all of them. On Bun, Express's
   handlers block up to their first `await`, and Fastify's behind a callback only report.
   `probeStatus().stats.notBlockedOutsideRequest` counts these.
-- A block that still ends up as an unhandled rejection (an Express 4 async route after an `await`, whose
-  promise Express never looks at) is answered with 403 on its request. One before the first `await` of
-  such a handler is settled by the runtime, so no `unhandledRejection` listener sees it. Other unhandled rejections in the same moment are
-  left to the application's own `unhandledRejection` listeners or, without any, handled the way Node's
-  `--unhandled-rejections` mode says. `--unhandled-rejections=strict` raises before any listener runs, so
-  under it such a block stops the process: do not combine it with blocking probe rules. Nor with an
-  `unhandledRejection` listener of the app's own that exits the process: Node calls it as well.
+- A block that still ends up as an unhandled rejection (an Express 4 async route, whose promise Express
+  never looks at, or a promise the application does not await) is answered with 403 on its request. On
+  Node it goes no further: from the first call a rule would block, the runtime wraps `process.emit` and
+  takes the `unhandledRejection` event of a block, and only of a block, before any listener sees it. So a
+  listener that ends the process, a process manager or an error tracker (Sentry adds one by default) is
+  not told of blocks, however late the promise rejects (`finally { await release() }`). Every other
+  rejection reaches the application's listeners or, without any, Node's `--unhandled-rejections` mode, as
+  before. `--unhandled-rejections=strict` raises before that event, so under it such a block can stop the
+  process: do not combine it with blocking probe rules.
 - A block whose error nothing catches is contained: from each block until that turn of the event loop
   is over, an `uncaughtException` listener catches a `ProbeBlockedError`, answers its request with 403
   where one is known, counts it (`probeStatus().stats.contained`) and reports it through `onError`, once
@@ -265,7 +265,7 @@ body parsing that run before any guard are part of the request too. A block must
   (so `--abort-on-uncaught-exception` reports that stack). The call the block stopped does not go on: an
   event listener stops there, for that event. The containing listener runs first, but Node calls every
   `uncaughtException` listener: an application listener that exits the process on any error still does
-  so on a contained block, as with `unhandledRejection` above.
+  so on a contained block.
 - Where `async_hooks.executionAsyncResource` gives the same object everywhere (Bun, Deno) or does not
   exist, the request's continuation cannot be told apart. Under `protection.fetch(handler)` (Deno.serve,
   the Supabase Edge Runtime, Bun.serve) the wrapper awaits the handler and answers with what it returns,
@@ -1610,8 +1610,8 @@ function from mock versions of a vulnerable and a fixed function.
   files, and leaves a stage with no shell or npx (distroless, Bun, scratch) to a step by hand.
 - Without the Node server seam, Express 4 answers a block in a sync route and only reports one after an
   `await`: serverless adapters such as `serverless-http`, which never go through Node's HTTP server, are
-  in this case. A process manager or APM agent that adds its own `unhandledRejection` listener (PM2
-  does) makes an Express 4 `await` route report under the seam too. Express 5 blocks in both. A plain
+  in this case. Express 5
+  blocks in both. A plain
   API Gateway or Function URL handler has no request the guard can answer, so a block there only
   reports: serve it through `fetch(handler)` (Hono's `handle()`, say) or Express 5.
 - Several rules on one function each walk its arguments: one walk serves the leaves of a rule, and rules
@@ -1863,8 +1863,10 @@ is `x{n}x*`. As written, such a repetition throws after about 6 million iteratio
 alternates between a single character and longer branches (`(?:a|bc)*`) keeps that state, and over a run of
 more than about 6 million of that character stops at a bound. A rule that does not block also has CPU caps per request and per second (see Probe rules).
 
-While a rule can block, a request costs about 10 µs of server CPU more in all; running its Express or
-Fastify handlers as steps of the request (see Probe rules) is 1 to 2 µs of that.
+While a rule can block, a request costs about 10 µs of server CPU more in all. Following it through its
+framework's callbacks (see Probe rules) is part of that and grows with the callbacks, not with the
+middleware: 25 middleware that call `next()` at once add nothing measurable, and 25 that each call it from
+a callback add 3 to 6 µs, about 0.2 µs each. A Fastify handler adds about 2 µs.
 
 The request context costs nothing while no rule needs it: the runtime switches it off. On Node 22, while a
 rule that can block is active, it adds about 50 ns to every `await` in a request: about three times the cost
