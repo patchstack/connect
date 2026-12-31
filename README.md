@@ -808,6 +808,11 @@ It leaves these to you, and `protect` and `protect --check` print what to write:
 service-worker syntax, a re-exported default, a `main` that names build output or differs between
 environments, and a default export whose value the source does not show.
 
+The guard counts as wired where every entry the config names uses it, in the entry itself or in a file of the app
+that it imports. When `main` changes to another file, the next install or build wraps that one. Where another
+environment or `cloudflare.config.ts` names an entry without the guard, `protect --check` fails and names it, and
+installs and builds warn.
+
 The guard is the only way to any rule here: the probes [start themselves](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md#without-a-guard-probes-that-start-themselves)
 only on Node, so a Worker without the guard runs neither request rules nor probe rules.
 
@@ -833,7 +838,7 @@ written, and nothing is said, while all is well. An app that is already set up g
 - **A build never fails over it.** What cannot be put back is left as it was, with a warning: a file the parser
   cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a name of ours used for
   something else, a second server, a folder that cannot be written, a server wired by hand (Hono on Node,
-  say). A guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
+  say), also when the `start` script now names another server file. A guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
   `npx @patchstack/connect protect --check` for what to do. Until the guard is back, probe rules still apply where
   the probes [start themselves](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md#without-a-guard-probes-that-start-themselves); request rules do not.
   On Cloudflare Workers neither do.

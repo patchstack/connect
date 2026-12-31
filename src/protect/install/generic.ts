@@ -10,7 +10,9 @@ import type { WireOptions, VerifyResult } from './types.js';
 import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { matchesGuardTemplate, usesConnect } from './template-match.js';
-import { workerEntry } from './worker-entry.js';
+import { reachesGuard, type Reach } from './guard-reach.js';
+import { sourceCompiler } from './syntax.js';
+import { WORKER_WRAPPER, workerEntries, workerEntry } from './worker-entry.js';
 import { CF_CONFIG } from './wrangler-build.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
@@ -462,6 +464,53 @@ function escapeForRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
+/** The entry `protect` wrapped guards its default export alone. */
+const managedWorker = (source: string): boolean => source.includes(`function ${WORKER_WRAPPER}`);
+
+/** Whether the module at `entries`, or one of the app's it imports, uses the guard in `dir`. `visit` is given the code read. */
+function entryReach(cwd: string, entries: string[], dir: string, visit?: (code: string) => void): Reach {
+  const ts = sourceCompiler(cwd);
+  if (!ts) return 'unknown';
+  const packageIsModule = packageIsEsm(cwd);
+  const nodeTs = nodeRunsTypeScript(cwd);
+  try {
+    return reachesGuard(cwd, ts, entries, (path, source, asDefault) => (asDefault || !managedWorker(source))
+      && importsAndUsesGuard(source, path, join(cwd, dir), packageIsModule, nodeTs), visit);
+  } catch {
+    return 'unknown'; // an older compiler of the app's own, or a folder this cannot read
+  }
+}
+
+/**
+ * Whether the Worker entry `file` is guarded. Where an import could not be followed, a guard wired by hand
+ * anywhere in the app counts; the wrapper of an entry the config no longer names does not.
+ */
+export function workerEntryGuarded(cwd: string, file: string): boolean {
+  const dir = genericDir(cwd);
+  const reach = entryReach(cwd, [file], dir);
+  return reach === 'guarded' || (reach === 'unknown' && guardIsImported(cwd, join(cwd, dir, 'guard.ts'), undefined, (_path, source) => managedWorker(source)));
+}
+
+/**
+ * The server file the app's start command names, where that serves requests and does not reach the guard.
+ * A command that names no file, a file that starts another, or an import that could not be followed says nothing.
+ */
+function unguardedStart(cwd: string, dir: string): string[] {
+  const text = (file: string): string => { try { return read(join(cwd, file)); } catch { return ''; } };
+  let start: unknown;
+  try { start = (JSON.parse(text('package.json')) as { scripts?: { start?: unknown } }).scripts?.start; } catch { /* no readable manifest */ }
+  if (typeof start !== 'string') return [];
+  const filesIn = (command: string): string[] => (command.match(/[\w./@-]+\.(?:[cm]?[jt]s|[jt]sx)\b/g) ?? [])
+    .filter((file) => !/^(?:\/|\.\.\/)/.test(file) && !/(?:^|\/)(?:node_modules|dist|build|out|\.\w+)\//.test(file) && existsSync(join(cwd, file)));
+  const files = [...new Set(filesIn(start))];
+  if (files.length === 0) return [];
+  // An image or a process file may start another server than the script does.
+  const deployed = filesIn(`${text('Dockerfile')}\n${text('Procfile')}`);
+  let serves = false;
+  const reach = entryReach(cwd, [...files, ...deployed], dir, (code) => { serves ||= /\.\s*listen\s*\(|\bserve\s*\(|\bcreateServer\s*\(/.test(maskStringContents(code)); });
+  return reach === 'unguarded' && serves ? files : [];
+}
+
 export function genericVerify(cwd: string): VerifyResult {
   const dir = genericDir(cwd);
   const target = genericGuardTarget(cwd);
@@ -471,7 +520,11 @@ export function genericVerify(cwd: string): VerifyResult {
   const scaffolded = present !== undefined;
   const template = present?.endsWith('.ts') ? 'generic-guard.ts' : present?.endsWith('.cjs') ? 'generic-guard.cjs' : 'generic-guard.js';
   const helperVerified = !!present && matchesGuardTemplate(cwd, `${dir}/${present}`, template);
-  const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
+  // The files the deploy starts are what has to use the guard, where they are known.
+  const entries = scaffolded ? workerEntries(cwd) : [];
+  const somewhere = scaffolded && (entries.length > 0 || guardIsImported(cwd, join(cwd, dir, present)));
+  const unguarded = entries.length > 0 ? entries.filter((file) => !workerEntryGuarded(cwd, file)) : somewhere ? unguardedStart(cwd, dir) : [];
+  const imported = somewhere && unguarded.length === 0;
   const rulesLoad = present === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${present}`) : null;
   const workerEnv = workerEnvNote(cwd);
   const workerProblem = imported ? null : workerEntry(cwd)?.problem;
@@ -494,7 +547,7 @@ export function genericVerify(cwd: string): VerifyResult {
       { label: 'guard helper implementation verified', ok: helperVerified, ...(present && usesConnect(join(cwd, dir, present)) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
       ...(rulesLoad ? [rulesLoad] : []),
       {
-        label: 'guard imported and called in a server entry',
+        label: `guard imported and called in a server entry${unguarded.length > 0 ? ` (not in ${unguarded.join(', ')})` : ''}`,
         ok: imported,
         hint: workerProblem ? `${workerProblem} (protectFetch is exported by ${dir}/guard)` : `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
       },

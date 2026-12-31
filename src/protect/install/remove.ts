@@ -289,6 +289,12 @@ export function removeProtection(cwd: string): RemovalResult {
   const ts = sourceCompiler(cwd);
   const walked = walk(cwd);
   const dirs = walked.dirs;
+  // An entry the config no longer names, or names for one environment, is wrapped still.
+  for (const file of walked.files.filter((name) => SOURCE.test(name))) {
+    const worker = unwireWorker(cwd, file);
+    result.changed.push(...worker.changed);
+    result.manual.push(...worker.manual.filter((step) => !result.manual.includes(step)));
+  }
   // The Next.js route handlers protect wired, found as protect finds them: at any depth, in any folder.
   const files = [...new Set([...walked.files, ...nextRouteFiles(cwd)])];
   const guardFiles = new Set<string>();

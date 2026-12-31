@@ -27,31 +27,51 @@ export interface WorkerEntry {
 
 const manualFetch = 'pass its fetch handler through the guard by hand: `export default { fetch: protectFetch((request, env, ctx) => worker.fetch(request, env, ctx)) }`, with its other handlers beside it';
 
+/** The source files the Worker's config names that take requests, one or one per environment; none where it names only what a build writes. */
+export function workerEntries(cwd: string): string[] {
+  const named = configured(cwd);
+  return named === null ? [] : named.files.filter((file) => {
+    const entry = entryAt(cwd, named.ts, named.config, named.text, file);
+    return entry !== null && !BUILD_OUTPUT.test(file) && existsSync(join(cwd, file));
+  });
+}
+
 /** The Worker entry at `cwd`; null where wrangler's config names no `main`, or the entry takes no requests. */
 export function workerEntry(cwd: string): WorkerEntry | null {
+  const named = configured(cwd);
+  if (named === null) return null;
+  const { config, ts, text, files, problem } = named;
+  if (problem !== null) return { config, file: null, problem };
+  return files[0] === undefined ? null : entryAt(cwd, ts, config, text, files[0]);
+}
+
+/** Every entry the Worker's config names. `problem`: why `protect` does not wrap one of them itself. */
+function configured(cwd: string): { config: string; ts: Compiler; text: string; files: string[]; problem: string | null } | null {
   const wrangler = WRANGLER_CONFIGS.find((name) => existsSync(join(cwd, name)));
   const cf = existsSync(join(cwd, CF_CONFIG));
   const config = cf ? CF_CONFIG : wrangler;
   const ts = config ? sourceCompiler(cwd) : null;
   if (!config || !ts) return null;
   const text = read(join(cwd, config));
+  const found = (names: string[], problem: (files: string[]) => string | null) => {
+    const files = [...new Set(names.map((file) => posix.normalize(file)))];
+    return { config, ts, text, files, problem: problem(files) };
+  };
   if (cf) {
-    const entries = cfEntries(ts, text);
-    if (entries === null) return { config, file: null, problem: `the Worker's \`entrypoint\` in ${config} is not a plain string: in the file it names, ${manualFetch}` };
+    const { entries, plain } = cfEntries(cwd, ts, text);
+    if (!plain) return found(entries, () => `the Worker's \`entrypoint\` in ${config} is not a plain string: in the file it names, ${manualFetch}`);
+    if (entries.length === 0) return null;
     // `cf migrate` leaves the wrangler config, which `wrangler deploy` still reads.
     const old = wrangler ? read(join(cwd, wrangler)) : '';
     const top = wrangler ? readWorkerMain(cwd, wrangler, old)?.value : undefined;
     const before = [...(top !== undefined ? [top] : []), ...(wrangler ? environmentMains(ts, wrangler, old).map(({ value }) => value) : [])];
-    const files = [...new Set([...entries, ...before].map((file) => posix.normalize(file)))];
-    if (files.length > 1) return { config, file: null, problem: `${config}${before.length > 0 ? ` and ${wrangler}` : ''} name more than one entry (${files.join(', ')}): in each of those files, ${manualFetch}` };
-    return files[0] === undefined || entries.length === 0 ? null : entryAt(cwd, ts, config, text, files[0]);
+    return found([...entries, ...before], (files) => (files.length > 1 ? `${config}${before.length > 0 ? ` and ${wrangler}` : ''} name more than one entry (${files.join(', ')}): in each of those files, ${manualFetch}` : null));
   }
   const main = readWorkerMain(cwd, config, text)?.value ?? null;
   const others = environmentMains(ts, config, text).filter(({ value }) => main === null || posix.normalize(value) !== posix.normalize(main));
-  if (others.length > 0) {
-    return { config, file: null, problem: `${config} names more than one \`main\` (${[...(main === null ? [] : [main]), ...others.map(({ name, value }) => `${value} for ${name}`)].join(', ')}): in each of those files, ${manualFetch}` };
-  }
-  return main === null ? null : entryAt(cwd, ts, config, text, posix.normalize(main));
+  return found([...(main === null ? [] : [main]), ...others.map(({ value }) => value)], () => (others.length > 0
+    ? `${config} names more than one \`main\` (${[...(main === null ? [] : [main]), ...others.map(({ name, value }) => `${value} for ${name}`)].join(', ')}): in each of those files, ${manualFetch}`
+    : null));
 }
 
 function entryAt(cwd: string, ts: Compiler, config: string, text: string, file: string): WorkerEntry | null {
@@ -89,12 +109,12 @@ const classProblem = (file: string): string =>
   `the default export of ${file} is a class, whose instances the platform makes: rename its \`fetch(request)\` to \`handle(request)\` and add \`fetch(request: Request) { return protectFetch((r: Request) => this.handle(r))(request); }\``;
 
 /**
- * The `entrypoint` of each `worker` in Cloudflare's own config file: one, or one per mode. Null where one is
- * written as anything but a string (a module import, a variable).
+ * The `entrypoint` of each `worker` in Cloudflare's own config file: one, or one per mode. Not `plain` where one is
+ * written as anything but a string (a module import, a variable); the file an import names is still listed.
  */
-function cfEntries(ts: Compiler, text: string): string[] | null {
+function cfEntries(cwd: string, ts: Compiler, text: string): { entries: string[]; plain: boolean } {
   const tree = parsedSource(ts, CF_CONFIG, text);
-  if (!tree) return null;
+  if (!tree) return { entries: [], plain: false };
   const found: string[] = [];
   let plain = true;
   const named = (node: tsType.ObjectLiteralElementLike, name: string) => node.name !== undefined && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) && node.name.text === name;
@@ -105,13 +125,19 @@ function cfEntries(ts: Compiler, text: string): string[] | null {
       else {
         const entry = value.properties.find((property) => named(property, 'entrypoint'));
         if (entry && ts.isPropertyAssignment(entry) && ts.isStringLiteralLike(entry.initializer)) found.push(entry.initializer.text);
-        else if (entry) plain = false;
+        else if (entry) {
+          plain = false;
+          const value = ts.isPropertyAssignment(entry) ? entry.initializer : entry.name;
+          const from = value && ts.isIdentifier(value) ? importOf(ts, tree, value.text)?.from : undefined;
+          const file = from !== undefined && /^\.{1,2}\//.test(from) ? resolveSource(cwd, posix.normalize(from)) : null;
+          if (file !== null) found.push(file);
+        }
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(tree);
-  return plain ? found : null;
+  return { entries: found, plain };
 }
 
 /** Each environment's own `main`. */

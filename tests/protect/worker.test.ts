@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import { repairGuard } from '../../src/protect/install/repair.js';
 // Setting up an app parses its sources and loads the compiler: over 5 seconds on a busy machine.
 vi.setConfig({ testTimeout: 30_000 });
 
+const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
 const dirs: string[] = [];
 afterEach(() => {
   dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true }));
@@ -260,6 +262,81 @@ describe('protect on a Cloudflare Worker', () => {
     expect(runVerify(dir).wired).toBe(false);
     expect(repairGuard(dir, { install: false })).toMatchObject({ repaired: ['src/http/index.ts'], warnings: [] });
     expect(read(dir, 'src/http/index.ts')).toContain('import { protectFetch } from "../patchstack/guard";');
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  const PLAIN = 'export default { fetch: () => new Response("prod") };\n';
+  const config = (extra: object) => JSON.stringify({ main: 'src/index.ts', compatibility_date: '2026-01-01', compatibility_flags: ['nodejs_compat'], ...extra });
+  const protectedApp = (files: Record<string, string> = {}) => {
+    quiet();
+    const dir = project({ 'src/index.ts': HONO, ...files });
+    expect(runProtect(dir)).toMatchObject(wired);
+    return dir;
+  };
+  const guardCheck = (dir: string) => runVerify(dir).checks.find((check) => check.label.startsWith('guard imported'));
+  const BY_HAND = "import { protectFetch } from './patchstack/guard';\nexport default { fetch: protectFetch(() => new Response('prod')) };\n";
+
+  it.each([
+    ['an environment', { 'wrangler.jsonc': config({ env: { preview: { main: 'src/index.ts' }, production: { main: 'src/prod.ts' } } }) }],
+    ["Cloudflare's own config beside wrangler's", { 'cloudflare.config.ts': "export default { worker: { entrypoint: './src/index.ts' } };\n", 'wrangler.jsonc': config({ main: 'src/prod.ts' }) }],
+    ["an import in Cloudflare's own config", { 'cloudflare.config.ts': "import entry from './src/prod.ts';\nexport default { worker: { entrypoint: entry } };\n", 'wrangler.jsonc': '{}' }],
+  ])('is not wired while an entry named by %s is not, though the old one is', (_name, files) => {
+    const dir = protectedApp();
+    for (const [file, text] of Object.entries({ 'src/prod.ts': PLAIN, ...files })) put(dir, file, text);
+    expect(guardCheck(dir)).toMatchObject({ ok: false, label: 'guard imported and called in a server entry (not in src/prod.ts)' });
+    expect(runVerify(dir).wired).toBe(false);
+    expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [expect.stringContaining('not in src/prod.ts')] });
+    expect(runProtect(dir)).toMatchObject({ status: 'scaffolded', plan: expect.stringContaining('protectFetch') });
+    expect(spawnSync(process.execPath, [cli, 'protect'], { cwd: dir, encoding: 'utf8' }).status).toBe(1);
+    expect(read(dir, 'src/prod.ts')).toBe(PLAIN);
+    put(dir, 'src/prod.ts', BY_HAND);
+    expect(runVerify(dir).wired).toBe(true);
+    expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [] });
+  });
+
+  it.each([
+    ['on its own', PLAIN],
+    ['that uses a helper of the old one', "import { helper } from './index';\nexport default { fetch: () => new Response(helper) };\n"],
+    ['that names the guard in a comment of a file it imports', "import './note';\nexport default { fetch: () => new Response() };\n"],
+  ])('follows `main` to another file %s, with the old one still there', (_name, prod) => {
+    const dir = protectedApp({ 'src/index.ts': `${HONO}export const helper = 'x';\n`, 'src/note.ts': "// import { protectFetch } from './patchstack/guard'; protectFetch(x)\n" });
+    const old = read(dir, 'src/index.ts');
+    put(dir, 'src/prod.ts', prod);
+    put(dir, 'wrangler.jsonc', config({ main: 'src/prod.ts' }));
+    expect(runVerify(dir).wired).toBe(false);
+    expect(repairGuard(dir, { install: false })).toEqual({ repaired: ['src/prod.ts'], nextBuild: false, warnings: [] });
+    expect(read(dir, 'src/prod.ts')).toContain('patchstackWorker(');
+    expect(read(dir, 'src/index.ts')).toBe(old);
+    expect(runVerify(dir).wired).toBe(true);
+    expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [] });
+    expect(removeProtection(dir).manual).toEqual([]);
+    expect(read(dir, 'src/prod.ts')).toBe(prod);
+    expect(read(dir, 'src/index.ts')).toBe(`${HONO}export const helper = 'x';\n`);
+  });
+
+  it('warns where the new `main` cannot be wrapped', () => {
+    const dir = protectedApp({ 'src/prod.ts': 'export default class { fetch() { return new Response(); } }\n' });
+    put(dir, 'wrangler.jsonc', config({ main: 'src/prod.ts' }));
+    expect(runVerify(dir).wired).toBe(false);
+    expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [expect.stringContaining('not in src/prod.ts')] });
+  });
+
+  it.each([
+    ['in it', { 'src/prod.ts': BY_HAND }],
+    ['in the old entry it serves', { 'src/prod.ts': "import app from './index';\nexport default { fetch: (request) => app.fetch(request) };\n" }],
+    ['behind an alias', { 'src/prod.ts': "import app from '@/lib/app';\nexport default app;\n", 'src/lib/app.ts': BY_HAND.replace('./patchstack', '../patchstack'), 'tsconfig.json': '{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }' }],
+    ['behind an alias only the bundler knows', { 'src/prod.ts': "import app from '~lib';\nexport default app;\n", 'src/lib/app.ts': BY_HAND.replace('./patchstack', '../patchstack') }],
+    ['behind a re-export', { 'src/prod.ts': "export { default } from './lib/app.js';\n", 'src/lib/app.ts': BY_HAND.replace('./patchstack', '../patchstack') }],
+  ])('keeps a new `main` guarded by hand %s', (_name, files) => {
+    const dir = protectedApp(files);
+    put(dir, 'wrangler.jsonc', config({ main: 'src/prod.ts' }));
+    expect(runVerify(dir)).toMatchObject({ wired: true });
+    expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [] });
+  });
+
+  it('asks nothing of an entry that takes no requests', () => {
+    const dir = protectedApp({ 'src/cron.ts': 'export default { async scheduled() {} };\n' });
+    put(dir, 'wrangler.jsonc', config({ env: { cron: { main: 'src/cron.ts' } } }));
     expect(runVerify(dir).wired).toBe(true);
   });
 

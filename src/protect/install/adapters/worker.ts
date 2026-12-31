@@ -5,7 +5,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { ensureProjectDirectorySync, removeFileSync, writeProjectFileSync } from '../../../safe-file.js';
-import { genericDir, genericVerify, guardIsImported, scaffoldGeneric, workerEnvNote } from '../generic.js';
+import { genericDir, genericVerify, scaffoldGeneric, workerEnvNote, workerEntryGuarded } from '../generic.js';
 import { sourceCompiler } from '../syntax.js';
 import { missingRules } from '../seam.js';
 import { matchesGuardTemplate } from '../template-match.js';
@@ -25,9 +25,8 @@ function entryFile(cwd: string): string | null {
   const ts = sourceCompiler(cwd);
   const plain = ts ? unwrapWorker(ts, entry.file, source) : null;
   if (plain !== null && plain !== source) return entry.file;
-  const dir = genericDir(cwd);
-  // Asked also where the guard file is gone: the import is still the app's own wiring.
-  return /\bprotectFetch\b/.test(source) || ['ts', 'js', 'cjs'].some((ext) => guardIsImported(cwd, join(cwd, dir, `guard.${ext}`))) ? null : entry.file;
+  // The name alone also says so where the guard file is gone: the import is still the app's own wiring.
+  return /\bprotectFetch\b/.test(source) || workerEntryGuarded(cwd, entry.file) ? null : entry.file;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {
@@ -82,10 +81,9 @@ function verify(cwd: string): VerifyResult {
   return { wired: checks.every((check) => check.ok || check.optional), checks };
 }
 
-/** On removal: the entry without the wrapper, or what is left to the hand. */
-export function unwireWorker(cwd: string): { changed: string[]; manual: string[] } {
+/** On removal: the entry (or `file`, one the config named before) without the wrapper, or what is left to the hand. */
+export function unwireWorker(cwd: string, file = workerEntry(cwd)?.file): { changed: string[]; manual: string[] } {
   const ts = sourceCompiler(cwd);
-  const file = ts ? workerEntry(cwd)?.file : null;
   if (!ts || !file || !existsSync(join(cwd, file))) return { changed: [], manual: [] };
   const source = read(join(cwd, file));
   if (!source.includes(`function ${WORKER_WRAPPER}`) || source.includes('worker.fetch.bind(worker)')) return { changed: [], manual: [] };
