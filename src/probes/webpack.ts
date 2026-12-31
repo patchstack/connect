@@ -635,16 +635,18 @@ export function gatherProbeMap(server: string, records: string, project = proces
       if (unnamed.has(key)) missing.push(key);
     }
   }
-  if (Object.keys(modules).length > 0) {
-    const file = join(server, 'chunks', DEFAULT_MANIFEST);
-    mkdirSync(join(server, 'chunks'), { recursive: true });
-    writeFileSync(file, JSON.stringify({ version: 2, transform: TRANSFORM_VERSION, modules }));
-    const beside = [file];
-    const starter = starterSource([project], dirname(file), relative(dirname(file), project).split(sep).join('/') || '.');
-    if (starter !== null) {
-      beside.push(join(server, 'chunks', STARTER_FILE));
-      writeFileSync(beside[1]!, starter);
-    }
+  // Files `probes instrument` changed carry their own names, so they need no map, but the starter all the same.
+  if (keys.size > 0) {
+    const chunks = join(server, 'chunks');
+    const beside: string[] = [];
+    const write = (name: string, text: string) => {
+      mkdirSync(chunks, { recursive: true });
+      writeFileSync(join(chunks, name), text);
+      beside.push(join(chunks, name));
+    };
+    if (Object.keys(modules).length > 0) write(DEFAULT_MANIFEST, JSON.stringify({ version: 2, transform: TRANSFORM_VERSION, modules }));
+    const starter = starterSource([project], chunks, relative(chunks, project).split(sep).join('/') || '.');
+    if (starter !== null) write(STARTER_FILE, starter);
     // Turbopack traced each route's files while it compiled, before these existed: list them in every
     // route's trace, so standalone and traced output carry them.
     for (const trace of traces) {

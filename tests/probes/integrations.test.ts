@@ -850,6 +850,22 @@ describe('Turbopack production builds for Node', () => {
     }
   });
 
+  it('write the starter, and no map, for files `probes instrument` had changed, which carry their names', () => {
+    const { dir, remove } = scratchDir('turbopack-disk');
+    try {
+      const server = join(dir, '.next', 'server');
+      mkdirSync(join(server, 'chunks', 'ssr'), { recursive: true });
+      mkdirSync(join(server, 'app'), { recursive: true });
+      writeFileSync(join(server, 'chunks', 'ssr', 'a.js'), '__patchstack_probes.r("cccccccccc",1,"q@1:c.js:",0,["f"],"00000000")');
+      writeFileSync(join(server, 'app', 'page.js.nft.json'), JSON.stringify({ version: 1, files: [] }));
+      expect(gatherProbeMap(server, join(dir, 'records'), dir)).toEqual({ modules: 0, missing: [] });
+      expect(existsSync(join(server, 'chunks', 'patchstack-probes.json'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(server, 'app', 'page.js.nft.json'), 'utf8')).files).toEqual(['../chunks/patchstack-probes-start.cjs']);
+    } finally {
+      remove();
+    }
+  });
+
   it('keep the names a webpack build wrote into the map itself, and say nothing about them', () => {
     const { dir, remove } = scratchDir('webpack-gather');
     try {
