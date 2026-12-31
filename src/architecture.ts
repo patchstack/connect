@@ -5,7 +5,6 @@ import { detectDeploymentShapes } from './map/sources.js';
 import {
   CLIENT_BUNDLERS,
   clientOnlyBundle,
-  CONDITIONAL_SERVER_DEPENDENCIES,
   nextExportConfig,
   nodeHttpServerEntries,
   noSourceTakesRequests,
@@ -17,6 +16,7 @@ import {
   SSR_ADAPTERS,
   SSR_COMPANIONS,
   STATIC_GENERATORS,
+  svelteKitStatic,
 } from './map/surface.js';
 import { sourceCompiler } from './protect/install/syntax.js';
 
@@ -365,16 +365,10 @@ function readManifest(cwd: string): Manifest {
 }
 
 /** Server-framework dependencies present, each named. Any one of them means a request can arrive. */
-function serverDependencies(deps: Record<string, string>): string[] {
+function serverDependencies(cwd: string, deps: Record<string, string>): string[] {
   const found = SERVER_DEPENDENCIES.filter((dep) => deps[dep] !== undefined);
 
-  // Both-mode frameworks: only a server dependency when the project does not also install the
-  // dependency that makes it static.
-  for (const conditional of CONDITIONAL_SERVER_DEPENDENCIES) {
-    if (deps[conditional.dep] !== undefined && deps[conditional.staticWhen] === undefined) {
-      found.push(conditional.dep);
-    }
-  }
+  if (deps['@sveltejs/kit'] !== undefined && !svelteKitStatic(cwd, deps)) found.push('@sveltejs/kit');
 
   for (const companion of SSR_COMPANIONS) {
     if (deps[companion] !== undefined) found.push(companion);
@@ -445,7 +439,7 @@ export function serverSigns(cwd: string): string[] {
     const shapes = detectDeploymentShapes(cwd).filter((shape) =>
       !SEPARATE_RUNTIME_SHAPES.has(shape.shape) && (shape.evidence !== 'deployment-config' || RUNTIME_AMBIGUOUS_SHAPES.has(shape.shape)));
     return [
-      ...serverDependencies(deps).map((dep) => `server dependency: ${dep}`),
+      ...serverDependencies(cwd, deps).map((dep) => `server dependency: ${dep}`),
       ...shapes.map((shape) => `${shape.shape} (${shape.source})`),
       ...EDGE_RUNTIME_TOOLING.filter((dep) => deps[dep] !== undefined).map((dep) => `edge runtime tooling: ${dep}`),
       ...serverEntries(cwd, manifest).map((file) => `server entry: ${file}`),
@@ -466,14 +460,15 @@ export function noRequestEntry(cwd: string): boolean {
   return serverSigns(cwd).length === 0 && noSourceTakesRequests(cwd);
 }
 
-/** Next.js's and React Router's own packages: no server where the config builds without one. */
-const FRAMEWORK_PACKAGES = { nextjs: ['next'], 'react-router': ['@react-router/dev', '@react-router/node', '@react-router/serve'] };
+/** The packages of each framework that can build without a server. */
+const FRAMEWORK_PACKAGES = { nextjs: ['next'], sveltekit: ['@sveltejs/kit'], 'react-router': ['@react-router/dev', '@react-router/node', '@react-router/serve'] };
 
 /** The setting that makes this app's framework build files only, with no server in the output. Null: it serves. */
 export function buildsWithoutServer(cwd: string, framework: keyof typeof FRAMEWORK_PACKAGES): string | null {
   const manifest = readManifest(cwd);
   const deps = { ...manifest.dependencies, ...manifest.devDependencies };
   if (!FRAMEWORK_PACKAGES[framework].some((dep) => deps[dep] !== undefined)) return null;
+  if (framework === 'sveltekit') return svelteKitStatic(cwd, deps) ? '@sveltejs/adapter-static' : null;
   const ts = sourceCompiler(cwd) ?? undefined;
   return framework === 'nextjs' ? nextExportConfig(cwd, ts) : reactRouterSpaConfig(cwd, ts);
 }
@@ -497,7 +492,7 @@ export function classifyArchitecture(cwd: string): ArchitectureVerdict {
   const exported = buildsWithoutServer(cwd, 'nextjs');
   const spa = buildsWithoutServer(cwd, 'react-router');
   const unused = [...(exported === null ? [] : FRAMEWORK_PACKAGES.nextjs), ...(spa === null ? [] : FRAMEWORK_PACKAGES['react-router'])];
-  const servers = serverDependencies(deps).filter((dep) => !unused.includes(dep));
+  const servers = serverDependencies(cwd, deps).filter((dep) => !unused.includes(dep));
   const clientOnly = clientOnlyBundle(cwd);
   const statics = plainHtmlSite(cwd)
     ? [PLAIN_HTML_LABEL]

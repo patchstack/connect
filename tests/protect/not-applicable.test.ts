@@ -114,6 +114,22 @@ describe('a decisive static verdict precedes framework wiring', () => {
     expect(existsSync(path.join(cwd, 'src', 'hooks.server.ts'))).toBe(false);
   });
 
+  it.each([
+    ['', {}],
+    ['a server file around the build', { 'server.js': "import { createServer } from 'node:http';\nimport { handler } from './build/handler.js';\ncreateServer(handler).listen(3000);\n" }],
+    ['an unused server dependency', {}, { express: '^5.0.0' }],
+  ])('wires SvelteKit where the config chooses the adapter at build time %s', (_name, files, dependencies = {}) => {
+    writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({
+      name: 'site', type: 'module', dependencies,
+      devDependencies: { '@sveltejs/kit': '^2.0.0', '@sveltejs/adapter-static': '^3.0.0', '@sveltejs/adapter-node': '^5.0.0' },
+    }));
+    writeFileSync(path.join(cwd, 'svelte.config.js'), "import node from '@sveltejs/adapter-node';\nimport fixed from '@sveltejs/adapter-static';\nexport default { kit: { adapter: process.env.STATIC ? fixed() : node() } };\n");
+    for (const [file, text] of Object.entries(files)) writeFileSync(path.join(cwd, file), text);
+
+    expect(runProtect(cwd)).toMatchObject({ status: 'wired', adapter: 'sveltekit' });
+    expect(existsSync(path.join(cwd, 'src', 'hooks.server.ts'))).toBe(true);
+  });
+
   it('still wires SvelteKit once the static adapter is gone', () => {
     writeFileSync(
       path.join(cwd, 'package.json'),

@@ -40,6 +40,7 @@ describe('classifyArchitecture', () => {
 
   it.each([
     [{ next: '^16.0.0' }, 'next.config.ts', "const nextConfig: NextConfig = { output: 'export' };\nexport default nextConfig;", "Next.js with output: 'export' (next.config.ts)"],
+    [{ next: '^16.0.0' }, 'next.config.js', "const base = { trailingSlash: true };\nmodule.exports = { ...base, output: 'export', webpack: (config) => { config.output.hashFunction = 'sha256'; return config; } };", "Next.js with output: 'export' (next.config.js)"],
     [{ next: '^15.0.0' }, 'next.config.mjs', "import { withPatchstackProbes } from '@patchstack/connect/probes';\nexport default withPatchstackProbes({ output: 'export' });", "Next.js with output: 'export' (next.config.mjs)"],
     [{ '@react-router/node': '^7.0.0', '@react-router/serve': '^7.0.0' }, 'react-router.config.ts', 'export default { ssr: false } satisfies Config;', 'React Router with ssr: false (react-router.config.ts)'],
   ])('finds no request path in %o built without a server', (deps, file, config, label) => {
@@ -55,12 +56,42 @@ describe('classifyArchitecture', () => {
   it.each([
     ['next', 'next.config.mjs', "export default { output: process.env.STATIC ? 'export' : undefined };"],
     ['next', 'next.config.mjs', "export default { output: 'standalone' };"],
+    ['next', 'next.config.mjs', "const c = { output: 'export' };\nif (process.env.SERVER) delete c.output;\nexport default c;"],
+    ['next', 'next.config.mjs', "const c = { output: 'export' };\nif (process.env.SERVER) c.output = 'standalone';\nexport default c;"],
+    ['next', 'next.config.mjs', "const c = { output: 'export' };\nif (process.env.SERVER) c['output'] = undefined;\nexport default c;"],
+    ['next', 'next.config.mjs', "let c = { output: 'export' };\nif (process.env.SERVER) c = {};\nexport default c;"],
+    ['next', 'next.config.mjs', "export default { output: 'export', ...(process.env.SERVER ? { output: 'standalone' } : {}) };"],
+    ['next', 'next.config.mjs', "export default { output: 'export', output: process.env.OUTPUT };"],
+    ['next', 'next.config.mjs', "function st() { const c = { output: 'export' }; return c; }\nconst c = process.env.S ? st() : {};\nexport default c;"],
+    ['next', 'next.config.js', "module.exports = Object.assign({ output: 'export' }, { output: 'standalone' });"],
+    ['@react-router/node', 'react-router.config.ts', 'const c = { ssr: false };\nif (process.env.SERVER) c.ssr = true;\nexport default c;'],
     ['@react-router/node', 'react-router.config.ts', 'export default { ssr: true };'],
     ['@react-router/node', 'react-router.config.ts', "export default { ssr: process.env.SPA !== '1' }; // ssr: false"],
   ])('keeps a request path for %s where %s does not say there is no server: %s', (dep, file, config) => {
     manifest({ [dep]: '^16.0.0' });
     writeFileSync(path.join(cwd, file), config);
     expect(classifyArchitecture(cwd).requestPath).toBe('server');
+  });
+
+  describe('SvelteKit with the static adapter installed', () => {
+    const kit = (deps: Record<string, string> = {}) => manifest({}, { '@sveltejs/kit': '^2.0.0', '@sveltejs/adapter-static': '^3.0.0', ...deps });
+
+    it.each([
+      ['the config chooses between it and a server adapter', 'svelte.config.js', "import node from '@sveltejs/adapter-node';\nimport fixed from '@sveltejs/adapter-static';\nexport default { kit: { adapter: process.env.STATIC ? fixed() : node() } };"],
+      ['the config uses another adapter', 'svelte.config.js', "import adapter from 'svelte-adapter-bun'; // not '@sveltejs/adapter-static'\nexport default { kit: { adapter: adapter() } };"],
+      ['the config names none', 'svelte.config.js', "export { default } from './shared.js';"],
+      ['the Vite config names a server adapter', 'vite.config.ts', "import node from '@sveltejs/adapter-node';\nexport default { plugins: [sveltekit({ adapter: node() })] };"],
+    ])('has a request path where %s', (_name, file, config) => {
+      kit({ '@sveltejs/adapter-node': '^5.0.0' });
+      writeFileSync(path.join(cwd, file), config);
+      expect(classifyArchitecture(cwd).requestPath).toBe('server');
+    });
+
+    it('has none where the config uses it alone, whatever else is installed', () => {
+      kit({ '@sveltejs/adapter-auto': '^6.0.0' });
+      writeFileSync(path.join(cwd, 'svelte.config.js'), "// import adapter from '@sveltejs/adapter-auto';\nimport adapter from '@sveltejs/adapter-static';\nexport default { kit: { adapter: adapter() } };");
+      expect(classifyArchitecture(cwd).requestPath).toBe('none');
+    });
   });
 
   it('finds a request path from a server framework', () => {

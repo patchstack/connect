@@ -1,6 +1,7 @@
 // Adapter: SvelteKit. Wires the guard as a server hook (`src/hooks.server.ts` → `handle`).
 import { hasDependency } from '../util.js';
 import { wireSeam, verifySeam, type SeamSpec } from '../seam.js';
+import { buildsWithoutServer } from '../../../architecture.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 
 const SPEC: SeamSpec = {
@@ -14,7 +15,7 @@ const SPEC: SeamSpec = {
 
 function detect(cwd: string): boolean {
   // A static build runs its hooks at prerender time only; a server beside it is what needs the guard.
-  return hasDependency(cwd, '@sveltejs/kit') && !hasDependency(cwd, '@sveltejs/adapter-static');
+  return hasDependency(cwd, '@sveltejs/kit') && buildsWithoutServer(cwd, 'sveltekit') === null;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {
