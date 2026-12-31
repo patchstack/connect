@@ -236,7 +236,9 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     fetched = 0;
     const none = await start({}, join(app, 'apps', 'b'));
     expect(await none.get('42')).toBe('got 42');
-    expect(none.log).not.toContain('patchstack');
+    // It says so once, as the application may be meant to have some.
+    await none.until('no probe rules started: this server runs as package "b", and those set up here are for "a"');
+    expect(none.log).not.toContain('started without a guard');
     expect([fetched, credentials.size]).toEqual([0, 0]);
     // With a site of its own, it is that one.
     const own = READER.replace('rr_fedc', 'rr_abcd');
@@ -256,6 +258,22 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     rmSync(join(app, 'patchstack'), { recursive: true });
     served = bundle([block]);
     expect(await (await start()).get('42')).toBe('got 42');
+    expect(credentials.size).toBe(0);
+  }, 30_000);
+
+  it('start in a package of the project they were recorded for, and see its new site', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: READER } }));
+    write('server/package.json', '{"name":"server","private":true}');
+    write('server/server.js', SERVER);
+    instrument();
+    served = bundle([block]);
+    expect(await (await start({}, join(app, 'server'))).get('42')).toBe('403');
+    await stopChildren();
+    credentials.clear();
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE.replace('0b', '1c') }));
+    rmSync(join(app, 'patchstack'), { recursive: true });
+    expect(await (await start({}, join(app, 'server'))).get('42')).toBe('got 42');
     expect(credentials.size).toBe(0);
   }, 30_000);
 
@@ -456,10 +474,10 @@ describe('what the starter records', () => {
     for (const name of ['one', 'two', 'three']) write(`apps/${name}/package.json`, JSON.stringify({ name }));
     write('apps/two/dist/package.json', '{"type":"module"}');
     write('tool.js', '');
-    const at = (cwd: string, script: string, config: object = recorded) => {
-      const proc = { cwd: () => join(root, cwd), argv: ['node', join(root, script)], getBuiltinModule: process.getBuiltinModule };
-      write(script, '', root);
-      return (recordedApp(config, runningApp(proc), proc) as { dir: string } | null)?.dir ?? null;
+    const at = (cwd: string, script: string, config: { base: string } = recorded, more: object = {}) => {
+      const proc = { cwd: () => join(root, cwd), argv: ['node', join(root, script)], getBuiltinModule: process.getBuiltinModule, ...more };
+      if (!existsSync(join(root, script))) write(script, '', root);
+      return (recordedApp(config, runningApp(proc, config.base), proc) as { dir: string } | null)?.dir ?? null;
     };
     expect(at('app', 'app/apps/two/dist/server.js')).toBe('apps/two');
     expect(at('app/apps/one', 'app/node_modules/.bin/serve')).toBe('apps/one');
@@ -473,10 +491,28 @@ describe('what the starter records', () => {
     mkdirSync(join(root, 'bare'));
     expect(at('image', 'image/server.js', { ...one, base: join(root, 'image') })).toBe('apps/one');
     expect(at('other', 'other/server.js', { ...one, base: join(root, 'other') })).toBeNull();
-    expect(at('other', 'other/server.js', { base: join(root, 'other'), apps: [{ dir: '.', name: 'one', alone: true }] })).toBeNull();
-    // Without a package.json only a project with no workspace is known.
+    // Without a package.json only what was recorded for the project itself is known, whatever lies above.
     expect(at('bare', 'bare/server.js', { ...one, base: join(root, 'bare') })).toBeNull();
-    expect(at('bare', 'bare/server.js', { base: join(root, 'bare'), apps: [{ dir: '.', name: 'one', alone: true }] })).toBe('.');
+    const project = (base: string) => ({ base: join(root, base), apps: [{ dir: '.', name: 'one' }] });
+    expect(at('bare', 'bare/server.js', project('bare'))).toBe('.');
+    write('package.json', '{"name":"stray"}', root);
+    expect(at('bare', 'bare/server.js', project('bare'))).toBe('.');
+    rmSync(join(root, 'package.json'));
+    // The project holds its own packages (`server/`, a generated one in `dist/`, a workspace's), and a new name;
+    // the nearest recorded folder is the one.
+    expect(at('other', 'other/server.js', project('other'))).toBe('.');
+    expect(at('app', 'app/apps/three/server.js', project('app'))).toBe('.');
+    expect(at('app', 'app/apps/two/dist/server.js', { base: app, apps: [{ dir: '.', name: 'app' }, ...recorded.apps] })).toBe('apps/two');
+    expect(at('image', 'image/server.js', { base: join(root, 'image'), apps: [{ dir: '.', name: 'root' }, ...recorded.apps] })).toBe('apps/one');
+    // `node .`, and pm2 from another folder: a CommonJS script is the main module, an ES module is named.
+    expect(at('app/apps/one', 'app/apps/one')).toBe('apps/one');
+    const pm2 = 'tools/node_modules/pm2/lib/ProcessContainerFork.js';
+    const script = join(app, 'apps', 'two', 'dist', 'server.js');
+    expect(at('other', pm2)).toBeNull();
+    expect(at('other', pm2, recorded, { mainModule: { filename: script } })).toBe('apps/two');
+    expect(at('other', pm2, recorded, { env: { pm_exec_path: script } })).toBe('apps/two');
+    // A child process has the manager's environment, and a script of its own.
+    expect(at('other', 'other/server.js', recorded, { env: { pm_exec_path: script } })).toBeNull();
     // A bundle's own starter, whatever name its output has; not one another application holds.
     const output = { base: app, output: join(app, 'apps', 'one', 'dist'), apps: [{ dir: '.', name: 'one' }] };
     mkdirSync(output.output, { recursive: true });

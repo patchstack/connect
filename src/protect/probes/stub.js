@@ -135,7 +135,7 @@ export function startWith(at) {
     'n=["net.server.socket","http.server.request.start"];if(P.env.NODE_ENV=="test"){p.z={push:n.at};return}' +
     'n.forEach(function(h){c.subscribe(h,f)});' +
     'function f(m){try{if(!p.z.length)return;var s=m.server||m.socket.server,q=p.z,h=B("node:path"),i,d;if(!s||!(s.listenerCount("request")||s.listenerCount("upgrade")))return;p.z=[];' +
-    `if(!w++)["${DISK_STARTER}","${NEXT_STARTER}","${INSTALLED_STARTER}"].forEach(function(k){for(i=0,d="./";i<8;i++,d+="../")q.push(h.resolve(P.cwd(),d,k),h.resolve(P.argv[1]||"/","..",d,k))});` +
+    `if(!w++)["${DISK_STARTER}","${NEXT_STARTER}","${INSTALLED_STARTER}"].forEach(function(k){for(i=0,d="./";i<8;i++,d+="../")q.push(h.resolve(P.cwd(),d,k),h.resolve(P.argv[1]||"/",d,k),h.resolve(P.env.pm_exec_path||"/",d,k))});` +
     // The files of one node_modules all point at one starter: each path is tried once.
     'i={};q.forEach(function(d){if(p.z.push==n.at)return;try{if(d.call)d=d();d=h.resolve(/^file:/.test(d)?B("node:url").fileURLToPath(d):d);if(i[d])return;i[d]=1;' +
     'if(/start\.cjs$/.test(d)&&B("node:fs").existsSync(d)&&B("node:module").createRequire(d)(d).start()){' +

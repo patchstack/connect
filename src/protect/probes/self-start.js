@@ -63,22 +63,36 @@ const real = (proc, at) => {
 };
 
 /**
- * The application this process runs: `{ dir, name }` of the nearest package above the main script, or above
- * the working directory where the script is a tool in node_modules (`next start`) or in no package. Null
- * where there is none. A package.json that only says `type`, as build output has, marks no package.
+ * The application's main script: Node's own, or the one a process manager named where its launcher was
+ * started instead (pm2 loads a CommonJS script as the main module, an ES module by its path). Null for a
+ * tool in node_modules (`next start`), whose application is in the working directory.
  */
-export function runningApp(proc) {
+function mainScript(proc) {
+  const { argv, env } = proc;
+  const scripts = [argv?.[1], proc.mainModule?.filename, /[\\/]ProcessContainer\w*\.js$/.test(argv?.[1]) ? env?.pm_exec_path : undefined];
+  for (const script of scripts) {
+    if (typeof script !== 'string' || !proc.getBuiltinModule('node:path').isAbsolute(script)) continue;
+    const main = real(proc, script);
+    if (![script, main].some((at) => /[\\/]node_modules[\\/]/.test(at))) return main;
+  }
+  return null;
+}
+
+/**
+ * The application this process runs: `{ dir, name }` of the nearest package from the main script up, else
+ * from the working directory up. `base`, the folder of a node_modules, counts as one where it is reached
+ * first. Null where there is none. A package.json that only says `type`, as build output has, marks no package.
+ */
+export function runningApp(proc, base = null) {
   const path = proc.getBuiltinModule('node:path');
-  const script = proc.argv?.[1];
-  const main = typeof script === 'string' && path.isAbsolute(script) ? real(proc, script) : null;
-  const tool = main === null || [script, main].some((at) => /[\\/]node_modules[\\/]/.test(at));
-  for (const from of [...(tool ? [] : [path.dirname(main)]), real(proc, proc.cwd())]) {
-    for (let dir = from; ; dir = path.dirname(dir)) {
+  const top = base === null ? null : real(proc, base);
+  for (const from of [mainScript(proc), real(proc, proc.cwd())]) {
+    for (let dir = from; dir !== null; dir = dir === path.dirname(dir) ? null : path.dirname(dir)) {
       const found = readObject(proc, dir, 'package.json');
       if ((found !== null && Object.keys(found).some((key) => key !== 'type')) || readObject(proc, dir, '.patchstackrc.json') !== null) {
         return { dir, ...(typeof found?.name === 'string' ? { name: found.name } : {}) };
       }
-      if (dir === path.dirname(dir)) break;
+      if (dir === top) return { dir };
     }
   }
   return null;
@@ -107,33 +121,64 @@ function projectRules(proc, dir) {
 
 /**
  * What was recorded for `running`, the application this process runs (`runningApp`), else null: a hoisted or
- * copied node_modules must not lend one application another's site, so in doubt it is null.
+ * copied node_modules must not lend one application another's site.
  *
  * A bundle's starter (`output`, its folder) is that application's where the running package holds it. One in
- * node_modules is where the package has the recorded name, in the recorded folder or a copy of it.
+ * node_modules is where its folder is gone and the package has its name (a copied deployment), else where its
+ * folder holds the package, the nearest first: a project's own `server/` or `dist/` may be a package too.
  */
 export function recordedApp(config, running, proc) {
   const { apps, base, output } = config ?? {};
   if (!Array.isArray(apps) || apps.length === 0) return null;
   const path = proc.getBuiltinModule('node:path');
   if (typeof output === 'string') return running === null || inside(path, running.dir, real(proc, output)) ? apps[0] : null;
-  // No package.json was deployed: only a node_modules that never served another application says whose it is.
-  if (running === null) return apps.length === 1 && apps[0].alone === true ? apps[0] : null;
   const dirOf = (app) => real(proc, path.resolve(base, app.dir));
-  return apps.find((app) => app.name === running.name && dirOf(app) === running.dir)
-    ?? apps.find((app) => app.name !== undefined && app.name === running.name
-      && (inside(path, dirOf(app), running.dir) || !proc.getBuiltinModule('node:fs').existsSync(dirOf(app))))
+  const dir = running?.dir ?? real(proc, base);
+  return apps.find((app) => app.name !== undefined && app.name === running?.name && !proc.getBuiltinModule('node:fs').existsSync(dirOf(app)))
+    ?? apps.filter((app) => inside(path, dirOf(app), dir)).sort((a, b) => dirOf(b).length - dirOf(a).length)[0]
     ?? null;
+}
+
+/**
+ * The folders whose `.patchstackrc.json` speaks for the running application: its own, and, where something
+ * was recorded for it, those above it up to `base`, so a site the project changed since is seen.
+ */
+function configFolders(proc, running, recorded, base) {
+  const path = proc.getBuiltinModule('node:path');
+  const own = running?.dir ?? real(proc, proc.cwd());
+  const folders = [own];
+  if (recorded === null || typeof base !== 'string' || !inside(path, real(proc, base), own)) return folders;
+  while (folders.at(-1) !== real(proc, base)) folders.push(path.dirname(folders.at(-1)));
+  return folders;
+}
+
+/**
+ * Say once, where nothing has started by the time a guard would have, that rules recorded here belong to
+ * another package. It may well be right: an application that never had any.
+ */
+function noteOther(config, running) {
+  const state = startState();
+  const others = (config?.apps ?? []).filter((app) => app.siteUuid || app.rules).map((app) => `"${app.name ?? app.dir}"`);
+  if (others.length === 0 || state.noted) return;
+  state.noted = true;
+  setTimeout(() => {
+    if (Object.hasOwn(globalThis, STARTED) || Object.hasOwn(globalThis, ANNOUNCED) || state.loaded || state.ready || state.building > 0) return;
+    console.info(`[patchstack] no probe rules started: this server runs as ${running === null ? 'no package that was found' : `package "${running.name ?? running.dir}"`}, and those set up here are for ${others.join(', ')}. To set them up for this one too, run \`npx @patchstack/connect protect\` in its folder.`);
+  }, GUARD_WAIT_MS).unref?.();
 }
 
 /** The options a generated guard builds its protection with, and whether one is wired, or null where there is no source of probe rules. */
 function protectionOptions(config, proc) {
   const env = proc.env ?? {};
-  const running = runningApp(proc);
-  const dir = running?.dir ?? proc.cwd();
-  const project = readObject(proc, dir, '.patchstackrc.json') ?? {};
-  if (project.probes?.enabled === false) return null;
+  const base = typeof config?.base === 'string' ? config.base : null;
+  const running = runningApp(proc, base);
   const recorded = recordedApp(config, running, proc);
+  const folders = configFolders(proc, running, recorded, base);
+  const configs = folders.map((dir) => readObject(proc, dir, '.patchstackrc.json'));
+  if (configs.some((found) => found?.probes?.enabled === false)) return null;
+  const at = Math.max(configs.findIndex((found) => found?.siteUuid), 0);
+  const project = configs[at] ?? {};
+  const dir = folders[at];
   // The project's own site wins over one recorded before it changed, whose rules and credential go with it.
   const app = project.siteUuid && recorded?.siteUuid && project.siteUuid !== recorded.siteUuid ? null : recorded;
   const siteUuid = app?.siteUuid ?? project.siteUuid ?? env.PATCHSTACK_SITE_UUID;
@@ -144,7 +189,10 @@ function protectionOptions(config, proc) {
     : env.PATCHSTACK_WAF_TOKEN
       ? { token: env.PATCHSTACK_WAF_TOKEN }
       : rules?.probes?.length > 0 ? { rules } : null;
-  if (source === null) return null;
+  if (source === null) {
+    if (recorded === null) noteOther(config, running);
+    return null;
+  }
   const path = proc.getBuiltinModule('node:path');
   // The rules a guard here kept, read and kept up to date; without that folder none is made.
   const cacheDir = path.join(proc.cwd(), '.patchstack');
@@ -210,8 +258,8 @@ function begin(options) {
  * Start the probe rules, unless a guard runs them or this process serves nothing. `config` is what was
  * recorded when the code was instrumented: `{ base, output, apps: [{ dir, name, siteUuid, rules }] }`. Once per
  * process, whichever copy is loaded first. False where this copy knows no rules for this application, so
- * another may be asked; true where it is settled: started, or to stay off. Takes no HTTP server, so another seam than the snippet's can call it.
- * Never throws.
+ * another may be asked; true where it is settled: started, or to stay off. Takes no HTTP server, so another
+ * seam than the snippet's can call it. Never throws.
  */
 export function start(config = null) {
   return (answer ??= startOnce(config));

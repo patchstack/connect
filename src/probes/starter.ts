@@ -19,8 +19,6 @@ interface RecordedApp {
   dir: string;
   /** Its package's name: how a copy of it is known, and another application is not. */
   name?: string;
-  /** It is the project itself, with no workspace: no other application runs from its node_modules. */
-  alone?: true;
   siteUuid?: string;
   /**
    * One of its files holds or imports a guard that loads once the server already listens (`guardLoadsLate`). Not
@@ -89,7 +87,6 @@ export function recordedApps(dirs: readonly string[], base: string, credential =
     return {
       dir: relative(base, dir).split(sep).join('/') || '.',
       ...(typeof pkg?.name === 'string' ? { name: pkg.name } : {}),
-      ...(dir === resolve(base) && pkg !== null && !('workspaces' in pkg) && !existsSync(join(dir, 'pnpm-workspace.yaml')) ? { alone: true as const } : {}),
       ...(site.found === 'uuid' ? { siteUuid: site.uuid } : {}),
       ...(guardLoadsLate(dir) ? { guard: true as const } : {}),
       ...(rules ? { rules } : {}),
