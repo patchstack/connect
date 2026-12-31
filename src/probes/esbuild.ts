@@ -79,7 +79,8 @@ interface EsbuildResult {
 
 export interface EsbuildProbePlugin {
   name: string;
-  setup(build: EsbuildBuild): void;
+  /** esbuild's build, or Bun's: not typed here, so it fits either's own types. */
+  setup(build: unknown): void;
 }
 
 export interface EsbuildProbeOptions extends ProbeBuildOptions {
@@ -107,7 +108,8 @@ export function placeBanner(text: string, banner: string): string {
 export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): EsbuildProbePlugin {
   return {
     name: 'patchstack:probes',
-    setup(build) {
+    setup(given) {
+      const build = given as EsbuildBuild;
       const initial = build.initialOptions;
       // Bun.build takes esbuild plugins, with its own options: `target` instead of `platform`, and one
       // string for `banner`. Its `target` defaults to `browser`, as esbuild's `platform` does.
