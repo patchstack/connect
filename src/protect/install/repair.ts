@@ -140,7 +140,7 @@ function putBack(dir: string, before: State): GuardRepair {
   let after = before;
   if (before.broken.length > 0 || (before.add && connectedBefore(dir, before.adapter!))) {
     const guard = trackChanges(() => {
-      wireAdapters(dir, {});
+      wireAdapters(dir, { repair: true });
       after = look(dir);
       return after.broken.length === 0;
     });

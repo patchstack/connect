@@ -339,8 +339,8 @@ as they are, since reading the request would end that or fail the build: `dynami
 `nextUrl.pathname`, beside `generateStaticParams` or `revalidate`, in a static export, before Next.js 15 or
 with `cacheComponents`. The middleware screens their requests. Where only something the handler calls could tell (a helper that reads cookies), `protect` says the
 route may be static: `export const dynamic = "force-dynamic"` has it wired. Running `protect` again takes the
-wrapper of an earlier version off a file that says it is static (`force-static`, `error`, `generateStaticParams`,
-a static export), and off no other. The next build adds the guard to new routes too, or re-run `protect`. Unsupported handlers remain unchanged;
+wrapper of an earlier version off a file that says it is static (`force-static`, `error`, `generateStaticParams`),
+and off no other; in an app that became a static export, `protect --remove` takes out all of it. The next build adds the guard to new routes too, or re-run `protect`. Unsupported handlers remain unchanged;
 `protect --check` lists the gaps (marked `!`) instead of reporting complete route coverage. They do not
 fail the check: the middleware screens every request, and route-level response filtering is the extra
 coverage they miss.
@@ -809,6 +809,8 @@ written, and nothing is said, while all is well. An app that is already set up g
   that never had a guard, or had it taken out with `protect --remove`, is not touched. Nor is
   one that now builds without a server: a Next.js `output: 'export'`, React Router with `ssr: false`.
   Where our lines are still in it and can break that build, one line in the log says to run `protect --remove`.
+- **What still works is left alone.** Next.js route handlers that are static, or may be, get no guard. Where an earlier
+  version wrapped one that says it is static, `protect --check` names it and running `protect` again takes the wrapper off.
 - **The change is made where the build runs.** On your machine or in an app builder that is your source: commit
   it. On a hosting platform it is that deploy's own copy, repaired again on each deploy: run
   `npx @patchstack/connect protect` in the project once and commit the result.
@@ -816,7 +818,8 @@ written, and nothing is said, while all is well. An app that is already set up g
   cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a name of ours used for
   something else, a second server, a folder that cannot be written, a stack wired by hand such as Hono. A
   guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
-  `npx @patchstack/connect protect --check` for what to do.
+  `npx @patchstack/connect protect --check` for what to do. Until the guard is back, probe rules still apply where
+  the probes [start themselves](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md#without-a-guard-probes-that-start-themselves); request rules do not.
 - **In a workspace, each package is checked on its own.** The root's guard is not put into a package, unless
   `protect` found the root's app there; `"repairGuard": false` in that package leaves it alone.
 - **To switch it off,** as the log line says, take the guard out with `protect --remove`, or keep it and set `"repairGuard": false` in `.patchstackrc.json`, of the app or its workspace root.

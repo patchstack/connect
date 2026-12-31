@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { existsSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,9 @@ import { createProtection } from '../../src/protect/runtime.js';
  * to a route cannot apply its scope unless the seam passes the request, and a verification that searched
  * source text for a path turned green on a comment.
  */
+// The first check loads the TypeScript compiler: over 5 seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const dirs: string[] = [];
 
 afterEach(() => {

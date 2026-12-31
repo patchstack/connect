@@ -10,6 +10,8 @@ export interface WireOptions {
   demo?: boolean;
   /** Also add dormant probes to the app's build. The CLI turns this on unless `--no-probes`; off when unset. */
   probes?: boolean;
+  /** Set by the check of a build (`repair.ts`): what works, if in an earlier version's shape, is left to `protect`. */
+  repair?: boolean;
 }
 
 export interface WireResult {

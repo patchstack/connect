@@ -260,7 +260,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     const source = ts && !guardConflict ? mended(cwd, ts, file, text, mw.guard) : text;
     if (source.includes(ROUTE_MARKER)) {
       if (ts) ensureGuard();
-      const freed = ts && !guardConflict ? unwrapStaticNextRoute(ts, file, source, importFrom(file, mw.guard), marked, byDefault) : null;
+      const freed = ts && !guardConflict && !opts.repair ? unwrapStaticNextRoute(ts, file, source, importFrom(file, mw.guard), marked, byDefault) : null;
       if (freed) {
         writeProjectFileSync(cwd, join(cwd, file), freed);
         changed.push(file);

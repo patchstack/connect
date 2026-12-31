@@ -14,6 +14,9 @@ import { trackChanges, writeProjectFileSync } from '../../src/safe-file.js';
 // Every install and build checks that the guard `protect` connected still is, and puts it back. An app
 // builder rewrites a whole file, so that is how each test loses it.
 
+// Setting up an app parses its sources and loads the compiler: over 5 seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const cli = path.resolve(import.meta.dirname, '../../dist/cli.js');
 const dirs: string[] = [];
 afterEach(() => {
@@ -176,6 +179,31 @@ describe('a guard an app has lost is put back', () => {
     // One it cannot wrap is a known gap, listed by `protect --check`: no line in every build.
     put(dir, 'app/api/three/route.js', "export { GET } from '../two/route.js';\n");
     expect(build(dir).repaired).toEqual([]);
+  });
+
+  it('leaves Next.js route handlers that are static, or may be, as they are, also one an earlier version wrapped', () => {
+    quiet();
+    const dir = project({ ...STACKS.nextjs!.files, 'app/api/old/route.js': ROUTE });
+    runProtect(dir);
+    const wrapped = `export const dynamic = 'force-static';\n${read(dir, 'app/api/old/route.js')}`;
+    const plain = 'export const revalidate = 60;\nexport async function GET() {\n  return Response.json({ ok: true });\n}\n';
+    put(dir, 'app/api/old/route.js', wrapped);
+    const maybe = wrapped.replace("dynamic = 'force-static'", 'revalidate = 60');
+    put(dir, 'app/api/maybe/route.js', maybe);
+    put(dir, 'app/api/cached/route.js', plain);
+    put(dir, 'app/api/fixed/route.js', plain.replace('revalidate = 60', "dynamic = 'force-static'"));
+    const before = tree(dir);
+    expect(build(dir)).toEqual(NOTHING);
+    expect(tree(dir)).toEqual(before);
+    // Nor on the way, where something else is put back.
+    rmSync(path.join(dir, 'middleware.ts'));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['middleware.ts'] });
+    expect(read(dir, 'app/api/old/route.js')).toBe(wrapped);
+    expect(read(dir, 'app/api/maybe/route.js')).toBe(maybe);
+    expect(runVerify(dir)).toMatchObject({ wired: true, checks: expect.arrayContaining([expect.objectContaining({ label: 'static route handlers are left static', ok: false, optional: true })]) });
+    runProtect(dir);
+    expect(read(dir, 'app/api/old/route.js')).not.toContain('psProtection');
+    expect(read(dir, 'app/api/cached/route.js')).toBe(plain);
   });
 
   it('writes missing guard and rules files again', () => {
