@@ -79,14 +79,15 @@ const instrument = () => instrumentOnDisk(join(app, 'node_modules'), { include: 
 async function start(env: Record<string, string> = {}, dir = app, script = 'server.js') {
   const child = spawn(process.execPath, [script], { cwd: dir, env: environment(env), stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
-  const run = { log: '', get: (x: string, headers: Record<string, string> = {}) => request(port, x, headers), until: async (text: string) => {
-    for (let i = 0; i < 400 && !run.log.includes(text); i++) await new Promise((r) => setTimeout(r, 25));
-    expect(run.log).toContain(text);
+  const run = { log: '', get: (x: string, headers: Record<string, string> = {}) => request(port, x, headers), until: async (text: string | RegExp) => {
+    for (let i = 0; i < 400 && !(typeof text === 'string' ? run.log.includes(text) : text.test(run.log)); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(run.log).toMatch(text);
   } };
   child.stdout!.on('data', (chunk) => (run.log += chunk));
   child.stderr!.on('data', (chunk) => (run.log += chunk));
-  await run.until('port ');
-  const port = Number(/port (\d+)/.exec(run.log)![1]);
+  // Not the "support " of a warning Node may log first.
+  await run.until(/\bport \d+\n/);
+  const port = Number(/\bport (\d+)/.exec(run.log)![1]);
   return run;
 }
 
