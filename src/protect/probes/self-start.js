@@ -11,6 +11,7 @@
 import { createProtection, REQUEST_REFRESH, resolvePulseAuth } from '../runtime.js';
 import { bundledRulesReader } from '../rules/reader.js';
 import { probesSwitchedOff } from './core.js';
+import { entryRequests, holdEntryRequests } from './entry-requests.js';
 import { holdRequests, installNodeServerSeam } from './server-seam.js';
 import { SELF_STARTED, startState } from './start-state.js';
 
@@ -26,6 +27,8 @@ const ANNOUNCED = Symbol.for('@patchstack/connect.probesAnnounced');
 
 /** What this copy answered: a recorded copy starts itself as it loads, and the snippet asks again. */
 let answer = null;
+/** What was recorded in this copy: only its own first call has it. */
+let known = null;
 
 /** A build or a test run, which may well start a server: nothing starts there. */
 function notServing(proc) {
@@ -168,10 +171,11 @@ function noteOther(config, running) {
 }
 
 /** The options a generated guard builds its protection with, and whether one is wired, or null where there is no source of probe rules. */
-function protectionOptions(config, proc) {
+function protectionOptions(config, proc, asked) {
   const env = proc.env ?? {};
   const base = typeof config?.base === 'string' ? config.base : null;
-  const running = runningApp(proc, base);
+  // A Next.js entry that asks is of the build the starter was written for, whatever launched the process.
+  const running = asked && base !== null ? { dir: real(proc, base) } : runningApp(proc, base);
   const recorded = recordedApp(config, running, proc);
   const folders = configFolders(proc, running, recorded, base);
   const configs = folders.map((dir) => readObject(proc, dir, '.patchstackrc.json'));
@@ -230,12 +234,16 @@ function begin(options) {
     stopped = true;
     state.stop = null;
     holdRequests(null);
+    releaseEntries();
     Promise.resolve(protection?.stop()).catch(() => {});
   };
   state.stop = end;
   // Requests run as probe requests from the one that is arriving, which waits for the first rules.
   installNodeServerSeam();
-  holdRequests((sync) => (protection ? protection[REQUEST_REFRESH](sync) : first));
+  const hold = (request, context) => (protection ? protection[REQUEST_REFRESH](request, context) : first);
+  holdRequests(hold);
+  // And in a function whose host calls a Next.js entry itself, where no server sees the request.
+  const releaseEntries = holdEntryRequests(hold);
   const built = reachable(options).then((found) => (found === null ? null : createProtection(found))).then((made) => {
     if (made === null) return end();
     protection = made;
@@ -262,7 +270,14 @@ function begin(options) {
  * seam than the snippet's can call it. Never throws.
  */
 export function start(config = null) {
-  return (answer ??= startOnce(config));
+  // A Next.js entry asks once a guard had its time, and is of this build whatever launched the process:
+  // neither a wait for that guard nor a no that the snippet got before stands.
+  if (entryRequests()?.starting) {
+    startState().waiting?.();
+    answer ||= null;
+  }
+  known ??= config;
+  return (answer ??= startOnce(known));
 }
 
 function startOnce(config) {
@@ -270,21 +285,28 @@ function startOnce(config) {
     const proc = globalThis.process;
     if (typeof proc?.getBuiltinModule !== 'function' || Object.hasOwn(globalThis, STARTED) || Object.hasOwn(globalThis, ANNOUNCED)) return true;
     if (notServing(proc) || probesSwitchedOff() || readObject(proc, proc.cwd(), '.patchstackrc.json')?.probes?.enabled === false) return true;
-    const found = protectionOptions(config, proc);
+    // Set by the entry of a build (`next-entry.ts`) as it loads this: it gave a guard its time already.
+    const asked = Boolean(entryRequests()?.starting);
+    const found = protectionOptions(config, proc, asked);
     if (found === null) return false;
     const { guardExpected, ...options } = found;
     Object.defineProperty(globalThis, STARTED, { value: true, configurable: true });
     const state = startState();
+    let timer;
     const look = () => {
+      clearTimeout(timer);
+      state.waiting = null;
       if (state.ready) return;
       if (state.building > 0) wait();
       else begin(options);
     };
     const wait = () => {
-      setTimeout(look, GUARD_WAIT_MS).unref?.();
+      state.waiting = look;
+      timer = setTimeout(look, GUARD_WAIT_MS);
+      timer.unref?.();
     };
     // Next.js loads its guard once it already listens: one that is wired gets the time to come.
-    if (state.loaded || guardExpected) wait();
+    if (state.loaded || (guardExpected && !asked)) wait();
     else look();
     return true;
   } catch {

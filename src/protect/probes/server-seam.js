@@ -27,7 +27,6 @@ import { installProbeRuntime, PROBE_BLOCKED_CODE } from './runtime.js';
 import { refuseResponse, refuseUpgrade } from './refuse.js';
 import { followRequest, stopFollowing } from './request-steps.js';
 import { entryRequest, nodeRequest } from './entry-requests.js';
-import { SYNC_HEADER } from '../rules/request-refresh.js';
 
 const MARK = Symbol.for('@patchstack/connect.probeServerSeam');
 const BODY_EVENTS = new Set(['data', 'end', 'readable']);
@@ -81,7 +80,7 @@ function wrapServer(proto, seam) {
     if (!ps) return own.call(this, type, ...args);
     // Rules on their way (`holdRequests`): the request waits as it would in a guard's middleware, its body
     // unread. An upgrade does not: Node has taken its own error listener off that socket.
-    const hold = type === 'request' && typeof seam.hold === 'function' ? seam.hold(Boolean(req.headers?.[SYNC_HEADER])) : null;
+    const hold = type === 'request' && typeof seam.hold === 'function' ? seam.hold(req) : null;
     if (hold) {
       // On a tick of its own, so what a listener throws stays an uncaught exception, not a rejection.
       // A client that left meanwhile gets no handler: its `close` is past, and nothing would end the work.
@@ -118,7 +117,7 @@ function wrapServer(proto, seam) {
 }
 
 /**
- * Ask `hold(sync)` before each request, for probe rules with no guard in front of the app: a promise it
+ * Ask `hold(request)` before each request, for probe rules with no guard in front of the app: a promise it
  * gives holds the request until it settles; null lets it through. `null` ends it.
  */
 export function holdRequests(hold) {

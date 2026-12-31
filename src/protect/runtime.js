@@ -726,6 +726,13 @@ async function buildProtection(options) {
   // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
   let releaseEntries = null;
+  const beforeRequest = (request, context) => {
+    const linking = linkOnRequest();
+    const refresh = requestRefresher?.check(Boolean(request.headers?.[SYNC_HEADER]));
+    if (refresh?.wait) return refresh.promise;
+    if (refresh) hostWaitUntil(request, [context])?.(refresh.promise);
+    return linking;
+  };
   const installSeam = async () => {
     if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
       const runtime = await loadProbeRuntime().catch(() => null);
@@ -733,13 +740,8 @@ async function buildProtection(options) {
       runtime.installNodeServerSeam();
       // A hosted function runs a route no guard is wired into in a process of its own, frozen between
       // requests: only a request can bring its rules up to date there.
-      releaseEntries ??= runtime.holdEntryRequests((request, context) => {
-        const linking = linkOnRequest();
-        const refresh = requestRefresher?.check(Boolean(request.headers?.[SYNC_HEADER]));
-        if (refresh?.wait) return refresh.promise;
-        if (refresh) hostWaitUntil(request, [context])?.(refresh.promise);
-        return linking;
-      });
+      // Probe rules that started themselves hold requests on their own, before this is built (`self-start.js`).
+      if (options[SELF_STARTED] !== true) releaseEntries ??= runtime.holdEntryRequests(beforeRequest);
     }
   };
   await installSeam();
@@ -2831,12 +2833,7 @@ async function buildProtection(options) {
   });
   if (ruleSource.interrupted === true) requestRefresher.expire();
 
-  if (options[SELF_STARTED] === true) {
-    protection[REQUEST_REFRESH] = (sync) => {
-      const refresh = requestRefresher.check(sync);
-      return refresh?.wait ? refresh.promise : null;
-    };
-  }
+  if (options[SELF_STARTED] === true) protection[REQUEST_REFRESH] = beforeRequest;
 
   // Explicit triggers queue one follow-up tick. Requests instead share any active work, without
   // queuing another fetch for every visitor. Both paths use the same underlying single flight.

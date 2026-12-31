@@ -596,9 +596,17 @@ and `protect --check` say it too.
 - **It stays off** with `PATCHSTACK_PROBES=0` or `"probes": { "enabled": false }` (`protect --no-probes`), after
   `protect --remove-probes` or `probes restore`, under `NODE_ENV=test` and Node's, Vitest's and Jest's test
   runners, in a `build` or `test` package script, and in `next build`.
-- **It does not cover** Vercel, Netlify, AWS Lambda and other function hosts, whose launchers may call the
-  handler without a request on a Node HTTP server (connect the guard there), Cloudflare Workers and other edge
-  runtimes, Bun and Deno, HTTP/2 servers, code that runs before the first connection, and a bundle made from
+- **In a hosted function** (Vercel's and others whose launcher calls a compiled Next.js entry itself, so no request
+  reaches a Node HTTP server) the lines the build adds to each entry load the starter before the first request, which
+  waits for the rules two seconds at most. The starter is in every route's traced files. It needs
+  `withPatchstackProbes` and Next.js 15.4 or later, as the request seam there does. Where the app's `instrumentation`
+  file loads a guard, that guard runs inside the first request, and the starter leaves the rules to it. Where that guard
+  fails, probe rules start once a first request was served, or two seconds after it came, in each function's process. Where only a route
+  imports a guard, the starter does not wait, and the guard's own fetch comes on top.
+- **It does not cover** functions of anything but Next.js on Vercel, Netlify, AWS Lambda and other function hosts, whose
+  launchers may call the handler without a request on a Node HTTP server (connect the guard there), Next.js edge
+  functions, Cloudflare Workers and other edge runtimes, Bun and Deno, HTTP/2 servers, code that runs before the
+  first connection, and a bundle made from
   dependencies instrumented on disk without a Connect build plugin, where it is deployed without
   `node_modules`: add the plugin for your bundler. Instrumented ES modules on disk do not name the starter's path
   (`import.meta` breaks tools that turn them into CommonJS), so a file tracer finds it through any instrumented
@@ -697,9 +705,10 @@ compiled entry of a route, `handler(req, res)`, itself, and each function is a p
 own. So `withPatchstackProbes` adds a few lines to every Node entry of a production build
 (`.next/server/app/**`, `.next/server/pages/**`), with webpack and Turbopack, in the step Next.js runs
 after compiling (`compiler.runAfterProductionCompile`, chained after the config's own). They keep the
-request and its response in an `AsyncLocalStorage` around the handler and do nothing else, whatever the
-rules; where a probe rule matches and no probe request is open, the runtime makes one from them. A request
-that came through Node's HTTP server already has one, so `next start` and `server.js` are as before.
+request and its response in an `AsyncLocalStorage` around the handler, whatever the rules, and start the probe
+rules where no guard does (see "Without a guard" above). Where a probe rule matches and no probe request is
+open, the runtime makes one from them. A request that came through Node's HTTP server already has one, so
+`next start` and `server.js` are as before.
 
 - Route handlers (wrapped by the guard or not), pages and server components, Server Actions, Pages Router
   pages and API routes answer a block with 403, also when the rule arrives while a function's first

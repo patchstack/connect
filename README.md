@@ -1376,7 +1376,8 @@ Rules travel in the bundle field `probes`, separate from the rule contract, and 
 monitor mode.
 
 On a Node HTTP server, probe rules also work where the guard was never connected or got lost: the instrumented code starts
-them with the server (not in Vercel, Netlify or other hosted functions), and a guard takes over wherever one runs. Request rules still need the guard, so connect it:
+them with the server, and a guard takes over wherever one runs. In hosted functions (Vercel, Netlify and others) that
+holds for a Next.js 15.4+ app built with `withPatchstackProbes` only. Request rules still need the guard, so connect it:
 `probes verify` and `protect --check` say when it is missing. Live rules need `PATCHSTACK_API_KEY` where the app
 runs, or the read-only credential `setup` keeps in the guard's rules file.
 

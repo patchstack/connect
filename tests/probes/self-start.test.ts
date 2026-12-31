@@ -11,10 +11,12 @@ import { build } from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { formatProbeVerify, probeVerifyPassed, verifyProbes } from '../../src/probes/verify.js';
+import { wrapNextEntries } from '../../src/probes/next-entry.js';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
+import { gatherProbeMap } from '../../src/probes/webpack.js';
 import { ON_DISK_START } from '../../src/probes/webpack-loader.js';
 import { startSource } from '../../src/protect/probes/stub.js';
-import { recordedApps, startsHere } from '../../src/probes/starter.js';
+import { instrumentationGuard, recordedApps, startsHere } from '../../src/probes/starter.js';
 import { probeChecks } from '../../src/protect/install/probes.js';
 import { recordedApp, runningApp } from '../../src/protect/probes/self-start.js';
 import { repoRoot, scratchDir } from './helpers.js';
@@ -471,6 +473,117 @@ http.createServer((req, res) => exports.protection.then((guard) => guard.node()(
   }, 30_000);
 });
 
+// A hosted function calls a compiled entry's `handler(req, res, context)` itself: no server sees the request.
+describe.skipIf(!built)('probe rules with no guard, in a function that calls a Next.js entry', () => {
+  /** Calls the entry once for each step (`<x>`, or `wait` for two seconds on), and prints its answers. */
+  const LAUNCHER = `
+const { IncomingMessage, ServerResponse } = require('node:http'); const { Socket } = require('node:net');
+const { handler } = require(process.env.ENTRY);
+(async () => {
+  const answers = [];
+  for (const x of process.argv.slice(2)) {
+    if (x === 'wait') { await new Promise((resolve) => setTimeout(resolve, 2100)); continue; }
+    const req = Object.assign(new IncomingMessage(new Socket()), { url: '/api/a?x=' + x, method: 'GET', headers: { host: 'app.example' } });
+    const res = new ServerResponse(req); const at = Date.now();
+    let text; try { text = await handler(req, res, { waitUntil() {} }); } catch (error) { text = error.code; }
+    answers.push([res.statusCode, text, Date.now() - at]);
+  }
+  console.log(JSON.stringify(answers)); process.exit();
+})();`;
+  const BLOCKED = 'PATCHSTACK_PROBE_BLOCKED';
+
+  /** A build's output whose entry runs `instrumentation`'s code first, as Next.js does in the first request. */
+  function buildEntry(instrumentation = '') {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', JSON.stringify(bundle([])));
+    if (instrumentation) write('instrumentation.ts', "import './patchstack.next';");
+    instrument();
+    const server = join(app, '.next', 'server');
+    write('app/api/a/route.js', `const lib = require('lib'); let once; module.exports = { handler: async (req) => { await (once ??= (async () => { ${instrumentation} })().catch(() => {})); return lib.parse(new URL(req.url, 'http://x').searchParams.get('x')); } };`, server);
+    write('app/api/a/route.js.nft.json', '{"version":1,"files":[]}', server);
+    write('app-paths-manifest.json', '{"/api/a/route":"app/api/a/route.js"}', server);
+    // Turbopack takes in the files `probes instrument` changed, names and all: the loaders record none.
+    write('chunks/a.js', '__patchstack_probes.r("cccccccccc",1,"lib@1.0.0:index.js:",0,["f"],"00000000")', server);
+    gatherProbeMap(server, join(root, 'records'), app);
+    expect(wrapNextEntries(server, instrumentationGuard(app))).toBe(1);
+    write('runtime/launch.js', LAUNCHER, root);
+    return server;
+  }
+
+  /** Runs the launcher from a folder that is not the application's. */
+  async function call(steps: string[], env: Record<string, string> = {}): Promise<{ answers: [number, string, number][]; log: string }> {
+    const child = spawn(process.execPath, [join(root, 'runtime', 'launch.js'), ...steps], { cwd: root, env: environment({ PATCHSTACK_API_KEY: KEY, VERCEL: '1', ENTRY: join(app, '.next/server/app/api/a/route.js'), ...env }) });
+    children.push(child);
+    let log = '';
+    child.stdout.on('data', (chunk) => (log += chunk));
+    child.stderr.on('data', (chunk) => (log += chunk));
+    await new Promise((resolve) => child.once('close', resolve));
+    return { answers: JSON.parse(/^\[\[.*$/m.exec(log)?.[0] ?? '[]'), log };
+  }
+  const results = (answers: [number, string, number][]) => answers.map(([status, text]) => `${status} ${text}`);
+
+  it('come live before the first request, with one fetch, and the starter is in the traced files', async () => {
+    const server = buildEntry();
+    expect(JSON.parse(readFileSync(join(server, 'app/api/a/route.js.nft.json'), 'utf8')).files).toEqual(['../../../chunks/patchstack-probes-start.cjs']);
+    served = bundle([block]);
+    const { answers, log } = await call(['42', '41', '42']);
+    expect(results(answers)).toEqual([`403 ${BLOCKED}`, '200 got 41', `403 ${BLOCKED}`]);
+    expect(fetched).toBe(1);
+    expect(log).toContain(STARTED);
+    // Also where the launcher is a package of its own, with an HTTP server whose snippet asked first.
+    write('runtime/package.json', '{"name":"launcher","version":"1.0.0"}', root);
+    write('app/api/a/first.js', "require('../../../chunks/patchstack-probes-start.cjs'); module.exports = require('./route.js');", server);
+    expect(results((await call(['42'], { ENTRY: join(server, 'app/api/a/first.js') })).answers)).toEqual([`403 ${BLOCKED}`]);
+  }, 30_000);
+
+  it('hold the first request about two seconds where the API does not answer', async () => {
+    buildEntry();
+    served = bundle([]);
+    slow = 20_000;
+    const { answers } = await call(['42', '41']);
+    expect(results(answers)).toEqual(['200 got 42', '200 got 41']);
+    expect(answers[0]![2]).toBeLessThan(3_500);
+    expect(answers[1]![2]).toBeLessThan(500);
+  }, 30_000);
+
+  it('leave them to a guard that loads inside the first request: one fetch, and nothing started without it', async () => {
+    buildEntry(`await require(${JSON.stringify(join(app, 'guard.js'))}).protection;`);
+    served = bundle([block]);
+    const { answers, log } = await call(['42', 'wait', '42']);
+    expect(results(answers)).toEqual([`403 ${BLOCKED}`, `403 ${BLOCKED}`]);
+    expect(fetched).toBe(1);
+    expect(log).not.toContain(STARTED);
+  }, 30_000);
+
+  it('start with the next request where the guard the build had does not load', async () => {
+    buildEntry("require('./gone.js');");
+    served = bundle([block]);
+    expect(results((await call(['42', '42'])).answers)).toEqual(['200 got 42', `403 ${BLOCKED}`]);
+    expect(fetched).toBe(1);
+    // Also where the platform's own HTTP server had a starter, the one in node_modules, wait for that guard first.
+    write('app/api/a/first.js', "require('../../../../../node_modules/.patchstack-probes/start.cjs'); module.exports = require('./route.js');", join(app, '.next', 'server'));
+    expect(results((await call(['42', '42'], { ENTRY: join(app, '.next/server/app/api/a/first.js') })).answers)).toEqual(['200 got 42', `403 ${BLOCKED}`]);
+    expect(fetched).toBe(2);
+  }, 30_000);
+
+  it('stay silent while Next.js builds and prerenders', async () => {
+    buildEntry();
+    served = bundle([block]);
+    const { answers, log } = await call(['42'], { NEXT_PHASE: 'phase-production-build' });
+    expect([results(answers), fetched]).toEqual([['200 got 42'], 0]);
+    expect(log).not.toContain('[patchstack]');
+  }, 30_000);
+
+  it('expect a guard only where the instrumentation file loads one', () => {
+    write('app/api/a/route.ts', "import { getPatchstackProtection } from '../../../patchstack.next';");
+    expect(instrumentationGuard(app)).toBe(false);
+    write('src/instrumentation.ts', "// import './patchstack.next';");
+    expect(instrumentationGuard(app)).toBe(false);
+    write('src/instrumentation.ts', 'export async function register() { (await import("../patchstack.next")).getPatchstackProtection(); }');
+    expect(instrumentationGuard(app)).toBe(true);
+  });
+});
+
 describe('what the starter records', () => {
   it('holds the site and the probe rules, and no credential but the read-only one', () => {
     write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
@@ -612,7 +725,7 @@ describe.skipIf(!built)('probes verify', () => {
   it('says that probe rules apply without a guard, and request rules do not', () => {
     instrument();
     const report = verifyProbes(app);
-    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not; set up for "app", and off in any other package');
+    expect(formatProbeVerify(report).join('\n')).toContain('no Patchstack guard found here: the probes start themselves with a Node HTTP server (in hosted functions, only with Next.js 15.4 or later): probe rules active there, request rules not; set up for "app", and off in any other package');
     // A guard nothing imports still fails, with what holds meanwhile.
     write('patchstack/guard.js', "import { createProtection } from '@patchstack/connect/protect';");
     const dropped = verifyProbes(app);

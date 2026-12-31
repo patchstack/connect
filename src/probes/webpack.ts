@@ -33,7 +33,7 @@ import { bannerSource, REGISTRY, REGISTRY_VERSION, STARTER_FILE, startWith, STUB
 import { defaultCacheDir } from './plan-cache.js';
 import { writeWhole } from './write-whole.js';
 import { wrapNextEntries } from './next-entry.js';
-import { starterSource } from './starter.js';
+import { instrumentationGuard, starterSource } from './starter.js';
 import { TRANSFORM_VERSION } from './transform.js';
 import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, EDGE_RUNTIME_CONDITIONS, ProbeBuildSession, advisoryListFor, edgeAllDependencies, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { writeAdvisoryStamp } from './advisory-list.js';
@@ -578,16 +578,16 @@ function afterCompile(previous: AfterCompile | undefined, records: string | unde
   return async (context) => {
     if (typeof previous === 'function') await previous(context);
     const dist = isAbsolute(context.distDir) ? context.distDir : resolve(context.projectDir, context.distDir);
-    wrapNextEntries(join(dist, 'server'));
     if (records !== undefined) gatherProbeMap(join(dist, 'server'), records, context.projectDir);
+    wrapNextEntries(join(dist, 'server'), instrumentationGuard(context.projectDir));
   };
 }
 
 /**
  * Write `<server>/chunks/patchstack-probes.json` from the records of the modules a Turbopack build
  * emitted: the keys come from the registrations in its output, so records left by earlier builds are
- * not carried. The starter for `project` goes beside it (`starter.ts`). A module registered without names whose record is missing is reported: its probes would
- * have no names, so no rule could target them.
+ * not carried. The starter for `project` goes beside it (`starter.ts`). A module registered without names
+ * whose record is missing is reported: its probes would have no names, so no rule could target them.
  */
 export function gatherProbeMap(server: string, records: string, project = process.cwd()): { modules: number; missing: string[] } {
   const keys = new Set<string>();

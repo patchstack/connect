@@ -7,14 +7,14 @@ const STATE = Symbol.for('@patchstack/connect.probeStart');
 export const SELF_STARTED = Symbol.for('@patchstack/connect.selfStarted');
 
 /**
- * `{ loaded, building, ready, stop }`: whether a generated guard's module has loaded, how many protections
+ * `{ loaded, building, ready, stop, waiting }`: whether a generated guard's module has loaded, how many protections
  * are being built, whether one was, and what ends the probe rules that started themselves (null where none
- * did). A state of its own where the global scope takes no new property.
+ * did); `waiting` ends a starter's wait for a guard. A state of its own where the global scope takes no new property.
  */
 export function startState() {
   const g = globalThis;
   if (Object.hasOwn(g, STATE)) return g[STATE];
-  const state = { loaded: false, building: 0, ready: false, stop: null };
+  const state = { loaded: false, building: 0, ready: false, stop: null, waiting: null };
   try {
     Object.defineProperty(g, STATE, { value: state, configurable: true });
   } catch {

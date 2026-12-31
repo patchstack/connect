@@ -620,7 +620,7 @@ describe('protect --probes', () => {
       ['the build or install adds dormant probes', false],
       ['node_modules carries probes now', true],
       // No guard is wired: said, as request rules need it.
-      ['no source file imports the guard: the probes start themselves with a Node HTTP server, not in hosted functions (probe rules active there, request rules not)', true],
+      ['no source file imports the guard: the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)', true],
       ['a TypeScript compiler the probe transform can use', true],
     ]);
     wireProbes(bare, 'express');

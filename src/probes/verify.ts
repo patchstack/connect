@@ -92,7 +92,7 @@ const SOURCE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 const DECLARATION_FILE = /\.d\.[cm]?ts$/;
 const IN_NODE_MODULES = /(?:^|[\\/])node_modules[\\/]/;
 /** Said where no guard runs, but the probes start their own rules. */
-const STARTS_ITSELF = 'the probes start themselves with a Node HTTP server (not in hosted functions): probe rules active there, request rules not';
+const STARTS_ITSELF = 'the probes start themselves with a Node HTTP server (in hosted functions, only with Next.js 15.4 or later): probe rules active there, request rules not';
 /** The same, for the packages the starter is set up for: it stays off for any other. */
 const startsItself = (apps: string[] | null): string =>
   apps === null ? STARTS_ITSELF

@@ -1493,7 +1493,7 @@ function yarnClassic(cwd: string): boolean {
   }
 }
 
-const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, not in hosted functions (probe rules active there, request rules not)';
+const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)';
 
 /** The line where no guard runs: whether the probes start themselves for the application in `cwd`, as far as its starter says. */
 function noGuardCheck(cwd: string): ProbeCheck {

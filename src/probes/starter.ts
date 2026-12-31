@@ -10,6 +10,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findRulesFile, ruleBundleOf } from '../build-stamp.js';
 import { someSourceFile } from '../protect/install/source-files.js';
+import { stripComments } from '../protect/install/source-scope.js';
 import { findSiteUuidUp } from '../protect/install/util.js';
 import { DISK_STARTER } from '../protect/probes/stub.js';
 import { bundledRulesReader } from '../protect/rules/reader.js';
@@ -45,6 +46,21 @@ export function guardWired(dir: string): boolean {
 /** Whether that guard loads once the server already listens: Next.js's, and one in a Nuxt or Astro middleware file. */
 function guardLoadsLate(dir: string): boolean {
   return someSourceFile(dir, (path, code) => code !== null && (NEXT_GUARD_IMPORT.test(code) || (/[\\/]middleware[.\\/]/.test(relative(dirname(dir), path)) && CONNECT_IMPORT.test(code)))) === true;
+}
+
+/**
+ * Whether the application's `instrumentation` file (in its folder or `src`) loads its guard, which Next.js runs
+ * inside the first request to any entry. A guard only a route or the proxy file imports is in no other function.
+ */
+export function instrumentationGuard(dir: string): boolean {
+  return ['.', 'src'].some((folder) => ['', '.node', '-node'].some((kind) => ['ts', 'js', 'mts', 'mjs', 'tsx', 'jsx'].some((extension) => {
+    try {
+      const code = stripComments(readFileSync(join(dir, folder, `instrumentation${kind}.${extension}`), 'utf8'));
+      return NEXT_GUARD_IMPORT.test(code) || CONNECT_IMPORT.test(code);
+    } catch {
+      return false;
+    }
+  })));
 }
 
 /** The probe rules in the guard's rules file, which can outlast the guard, and what applies to them; nothing else of it. */
