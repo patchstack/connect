@@ -340,12 +340,7 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
   if (!request || !scope || !fn.body || !ts.isBlock(fn.body) || fn.asteriskToken || fn.type) return null;
   const edits = [...scope.edits, ...requestParameter(fn, file)];
   const isAsync = fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword);
-  if (!isAsync) {
-    const start = ts.isFunctionDeclaration(fn)
-      ? fn.getChildren(sf).find(n => n.kind === ts.SyntaxKind.FunctionKeyword)!.getStart(sf)
-      : fn.getStart(sf);
-    edits.push({ start, end: start, text: 'async ' });
-  }
+  if (!isAsync) edits.push(asyncEdit(ts, sf, fn));
   // What the composition changed that its removal cannot read back from the code: recorded on the marker line.
   const restore = {
     ...(isAsync ? {} : { async: false }),
@@ -374,6 +369,58 @@ export function composeNextMiddleware(ts: Compiler, file: string, source: string
   return apply(source, edits);
 }
 
+/** Makes a function that is not `async` one. */
+function asyncEdit(ts: Compiler, sf: tsType.SourceFile, fn: tsType.FunctionLikeDeclaration): Edit {
+  const start = ts.isFunctionDeclaration(fn)
+    ? fn.getChildren(sf).find(n => n.kind === ts.SyntaxKind.FunctionKeyword)!.getStart(sf)
+    : fn.getStart(sf);
+  return { start, end: start, text: 'async ' };
+}
+
+/** `Response`, `NextResponse<…>`, or a union of them: what a wired handler returns besides is a `Response`. */
+function responseType(ts: Compiler, type: tsType.TypeNode): boolean {
+  if (ts.isParenthesizedTypeNode(type)) return responseType(ts, type.type);
+  if (ts.isUnionTypeNode(type)) return type.types.every(t => responseType(ts, t));
+  return ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)
+    && (type.typeName.text === 'NextResponse' || (type.typeName.text === 'Response' && !type.typeArguments));
+}
+
+/**
+ * The return type a wired handler has in place of the one written, which stays in it, so a type only it
+ * uses is still used. Null for a type that may stand for anything but a response.
+ */
+function wiredReturnType(ts: Compiler, sf: tsType.SourceFile, type: tsType.TypeNode, isAsync: boolean): string | null {
+  const promised = ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName) && type.typeName.text === 'Promise';
+  if (!promised && isAsync) return null;
+  const inner = promised ? (type.typeArguments?.length === 1 ? type.typeArguments[0]! : null) : type;
+  return inner && responseType(ts, inner) ? `Promise<Response | (${inner.getText(sf)})>` : null;
+}
+
+/** How often `name` stands in the file as an identifier. */
+function mentions(ts: Compiler, sf: tsType.SourceFile, name: string): number {
+  let count = 0;
+  const visit = (node: tsType.Node): void => {
+    if (ts.isIdentifier(node) && node.text === name) count++;
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return count;
+}
+
+/** Whether the file has a `Response` of its own (an import, a type) in place of the platform's. */
+function ownResponse(ts: Compiler, sf: tsType.SourceFile): boolean {
+  let own = false;
+  const visit = (node: tsType.Node): void => {
+    const name = (node as { name?: tsType.Node }).name;
+    if (name && ts.isIdentifier(name) && name.text === 'Response'
+        && (ts.isImportSpecifier(node) || ts.isImportClause(node) || ts.isTypeAliasDeclaration(node)
+          || ts.isInterfaceDeclaration(node) || ts.isClassDeclaration(node) || ts.isTypeParameterDeclaration(node))) own = true;
+    if (!own) ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return own;
+}
+
 /** Keep exported handlers and their input/sink expressions in place for source mapping. */
 export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true): string | null {
   const sf = parse(ts, file, source);
@@ -385,8 +432,17 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
   const edits: Edit[] = [];
   for (const fn of found) {
     const request = requestName(ts, fn);
-    if (!request || !fn.body || !ts.isBlock(fn.body) || fn.asteriskToken || fn.type
-        || !fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return null;
+    if (!request || !fn.body || !ts.isBlock(fn.body) || fn.asteriskToken) return null;
+    const isAsync = fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) === true;
+    if (!isAsync || fn.type) {
+      // The return type changes: code in the file that uses the handler, or a type written on its variable,
+      // is made for the one it has.
+      const declared = ts.isFunctionDeclaration(fn) ? fn : fn.parent as tsType.VariableDeclaration;
+      if (mentions(ts, sf, declared.name!.getText(sf)) > 1 || (ts.isVariableDeclaration(declared) && declared.type)) return null;
+    }
+    // `Promise<Response>` already says what a wired handler returns.
+    const type = fn.type && compact(fn.type.getText(sf)) !== 'Promise<Response>' ? wiredReturnType(ts, sf, fn.type, isAsync) : undefined;
+    if (type === null || (fn.type && ownResponse(ts, sf))) return null;
     const returns: tsType.ReturnStatement[] = [];
     const visit = (node: tsType.Node) => {
       if (ts.isFunctionLike(node)) return;
@@ -401,7 +457,12 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
         text: `screenPatchstackResponse((${expr.getText(sf)}), ${request}, psProtection)` });
     }
     edits.push(...requestParameter(fn, file));
-    edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, ROUTE_MARKER, marked) + PROBE_OPEN });
+    if (!isAsync) edits.push(asyncEdit(ts, sf, fn));
+    if (type !== undefined) edits.push({ start: fn.type!.getStart(sf), end: fn.type!.end, text: type });
+    // What the removal cannot read back from the code, as for middleware.
+    const restore = { ...(isAsync ? {} : { async: false }), ...(type === undefined ? {} : { type: fn.type!.getText(sf) }) };
+    const marker = Object.keys(restore).length ? `${ROUTE_MARKER} restore=${JSON.stringify(restore)}` : ROUTE_MARKER;
+    edits.push({ start: fn.body.getStart(sf) + 1, end: fn.body.getStart(sf) + 1, text: prelude(request, marker, marked) + PROBE_OPEN });
     edits.push({ start: fn.body.end - 1, end: fn.body.end - 1, text: probeClose(request) });
   }
   const position = importPosition(ts, sf);
@@ -475,7 +536,7 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
   // The managed prelude, the probe-request wrapper and the fall-through return, per handler.
   const edits: Edit[] = [];
   // Keyed by the handler's place among the file's handlers: the edits below move every later one.
-  const restores: Array<{ fn: number; async?: boolean; matcher?: string }> = [];
+  const restores: Array<{ fn: number; async?: boolean; matcher?: string; type?: string }> = [];
   for (const [index, fn] of handlers(ts, sf, names).entries()) {
     const body = fn.body;
     if (!body || !ts.isBlock(body)) continue;
@@ -485,7 +546,7 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
     if (!head) continue;
     const info = /^ restore=(.*)$/.exec(head[1]!);
     if (head[1] && !info) return null;
-    let restore: { async?: boolean; matcher?: string } = {};
+    let restore: { async?: boolean; matcher?: string; type?: string } = {};
     try { if (info) restore = JSON.parse(info[1]!); } catch { return null; }
     restores.push({ fn: index, ...restore });
     inner = inner.slice(head[0].length);
@@ -540,6 +601,13 @@ export function unwireNextSource(ts: Compiler, file: string, source: string, rou
     if (restore.async === false && !awaits(ts, fn)) {
       const keyword = fn.modifiers?.find((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
       if (keyword) last.push({ start: keyword.getStart(sf), end: keyword.end + 1, text: '' });
+    }
+    if (typeof restore.type === 'string') {
+      const inner = /^Promise<Response \| \(([^]*)\)>$/.exec(fn.type?.getText(sf) ?? '')?.[1];
+      // Changed since: the type is the app's now.
+      if (!fn.type || inner === undefined || ![compact(inner), compact(`Promise<${inner}>`)].includes(compact(restore.type))) return null;
+      const promised = /^Promise\s*</.test(restore.type);
+      last.push({ start: fn.type.getStart(sf), end: fn.type.end, text: restore.async === false && awaits(ts, fn) && !promised ? `Promise<${restore.type}>` : restore.type });
     }
     if (typeof restore.matcher === 'string') {
       const config = sf.statements.filter((s) => ts.isVariableStatement(s) && exported(ts, s))
