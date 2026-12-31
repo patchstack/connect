@@ -1,6 +1,6 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { realpathSync } from 'node:fs';
@@ -636,13 +636,33 @@ describe('Turbopack production builds for Node', () => {
     // The config's own step still runs, before the probe map is written.
     const { dir, remove } = scratchDir('turbopack-after');
     try {
+      const entry = join(dir, 'out', 'server', 'app', 'route.js');
+      mkdirSync(dirname(entry), { recursive: true });
+      writeFileSync(join(dir, 'out', 'server', 'app-paths-manifest.json'), JSON.stringify({ '/route': 'app/route.js' }));
+      writeFileSync(entry, 'module.exports = {};');
+      writeFileSync(`${entry}.nft.json`, '{}');
       await wrapped.compiler.runAfterProductionCompile({ distDir: join(dir, 'out'), projectDir: dir });
       expect(seen).toHaveLength(1);
+      expect(readFileSync(entry, 'utf8')).toContain('@patchstack/connect.nextRequests');
     } finally {
       remove();
     }
+    // A build with a NODE_ENV of the app's own has the step too, where the installed Next.js knows it.
+    process.env.NODE_ENV = 'staging';
+    const { dir: project, remove: removeProject } = scratchDir('next-schema');
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(project);
+    try {
+      mkdirSync(join(project, 'node_modules', 'next', 'dist', 'server'), { recursive: true });
+      writeFileSync(join(project, 'node_modules', 'next', 'package.json'), '{"name":"next","version":"16.0.0"}');
+      writeFileSync(join(project, 'node_modules', 'next', 'dist', 'server', 'config-schema.js'), 'runAfterProductionCompile');
+      expect(withPatchstackProbes({}, { turbopack: true })).toHaveProperty('compiler.runAfterProductionCompile');
+    } finally {
+      cwd.mockRestore();
+      removeProject();
+    }
     // Outside a production build (`next dev`) each module carries both, as before.
     process.env.NODE_ENV = 'development';
+    delete process.env.NEXT_PHASE;
     const dev = withPatchstackProbes({}, { turbopack: true }) as any;
     expect(dev.turbopack.rules['*.js'][0].loaders[0].options).toMatchObject({ target: 'node', standalone: true });
     expect(dev).not.toHaveProperty('compiler');

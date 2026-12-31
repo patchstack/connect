@@ -704,10 +704,21 @@ export async function createProtection(options = {}) {
   // On Node, every request and upgrade the process's HTTP servers receive runs as a probe request, from
   // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
+  let releaseEntries = null;
   const installSeam = async () => {
     if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
       const runtime = await loadProbeRuntime().catch(() => null);
-      if (runtime && !refreshStopped) runtime.installNodeServerSeam();
+      if (!runtime || refreshStopped) return;
+      runtime.installNodeServerSeam();
+      // A hosted function runs a route no guard is wired into in a process of its own, frozen between
+      // requests: only a request can bring its rules up to date there.
+      releaseEntries ??= runtime.holdEntryRequests((request, context) => {
+        const linking = linkOnRequest();
+        const refresh = requestRefresher?.check(Boolean(request.headers?.[SYNC_HEADER]));
+        if (refresh?.wait) return refresh.promise;
+        if (refresh) hostWaitUntil(request, [context])?.(refresh.promise);
+        return linking;
+      });
     }
   };
   await installSeam();
@@ -2842,6 +2853,7 @@ export async function createProtection(options = {}) {
     const egressLeaving = protection.uninstallEgress?.();
     // This protection's probe rules leave the runtime; other protections keep theirs.
     probes?.detach();
+    releaseEntries?.();
     // Both reporters, because the promise says every buffer this reaches is finished with. Waiting only
     // for one would resolve while the other still had records outstanding — and resolve immediately in a
     // configuration where the one being waited for was never built.

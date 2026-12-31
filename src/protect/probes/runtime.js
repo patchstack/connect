@@ -25,6 +25,7 @@ import { probesSwitchedOffByEnvironment } from './switch.js';
 import { instrumentedCodePresent, isProbeCanary, isProxyValue, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff } from './core.js';
 import { PROVIDED_RUNTIME } from './stub.js';
 import { activationHeader, describeProbeEvent } from './state.js';
+import { entryRequest, nodeRequest } from './entry-requests.js';
 
 export { instrumentedCodePresent, PROBE_BLOCKED_CODE, PROBE_MAP_FILE, ProbeBlockedError, probesSwitchedOff };
 
@@ -1152,10 +1153,49 @@ export function installProbeRuntime() {
   let hitKeyLists = null;
   const currentFrame = () => {
     try {
-      return state.context?.getStore() ?? null;
+      return state.context?.getStore() ?? entryFrame();
     } catch {
       return null;
     }
+  };
+
+  /** A probe request, not yet running. `entry` is the resource it begins in (see `throwReaches`). */
+  const newFrame = (request, entry) => {
+    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, signal: _signal, ...described } = request ?? {};
+    // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
+    // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
+    // peer }` so a request whose rules never compare with its host costs nothing.
+    const ownTrust = request !== null && typeof request === 'object' && Object.prototype.hasOwnProperty.call(request, 'trustProxy') ? trustProxy : undefined;
+    const hostSource = typeof host === 'function' ? host : { host, forwardedHost, trustProxy: ownTrust };
+    const frame = { request: described, hostSource, host: undefined, inputs: typeof inputs === 'function' ? inputs : null, inputCache: null, state: null, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
+    frames.add(frame);
+    return frame;
+  };
+
+  /**
+   * The probe request of a Next.js entry that something other than Node's HTTP server called (see
+   * `entry-requests.js`), made on first need: for the request running now, or for `req`. Null without one,
+   * and with no rule that needs a request. One whose response has ended is closed: it only reports.
+   */
+  const entryFrame = (req) => {
+    if (!state.context || (state.enforcing === 0 && state.requestState === 0)) return null;
+    const kept = entryRequest(req);
+    if (kept === null) return null;
+    if (kept.frame) return kept.frame;
+    // Next.js's own wrapper around a Node response keeps it as `originalResponse`.
+    const response = kept.response.originalResponse ?? kept.response;
+    const frame = newFrame(nodeRequest(kept.request, response), kept.entry ?? null);
+    frame.sync = false;
+    if (response.writableEnded === true || response.destroyed === true) frame.open = false;
+    else {
+      const close = () => {
+        frame.open = false;
+      };
+      response.once?.('finish', close);
+      response.once?.('close', close);
+    }
+    kept.frame = frame;
+    return frame;
   };
 
   /**
@@ -2123,12 +2163,7 @@ export function installProbeRuntime() {
   // Without a rule that may block, `fn` runs as it is: no request context, no listeners.
   define('runInRequest', function runInRequest(request, fn, ...args) {
     if (!state.context || ((state.enforcing === 0 || state.forceMonitor) && state.requestState === 0)) return fn(...args);
-    const { response, awaited, contained, onBlock, host, forwardedHost, trustProxy, inputs, signal, ...described } = request ?? {};
-    // The request's host for `$request.host`: the forwarded one only behind a proxy the application trusts.
-    // Read only when a check asks for it: `host` is the value, or a function giving `{ host, forwardedHost,
-    // peer }` so a request whose rules never compare with its host costs nothing.
-    const ownTrust = request !== null && typeof request === 'object' && Object.prototype.hasOwnProperty.call(request, 'trustProxy') ? trustProxy : undefined;
-    const hostSource = typeof host === 'function' ? host : { host, forwardedHost, trustProxy: ownTrust };
+    const { response, awaited, signal } = request ?? {};
     // The same response already has an open request around this call (the server seam's, with a guard's
     // middleware inside it): `fn` runs in that one, so what it knows — that a rejection in the request's
     // promise chain is answered — still holds in what `fn` starts. A narrower request opened here would
@@ -2153,8 +2188,7 @@ export function installProbeRuntime() {
     } catch {
       entry = null;
     }
-    const frame = { request: described, hostSource, host: undefined, inputs: typeof inputs === 'function' ? inputs : null, inputCache: null, state: null, open: true, sync: true, entry, awaited: awaited === true || (awaited === undefined && !response), contained: contained === true, response: response ?? null, onBlock: typeof onBlock === 'function' ? onBlock : null };
-    frames.add(frame);
+    const frame = newFrame(request, entry);
     // A wrapper's request (no Node response, the caller awaits `fn`) closes only when `fn` returns or
     // settles, on every path, so the count of those open stays exact.
     const wrapper = frame.awaited && frame.response === null;
@@ -2206,6 +2240,8 @@ export function installProbeRuntime() {
     }
     return result;
   });
+  /** The probe request of a Next.js entry's request `req`, for events of its body; null without one. */
+  define('entryFrame', entryFrame);
   /** The probe request running now, for a seam that resumes it later (`resumeRequest`); null outside one. */
   define('requestFrame', function requestFrame() {
     const frame = currentFrame();

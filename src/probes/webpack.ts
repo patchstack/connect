@@ -32,6 +32,7 @@ import { fileURLToPath } from 'node:url';
 import { bannerSource, REGISTRY, REGISTRY_VERSION, STUB_SOURCE } from '../protect/probes/stub.js';
 import { defaultCacheDir } from './plan-cache.js';
 import { writeWhole } from './write-whole.js';
+import { wrapNextEntries } from './next-entry.js';
 import { TRANSFORM_VERSION } from './transform.js';
 import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, EDGE_RUNTIME_CONDITIONS, ProbeBuildSession, advisoryListFor, edgeAllDependencies, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { writeAdvisoryStamp } from './advisory-list.js';
@@ -301,12 +302,26 @@ function nextMajor(): number {
  */
 export function nestedTurbopackRules(cwd = process.cwd()): { rules: boolean; afterCompile: boolean } {
   try {
-    const require = createRequire(join(cwd, 'package.json'));
-    const schema = readFileSync(join(dirname(require.resolve('next/package.json')), 'dist', 'server', 'config-schema.js'), 'utf8');
+    const schema = configSchema(cwd);
     const rules = /literal\(['"]foreign['"]\)/.test(schema) && /literal\(['"]edge-light['"]\)/.test(schema) && /\bturbopack:\s*zTurbopackConfig\b/.test(schema);
     return { rules, afterCompile: rules && schema.includes('runAfterProductionCompile') };
   } catch {
     return { rules: false, afterCompile: false };
+  }
+}
+
+/** The source of the installed Next.js's config schema; throws where it cannot be read. */
+function configSchema(cwd = process.cwd()): string {
+  const require = createRequire(join(cwd, 'package.json'));
+  return readFileSync(join(dirname(require.resolve('next/package.json')), 'dist', 'server', 'config-schema.js'), 'utf8');
+}
+
+/** Whether the installed Next.js runs a step of the config's once it has compiled (from 15.4). */
+function compilesWithStep(): boolean {
+  try {
+    return configSchema().includes('runAfterProductionCompile');
+  } catch {
+    return false;
   }
 }
 
@@ -367,7 +382,11 @@ function isPromise<T>(value: unknown): value is Promise<T> {
  * the command line. `next start` loads the config too, in production, and must write nothing.
  */
 function productionBuild(phase: unknown): boolean {
-  if (process.env.NODE_ENV !== 'production') return false;
+  return process.env.NODE_ENV === 'production' && buildCommand(phase);
+}
+
+/** The same, whatever NODE_ENV says: an app may build with one of its own (`staging`). */
+function buildCommand(phase: unknown): boolean {
   if (typeof phase === 'string') return phase === 'phase-production-build';
   return process.env.NEXT_PHASE === 'phase-production-build' || process.argv.slice(2).includes('build');
 }
@@ -482,6 +501,8 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
   if (kept.length > 0) {
     console.warn(`[patchstack] dormant probes: before Next.js 16, Turbopack takes one rule per file type, and the config has its own for ${kept.join(', ')}: those files get no probes from the build; build with webpack, or instrument with \`patchstack-connect probes instrument\` after the build.`);
   }
+  // With either bundler, the build's own step adds the request seam to the compiled entries.
+  const step = !off && (shared !== null || (buildCommand(phase) && compilesWithStep()));
   const bundle = bundleDependencies === true && nextConfig.bundlePagesRouterDependencies === undefined;
   const origins = allowedOriginsEnv(nextConfig);
   const turbopackRules = turbopack && ours.length > 0;
@@ -499,7 +520,7 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
           },
         }
       : {}),
-    ...(shared ? { compiler: { ...nextConfig.compiler, runAfterProductionCompile: gatherAfter(nextConfig.compiler?.runAfterProductionCompile, shared.records) } } : {}),
+    ...(step ? { compiler: { ...nextConfig.compiler, runAfterProductionCompile: afterCompile(nextConfig.compiler?.runAfterProductionCompile, shared?.records) } } : {}),
     // The probe map is not imported by anything, so Next.js's output tracing would leave it out of
     // standalone and serverless output: include it for every route. Before Next.js 15 the setting is
     // read under `experimental` only, and refused at the top level.
@@ -542,12 +563,16 @@ export function turbopackShared(distDir: string, cacheDir = defaultCacheDir()): 
   return { alias: alias.startsWith('.') ? alias : `./${alias}`, records: join(cacheDir, `turbopack-records-v${TRANSFORM_VERSION}`) };
 }
 
-/** Chain the probe map step after a `runAfterProductionCompile` the config already has. */
-function gatherAfter(previous: AfterCompile | undefined, records: string): AfterCompile {
+/**
+ * Chain Connect's steps after a `runAfterProductionCompile` the config already has: the request seam in the
+ * compiled entries, and the probe map where the loaders left `records` for one.
+ */
+function afterCompile(previous: AfterCompile | undefined, records: string | undefined): AfterCompile {
   return async (context) => {
     if (typeof previous === 'function') await previous(context);
     const dist = isAbsolute(context.distDir) ? context.distDir : resolve(context.projectDir, context.distDir);
-    gatherProbeMap(join(dist, 'server'), records);
+    wrapNextEntries(join(dist, 'server'));
+    if (records !== undefined) gatherProbeMap(join(dist, 'server'), records);
   };
 }
 

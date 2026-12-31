@@ -216,3 +216,22 @@ it('does not adopt a newly written stamp through a mutable bundled rules object'
     expect(api.fetch).toHaveBeenCalled();
   } finally {await p.stop();}
 });
+
+it('fetches before the handler of a Next.js entry a host calls itself, where no guard screens the request', async () => {
+  vi.useFakeTimers();
+  const api = service();
+  const p = await createProtection({...options,requestRefreshMs:1000,probes:true});
+  const entries = () => (globalThis as any)[Symbol.for('@patchstack/connect.nextRequests')];
+  try {
+    const rules = () => api.fetch.mock.calls.filter(([url]) => String(url).includes('/rules/')).length;
+    const before = rules();
+    await entries().hold({headers:{}}, {});
+    expect(rules()).toBe(before);
+    await vi.advanceTimersByTimeAsync(1500);
+    await entries().hold({headers:{}}, {});
+    expect(rules()).toBe(before+1);
+  } finally {
+    p.stop();
+  }
+  expect(entries().hold).toBeNull();
+});

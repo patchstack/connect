@@ -3,3 +3,4 @@
 export * from './runtime.js';
 export { validateProbeRules } from './rules.js';
 export { installNodeServerSeam } from './server-seam.js';
+export { holdEntryRequests } from './entry-requests.js';

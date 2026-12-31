@@ -866,9 +866,17 @@ describe('protect --probes', () => {
     expect(hook).toContain('export async function register() {');
     expect(hook).toContain('process.env.NEXT_RUNTIME === "nodejs"');
     expect(hook).toContain('(await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();');
-    expect(hook).toContain('void (await import("./patchstack.next")).getPatchstackProtection().catch(() => {});');
+    expect(hook).toContain('const guard = (await import("./patchstack.next")).getPatchstackProtection().catch(() => {});');
+    // Only a hosted function, which a request starts, waits for the first rules.
+    expect(hook).toContain('if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) await guard;');
     expect(hook).toContain('} catch (error) {');
     expect(wireProbes(dir, 'nextjs').changed).toEqual([]);
+    // The block an earlier version wrote, which waited nowhere, becomes this one.
+    const earlier = hook.replace('const guard = (await', 'void (await').replace(/\n *\/\/ A function starts[^\n]*\n[^\n]*await guard;/, '');
+    expect(earlier).not.toContain('await guard');
+    writeFileSync(path.join(dir, 'instrumentation.ts'), earlier);
+    expect(wireProbes(dir, 'nextjs').changed).toEqual(['instrumentation.ts']);
+    expect(text(dir, 'instrumentation.ts')).toBe(hook);
     expect(unwireProbes(dir).changed).toEqual(['package.json', 'instrumentation.ts', 'next.config.mjs']);
     expect(existsSync(path.join(dir, 'instrumentation.ts'))).toBe(false);
     expect(text(dir, 'next.config.mjs')).toBe('export default { reactStrictMode: true };\n');
