@@ -21,6 +21,10 @@ function entryFile(cwd: string): string | null {
   if (entry === null || entry.file === null || entry.problem !== null) return null;
   const source = read(join(cwd, entry.file));
   if (source.includes(WORKER_WRAPPER)) return entry.file;
+  // Only the import is left: nothing uses it, so there is no wiring of the app's own.
+  const ts = sourceCompiler(cwd);
+  const plain = ts ? unwrapWorker(ts, entry.file, source) : null;
+  if (plain !== null && plain !== source) return entry.file;
   const dir = genericDir(cwd);
   // Asked also where the guard file is gone: the import is still the app's own wiring.
   return /\bprotectFetch\b/.test(source) || ['ts', 'js', 'cjs'].some((ext) => guardIsImported(cwd, join(cwd, dir, `guard.${ext}`))) ? null : entry.file;
@@ -34,9 +38,9 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   // Outside src/, the entry is beside a front end that has src/ to itself.
   if (!file.startsWith('src/') && !existsSync(join(cwd, 'src/patchstack')) && !existsSync(join(cwd, 'server/patchstack'))) ensureProjectDirectorySync(cwd, join(cwd, 'patchstack'));
   const dir = genericDir(cwd);
-  const plain = workerWrapped(ts, file, source) ? null : unwrapWorker(ts, file, source);
+  const plain = workerWrapped(ts, file, source, dir) ? null : unwrapWorker(ts, file, source);
   const next = plain === null ? source : wrapWorker(ts, file, plain, workerGuardSpecifier(cwd, file, dir));
-  if (next === null || (next === source && !workerWrapped(ts, file, source))) {
+  if (next === null || (next === source && !workerWrapped(ts, file, source, dir))) {
     log(`Cloudflare Worker: ${file} was left as it is; pass its default export through \`protectFetch\` from ${dir}/guard.ts by hand.`);
     return { ok: false, changed: [] };
   }
@@ -67,7 +71,7 @@ function verify(cwd: string): VerifyResult {
   const ts = sourceCompiler(cwd);
   const file = entryFile(cwd);
   const dir = genericDir(cwd);
-  const wrapped = !!ts && file !== null && workerWrapped(ts, file, read(join(cwd, file)));
+  const wrapped = !!ts && file !== null && workerWrapped(ts, file, read(join(cwd, file)), dir);
   // The guard's own checks; whether the entry uses it is asked of the default export here.
   const helper = genericVerify(cwd).checks.filter((check) => !check.label.startsWith('guard imported'));
   const checks = [

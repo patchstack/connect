@@ -122,6 +122,17 @@ describe('protect on a Cloudflare Worker', () => {
   describe("with Cloudflare's own config file", () => {
     const config = (worker: string) => `import { defineConfig } from "cf/config";\nexport default defineConfig({ worker: { name: "w", compatibilityDate: "2026-01-01", compatibilityFlags: ["nodejs_compat"], ${worker} } });\n`;
 
+    it.each([
+      ['wrangler.jsonc', '{ "main": "src/index.ts", "env": { "preview": { "main": "./src/index.ts" }, "production": { "main": "src/prod.ts" } } }'],
+      ['wrangler.toml', 'main = "src/index.ts"\n[env.preview]\nmain = "src/index.ts"\n[env.production]\nmain = "src/prod.ts"\n'],
+    ])('leaves it to a person where an environment in %s has an entry of its own', (name, text) => {
+      quiet();
+      const dir = project({ 'src/index.ts': HONO, 'src/prod.ts': HONO, 'wrangler.jsonc': '', 'cloudflare.config.ts': config('entrypoint: "src/index.ts"'), [name]: text });
+      expect(runProtect(dir)).toMatchObject({ status: 'scaffolded', plan: expect.stringContaining('src/index.ts, src/prod.ts') });
+      expect(read(dir, 'src/index.ts')).toBe(HONO);
+      expect(runVerify(dir).wired).toBe(false);
+    });
+
     it('wires the entrypoint it names, and leaves the wrangler config that is no longer read', () => {
       quiet();
       const before = '{ "main": "src/index.ts" }\n';
@@ -217,6 +228,36 @@ describe('protect on a Cloudflare Worker', () => {
     put(dir, 'src/index.ts', after.replace('patchstackWorker({ fetch: app.fetch })', '{ fetch: app.fetch }'));
     expect(repairGuard(dir, { install: false }).repaired).toEqual(['src/index.ts']);
     expect(read(dir, 'src/index.ts')).toBe(after);
+  });
+
+  it.each([
+    ['the wrapper and the import, without the call', (text: string) => text.replace('patchstackWorker(app)', 'app')],
+    ['the call, without the rest', (text: string) => text.replace(/[\s\S]*(import \{ Hono)/, '$1').replace(/\/\/ #region patchstack[\s\S]*#endregion patchstack\n/, '')],
+    ['the import alone', () => `import { protectFetch } from "./patchstack/guard";\n${HONO}`],
+    ['the import twice', (text: string) => `import { protectFetch } from "./patchstack/guard";\n${text}`],
+  ])('is made whole where a merge kept %s', (_name, change) => {
+    quiet();
+    const dir = project({ 'src/index.ts': HONO });
+    expect(runProtect(dir)).toMatchObject(wired);
+    const whole = read(dir, 'src/index.ts');
+    put(dir, 'src/index.ts', change(whole));
+    expect(read(dir, 'src/index.ts')).not.toBe(whole);
+    expect(runVerify(dir).wired).toBe(false);
+    expect(repairGuard(dir, { install: false })).toMatchObject({ repaired: ['src/index.ts'], warnings: [] });
+    expect(read(dir, 'src/index.ts')).toBe(whole);
+  });
+
+  it('follows an entry moved to another folder with its wiring', () => {
+    quiet();
+    const dir = project({ 'src/index.ts': HONO });
+    expect(runProtect(dir)).toMatchObject(wired);
+    put(dir, 'src/http/index.ts', read(dir, 'src/index.ts'));
+    rmSync(path.join(dir, 'src/index.ts'));
+    put(dir, 'wrangler.jsonc', JSONC.replace('src/index', 'src/http/index'));
+    expect(runVerify(dir).wired).toBe(false);
+    expect(repairGuard(dir, { install: false })).toMatchObject({ repaired: ['src/http/index.ts'], warnings: [] });
+    expect(read(dir, 'src/http/index.ts')).toContain('import { protectFetch } from "../patchstack/guard";');
+    expect(runVerify(dir).wired).toBe(true);
   });
 
   it('is checked by the build command wrangler runs, not by the same command run directly', () => {

@@ -6,6 +6,7 @@ import { dirname, join, posix, relative } from 'node:path';
 import type tsType from 'typescript';
 import { readWorkerMain } from './adapters/tanstack.js';
 import { guardInsertLine } from './guard-first.js';
+import { soundSource } from './sound-source.js';
 import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { sameCode } from './template-match.js';
 import { read } from './util.js';
@@ -38,9 +39,11 @@ export function workerEntry(cwd: string): WorkerEntry | null {
     const entries = cfEntries(ts, text);
     if (entries === null) return { config, file: null, problem: `the Worker's \`entrypoint\` in ${config} is not a plain string: in the file it names, ${manualFetch}` };
     // `cf migrate` leaves the wrangler config, which `wrangler deploy` still reads.
-    const before = wrangler ? readWorkerMain(cwd, wrangler, read(join(cwd, wrangler)))?.value : undefined;
-    const files = [...new Set([...entries, ...(before !== undefined ? [before] : [])].map((file) => posix.normalize(file)))];
-    if (files.length > 1) return { config, file: null, problem: `${config}${before !== undefined ? ` and ${wrangler}` : ''} name more than one entry (${files.join(', ')}): in each of those files, ${manualFetch}` };
+    const old = wrangler ? read(join(cwd, wrangler)) : '';
+    const top = wrangler ? readWorkerMain(cwd, wrangler, old)?.value : undefined;
+    const before = [...(top !== undefined ? [top] : []), ...(wrangler ? environmentMains(ts, wrangler, old).map(({ value }) => value) : [])];
+    const files = [...new Set([...entries, ...before].map((file) => posix.normalize(file)))];
+    if (files.length > 1) return { config, file: null, problem: `${config}${before.length > 0 ? ` and ${wrangler}` : ''} name more than one entry (${files.join(', ')}): in each of those files, ${manualFetch}` };
     return files[0] === undefined || entries.length === 0 ? null : entryAt(cwd, ts, config, text, files[0]);
   }
   const main = readWorkerMain(cwd, config, text)?.value ?? null;
@@ -257,7 +260,7 @@ export function wrapWorker(ts: Compiler, file: string, source: string, specifier
   const out = source.slice(0, lineStart(first)) + `import { protectFetch } from "${specifier}";${eol}`
     + source.slice(lineStart(first), lineStart(after)) + block
     + source.slice(lineStart(after), expression.getStart(tree)) + `${WORKER_WRAPPER}(${expression.getText(tree)})` + source.slice(expression.end);
-  return parsedSource(ts, file, out) && unwrapWorker(ts, file, out) === source ? out : null;
+  return soundSource(ts, file, out, source) && unwrapWorker(ts, file, out) === source ? out : null;
 }
 
 /** The entry without what `wrapWorker` added, whatever of it is there; null where taking it out leaves some. */
@@ -292,13 +295,17 @@ function isGuardImport(ts: Compiler, node: tsType.Statement): boolean {
   return !node.importClause?.name && !!names && ts.isNamedImports(names) && names.elements.length === 1 && names.elements[0]!.getText() === 'protectFetch';
 }
 
-/** Whether the default export goes through the wrapper as `protect` writes it, however the file is formatted. */
-export function workerWrapped(ts: Compiler, file: string, source: string): boolean {
-  const tree = parsedSource(ts, file, source);
+/**
+ * Whether the default export goes through the wrapper as `protect` writes it, however the file is formatted,
+ * with the guard in `dir` behind it: an entry moved to another folder keeps an import that does not find it.
+ */
+export function workerWrapped(ts: Compiler, file: string, source: string, dir: string): boolean {
+  const tree = soundSource(ts, file, source);
   const exported = tree ? defaultExport(ts, tree) : null;
   if (!tree || !exported || inner(ts, tree, exported.expression) === exported.expression) return false;
   const wrapper = tree.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === WORKER_WRAPPER);
-  return !!wrapper && tree.statements.some((node) => isGuardImport(ts, node)) && sameCode(ts, file, wrapper.getText(tree), wrapperSource(isTyped(file)));
+  return !!wrapper && tree.statements.some((node) => isGuardImport(ts, node)
+    && posix.join(posix.dirname(file), (node as tsType.ImportDeclaration & { moduleSpecifier: tsType.StringLiteral }).moduleSpecifier.text).replace(/\.[cm]?[jt]s$/, '') === `${dir}/guard`) && sameCode(ts, file, wrapper.getText(tree), wrapperSource(isTyped(file)));
 }
 
 /** What `file` imports the guard in `dir` as. Bundlers find it without an extension; TypeScript's Node resolution wants one. */
