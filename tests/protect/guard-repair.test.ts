@@ -129,6 +129,24 @@ describe('a guard wired by hand in a server no framework is recognised in', () =
   ])('stays wired where the guarded file %s', (_name, start, files) => {
     expect(runVerify(started(start, files)).wired).toBe(true);
   });
+
+  const SERVES = "import { createServer } from 'node:http';\ncreateServer(() => {}).listen(3000);\n";
+  it.each([
+    ["tsconfig's outDir", { start: 'node lib/index.js' }, { 'tsconfig.json': json({ compilerOptions: { outDir: './lib' } }), 'lib/index.js': SERVES }],
+    ['an --outDir', { build: 'tsc --outDir server-dist', start: 'node ./server-dist/index.js' }, { 'server-dist/index.js': SERVES }],
+    ['an --outfile', { build: 'esbuild old.js --bundle --outfile=server.js', start: 'node server.js' }, { 'server.js': SERVES }],
+  ])('stays wired where `start` runs what the build wrote: %s', (_name, scripts, files) => {
+    const dir = started('', {});
+    for (const [file, text] of Object.entries(files)) put(dir, file, text);
+    put(dir, 'package.json', json({ name: 'a', type: 'module', scripts }));
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it('stays wired where production has a start script of its own', () => {
+    const dir = started('', { 'dev.js': SERVES });
+    put(dir, 'package.json', json({ name: 'a', type: 'module', scripts: { start: 'node dev.js', 'start:prod': 'node old.js' } }));
+    expect(runVerify(dir).wired).toBe(true);
+  });
 });
 
 describe('a guard an app has lost is put back', () => {

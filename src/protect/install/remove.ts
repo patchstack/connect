@@ -7,7 +7,6 @@
 // `protect` recorded that it turned it on. What cannot be taken back exactly is listed for a person.
 
 import { existsSync, lstatSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
@@ -164,10 +163,10 @@ function unwireRegions(source: string, isGuard: (specifier: string) => boolean):
 }
 
 /** Output directories a build of this project writes, where a compiled copy of the guard can be left behind. */
-function outputDirs(cwd: string): string[] {
+export function outputDirs(cwd: string): string[] {
   const dirs = new Set(['dist', 'build', 'out']);
   try {
-    const ts = createRequire(join(cwd, 'package.json'))('typescript') as typeof tsType;
+    const ts = sourceCompiler(cwd)!;
     const config = ts.readConfigFile(join(cwd, 'tsconfig.json'), ts.sys.readFile);
     const outDir = (config.config as { compilerOptions?: { outDir?: unknown } } | undefined)?.compilerOptions?.outDir;
     if (typeof outDir === 'string') dirs.add(relative(cwd, resolve(cwd, outDir)).split(sep).join('/'));

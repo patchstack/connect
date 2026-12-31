@@ -17,7 +17,7 @@ import { CF_CONFIG } from './wrangler-build.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
-import { recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
+import { outputDirs, recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
 import { recordRulesFile } from './rules-record.js';
 import { noRequestEntry } from '../../architecture.js';
 import {
@@ -493,19 +493,29 @@ export function workerEntryGuarded(cwd: string, file: string): boolean {
 
 /**
  * The server file the app's start command names, where that serves requests and does not reach the guard.
- * A command that names no file, a file that starts another, or an import that could not be followed says nothing.
+ * A command that names no file or a build's output, a file that starts another, or an import that could not be
+ * followed says nothing.
  */
 function unguardedStart(cwd: string, dir: string): string[] {
   const text = (file: string): string => { try { return read(join(cwd, file)); } catch { return ''; } };
-  let start: unknown;
-  try { start = (JSON.parse(text('package.json')) as { scripts?: { start?: unknown } }).scripts?.start; } catch { /* no readable manifest */ }
+  let scripts: Record<string, unknown> = {};
+  try { scripts = (JSON.parse(text('package.json')) as { scripts?: Record<string, unknown> }).scripts ?? {}; } catch { /* no readable manifest */ }
+  const { start } = scripts;
   if (typeof start !== 'string') return [];
+  const commands = Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === 'string');
+  // What a build writes holds the guard compiled or bundled, not as an import of the guard file.
+  const outputs = [...outputDirs(cwd), ...commands.flatMap(([, command]) =>
+    [...command.matchAll(/(?:^|\s)(?:--out-?(?:file|dir)|-o|-d)[=\s]+["']?(?:\.\/)?([\w./@-]+)/gi)].map((match) => match[1]!.replace(/\/$/, '')))];
+  const built = (file: string): boolean => /(?:^|\/)(?:node_modules|dist|build|out|\.\w+)\//.test(file)
+    || outputs.some((output) => file === output || file.startsWith(`${output}/`));
   const filesIn = (command: string): string[] => (command.match(/[\w./@-]+\.(?:[cm]?[jt]s|[jt]sx)\b/g) ?? [])
-    .filter((file) => !/^(?:\/|\.\.\/)/.test(file) && !/(?:^|\/)(?:node_modules|dist|build|out|\.\w+)\//.test(file) && existsSync(join(cwd, file)));
+    .map((file) => file.replace(/^\.\//, ''))
+    .filter((file) => !/^(?:\/|\.\.\/)/.test(file) && !built(file) && existsSync(join(cwd, file)));
   const files = [...new Set(filesIn(start))];
   if (files.length === 0) return [];
-  // An image or a process file may start another server than the script does.
-  const deployed = filesIn(`${text('Dockerfile')}\n${text('Procfile')}`);
+  // An image, a process file or a script such as `start:prod` may start another server than `start` does.
+  const others = commands.filter(([name]) => /^(?:start[:-]|serve$)/.test(name)).map(([, command]) => command);
+  const deployed = filesIn([text('Dockerfile'), text('Procfile'), ...others].join('\n'));
   let serves = false;
   const reach = entryReach(cwd, [...files, ...deployed], dir, (code) => { serves ||= /\.\s*listen\s*\(|\bserve\s*\(|\bcreateServer\s*\(/.test(maskStringContents(code)); });
   return reach === 'unguarded' && serves ? files : [];
