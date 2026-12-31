@@ -245,7 +245,10 @@ function begin(options) {
   // And in a function whose host calls a Next.js entry itself, where no server sees the request.
   const releaseEntries = holdEntryRequests(hold);
   const built = reachable(options).then((found) => (found === null ? null : createProtection(found))).then((made) => {
-    if (made === null) return end();
+    if (made === null) {
+      console.warn(`[patchstack] probe rules are not running: there is no guard here, and no rules or credential for site ${options.siteUuid} were recorded. Set PATCHSTACK_API_KEY where the server runs, or run \`npx @patchstack/connect protect\` in the project and build again.`);
+      return end();
+    }
     protection = made;
     // A guard came first after all.
     if (stopped || state.ready) return end();

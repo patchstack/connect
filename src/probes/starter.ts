@@ -158,6 +158,12 @@ export function startedApps(source: string): Array<Pick<RecordedApp, 'dir' | 'na
   }
 }
 
+/** Whether a starter written now for the application in `cwd` has a site but neither rules nor the credential for them. */
+export function startNeedsKey(cwd: string): boolean {
+  const [app] = recordedApps([cwd], cwd);
+  return app?.siteUuid !== undefined && app.rules === undefined;
+}
+
 /**
  * Whether the starter that serves the application in `cwd` starts its probe rules: the packages it is set up
  * for, and whether that is one of them. Null where nothing is instrumented yet, or the starter does not read.

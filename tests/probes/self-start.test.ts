@@ -336,7 +336,7 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     }
   });
 
-  it('apply the recorded rules where there is no credential at all, and say nothing where there are none', async () => {
+  it('apply the recorded rules where there is no credential at all, and say that a key is missing where there are none', async () => {
     write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
     instrument();
     const run = await start();
@@ -346,7 +346,8 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     instrument();
     const none = await start();
     expect(await none.get('42')).toBe('got 42');
-    expect(none.log).not.toMatch(/patchstack/i);
+    expect(none.log).toMatch(/probe rules are not running: .*credential for site .*Set PATCHSTACK_API_KEY/);
+    expect(none.log.match(/not running/g)).toHaveLength(1);
     expect(fetched).toBe(0);
   }, 30_000);
 
@@ -748,7 +749,13 @@ describe.skipIf(!built)('probes verify', () => {
     const lines = (dir: string) => probeChecks(join(app, 'apps', dir), true).map((c) => c.label).join('\n');
     write('apps/a/package.json', '{"name":"a","scripts":{"postinstall":"patchstack-connect probes instrument"}}');
     write('apps/b/package.json', '{"name":"b","scripts":{"postinstall":"patchstack-connect probes instrument"}}');
+    // A site and nothing to fetch its rules with: said, until a rules file with either is there.
+    expect(lines('a')).toContain('the probes that start themselves have no rules');
+    write('apps/a/patchstack.rules.json', JSON.stringify({ firewall: [], probes: [], _patchstack: { rules_reader: READER } }));
     expect(lines('a')).toContain('the probes start themselves with a Node HTTP server');
     expect(lines('b')).toContain('the probes do not start themselves for this package');
+    // Instrumented by a version that wrote no starter.
+    rmSync(join(app, 'node_modules', '.patchstack-probes', 'start.cjs'));
+    expect(lines('a')).toContain('the probes in node_modules do not start themselves yet');
   });
 });

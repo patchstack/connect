@@ -38,7 +38,7 @@ import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, UNSEEN } from '../../probes/verify.js';
-import { guardWired, startsHere } from '../../probes/starter.js';
+import { guardWired, startNeedsKey, startsHere } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1496,9 +1496,19 @@ function yarnClassic(cwd: string): boolean {
 const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)';
 
 /** The line where no guard runs: whether the probes start themselves for the application in `cwd`, as far as its starter says. */
-function noGuardCheck(cwd: string): ProbeCheck {
+function noGuardCheck(cwd: string, instrumented: boolean): ProbeCheck {
   const starts = startsHere(cwd);
-  if (starts === null || starts.here) return { group: 'probes', label: NO_GUARD_NOTE, ok: true, info: true };
+  // Files an earlier version instrumented have no starter: an install that runs the step again writes it.
+  if (starts === null && instrumented) {
+    return { group: 'probes', label: 'no source file imports the guard, and the probes in node_modules do not start themselves yet', ok: false, optional: true,
+      hint: 'an earlier version of Connect added them: run `npx @patchstack/connect probes instrument`, or `npm install` once more' };
+  }
+  if (starts === null || starts.here) {
+    return startNeedsKey(cwd)
+      ? { group: 'probes', label: 'no source file imports the guard, and the probes that start themselves have no rules', ok: false, optional: true,
+        hint: 'no guard rules file is left to take a rules credential from: set PATCHSTACK_API_KEY where the server runs, or run `npx @patchstack/connect protect` again' }
+      : { group: 'probes', label: NO_GUARD_NOTE, ok: true, info: true };
+  }
   const other = starts.apps.length === 0 ? 'no site or probe rules are recorded in node_modules' : `node_modules is set up for ${starts.apps.map((name) => `"${name}"`).join(', ')}`;
   return { group: 'probes', label: 'no source file imports the guard, and the probes do not start themselves for this package', ok: false, optional: true,
     hint: `${other}: run \`npx @patchstack/connect probes instrument\` here, where the site or the guard's rules file is` };
@@ -1690,7 +1700,7 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
         hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
       : []),
     ...(runtime === null && !off && !guardWired(cwd)
-      ? [noGuardCheck(cwd)]
+      ? [noGuardCheck(cwd, instrumented)]
       : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),

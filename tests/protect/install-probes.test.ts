@@ -619,12 +619,12 @@ describe('protect --probes', () => {
     expect(probeChecks(bare, true).map((c) => [c.label, c.ok])).toEqual([
       ['the build or install adds dormant probes', false],
       ['node_modules carries probes now', true],
-      // No guard is wired: said, as request rules need it.
-      ['no source file imports the guard: the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)', true],
+      // No guard is wired, and no starter written, as an earlier version left it.
+      ['no source file imports the guard, and the probes in node_modules do not start themselves yet', false],
       ['a TypeScript compiler the probe transform can use', true],
     ]);
     wireProbes(bare, 'express');
-    expect(probeChecks(bare, true).every((c) => c.ok && c.group === 'probes')).toBe(true);
+    expect(probeChecks(bare, true).filter((c) => !c.ok || c.group !== 'probes').map((c) => c.label)).toEqual(['no source file imports the guard, and the probes in node_modules do not start themselves yet']);
     const vite = app({ 'vite.config.ts': "import { patchstackProbes } from '@patchstack/connect/probes';\nexport default { plugins: [patchstackProbes()] };\n" }, { vite: '6' });
     // A build plugin in the config adds probes at the next build: before one has run, nothing carries them.
     const before = probeChecks(vite, false).find((c) => c.label.startsWith('node_modules carries'))!;
