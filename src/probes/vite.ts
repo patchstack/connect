@@ -314,14 +314,14 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       const s = sessions.get(envKey(this));
       const fileName = s?.manifestName();
       const dir = output.dir ?? (output.file ? dirname(output.file) : null);
-      if (!s || !fileName || !dir) return;
+      if (!s || !dir) return;
       const starterName = s.starterName();
       const starter = starterName === null ? null : s.starter(options.advisoryRoot ?? config.root ?? process.cwd(), dir);
       if (starterName !== null && starter !== null) {
         mkdirSync(dirname(join(dir, starterName)), { recursive: true });
         writeFileSync(join(dir, starterName), starter);
       }
-      if (fileName in bundle) return;
+      if (!fileName || fileName in bundle) return;
       const path = join(dir, fileName);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, JSON.stringify(s.manifest()));

@@ -394,6 +394,24 @@ describe.skipIf(!built)('a bundle built with a Connect plugin', () => {
     warn.mockRestore();
   }, 30_000);
 
+  it('has the starter beside a bundle of files `probes instrument` had changed', async () => {
+    instrument();
+    await bundleWith('node');
+    expect(existsSync(join(app, 'dist', 'out', 'patchstack-probes-start.cjs'))).toBe(true);
+    expect(readFileSync(join(app, 'dist', 'out', 'server.js'), 'utf8')).toContain('patchstack-probes-start.cjs');
+  }, 30_000);
+
+  it('has the starter beside tsup output, which tsup writes itself', async () => {
+    write('src/entry.ts', "import lib from 'lib'; console.log(lib.parse('42'));");
+    write('tsconfig.json', '{}');
+    const tsup = await import('tsup');
+    await tsup.build({
+      entry: [join(app, 'src', 'entry.ts')], outDir: join(app, 'tsup-out'), format: ['esm'], noExternal: [/.*/], config: false, silent: true, tsconfig: join(app, 'tsconfig.json'),
+      esbuildPlugins: [patchstackProbesEsbuild({ include: '*', trivialFunctions: true }) as never],
+    });
+    expect(existsSync(join(app, 'tsup-out', 'patchstack-probes-start.cjs'))).toBe(true);
+  }, 30_000);
+
   it('carries none of it for a browser', async () => {
     expect(await bundleWith('browser')).not.toContain('diagnostics_channel');
     expect(existsSync(join(app, 'dist', 'out', 'patchstack-probes-start.cjs'))).toBe(false);

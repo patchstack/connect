@@ -15,10 +15,11 @@
 //
 // Builds for the browser platform get no probes unless `client` is set: probe rules run on the server.
 // They take the originals of dependencies `probes instrument` changed on disk.
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { EDGE_RUNTIME_CONDITIONS, ProbeBuildSession, advisoryListFor, edgeAllDependencies, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeTarget } from './build.js';
 import { browserOriginal } from './disk.js';
+import { STARTER_FILE } from '../protect/probes/stub.js';
 
 const PLACEHOLDER = '/*__patchstack_probes__*/';
 
@@ -39,7 +40,8 @@ interface EsbuildBuild {
     absWorkingDir?: string;
     platform?: string;
     format?: string;
-    conditions?: string[];
+    define?: Record<string, string>;
+  conditions?: string[];
   };
   /** Bun.build: the options as it reads them; `initialOptions` there is a copy. */
   config?: { banner?: string; sourcemap?: unknown; outdir?: string };
@@ -235,14 +237,22 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
             if (text.includes(PLACEHOLDER)) await writeFile(path, placeBanner(text, bannerFor(path)));
           }
         }
+        // tsup takes its output in memory and writes it to the output folder itself.
+        if (inMemory && !bun && initial.define?.TSUP_FORMAT !== undefined && initial.platform === 'node' && session.banner(format) !== '') {
+          const starter = session.starter(root, out);
+          if (starter !== null) {
+            await mkdir(out, { recursive: true });
+            await writeFile(join(out, STARTER_FILE), starter);
+          }
+        }
+        const starterName = starts && !inMemory ? session.starterName() : null;
+        const starter = starterName === null ? null : session.starter(root, out);
+        if (starterName !== null && starter !== null) await writeFile(join(out, starterName), starter);
         const manifest = session.manifestName();
         if (!manifest || (bun && inMemory)) return;
         const path = join(out, manifest);
         if (!inMemory) {
           await writeFile(path, JSON.stringify(session.manifest()));
-          const starterName = starts ? session.starterName() : null;
-          const starter = starterName === null ? null : session.starter(root, out);
-          if (starterName !== null && starter !== null) await writeFile(join(out, starterName), starter);
         } else if (result.outputFiles && (initial.outdir || initial.outfile)) {
           // Names asked for in the probe map of an in-memory build: it goes with the other output files.
           const text = JSON.stringify(session.manifest());

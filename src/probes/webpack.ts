@@ -212,6 +212,7 @@ export class PatchstackProbesWebpackPlugin {
             const adopted = module.buildInfo?.[`${BUILD_INFO_KEY}Adopted`] as Record<string, ProbeMapModule> | undefined;
             if (adopted && typeof adopted === 'object') for (const entry of Object.entries(adopted)) session.add(entry);
           }
+          session.carries = stubbed && target === 'node';
           if (!session.banner(format) && !stubbed) return;
           const out = output?.path ?? process.cwd();
           for (const file of Object.keys(assets)) {

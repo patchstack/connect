@@ -221,6 +221,8 @@ export class ProbeBuildSession {
   private readonly selects: (name: string, rel: string) => boolean;
   private readonly patches: (name: string, rel: string) => boolean;
   private readonly searched = new Set<string>();
+  /** Whether the build took in a file `probes instrument` had changed: it has its names, and needs a starter beside it. */
+  carries = false;
 
   constructor(options: ProbeBuildOptions = {}, target: ProbeTarget = 'node') {
     noCompilerSaid ||= saidNoCompiler();
@@ -293,7 +295,10 @@ export class ProbeBuildSession {
     // A map's sources are relative to the file it describes, so the bundler resolves this one to the file
     // itself and writes it relative to its output: no build machine path ends up in the map.
     const sourceName = basename(file);
-    if (!plan) return null;
+    if (!plan) {
+      this.carries ||= this.target === 'node' && isInstrumented(code);
+      return null;
+    }
     const record = mapEntry(plan);
     this.add(record);
     const out = renderPlan(code, plan, { prelude, names: this.names, sourceMap, sourceName, stubModule });
@@ -328,7 +333,7 @@ export class ProbeBuildSession {
    * none, and its chunks look for the one in node_modules.
    */
   banner(format: 'esm' | 'cjs' | null, chunk?: string, out = '/'): string {
-    if (this.modules.size === 0) return '';
+    if (this.modules.size === 0 && !this.carries) return '';
     const stub = bannerSource(this.names === 'manifest' && this.target === 'node' ? format : null);
     if (this.target !== 'node' || format === null || chunk === undefined) return stub;
     const from = (file: string) => relative(dirname(resolve(out, chunk)), resolve(out, file)).split(sep).join('/');
@@ -336,10 +341,10 @@ export class ProbeBuildSession {
     return stub + startSource(format, from(this.starterName() ?? STARTER_FILE), map === null ? null : from(map));
   }
 
-  /** The starter's file name, beside the probe map; null where the build writes no map or runs elsewhere than on Node. */
+  /** The starter's file name, where the probe map goes; null where the build writes no map or runs elsewhere than on Node. */
   starterName(): string | null {
-    const map = this.manifestName();
-    return map === null || this.target !== 'node' || this.names !== 'manifest' ? null : join(dirname(map), STARTER_FILE).split(sep).join('/');
+    if (this.options.manifest === false || this.target !== 'node' || this.names !== 'manifest' || (this.modules.size === 0 && !this.carries)) return null;
+    return join(dirname(this.options.manifest ?? DEFAULT_MANIFEST), STARTER_FILE).split(sep).join('/');
   }
 
   /**
