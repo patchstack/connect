@@ -8,10 +8,12 @@
 
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
-import { classifyArchitecture } from '../../architecture.js';
+import { buildsWithoutServer, classifyArchitecture } from '../../architecture.js';
 import { lockFolder } from '../../probes/disk.js';
 import { trackChanges } from '../../safe-file.js';
 import { probesSwitchedOffByEnvironment } from '../probes/switch.js';
+import { wiredNextRoutes } from './adapters/next.js';
+import { wiredReactRouterRoot } from './adapters/react-router.js';
 import { findAppInstance } from './find-app.js';
 import { genericVerify } from './generic.js';
 import { brokenChecks, encoreApp, matchingAdapters, wireAdapters } from './index.js';
@@ -30,6 +32,8 @@ export interface GuardRepair {
   nextBuild: boolean;
   /** What could not be put back, a few words each. */
   warnings: string[];
+  /** Our lines in an app whose framework now builds without a server, which they can break. */
+  serverless?: { setting: string; files: string[] };
 }
 
 const LOCK = '.patchstack-guard.lock';
@@ -55,6 +59,7 @@ export function repairGuard(cwd: string, options: { install: boolean }): GuardRe
     }
     total.repaired.push(...one.repaired.map(at));
     total.nextBuild ||= one.nextBuild;
+    if (one.serverless) total.serverless = { setting: one.serverless.setting, files: [...(total.serverless?.files ?? []), ...one.serverless.files.map(at)] };
     total.warnings.push(...one.warnings.map((text) => (rel === '' ? text : `${rel}: ${text}`)));
   }
   return total;
@@ -64,6 +69,20 @@ const NOTHING: GuardRepair = { repaired: [], nextBuild: false, warnings: [] };
 
 function repairAt(dir: string, install: boolean): GuardRepair {
   if (optedOut(dir) || readGuardRecord(dir) === 'removed') return NOTHING;
+  const serverless = wiredWithoutServer(dir);
+  return serverless === null ? repairServer(dir, install) : { ...repairServer(dir, install), serverless };
+}
+
+function wiredWithoutServer(dir: string): GuardRepair['serverless'] | null {
+  for (const [framework, wired] of [['react-router', wiredReactRouterRoot], ['nextjs', wiredNextRoutes]] as const) {
+    const setting = buildsWithoutServer(dir, framework);
+    const files = setting === null ? [] : wired(dir);
+    if (setting !== null && files.length > 0) return { setting, files };
+  }
+  return null;
+}
+
+function repairServer(dir: string, install: boolean): GuardRepair {
   // An image that installs before it copies the source has nothing to check yet; its build does.
   if (install && !hasSource(dir)) return NOTHING;
   const before = look(dir);

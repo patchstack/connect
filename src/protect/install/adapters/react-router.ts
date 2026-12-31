@@ -198,6 +198,12 @@ function verify(cwd: string): VerifyResult {
   return { wired: rootWired && flagOn, checks };
 }
 
+/** The root route, where it exports our middleware: a build without a server refuses that export. */
+export function wiredReactRouterRoot(cwd: string): string[] {
+  const rootRel = rootFile(cwd);
+  return rootRel !== null && stripComments(read(join(cwd, rootRel))).includes(IMPORT_NAME) ? [rootRel] : [];
+}
+
 export const reactRouterAdapter: Adapter = {
   name: 'react-router',
   label: 'React Router',

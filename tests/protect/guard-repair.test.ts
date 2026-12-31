@@ -387,6 +387,23 @@ describe('what cannot be put back is said, and nothing is half written', () => {
     expect(runProtect(beside)).toMatchObject({ status: 'wired', adapter: 'express' });
   });
 
+  it.each([
+    ['react-router', 'app/root.tsx', 'react-router.config.ts', 'export default { ssr: false };\n', 'ssr: false (react-router.config.ts)'],
+    ['nextjs', 'app/api/one/route.js', 'next.config.mjs', "export default { output: 'export' };\n", "output: 'export' (next.config.mjs)"],
+  ])('%s, wired and then built without a server: named, until protect --remove', (stack, file, config, text, setting) => {
+    quiet();
+    const dir = project(STACKS[stack]!.files);
+    const own = read(dir, file);
+    expect(runProtect(dir).status).toBe('wired');
+    put(dir, config, text);
+    const before = tree(dir);
+    expect(build(dir)).toEqual({ ...NOTHING, serverless: { setting, files: [file] } });
+    expect(tree(dir)).toEqual(before);
+    removeProtection(dir);
+    expect(read(dir, file)).toBe(own);
+    expect(build(dir)).toEqual(NOTHING);
+  });
+
   it('a second server with no guard', () => {
     quiet();
     const dir = expressApp();
@@ -489,5 +506,19 @@ describe.skipIf(!existsSync(cli))('the build log', () => {
     expect(read(dir, 'server.js')).toBe(EXPRESS_AGAIN);
     expect(run('build')).toEqual({ status: 0, lines: [expect.stringMatching(/put back in server\.js\..*protect --remove` or set "repairGuard": false in \.patchstackrc\.json\./)] });
     expect(run('build')).toEqual({ status: 0, lines: [] });
+  });
+
+  it('says that an app without a server still has our lines, and how to take them out', () => {
+    quiet();
+    const dir = project(STACKS['react-router']!.files);
+    runProtect(dir);
+    put(dir, 'react-router.config.ts', 'export default { ssr: false };\n');
+    const { status, stderr } = spawnSync(process.execPath, [cli, 'probes', 'restore', '--best-effort'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, npm_config_user_agent: 'npm/11.0.0', npm_lifecycle_event: 'build' },
+    });
+    expect(status).toBe(0);
+    expect(stderr.split('\n').filter((line) => line.includes('without a server'))).toEqual([
+      "patchstack: this app now builds without a server (ssr: false (react-router.config.ts)), and Patchstack's lines in app/root.tsx can break this build. Run `npx @patchstack/connect protect --remove` to take them out.",
+    ]);
   });
 });

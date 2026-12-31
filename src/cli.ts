@@ -2943,9 +2943,13 @@ async function main(): Promise<number> {
  */
 function checkGuard(dir: string): void {
   try {
-    const { repaired, nextBuild, warnings } = repairGuard(dir, { install: reportTrigger() === 'install' });
+    const { repaired, nextBuild, warnings, serverless } = repairGuard(dir, { install: reportTrigger() === 'install' });
+    const list = (files: string[]) => `${files.slice(0, 4).join(', ')}${files.length > 4 ? ` and ${files.length - 4} more` : ''}`;
+    if (serverless !== undefined) {
+      console.warn(`patchstack: this app now builds without a server (${serverless.setting}), and Patchstack's lines in ${list(serverless.files)} can break this build. Run \`npx @patchstack/connect protect --remove\` to take them out.`);
+    }
     if (repaired.length > 0) {
-      const named = `${repaired.slice(0, 4).join(', ')}${repaired.length > 4 ? ` and ${repaired.length - 4} more` : ''}`;
+      const named = list(repaired);
       console.log(`patchstack: part of the Patchstack protection was missing and has been put back in ${named}. Commit it to keep it; to stop this, run \`npx @patchstack/connect protect --remove\` or set "repairGuard": false in .patchstackrc.json.${nextBuild ? ' The build step applies from the next run.' : ''}`);
     }
     if (warnings.length > 0) {

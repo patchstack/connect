@@ -114,6 +114,11 @@ function importedRoutes(cwd: string, files: string[]): Set<string> {
   return found;
 }
 
+/** The route handlers that carry our wrapper: it reads the request, which a static export refuses. */
+export function wiredNextRoutes(cwd: string): string[] {
+  return nextRouteFiles(cwd).filter((file) => read(join(cwd, file)).includes(ROUTE_MARKER));
+}
+
 /**
  * What the Next.js config says about routing, read without running it. `custom`: it names an option that
  * changes the paths middleware sees (URL-normalization overrides and custom routing need framework-specific

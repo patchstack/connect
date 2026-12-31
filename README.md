@@ -807,6 +807,7 @@ nothing is said, while all is well. An app that is already set up gets this by u
 - **Only what Connect connected before.** `protect` records that in `.patchstack-rules.json`: commit it. An app
   that never had a guard, or had it taken out with `protect --remove`, is not touched. Nor is
   one that now builds without a server: a Next.js `output: 'export'`, React Router with `ssr: false`.
+  Where our lines are still in it and can break that build, one line in the log says to run `protect --remove`.
 - **The change is made where the build runs.** On your machine or in an app builder that is your source: commit
   it. On a hosting platform it is that deploy's own copy, repaired again on each deploy: run
   `npx @patchstack/connect protect` in the project once and commit the result.
