@@ -209,7 +209,7 @@ export function composeTanstackEntry(ts: Compiler, source: string): string | nul
   const patched = source.slice(0, fetch.getStart(tree)) + replacement + source.slice(fetch.end);
   const insertion = tree.statements.filter(ts.isImportDeclaration).at(-1)?.end ?? 0;
   const result = patched.slice(0, insertion) + '\n' + IMPORT + '\n' + patched.slice(insertion);
-  return soundSource(ts, ENTRY, result) ? result : null;
+  return soundSource(ts, ENTRY, result, source) ? result : null;
 }
 
 /**

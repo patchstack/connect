@@ -264,7 +264,7 @@ function patchStart(ts: Compiler, original: string): string | null {
     }
   }
 
-  return soundSource(ts, 'start.ts', s) ? s : null;
+  return soundSource(ts, 'start.ts', s, original) ? s : null;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {

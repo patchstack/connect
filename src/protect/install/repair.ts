@@ -10,7 +10,7 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { buildsWithoutServer, classifyArchitecture } from '../../architecture.js';
 import { lockFolder } from '../../probes/disk.js';
-import { trackChanges } from '../../safe-file.js';
+import { trackChanges, type Changes } from '../../safe-file.js';
 import { probesSwitchedOffByEnvironment } from '../probes/switch.js';
 import { wiredNextRoutes } from './adapters/next.js';
 import { wiredReactRouterRoot } from './adapters/react-router.js';
@@ -149,7 +149,7 @@ function putBack(dir: string, before: State): GuardRepair {
       guard.undo();
       return NOTHING;
     }
-    if (!guard.result || !allSound(dir, guard.files)) {
+    if (!guard.result || !allSound(dir, guard)) {
       guard.undo();
       return { ...out, warnings: [before.broken.length > 0 ? disconnected : 'some of the guard could not be put back', ...before.warnings] };
     }
@@ -165,7 +165,7 @@ function putBack(dir: string, before: State): GuardRepair {
       const parts = probeParts(dir);
       return missing.some((part) => parts.includes(part));
     });
-    if (probes.result && allSound(dir, probes.files)) {
+    if (probes.result && allSound(dir, probes)) {
       keep(probes.files);
       // The package manager read the script before it ran this.
       out.nextBuild = missing.includes('step');
@@ -248,14 +248,14 @@ function hasSource(dir: string): boolean {
   return any(dir, 5);
 }
 
-function allSound(dir: string, files: string[]): boolean {
+function allSound(dir: string, { files, before }: Changes): boolean {
   const ts = sourceCompiler(dir);
   return files.every((file) => {
     if (!existsSync(file)) return true;
     if (basename(file) === 'package.json') {
       try { JSON.parse(read(file)); return true; } catch { return false; }
     }
-    return !SOURCE_OR_CONFIG.test(file) || (ts !== null && soundSource(ts, file, read(file)) !== null);
+    return !SOURCE_OR_CONFIG.test(file) || (ts !== null && soundSource(ts, file, read(file), before(file)) !== null);
   });
 }
 const SOURCE_OR_CONFIG = /\.(?:[cm]?[jt]s|[jt]sx)$/;

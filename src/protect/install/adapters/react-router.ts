@@ -91,7 +91,7 @@ function composeRoot(ts: Compiler, source: string, rootRel: string): string | nu
   const at = lastImport?.end ?? 0;
   const imported = importsMiddleware(ts, tree, rootRel) ? '' : `\n${importLine}`;
   const next = `${source.slice(0, at)}${imported}${source.slice(at)}\n\n${exportLine}\n`;
-  return soundSource(ts, rootRel, next) ? next : null;
+  return soundSource(ts, rootRel, next, source) ? next : null;
 }
 
 function detect(cwd: string): boolean {

@@ -13,27 +13,37 @@ const GENERATED_NAMES = new Set([
   'createPatchstackMiddleware', 'patchstackGuard', 'patchstackFunctionGuard',
   'getPatchstackProtection', 'screenPatchstackRequest', 'screenPatchstackResponse', 'forwardPatchstackScreened',
   'psProtection', 'psBlocked', 'psRequest', 'psHandle',
-  'GUARD_PATH', 'handleGuardRequest', 'inspectServerFn', 'probeRequest', 'screenResponse', 'guardRequest',
   'patchstackProbes', 'patchstackProbesNuxt', 'withPatchstackProbes',
 ]);
+/** Names an app may well use for something of its own: generated only beside the block that uses them. */
+const BLOCK_NAMES = new Set(['GUARD_PATH', 'handleGuardRequest', 'inspectServerFn', 'probeRequest', 'screenResponse', 'guardRequest']);
 
-/** The parsed file, or null where it does not parse, binds or exports a top-level name twice, or uses a generated name nothing in it binds. */
-export function soundSource(ts: Compiler, file: string, source: string): tsType.SourceFile | null {
+/**
+ * The parsed file, or null where it does not parse, binds or exports a generated name twice, or uses one
+ * nothing in it binds. `before` is the file ahead of an edit, which may bind no other name twice that was not
+ * there twice already: what the app does with its own names is not judged.
+ */
+export function soundSource(ts: Compiler, file: string, source: string, before?: string): tsType.SourceFile | null {
   const tree = parsedSource(ts, file, source);
-  return tree !== null && !bindsTwice(ts, tree) && unboundNames(ts, tree).size === 0 ? tree : null;
+  if (tree === null || unboundNames(ts, tree).size > 0) return null;
+  const twice = boundTwice(ts, tree);
+  if (twice.size === 0) return tree;
+  const already = before === undefined ? twice : boundTwice(ts, ts.createSourceFile(file, before, ts.ScriptTarget.Latest, true));
+  return [...twice].some((name) => GENERATED_NAMES.has(name) || !already.has(name)) ? null : tree;
 }
 
-function bindsTwice(ts: Compiler, tree: tsType.SourceFile): boolean {
+/** The top-level names the file binds or exports more than once. */
+function boundTwice(ts: Compiler, tree: tsType.SourceFile): Set<string> {
   const seen = new Map<string, boolean>();
   const exported = new Set<string>();
-  let twice = false;
+  const twice = new Set<string>();
   // `var` and `function` may repeat each other in a script; nothing may repeat the rest.
   const bind = (name: string, repeats = false): void => {
-    if (seen.has(name) && !(repeats && seen.get(name))) twice = true;
+    if (seen.has(name) && !(repeats && seen.get(name))) twice.add(name);
     seen.set(name, repeats && seen.get(name) !== false);
   };
   const exportName = (name: string): void => {
-    if (exported.has(name)) twice = true;
+    if (exported.has(name)) twice.add(name);
     exported.add(name);
   };
   const namesOf = (name: tsType.BindingName): string[] =>
@@ -68,10 +78,11 @@ function bindsTwice(ts: Compiler, tree: tsType.SourceFile): boolean {
 /** The generated names the file uses and binds nowhere, in any scope. */
 function unboundNames(ts: Compiler, tree: tsType.SourceFile): Set<string> {
   const used = new Set<string>();
+  const generated = (name: string): boolean => GENERATED_NAMES.has(name) || (BLOCK_NAMES.has(name) && tree.text.includes('#region patchstack-function-guard'));
   const bound = new Set<string>();
   const visit = (node: tsType.Node): void => {
     if (ts.isTypeNode(node)) return;
-    if (ts.isIdentifier(node) && GENERATED_NAMES.has(node.text)) {
+    if (ts.isIdentifier(node) && generated(node.text)) {
       const parent = node.parent;
       const isName = (parent as { name?: tsType.Node }).name === node;
       const typeOnly = ts.isImportSpecifier(parent) && (parent.isTypeOnly || parent.parent.parent.isTypeOnly);

@@ -115,7 +115,7 @@ export function wrapWorkerEntry(ts: Compiler, file: string, source: string): str
   let out = source.slice(0, expression.getStart(tree)) + `${WRAPPER}(${expression.getText(tree)})` + source.slice(expression.end);
   const at = tree.statements.filter(ts.isImportDeclaration).at(-1)?.end ?? 0;
   out = out.slice(0, at) + (at === 0 ? '' : '\n') + block(file) + (at === 0 ? '\n' : '') + out.slice(at);
-  return soundSource(ts, file, out) ? out : null;
+  return soundSource(ts, file, out, source) ? out : null;
 }
 
 /** The entry without what `protect` added; null where it is not exactly that. */

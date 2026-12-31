@@ -229,7 +229,7 @@ function wiringState(
   const anchorIndex = anchor ? maskedLines.reduce((last, _line, index) => anchoredAt(maskedLines, index, anchor) ? index : last, -1) : -1;
 
   return {
-    importAtTopLevel: importIndex !== -1 && isTopLevelLine(code, importIndex),
+    importAtTopLevel: (importIndex !== -1 && isTopLevelLine(code, importIndex)) || importsGuard(source, spec.importName, fileRel, guard),
     callInAppScope: callIndex !== -1 && (spec.callInside
       ? appIndex !== -1 && (callIndex === appIndex + 1 || inSameBlockAfter(code, appIndex + 1, callIndex))
       : inSameBlockAfter(code, appIndex, callIndex)),
@@ -237,6 +237,26 @@ function wiringState(
     callIndex,
     appIndex,
   };
+}
+
+/** Whether a top-level statement binds the guard's name from the guard module, whatever shares its line or splits it over several. */
+function importsGuard(source: string, importName: string, fileRel: string, guard: GuardLocation): boolean {
+  if (!source.includes(importName)) return false;
+  const ts = sourceCompiler(guard.cwd);
+  const tree = ts && parsedSource(ts, fileRel, source);
+  if (!ts || !tree) return false;
+  return tree.statements.some((node) => {
+    if (ts.isImportDeclaration(node)) {
+      const names = node.importClause?.namedBindings;
+      return !node.importClause?.isTypeOnly && !!names && ts.isNamedImports(names)
+        && names.elements.some((element) => !element.isTypeOnly && element.name.text === importName)
+        && ts.isStringLiteral(node.moduleSpecifier) && namesGuardModule(node.moduleSpecifier.text, fileRel, guard);
+    }
+    return ts.isVariableStatement(node) && node.declarationList.declarations.some(({ name, initializer }) =>
+      ts.isObjectBindingPattern(name) && name.elements.some((element) => ts.isIdentifier(element.name) && element.name.text === importName)
+      && !!initializer && ts.isCallExpression(initializer) && initializer.expression.getText(tree) === 'require'
+      && !!initializer.arguments[0] && ts.isStringLiteralLike(initializer.arguments[0]) && namesGuardModule(initializer.arguments[0].text, fileRel, guard));
+  });
 }
 
 /**
@@ -357,7 +377,7 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   );
   // An entry moved to another folder keeps an import that names the guard from the old one.
   const followed = followGuard(compiler, cwd, entry.relPath, s, { names: [spec.importName], specifier: /["']([^"']+)["']/.exec(importLine)![1]!, guard: /patchstack\/guard(?:\.[cm]?[jt]s)?$/ });
-  if (followed !== s && soundSource(compiler, entry.relPath, followed)) {
+  if (followed !== s && soundSource(compiler, entry.relPath, followed, s)) {
     writeProjectFileSync(cwd, p, followed, { encoding: 'utf8' });
     s = followed;
     changed.push(entry.relPath);
@@ -464,7 +484,7 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   }
 
   const patched = lines.join('\n');
-  if (!soundSource(compiler, entry.relPath, patched)) {
+  if (!soundSource(compiler, entry.relPath, patched, s)) {
     log(`${entry.relPath} would not parse after patching, or uses a name this adds — left untouched; ${spec.manualHint}`);
     return { ok: false, changed };
   }

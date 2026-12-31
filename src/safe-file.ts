@@ -75,6 +75,8 @@ function noteChange(target: string, content: FileContent | null, encoding?: Buff
 export interface Changes {
   /** Absolute paths of the files that now differ from what they were. */
   files: string[];
+  /** What the file held ahead of them; empty where it was not there. */
+  before(file: string): string;
   /** Put every one back. A file somebody else changed since is left as it is. */
   undo(): void;
 }
@@ -109,7 +111,7 @@ export function trackChanges<T>(fn: () => T): { result: T } & Changes {
   } finally {
     journal = previous;
   }
-  return { result, files: [...own.files].filter(([, { before, after }]) => !same(before, after)).map(([file]) => file), undo };
+  return { result, files: [...own.files].filter(([, { before, after }]) => !same(before, after)).map(([file]) => file), before: (file) => own.files.get(file)?.before?.toString('utf8') ?? '', undo };
 }
 
 const same = (a: Buffer | null, b: Buffer | null): boolean => (a === null || b === null ? a === b : a.equals(b));

@@ -77,7 +77,7 @@ function patchStart(ts: Compiler, file: string, source: string): string | null {
   const before = statement.getStart(tree);
   let out = listed ? source : source.slice(0, at) + insert + source.slice(at);
   if (!managed) out = out.slice(0, before) + BLOCK + '\n\n' + out.slice(before);
-  return soundSource(ts, file, out) ? out : null;
+  return soundSource(ts, file, out, source) ? out : null;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {

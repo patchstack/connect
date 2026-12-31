@@ -494,6 +494,48 @@ describe('part of the wiring kept by a rewrite or a merge', () => {
     expect(count(dir, file, 'app.use(patchstackMiddleware)')).toBe(1);
   });
 
+  it('Express: an import a formatter split over lines is whole', () => {
+    const dir = setUp('express');
+    put(dir, 'server.js', read(dir, 'server.js').replace('import { patchstackMiddleware } from', 'import {\n  patchstackMiddleware,\n} from'));
+    const before = tree(dir);
+    expect(runVerify(dir).wired).toBe(true);
+    expect(build(dir)).toEqual(NOTHING);
+    runProtect(dir);
+    expect(count(dir, 'server.js', 'patchstackMiddleware,')).toBe(1);
+    expect(count(dir, 'server.js', 'import {')).toBe(1);
+    expect(Object.keys(tree(dir))).toEqual(Object.keys(before));
+  });
+
+  const UNUSUAL: Record<string, [string, string]> = {
+    'a var and a function declared again': ['cjs', 'var port = 1;\nvar port = 2;\nfunction port2() {}\nfunction port2() {}\nvar port2;\n'],
+    'a parameter and globals under names the guard has elsewhere': ['cjs', 'function f(guardRequest) { return guardRequest; }\nif (typeof probeRequest !== "undefined") probeRequest();\n'],
+    overloads: ['ts', 'export function f(a: string): void;\nexport function f(a: number): void;\nexport function f(a: unknown): void {}\nexport default function g(a: string): void;\nexport default function g(a: unknown): void {}\n'],
+    'a type imported and a value declared': ['ts', "import { Config } from './config';\nconst Config = {};\nimport type { Other } from './config';\nconst Other = {};\n"],
+    'a default export by name': ['ts', 'export { app as default };\n'],
+    'merged declarations': ['ts', 'interface A {}\nconst A = {};\nexport { A };\nexport class B {}\nexport namespace B { export const x = 1; }\nexport interface B {}\nexport enum C { a }\nexport enum C { b = 1 }\nexport function d() {}\nexport namespace d { export const y = 1; }\nexport type E = 1;\nexport const E = 1;\ndeclare global { interface Window { a: 1 } }\n'],
+    'a name exported twice': ['ts', 'export const x = 1;\nexport { x };\n'],
+  };
+  it.each(Object.entries(UNUSUAL))("Express with %s of the app's own: wired, checked and put back", (_name, [kind, own]) => {
+    quiet();
+    const file = `server.${kind}`;
+    const start = kind === 'cjs' ? EXPRESS.replace("import express from 'express'", "const express = require('express')") : EXPRESS;
+    const dir = project({ 'package.json': json({ name: 'a', dependencies: { express: '^5.0.0' } }), [file]: start + own });
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'express' });
+    expect(build(dir)).toEqual(NOTHING);
+    put(dir, file, `// Rewritten\n${start}${own}`);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: [file] });
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it.each(Object.entries(UNUSUAL).filter(([, [kind, own]]) => kind === 'ts' && !own.includes('default')))("React Router with %s of the app's own", (_name, [, own]) => {
+    quiet();
+    const dir = project({ ...STACKS['react-router']!.files, 'app/root.tsx': ROOT_ROUTE + own });
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'react-router' });
+    expect(build(dir)).toEqual(NOTHING);
+    put(dir, 'app/root.tsx', `// Rewritten\n${ROOT_ROUTE}${own}`);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['app/root.tsx'] });
+  });
+
   it('Express, our name taken: left alone, with a warning', () => {
     const dir = setUp('express');
     put(dir, 'server.js', `import { patchstackMiddleware } from './mine.js';\n${EXPRESS}`);
