@@ -11,6 +11,7 @@ import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { matchesGuardTemplate, usesConnect } from './template-match.js';
 import { workerEntry } from './worker-entry.js';
+import { CF_CONFIG } from './wrangler-build.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
@@ -284,7 +285,7 @@ function directusSteps(cwd: string, dir: string, specifier: string): string[] {
  * compatibility date on, or with the `nodejs_compat_populate_process_env` flag.
  */
 export function workerEnvNote(cwd: string): string[] {
-  const file = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'].find((name) => existsSync(join(cwd, name)));
+  const file = [CF_CONFIG, 'wrangler.toml', 'wrangler.json', 'wrangler.jsonc'].find((name) => existsSync(join(cwd, name)));
   if (!file) return [];
   let text: string;
   try {
@@ -293,7 +294,7 @@ export function workerEnvNote(cwd: string): string[] {
     return [];
   }
   const flag = (name: string) => new RegExp(`["']${name}["']`).test(text);
-  const date = /compatibility_date["']?\s*[=:]\s*["'](\d{4}-\d{2}-\d{2})["']/.exec(text)?.[1];
+  const date = /compatibility_?date["']?\s*[=:]\s*["'](\d{4}-\d{2}-\d{2})["']/i.exec(text)?.[1];
   const filled = !flag('nodejs_compat_do_not_populate_process_env')
     && (flag('nodejs_compat_populate_process_env') || ((flag('nodejs_compat') || flag('nodejs_compat_v2')) && date !== undefined && date >= '2025-04-01'));
   if (filled) return [];

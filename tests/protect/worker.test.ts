@@ -5,6 +5,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { checksGuard } from '../../src/build-hook.js';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
+import { probeChecks } from '../../src/protect/install/probes.js';
 import { removeProtection } from '../../src/protect/install/remove.js';
 import { repairGuard } from '../../src/protect/install/repair.js';
 
@@ -116,6 +117,56 @@ describe('protect on a Cloudflare Worker', () => {
     const report = runVerify(dir);
     expect(report.wired).toBe(false);
     expect(report.checks.map((check) => check.hint).join('\n')).toMatch(message);
+  });
+
+  describe("with Cloudflare's own config file", () => {
+    const config = (worker: string) => `import { defineConfig } from "cf/config";\nexport default defineConfig({ worker: { name: "w", compatibilityDate: "2026-01-01", compatibilityFlags: ["nodejs_compat"], ${worker} } });\n`;
+
+    it('wires the entrypoint it names, and leaves the wrangler config that is no longer read', () => {
+      quiet();
+      const before = '{ "main": "src/index.ts" }\n';
+      const files = { 'src/index.ts': HONO, 'wrangler.jsonc': before, 'cloudflare.config.ts': config('entrypoint: "./src/index.ts", env: { API: bindings.worker({ entrypoint: "Named" }) }') };
+      const dir = project(files);
+      expect(runProtect(dir, { probes: true })).toMatchObject(wired);
+      expect(read(dir, 'wrangler.jsonc')).toBe(before);
+      expect(JSON.parse(read(dir, 'package.json')).scripts.postinstall).toContain('probes instrument');
+      const report = runVerify(dir);
+      expect(report.wired).toBe(true);
+      expect(report.checks.some((check) => check.label.includes('process.env'))).toBe(false);
+      removeProtection(dir);
+      expect(read(dir, 'src/index.ts')).toBe(HONO);
+    });
+
+    it('claims no probes from a wrangler config or a build script', () => {
+      const step = 'npx --offline @patchstack/connect probes instrument --include "*" --best-effort';
+      const dir = project({ 'src/index.ts': HONO, 'wrangler.jsonc': JSON.stringify({ main: 'src/index.ts', build: { command: step } }), 'cloudflare.config.ts': config('entrypoint: "src/index.ts"') });
+      const check = () => probeChecks(dir, false).find((c) => c.label.includes('deploy` bundles'));
+      expect(probeChecks(dir, false).filter((c) => c.ok && !c.optional && /wrangler|deploy/.test(c.label))).toEqual([]);
+      put(dir, 'package.json', JSON.stringify({ name: 'w', scripts: { build: 'patchstack-connect probes instrument --best-effort && cf build' }, dependencies: { hono: '^4.0.0' } }));
+      expect(check()).toMatchObject({ label: expect.stringContaining('cloudflare.config.ts'), ok: false });
+      put(dir, 'package.json', JSON.stringify({ name: 'w', scripts: { postinstall: 'patchstack-connect probes instrument --best-effort' }, dependencies: { hono: '^4.0.0' } }));
+      expect(check()).toMatchObject({ ok: true });
+    });
+
+    it.each([
+      ['an imported entrypoint', 'entrypoint', /`entrypoint` in cloudflare\.config\.ts is not a plain string/],
+      ['another entry than the wrangler config', 'entrypoint: "src/other.ts"', /cloudflare\.config\.ts and wrangler\.jsonc name more than one entry \(src\/other\.ts, src\/index\.ts\)/],
+    ])('leaves %s to a person', (_name, worker, message) => {
+      quiet();
+      const dir = project({ 'src/index.ts': HONO, 'src/other.ts': HONO, 'cloudflare.config.ts': config(worker) });
+      expect(runProtect(dir)).toMatchObject({ status: 'scaffolded', plan: expect.stringMatching(message) });
+      expect(read(dir, 'src/index.ts')).toBe(HONO);
+    });
+
+    it('does not miss the wrangler step after a move to it', () => {
+      quiet();
+      const dir = project({ 'src/index.ts': HONO });
+      runProtect(dir, { probes: true });
+      put(dir, 'cloudflare.config.ts', config('entrypoint: "src/index.ts"'));
+      expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [] });
+      rmSync(path.join(dir, 'wrangler.jsonc'));
+      expect(repairGuard(dir, { install: false })).toEqual({ repaired: [], nextBuild: false, warnings: [] });
+    });
   });
 
   it('adds nothing to a guard wired by hand, in the entry or behind it', () => {

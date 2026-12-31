@@ -797,8 +797,9 @@ by the resource, or the first recipient's projection is served to the next one.
 
 ### Cloudflare Workers without a framework
 
-`protect` reads `main` in `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` and passes that module's default
-export through the guard: `export default { fetch }`, a named object, an app such as Hono's, with or without
+`protect` reads `main` in `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` (with a `cloudflare.config.ts`,
+its `entrypoint`, where that is a plain string) and passes that module's default export through the guard:
+`export default { fetch }`, a named object, an app such as Hono's, with or without
 `satisfies ExportedHandler<Env>`. `env`, `ctx` and `this`, the other handlers (`scheduled`, `queue`, `email`,
 `tail`) and named exports such as Durable Objects stay as they are, and `protect --remove` gives the file back.
 A framework with an adapter of its own is wired by that adapter instead.

@@ -42,7 +42,7 @@ import { guardWired, startNeedsKey, startsHere } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
-import { deploysWorker, instrumentsInWrangler, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
+import { CF_CONFIG, deploysWorker, instrumentsInWrangler, unwireWranglerBuild, wireWranglerBuild, workerCheck, wranglerBuildCommand } from './wrangler-build.js';
 import { dockerfilesIn, dockerInstrumentLine, finalStage, manualDockerHint, scriptExpander, stageNeeds, unwireDockerfiles, wireDockerfiles } from './docker.js';
 
 /** Whether a build-script step in `cwd` bundles the server for Node: esbuild and ncc by their flags, webpack and rollup by their config. */
@@ -163,7 +163,7 @@ const EDGE_DEPLOY = [
   '@sveltejs/adapter-cloudflare', '@sveltejs/adapter-vercel', '@sveltejs/adapter-netlify', '@react-router/cloudflare', '@vercel/edge',
   '@netlify/edge-functions',
 ];
-const EDGE_CONFIG = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
+const EDGE_CONFIG = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc', CF_CONFIG];
 /**
  * Where the stack's server runs on Node with its dependencies in node_modules, so on-disk probes cost
  * nothing in any bundle: the servers without a bundler, and the Vite and Astro stacks with their Node
@@ -1691,6 +1691,12 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       : []),
     // A Worker: whether `wrangler deploy` bundles instrumented dependencies.
     ...((): ProbeCheck[] => {
+      // `cf` runs neither the build script nor, with Vite, a build command: what an install or the Vite plugin adds counts.
+      if (existsSync(join(cwd, CF_CONFIG)) && !plugin) {
+        const ok = instrumented || ['postinstall', 'install', 'prepare'].includes(stepIn ?? '');
+        const hint = '`cf deploy` bundles node_modules as they are and runs no `build` script: run `npx @patchstack/connect protect` to instrument them after each install, or run `npx @patchstack/connect probes instrument` before each deploy';
+        return [{ group: 'probes', label: `\`cf deploy\` bundles instrumented dependencies (${CF_CONFIG})`, ok, ...(ok ? {} : { deploy: true, hint, said: `A Worker deploy ships no probes: ${hint}.` }) }];
+      }
       const found = workerCheck(cwd, instrumented, /--include\s+["']?([^"'\s]+)/.exec(String(stepIn !== undefined ? scripts[stepIn] ?? '' : ''))?.[1] ?? '*,profile:advisories');
       // Vite builds this Worker, and the plugin in its config adds the probes.
       if (found === null || (plugin && hasDependency(cwd, '@cloudflare/vite-plugin'))) return [];

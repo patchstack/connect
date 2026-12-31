@@ -1,5 +1,5 @@
 // Adapter: a Cloudflare Worker without a framework (`export default { fetch }`, or an app such as Hono's).
-// The guard wraps the default export of the module wrangler's `main` names. What cannot be wrapped from the
+// The guard wraps the default export of the module wrangler's `main`, or `entrypoint` in cloudflare.config.ts, names. What cannot be wrapped from the
 // source alone is not matched here: the generic scaffold's plan says what to write (see worker-entry.ts).
 
 import { existsSync } from 'node:fs';
@@ -57,7 +57,7 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     writeProjectFileSync(cwd, file, next);
     changed.push(file);
   }
-  log(`Cloudflare Worker: ${file} (\`main\` in ${workerEntry(cwd)!.config}) screens every request and response; its other handlers and exports are as they were.`);
+  log(`Cloudflare Worker: ${file} (the entry in ${workerEntry(cwd)!.config}) screens every request and response; its other handlers and exports are as they were.`);
   const env = workerEnvNote(cwd);
   if (env.length > 0) log(env.join('\n'));
   return { ok: true, changed };
@@ -73,7 +73,7 @@ function verify(cwd: string): VerifyResult {
   const checks = [
     ...helper,
     ...missingRules(cwd, `${dir}/rules.json`),
-    { label: `the Worker's default export passes requests through the guard (${file ?? '`main`'})`, ok: wrapped, hint: `run \`patchstack-connect protect\`, or pass it through \`protectFetch\` from ${dir}/guard.ts by hand` },
+    { label: `the Worker's default export passes requests through the guard (${file ?? 'its entry'})`, ok: wrapped, hint: `run \`patchstack-connect protect\`, or pass it through \`protectFetch\` from ${dir}/guard.ts by hand` },
   ];
   return { wired: checks.every((check) => check.ok || check.optional), checks };
 }
