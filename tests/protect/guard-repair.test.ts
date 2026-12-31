@@ -438,6 +438,231 @@ describe('what cannot be put back is said, and nothing is half written', () => {
   });
 });
 
+describe('part of the wiring kept by a rewrite or a merge', () => {
+  const setUp = (stack: string, extra: Record<string, string> = {}) => {
+    quiet();
+    const dir = project({ ...STACKS[stack]!.files, ...extra });
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: stack });
+    return dir;
+  };
+  const drop = (dir: string, file: string, line: RegExp) => {
+    const before = read(dir, file);
+    put(dir, file, before.replace(line, ''));
+    expect(read(dir, file)).not.toBe(before);
+  };
+  const count = (dir: string, file: string, text: string) => read(dir, file).split(text).length - 1;
+  const RR_IMPORT = /import \{ patchstackRootMiddleware \}.*\n/;
+  const RR_EXPORT = /export const middleware = .*\n/;
+
+  it.each([['the import', RR_EXPORT], ['the export', RR_IMPORT]])('React Router: %s', (_name, line) => {
+    const dir = setUp('react-router');
+    drop(dir, 'app/root.tsx', line);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['app/root.tsx'] });
+    expect(count(dir, 'app/root.tsx', 'import { patchstackRootMiddleware }')).toBe(1);
+    expect(count(dir, 'app/root.tsx', 'export const middleware = [patchstackRootMiddleware];')).toBe(1);
+    expect(runVerify(dir).wired).toBe(true);
+    expect(build(dir)).toEqual(NOTHING);
+  });
+
+  it.each([
+    ['our name taken', "import { patchstackRootMiddleware } from './mine';\nconsole.log(patchstackRootMiddleware);\n"],
+    ['a middleware function', 'export function middleware() {}\n'],
+    ['a middleware kept private', 'const middleware = 1;\nconsole.log(middleware);\n'],
+  ])('React Router, %s: left alone, with a warning', (_name, own) => {
+    const dir = setUp('react-router');
+    put(dir, 'app/root.tsx', ROOT_ROUTE.replace('\n', `\n${own}`));
+    const before = tree(dir);
+    expect(build(dir)).toEqual({ ...NOTHING, warnings: [expect.stringContaining('not connected')] });
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it('React Router: the same import twice is not wired', () => {
+    const dir = setUp('react-router');
+    put(dir, 'app/root.tsx', read(dir, 'app/root.tsx').replace(RR_IMPORT, (line) => line + line));
+    expect(runVerify(dir).wired).toBe(false);
+  });
+
+  it.each([
+    ['the import', 'server.js', /app\.use\(patchstackMiddleware\);\n/],
+    ['the call', 'server.js', /import \{ patchstackMiddleware \}.*\n/],
+  ])('Express: %s', (_name, file, line) => {
+    const dir = setUp('express');
+    drop(dir, file, line);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: [file] });
+    expect(count(dir, file, 'import { patchstackMiddleware }')).toBe(1);
+    expect(count(dir, file, 'app.use(patchstackMiddleware)')).toBe(1);
+  });
+
+  it('Express, our name taken: left alone, with a warning', () => {
+    const dir = setUp('express');
+    put(dir, 'server.js', `import { patchstackMiddleware } from './mine.js';\n${EXPRESS}`);
+    const before = tree(dir);
+    expect(build(dir)).toEqual({ ...NOTHING, warnings: [expect.stringContaining('not connected')] });
+    expect(tree(dir)).toEqual(before);
+  });
+
+  it.each([
+    ['express', 'server.js', 'src/http/server.js', "from \"../../patchstack/guard.js\""],
+    ['nestjs', 'src/main.ts', 'src/http/main.ts', 'from "../patchstack/guard"'],
+  ])('%s: an entry moved to another folder with its import', (stack, from, to, named) => {
+    const dir = setUp(stack);
+    put(dir, to, read(dir, from));
+    rmSync(path.join(dir, from));
+    expect(runVerify(dir).wired).toBe(false);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: [to] });
+    expect(read(dir, to)).toContain(named);
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it.each([
+    ['the import', (text: string) => text.replace('protectFetch(', '(')],
+    ['the call', (text: string) => text.replace(/import \{ protectFetch \}.*\n/, '')],
+  ])('TanStack Start: %s', (_name, change) => {
+    const dir = setUp('tanstack-start');
+    put(dir, 'src/server.ts', change(read(dir, 'src/server.ts')));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['src/server.ts'] });
+    expect(count(dir, 'src/server.ts', 'import { protectFetch }')).toBe(1);
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  const START = "import { createStart } from '@tanstack/react-start';\nexport const startInstance = createStart(() => ({ requestMiddleware: [] }));\n";
+  it.each([
+    ['the block', (text: string) => text.replace('[patchstackGuard', '[')],
+    ['the registration', (text: string) => text.replace(/\/\/ #region patchstack-guard[\s\S]*#endregion patchstack-guard\n/, '')],
+  ])('TanStack Start request middleware: %s', (_name, change) => {
+    quiet();
+    const dir = project({ 'package.json': STACKS['tanstack-start']!.files['package.json']!, 'src/server.js': 'export default {};\n', 'src/start.js': START });
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'tanstack-start-middleware' });
+    put(dir, 'src/start.js', change(read(dir, 'src/start.js')));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['src/start.js'] });
+    expect(count(dir, 'src/start.js', 'const patchstackGuard =')).toBe(1);
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it.each([
+    ['the block', (text: string) => text.replace(/patchstackWorker\((\{[\s\S]*\})\)/, '$1')],
+    ['the call', (text: string) => text.replace(/\/\/ #region patchstack [\s\S]*#endregion patchstack\n/, '')],
+    ['an import from the old folder', (text: string) => text.replace('"../patchstack/guard"', '"../../patchstack/guard"')],
+  ])('vinext: %s', (_name, change) => {
+    quiet();
+    const dir = project({ 'package.json': json({ name: 'a', dependencies: { vinext: '^1.0.0' } }), 'wrangler.json': json({ main: './worker/index.ts' }), 'worker/index.ts': 'export default { fetch() { return new Response("ok"); } };\n' });
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'vinext' });
+    const wired = read(dir, 'worker/index.ts');
+    put(dir, 'worker/index.ts', change(wired));
+    expect(read(dir, 'worker/index.ts')).not.toBe(wired);
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['worker/index.ts'] });
+    expect(read(dir, 'worker/index.ts').trim()).toBe(wired.trim());
+  });
+
+  const ROUTE_FILE = 'app/api/one/route.js';
+  const NEXT_IMPORT = /\n?import \{[^}]*\} from "[^"]*patchstack\.next";\n/;
+  const next16 = { 'package.json': json({ name: 'a', dependencies: { next: '^16.0.0' } }) };
+  it.each([
+    ['the wrapped body', (text: string) => text.replace(NEXT_IMPORT, '')],
+    ['the import', (text: string) => `${NEXT_IMPORT.exec(text)![0].trim()}\n${ROUTE}`],
+  ])('a Next.js route handler: %s', (_name, change) => {
+    const dir = setUp('nextjs', next16);
+    put(dir, ROUTE_FILE, change(read(dir, ROUTE_FILE)));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: [ROUTE_FILE] });
+    expect(count(dir, ROUTE_FILE, 'import {')).toBe(1);
+    expect(runVerify(dir).checks.find((check) => check.label.startsWith('App Router'))?.ok).toBe(true);
+    expect(build(dir)).toEqual(NOTHING);
+  });
+
+  it('a Next.js route handler moved deeper with its import', () => {
+    const dir = setUp('nextjs', next16);
+    put(dir, 'app/api/v2/one/route.js', read(dir, ROUTE_FILE));
+    rmSync(path.join(dir, ROUTE_FILE));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['app/api/v2/one/route.js'] });
+    expect(read(dir, 'app/api/v2/one/route.js')).toContain('from "../../../../patchstack.next"');
+  });
+
+  it('a Next.js route handler that cannot be made whole is named, and one with no guard at all is not', () => {
+    const dir = setUp('nextjs', next16);
+    const partly = `import { getPatchstackProtection } from "../../../patchstack.next";\nexport const GET = handler(() => new Response());\n`;
+    put(dir, ROUTE_FILE, partly);
+    put(dir, 'app/api/two/route.js', 'export const GET = handler(() => new Response());\n');
+    expect(build(dir)).toEqual({ ...NOTHING, warnings: [`only part of the guard is left in ${ROUTE_FILE}, which can fail or answer unscreened`] });
+    expect(read(dir, ROUTE_FILE)).toBe(partly);
+  });
+
+  it.each([
+    ['its import', (text: string) => `${NEXT_IMPORT.exec(text)![0].trim()}\nexport function proxy(request) { return undefined; }\nexport const config = { matcher: "/:path*" };\n`],
+    ['the wrapped body', (text: string) => text.replace(NEXT_IMPORT, '')],
+  ])('the Next.js proxy: %s', (_name, change) => {
+    const dir = setUp('nextjs', next16);
+    put(dir, 'proxy.ts', change(read(dir, 'proxy.ts')));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['proxy.ts'] });
+    expect(runVerify(dir).wired).toBe(true);
+  });
+
+  it.each([['on record', false], ['set up before there was a record', true]])('a Next.js helper deleted in an app with pages only, %s', (_name, legacy) => {
+    quiet();
+    const dir = project({ ...next16, 'app/page.js': 'export default function Page() { return null; }\n' });
+    expect(runProtect(dir).status).toBe('wired');
+    if (legacy) put(dir, '.patchstack-rules.json', json({ rules: JSON.parse(read(dir, '.patchstack-rules.json')).rules }));
+    rmSync(path.join(dir, 'patchstack.next.ts'));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['patchstack.next.ts'] });
+    expect(runVerify(dir).wired).toBe(true);
+  });
+});
+
+describe('a workspace root', () => {
+  const FACTORY = "import express from 'express';\nconst makeServer = () => express();\nconst app = makeServer();\napp.use(express.json());\napp.listen(3000);\n";
+  const root = (extra: Record<string, string>) => project({
+    'package.json': json({ name: 'root', type: 'module', private: true, workspaces: ['packages/*'], scripts: { start: 'node server.js' }, dependencies: { express: '^5.0.0' } }),
+    'packages/jobs/package.json': json({ name: 'jobs', type: 'module' }),
+    ...extra,
+  });
+
+  it.each([['opted out', { 'packages/jobs/.patchstackrc.json': json({ repairGuard: false }) }], ['with a server', {}]])('leaves a package %s alone where its own app is no longer recognised', (_name, extra) => {
+    quiet();
+    const dir = root({ 'server.js': EXPRESS, 'packages/jobs/index.js': 'console.log(1);\n' });
+    expect(runProtect(dir).status).toBe('wired');
+    put(dir, 'packages/jobs/index.js', EXPRESS);
+    for (const [file, text] of Object.entries(extra)) put(dir, file, text);
+    put(dir, 'server.js', FACTORY);
+    for (const legacy of [false, true]) {
+      if (legacy) rmSync(path.join(dir, '.patchstack-rules.json'));
+      const before = tree(dir);
+      expect(build(dir)).toEqual({ ...NOTHING, warnings: [expect.stringContaining('not connected')] });
+      expect(tree(dir)).toEqual(before);
+      expect(runVerify(dir).wired).toBe(false);
+    }
+  });
+
+  it('is not called wired for the guard of a package', () => {
+    quiet();
+    const dir = root({ 'server.js': EXPRESS, 'packages/jobs/package.json': json({ name: 'jobs', type: 'module', dependencies: { express: '^5.0.0' } }), 'packages/jobs/index.js': 'console.log(1);\n' });
+    runProtect(dir);
+    put(dir, 'packages/jobs/index.js', EXPRESS);
+    expect(runProtect(path.join(dir, 'packages/jobs')).status).toBe('wired');
+    expect(build(dir)).toEqual(NOTHING);
+    put(dir, 'server.js', FACTORY);
+    expect(runVerify(dir).wired).toBe(false);
+    expect(build(dir)).toEqual({ ...NOTHING, warnings: [expect.stringContaining('not connected')] });
+  });
+
+  it.each([[false], [true]])('whose app `protect` found in a package keeps being repaired there, unless that package opted out (record gone: %s)', (legacy) => {
+    quiet();
+    const dir = root({ 'packages/jobs/index.js': EXPRESS });
+    put(dir, 'package.json', read(dir, 'package.json').replace('"start": "node server.js"', ''));
+    expect(runProtect(dir)).toMatchObject({ status: 'wired', adapter: 'express' });
+    expect(readGuardRecord(dir)).toEqual({ adapter: 'express', probes: [], member: 'packages/jobs' });
+    expect(runVerify(dir).wired).toBe(true);
+    if (legacy) rmSync(path.join(dir, '.patchstack-rules.json'));
+    put(dir, 'packages/jobs/index.js', EXPRESS_AGAIN);
+    put(dir, 'packages/jobs/.patchstackrc.json', json({ repairGuard: false }));
+    const before = tree(dir);
+    expect(build(dir)).toEqual(NOTHING);
+    const text = (files: Record<string, string>) => Object.fromEntries(Object.entries(files).map(([file, value]) => [file, value.split('\0')[0]]));
+    expect(text(tree(dir))).toEqual(text(before));
+    rmSync(path.join(dir, 'packages/jobs/.patchstackrc.json'));
+    expect(build(dir)).toEqual({ ...NOTHING, repaired: ['packages/jobs/index.js'] });
+    expect(runVerify(dir).wired).toBe(true);
+  });
+});
+
 describe('trackChanges', () => {
   it('takes back every write, but not over a change made since', () => {
     const dir = project({ 'a.txt': 'a', 'b.txt': 'b' });
@@ -504,8 +729,23 @@ describe.skipIf(!existsSync(cli))('the build log', () => {
     };
     expect(run()).toEqual({ status: 0, lines: [] });
     expect(read(dir, 'server.js')).toBe(EXPRESS_AGAIN);
-    expect(run('build')).toEqual({ status: 0, lines: [expect.stringMatching(/put back in server\.js\..*protect --remove` or set "repairGuard": false in \.patchstackrc\.json\./)] });
+    expect(run('build')).toEqual({ status: 0, lines: [expect.stringMatching(/is now connected in server\.js\..*protect --remove` or set "repairGuard": false in \.patchstackrc\.json\./)] });
     expect(run('build')).toEqual({ status: 0, lines: [] });
+  });
+
+  it('says once that the guard is connected and that a route above it is not covered', () => {
+    quiet();
+    const dir = expressApp();
+    runProtect(dir);
+    put(dir, 'server.js', EXPRESS.replace('app.use(', "app.get('/health', (req, res) => res.send('ok'));\napp.use("));
+    const run = () => {
+      const { stdout, stderr } = spawnSync(process.execPath, [cli, 'probes', 'restore', '--best-effort'], {
+        cwd: dir, encoding: 'utf8', env: { ...process.env, npm_config_user_agent: 'npm/11.0.0', npm_lifecycle_event: 'build' },
+      });
+      return `${stdout}${stderr}`.split('\n').filter((line) => line.startsWith('patchstack: '));
+    };
+    expect(run()).toEqual([expect.stringMatching(/is now connected in server\.js; routes registered above the guard in server\.js are not covered\./)]);
+    expect(run()).toEqual([expect.stringMatching(/^patchstack: routes registered above the guard in server\.js are not covered\./)]);
   });
 
   it('says that an app without a server still has our lines, and how to take them out', () => {

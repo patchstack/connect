@@ -70,16 +70,17 @@ export function writeRulesRecord(cwd: string, rules: Record<string, string>, gua
 /**
  * What `protect` left at the project's root: the guard connected, with the parts of the probe wiring it put
  * in; `not-connected`, a guard scaffolded and left to finish by hand; `removed`, taken out by `protect
- * --remove` with files left for a person. Undefined where no release that records it has run.
+ * --remove` with files left for a person. `member`: the workspace package the app is in, where the guard is
+ * at the workspace root. Undefined where no release that records it has run.
  */
-export type GuardRecord = { adapter: string; probes: string[] } | 'not-connected' | 'removed';
+export type GuardRecord = { adapter: string; probes: string[]; member?: string } | 'not-connected' | 'removed';
 
 export function readGuardRecord(cwd: string): GuardRecord | undefined {
   try {
     const { guard } = JSON.parse(readFileSync(join(cwd, RULES_RECORD), 'utf8')) as { guard?: unknown };
     if (guard === 'not-connected' || guard === 'removed') return guard;
-    const { adapter, probes } = (guard ?? {}) as { adapter?: unknown; probes?: unknown };
-    return typeof adapter === 'string' ? { adapter, probes: Array.isArray(probes) ? probes.filter((part) => typeof part === 'string') : [] } : undefined;
+    const { adapter, probes, member } = (guard ?? {}) as { adapter?: unknown; probes?: unknown; member?: unknown };
+    return typeof adapter === 'string' ? { adapter, probes: Array.isArray(probes) ? probes.filter((part) => typeof part === 'string') : [], ...(typeof member === 'string' ? { member } : {}) } : undefined;
   } catch {
     return undefined;
   }

@@ -2948,13 +2948,11 @@ function checkGuard(dir: string): void {
     if (serverless !== undefined) {
       console.warn(`patchstack: this app now builds without a server (${serverless.setting}), and Patchstack's lines in ${list(serverless.files)} can break this build. Run \`npx @patchstack/connect protect --remove\` to take them out.`);
     }
+    const open = warnings.length === 0 ? '' : `${warnings.slice(0, 2).join('; ')}${warnings.length > 2 ? `; and ${warnings.length - 2} more` : ''}`;
+    const check = 'Run `npx @patchstack/connect protect --check` for what to do.';
     if (repaired.length > 0) {
-      const named = list(repaired);
-      console.log(`patchstack: part of the Patchstack protection was missing and has been put back in ${named}. Commit it to keep it; to stop this, run \`npx @patchstack/connect protect --remove\` or set "repairGuard": false in .patchstackrc.json.${nextBuild ? ' The build step applies from the next run.' : ''}`);
-    }
-    if (warnings.length > 0) {
-      console.warn(`patchstack: ${warnings.slice(0, 2).join('; ')}${warnings.length > 2 ? `; and ${warnings.length - 2} more` : ''}. Run \`npx @patchstack/connect protect --check\` for what to do. Continuing.`);
-    }
+      console.log(`patchstack: part of the Patchstack protection was missing and is now connected in ${list(repaired)}${open === '' ? '' : `; ${open}`}. Commit it to keep it; to stop this, run \`npx @patchstack/connect protect --remove\` or set "repairGuard": false in .patchstackrc.json.${nextBuild ? ' The build step applies from the next run.' : ''}${open === '' ? '' : ` ${check}`}`);
+    } else if (open !== '') console.warn(`patchstack: ${open}. ${check} Continuing.`);
   } catch {
     // Never in the way of an install or build.
   }

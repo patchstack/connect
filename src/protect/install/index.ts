@@ -27,7 +27,8 @@ import { expressAdapter } from './adapters/express.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
 import { bundledRulesReader, reportingChecks } from './reporting.js';
 import { browserOnlyWorkspaceMember, enclosingWorkspaceRoot, hasInstrumentStep, probeParts, removeInstrumentStep, wireBrowserMember, wireProbes } from './probes.js';
-import { guardFilesIn, readGuardRecord, recordGuard } from './rules-record.js';
+import { guardedMember } from './find-app.js';
+import { guardFilesIn, readGuardRecord, recordGuard, type GuardRecord } from './rules-record.js';
 import { hasResolvableCredential, read } from './util.js';
 import { inHostedBuilder } from '../../go-live.js';
 import type { Adapter, VerifyCheck, VerifyResult, WireOptions, ProtectResult, VerifyReport } from './types.js';
@@ -90,13 +91,19 @@ export const matchingAdapters = (cwd: string): Adapter[] => ADAPTERS.filter((a) 
 export const brokenChecks = (result: VerifyResult): VerifyCheck[] =>
   result.checks.filter((check) => !check.ok && !check.optional && !check.unverifiable && check.group === undefined && check.repair === undefined);
 
+/** The record of the guard connected at `cwd`. */
+export function guardRecord(cwd: string, adapter: string, probes: boolean): GuardRecord {
+  const member = guardedMember(cwd);
+  return { adapter, probes: probes ? probeParts(cwd) : [], ...(member === undefined ? {} : { member }) };
+}
+
 /** `wireAdapters`, with what it came to recorded, so an install or build knows what it may put back. */
 function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
   const hadGuard = guardFilesIn(cwd).length > 0;
   const result = wireAdapters(cwd, opts);
   if (result === null) return null;
   const adapter = result.status === 'wired' ? result.adapter : matchingAdapters(cwd).find((a) => brokenChecks(a.verify(cwd)).length === 0)?.name;
-  if (adapter !== undefined) recordGuard(cwd, { adapter, probes: opts.probes ? probeParts(cwd) : [] });
+  if (adapter !== undefined) recordGuard(cwd, guardRecord(cwd, adapter, opts.probes === true));
   // An earlier connection stays on record: the app may be one edit away from being wired again.
   else if (guardFilesIn(cwd).length > 0 && (!hadGuard || readGuardRecord(cwd) === 'removed')) recordGuard(cwd, 'not-connected');
   return result;
@@ -265,7 +272,11 @@ export function runProtect(cwd: string, opts: WireOptions = {}): ProtectResult {
     // there — which the app would never load in a monorepo — look for the app in a workspace package.
     if (atCwd === null) {
       const workspace = withBrowserMembers(cwd, wireWorkspaces(cwd, opts), opts);
-      if (workspace !== null) return workspace;
+      if (workspace !== null) {
+        // The app is in the packages now, each with a guard of its own.
+        if (typeof readGuardRecord(cwd) === 'object') recordGuard(cwd, 'not-connected');
+        return workspace;
+      }
     }
 
     // An adapter matched the root but could not finish wiring it: report that, not a generic scaffold.
@@ -449,7 +460,8 @@ function verifyProject(cwd: string): VerifyReport {
     // one that is wired; failing that, the first that has an app, so `--check` describes the real app
     // rather than a generic verdict about the root the command happened to run in.
     let fallback: VerifyReport | null = null;
-    for (const dir of workspacePackageDirs(cwd)) {
+    // Where the root had an app of its own connected, a package's guard says nothing about it.
+    for (const dir of typeof readGuardRecord(cwd) === 'object' ? [] : workspacePackageDirs(cwd)) {
       const report = verifyAt(dir);
       if (report === null) continue;
       if (report.wired) return report;

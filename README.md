@@ -801,8 +801,9 @@ A rewrite of a server file, by a person, a merge or an app builder, can drop the
 and the app keeps working without it. So the install and build steps already in `package.json` (`scan`, or the
 `probes` steps) first check that the guard is still connected, and put it back before the bundler reads the
 source: the import and registration, a guard, rules, middleware or proxy file that is gone, new Next.js route
-files, the dormant-probe build plugin and step. One line in the log names the files. Nothing is written, and
-nothing is said, while all is well. An app that is already set up gets this by upgrading Connect.
+files, the dormant-probe build plugin and step. Where only some of our lines are left, or a file moved to
+another folder with its import, the rest is completed. One line in the log names the files. Nothing is
+written, and nothing is said, while all is well. An app that is already set up gets this by upgrading Connect.
 
 - **Only what Connect connected before.** `protect` records that in `.patchstack-rules.json`: commit it. An app
   that never had a guard, or had it taken out with `protect --remove`, is not touched. Nor is
@@ -812,9 +813,12 @@ nothing is said, while all is well. An app that is already set up gets this by u
   it. On a hosting platform it is that deploy's own copy, repaired again on each deploy: run
   `npx @patchstack/connect protect` in the project once and commit the result.
 - **A build never fails over it.** What cannot be put back is left as it was, with a warning: a file the parser
-  cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a second server, routes
-  registered above the guard, a folder that cannot be written, a stack wired by hand such as Hono. Run
+  cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a name of ours used for
+  something else, a second server, a folder that cannot be written, a stack wired by hand such as Hono. A
+  guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
   `npx @patchstack/connect protect --check` for what to do.
+- **In a workspace, each package is checked on its own.** The root's guard is not put into a package, unless
+  `protect` found the root's app there; `"repairGuard": false` in that package leaves it alone.
 - **To switch it off,** as the log line says, take the guard out with `protect --remove`, or keep it and set `"repairGuard": false` in `.patchstackrc.json`, of the app or its workspace root.
 
 ### Verifying the guard at runtime (opt-in)

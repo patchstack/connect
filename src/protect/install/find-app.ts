@@ -3,7 +3,9 @@
 // file matching `re`, which MUST capture the app variable name in group 1.
 
 import { readFileSync, readdirSync, lstatSync } from 'node:fs';
-import { join, relative, dirname } from 'node:path';
+import { join, relative, dirname, resolve } from 'node:path';
+import { guardFilesIn, readGuardRecord } from './rules-record.js';
+import { workspacePackageDirs } from './workspaces.js';
 
 // Build/output/test dirs are skipped so we never patch a COMPILED artifact (e.g. dist/main.js) —
 // which would leave the real src/ entry unprotected and vary by machine.
@@ -45,12 +47,37 @@ export interface AppInstance {
  * handed back to a caller is a plugin or a factory, and is served through whichever app mounts it.
  */
 export function findAppInstance(cwd: string, re: RegExp): AppInstance | null {
-  const found: Array<{ relPath: string; appVar: string; listens: boolean }> = [];
+  const found: Array<{ relPath: string; appVar: string; listens: boolean; source: string }> = [];
+  // A frontend src/ directory can coexist with a root server entry or another server directory.
+  eachSource(cwd, (relPath, source) => {
+    const m = re.exec(source);
+    if (m) found.push({ relPath, appVar: m[1]!, listens: listensOn(source, m[1]!), source });
+  });
+  if (found.length === 0) return null;
+
+  const members = memberDirs(cwd);
+  const elsewhere = new Set(found.filter((f) => memberOf(members, f.relPath) !== undefined && !servesRoot(cwd, members, f)));
+  const declared = declaredEntries(cwd);
+  const chosen = found
+    .filter((f) => !elsewhere.has(f))
+    .sort((a, b) => rankEntry({ ...a, declared: declared.has(a.relPath) }, { ...b, declared: declared.has(b.relPath) }))[0];
+  if (chosen === undefined) return null;
+
+  return {
+    relPath: chosen.relPath,
+    appVar: chosen.appVar,
+    // A workspace package with a guard of its own is checked there.
+    others: found.filter((f) => f !== chosen && f.listens && !hasOwnGuard(cwd, memberOf(members, f.relPath))).map((f) => ({ relPath: f.relPath, appVar: f.appVar })),
+  };
+}
+
+/** Each source file of the app under `cwd`, in the same order on every machine. */
+function eachSource(cwd: string, visit: (relPath: string, source: string) => void): void {
   const walk = (dir: string, depth: number): void => {
     if (depth > MAX_DEPTH) return;
     let entries: string[];
     try {
-      entries = readdirSync(dir).sort(); // deterministic order across machines
+      entries = readdirSync(dir).sort();
     } catch {
       return;
     }
@@ -66,37 +93,55 @@ export function findAppInstance(cwd: string, re: RegExp): AppInstance | null {
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) walk(p, depth + 1);
       else if (/\.(?:tsx?|jsx?|mjs|cjs)$/.test(name) && !TEST_FILE.test(name)) {
-        let src: string;
         try {
-          src = readFileSync(p, 'utf8');
+          visit(relative(cwd, p).replace(/\\/g, '/'), readFileSync(p, 'utf8'));
         } catch {
           continue;
         }
-        const m = re.exec(src);
-        if (!m) continue;
-        const appVar = m[1]!;
-        found.push({
-          relPath: relative(cwd, p).replace(/\\/g, '/'),
-          appVar,
-          listens: listensOn(src, appVar),
-        });
       }
     }
   };
-  // A frontend src/ directory can coexist with a root server entry or another server directory.
   walk(cwd, 0);
-  if (found.length === 0) return null;
+}
 
-  const declared = declaredEntries(cwd);
-  const chosen = found
-    .slice()
-    .sort((a, b) => rankEntry({ ...a, declared: declared.has(a.relPath) }, { ...b, declared: declared.has(b.relPath) }))[0]!;
+/** The packages the workspace root `cwd` declares, relative to it. */
+const memberDirs = (cwd: string): string[] => workspacePackageDirs(cwd).map((dir) => relative(cwd, dir).replace(/\\/g, '/')).filter((dir) => dir !== '');
 
-  return {
-    relPath: chosen.relPath,
-    appVar: chosen.appVar,
-    others: found.filter((f) => f !== chosen && f.listens).map((f) => ({ relPath: f.relPath, appVar: f.appVar })),
-  };
+const memberOf = (members: string[], relPath: string): string | undefined => members.find((dir) => relPath.startsWith(`${dir}/`));
+
+const hasOwnGuard = (cwd: string, member: string | undefined): boolean =>
+  member !== undefined && (guardFilesIn(join(cwd, member)).length > 0 || typeof readGuardRecord(join(cwd, member)) === 'object');
+
+/**
+ * Whether a file of a workspace package is the app of the root: `protect` run at the root wires an app it
+ * finds in a package, with the guard at the root. Before that, any may be; after it, the one on record, or,
+ * with none on record, one that loads the root's guard or whose root has no server of its own.
+ */
+function servesRoot(cwd: string, members: string[], file: { relPath: string; source: string }): boolean {
+  const record = readGuardRecord(cwd);
+  if (typeof record === 'object') return record.member === memberOf(members, file.relPath);
+  return guardFilesIn(cwd).length === 0 || loadsRootGuard(cwd, members, file.relPath, file.source) || !rootServes(cwd, members);
+}
+
+function loadsRootGuard(cwd: string, members: string[], relPath: string, source: string): boolean {
+  return [...source.matchAll(/(?:\bfrom\s*|\brequire\s*\(\s*)["'](\.[^"'\n]*patchstack\/[^"'\n]+)["']/g)]
+    .some((m) => memberOf(members, relative(cwd, resolve(cwd, dirname(relPath), m[1]!)).replace(/\\/g, '/')) === undefined);
+}
+
+function rootServes(cwd: string, members: string[]): boolean {
+  if ([...declaredEntries(cwd)].some((entry) => memberOf(members, entry) === undefined)) return true;
+  let serves = false;
+  eachSource(cwd, (relPath, source) => { serves ||= memberOf(members, relPath) === undefined && /\.\s*listen\s*\(/.test(source); });
+  return serves;
+}
+
+/** The workspace package whose app loads the guard at the root `cwd`, where none of the root's own files does. */
+export function guardedMember(cwd: string): string | undefined {
+  const members = memberDirs(cwd);
+  if (members.length === 0) return undefined;
+  const loading = new Set<string | undefined>();
+  eachSource(cwd, (relPath, source) => { if (loadsRootGuard(cwd, members, relPath, source)) loading.add(memberOf(members, relPath)); });
+  return loading.has(undefined) ? undefined : [...loading][0];
 }
 
 /** Does this file start a server on `appVar`, or only build one for somebody else to mount? */

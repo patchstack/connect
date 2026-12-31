@@ -16,10 +16,11 @@ import { wiredNextRoutes } from './adapters/next.js';
 import { wiredReactRouterRoot } from './adapters/react-router.js';
 import { findAppInstance } from './find-app.js';
 import { genericVerify } from './generic.js';
-import { brokenChecks, encoreApp, matchingAdapters, wireAdapters } from './index.js';
+import { brokenChecks, encoreApp, guardRecord, matchingAdapters, wireAdapters } from './index.js';
 import { enclosingWorkspaceRoot, hasBuildPlugin, probeParts, probesOptedOut, wireProbes } from './probes.js';
 import { guardFilesIn, readGuardRecord, readRulesRecord, recordGuard, RULES_RECORD } from './rules-record.js';
-import { parsedSource, sourceCompiler } from './syntax.js';
+import { soundSource } from './sound-source.js';
+import { sourceCompiler } from './syntax.js';
 import { writtenFromTemplate } from './template-upgrade.js';
 import type { Adapter, VerifyCheck } from './types.js';
 import { collectProtectLog, read } from './util.js';
@@ -49,7 +50,7 @@ export function repairGuard(cwd: string, options: { install: boolean }): GuardRe
   for (const dir of apps) {
     const rel = relative(cwd, resolve(dir)).replace(/\\/g, '/');
     // A generic guard at a workspace root is no request path where a package has the app.
-    if (rel === '' && apps.length > 1 && matchingAdapters(dir).length === 0) continue;
+    if (rel === '' && apps.length > 1 && matchingAdapters(dir).length === 0 && typeof readGuardRecord(dir) !== 'object') continue;
     const at = (file: string) => (rel === '' ? file : `${rel}/${file}`);
     let one: GuardRepair;
     try {
@@ -123,7 +124,7 @@ function look(dir: string): State {
   return {
     adapter, broken, add, probes: lost.parts, probesKnown: lost.known,
     toDo: broken.length > 0 || add || lost.parts.length > 0,
-    warnings: result.checks.filter((check) => !check.ok && check.repair === 'warn').map((check) => (check.hint ?? check.label).split(/ — |: /)[0]!.replace('without one', 'without the guard')),
+    warnings: result.checks.filter((check) => !check.ok && check.repair === 'warn').map((check) => check.warning ?? (check.hint ?? check.label).split(/ — |: /)[0]!.replace('without one', 'without the guard')),
   };
 }
 
@@ -143,7 +144,12 @@ function putBack(dir: string, before: State): GuardRepair {
       after = look(dir);
       return after.broken.length === 0;
     });
-    if (!guard.result || !allParse(dir, guard.files)) {
+    // An app this root's guard is in, in a package that opted out.
+    if (workspacePackageDirs(dir).some((member) => optedOut(member) && guard.files.some((file) => !relative(realpathSync(member), file).startsWith('..')))) {
+      guard.undo();
+      return NOTHING;
+    }
+    if (!guard.result || !allSound(dir, guard.files)) {
       guard.undo();
       return { ...out, warnings: [before.broken.length > 0 ? disconnected : 'some of the guard could not be put back', ...before.warnings] };
     }
@@ -159,7 +165,7 @@ function putBack(dir: string, before: State): GuardRepair {
       const parts = probeParts(dir);
       return missing.some((part) => parts.includes(part));
     });
-    if (probes.result && allParse(dir, probes.files)) {
+    if (probes.result && allSound(dir, probes.files)) {
       keep(probes.files);
       // The package manager read the script before it ran this.
       out.nextBuild = missing.includes('step');
@@ -168,7 +174,7 @@ function putBack(dir: string, before: State): GuardRepair {
       if (after.probesKnown) out.warnings = [...out.warnings, `dormant probes are not in the build (${missing.join(', ')})`];
     }
   }
-  if (out.repaired.length > 0 && after.adapter !== null && readGuardRecord(dir) === undefined) recordGuard(dir, { adapter: after.adapter.name, probes: probeParts(dir) });
+  if (out.repaired.length > 0 && after.adapter !== null && readGuardRecord(dir) === undefined) recordGuard(dir, guardRecord(dir, after.adapter.name, true));
   return out;
 }
 
@@ -193,7 +199,7 @@ function connectedBefore(dir: string, adapter: Adapter): boolean {
     const template = HELPERS[adapter.name]?.(file);
     return template != null && writtenFromTemplate(dir, file, template);
   })) return true;
-  return findAppInstance(dir, /^[ \t]*\/\/ (#region patchstack[\w-]*) \(managed by patchstack-connect protect/m) !== null;
+  return findAppInstance(dir, /^[ \t]*\/\/ (#region patchstack(?:-next-(?:composed|route)\b|[\w-]* \(managed by patchstack-connect protect))/m) !== null;
 }
 
 function rulesLeft(dir: string): boolean {
@@ -242,14 +248,14 @@ function hasSource(dir: string): boolean {
   return any(dir, 5);
 }
 
-function allParse(dir: string, files: string[]): boolean {
+function allSound(dir: string, files: string[]): boolean {
   const ts = sourceCompiler(dir);
   return files.every((file) => {
     if (!existsSync(file)) return true;
     if (basename(file) === 'package.json') {
       try { JSON.parse(read(file)); return true; } catch { return false; }
     }
-    return !SOURCE_OR_CONFIG.test(file) || (ts !== null && parsedSource(ts, file, read(file)) !== null);
+    return !SOURCE_OR_CONFIG.test(file) || (ts !== null && soundSource(ts, file, read(file)) !== null);
   });
 }
 const SOURCE_OR_CONFIG = /\.(?:[cm]?[jt]s|[jt]sx)$/;
