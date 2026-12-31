@@ -775,6 +775,14 @@ describe.skipIf(!built)('probes verify', () => {
     const dropped = verifyProbes(app);
     expect(formatProbeVerify(dropped).join('\n')).toMatch(/patchstack\/guard\.js is not imported .*until then the probes start themselves/);
     expect(probeVerifyPassed(dropped)).toBe(false);
+    // A site alone: only a key brings it rules.
+    write('patchstack/rules.json', JSON.stringify(bundle([])));
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    instrument();
+    const keyless = formatProbeVerify(verifyProbes(app)).join('\n');
+    expect(keyless).toContain('no probe rules and no rules credential are recorded for "app": probe rules are active there only with PATCHSTACK_API_KEY set where the server runs, and request rules are not');
+    expect(keyless).not.toContain('probe rules active there');
+    rmSync(join(app, '.patchstackrc.json'));
     // Nothing recorded, nothing started.
     rmSync(join(app, 'patchstack'), { recursive: true });
     instrument();
@@ -794,6 +802,12 @@ describe.skipIf(!built)('probes verify', () => {
     write('apps/b/package.json', '{"name":"b","scripts":{"postinstall":"patchstack-connect probes instrument"}}');
     // A site and nothing to fetch its rules with: said, until a rules file with either is there.
     expect(lines('a')).toContain('the probes that start themselves have no rules');
+    const hint = () => probeChecks(join(app, 'apps', 'a'), true).map((c) => c.hint).join('\n');
+    expect(hint()).toContain('no guard rules file is left');
+    write('apps/a/patchstack.rules.json', JSON.stringify(bundle([])));
+    expect(lines('a')).toContain('the probes that start themselves have no rules');
+    expect(hint()).toContain('patchstack.rules.json holds neither a rules credential nor probe rules');
+    expect(hint()).not.toContain('no guard rules file is left');
     write('apps/a/patchstack.rules.json', JSON.stringify({ firewall: [], probes: [], _patchstack: { rules_reader: READER } }));
     expect(lines('a')).toContain('the probes start themselves with a Node HTTP server');
     expect(lines('b')).toContain('the probes do not start themselves for this package');

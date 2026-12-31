@@ -1504,9 +1504,10 @@ function noGuardCheck(cwd: string, instrumented: boolean): ProbeCheck {
       hint: 'an earlier version of Connect added them: run `npx @patchstack/connect probes instrument`, or `npm install` once more' };
   }
   if (starts === null || starts.here) {
-    return startNeedsKey(cwd)
+    const bare = startNeedsKey(cwd);
+    return bare !== null
       ? { group: 'probes', label: 'no source file imports the guard, and the probes that start themselves have no rules', ok: false, optional: true,
-        hint: 'no guard rules file is left to take a rules credential from: set PATCHSTACK_API_KEY where the server runs, or run `npx @patchstack/connect protect` again' }
+        hint: `${bare.rulesFile === null ? 'no guard rules file is left to take a rules credential from' : `${bare.rulesFile} holds neither a rules credential nor probe rules`}: set PATCHSTACK_API_KEY where the server runs, or run \`npx @patchstack/connect ${bare.rulesFile === null ? 'protect' : 'setup'}\` again` }
       : { group: 'probes', label: NO_GUARD_NOTE, ok: true, info: true };
   }
   const other = starts.apps.length === 0 ? 'no site or probe rules are recorded in node_modules' : `node_modules is set up for ${starts.apps.map((name) => `"${name}"`).join(', ')}`;

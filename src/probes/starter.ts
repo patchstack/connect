@@ -164,7 +164,7 @@ export function starterSource(dirs: readonly string[], at: string, up: string): 
 }
 
 /** The applications a starter holds a site or probe rules for, from its text; null where that does not read. */
-export function startedApps(source: string): Array<Pick<RecordedApp, 'dir' | 'name'>> | null {
+export function startedApps(source: string): RecordedApp[] | null {
   try {
     const recorded = /apps: JSON\.parse\((".*")\) \}\);\s*$/.exec(source.slice(source.lastIndexOf('\nmodule.exports.start(')))![1]!;
     return (JSON.parse(JSON.parse(recorded) as string) as RecordedApp[]).filter((app) => app.siteUuid !== undefined || app.rules !== undefined);
@@ -173,10 +173,16 @@ export function startedApps(source: string): Array<Pick<RecordedApp, 'dir' | 'na
   }
 }
 
-/** Whether a starter written now for the application in `cwd` has a site but neither rules nor the credential for them. */
-export function startNeedsKey(cwd: string): boolean {
+/** Whether a recorded application has a site but neither probe rules nor the credential for them: only a key where it runs brings any. */
+export function needsKey(app: Pick<RecordedApp, 'siteUuid' | 'rules'>): boolean {
+  return app.siteUuid !== undefined && app.rules === undefined;
+}
+
+/** The same for a starter written now for the application in `cwd`, and its rules file, where one is left. */
+export function startNeedsKey(cwd: string): { rulesFile: string | null } | null {
   const [app] = recordedApps([cwd], cwd);
-  return app?.siteUuid !== undefined && app.rules === undefined;
+  const [file] = rulesFilesOf(resolve(cwd));
+  return app !== undefined && needsKey(app) ? { rulesFile: file === undefined ? null : relative(resolve(cwd), file).split(sep).join('/') } : null;
 }
 
 /**
