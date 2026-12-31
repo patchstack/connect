@@ -229,9 +229,30 @@ body parsing that run before any guard are part of the request too. A block must
   the seam's request and throws there. Without the seam (`serverSeam: false`), `node()` and Express 4's `express()`
   report there. A throw there rejects that promise, never stops the process. A timer or
   stream callback the request started, an event listener, code still running after the response went
-  out, and a promise nobody awaits get a report instead.
-- A block that still ends up as an unhandled rejection (an Express 4 async route, whose promise Express
-  never looks at) is answered with 403 on its request. Other unhandled rejections in the same moment are
+  out, and a promise nobody awaits get a report instead, unless a framework's own dispatch runs in it
+  (next point).
+- Much of an Express app runs in callbacks: `express.static` looks for a file and calls `next()` from the
+  file system's callback, a session store or a database-backed login from its connection's. Express calls
+  every handler in a `try`, however it was reached, so a block in one answers 403 there too, on Express 4
+  and 5: middleware, routes, nested routers, `router.param` callbacks and error handlers, before or after
+  the guard's middleware, and without it. The same holds for a Fastify 5 route handler behind a callback
+  hook (`onRequest(request, reply, done)`), and for NestJS on either. The request is known by Node's
+  request object, so a connection shared by all requests, whose callbacks carry no request's context,
+  changes nothing. Only while a rule can block, the runtime wraps Express's layer methods and `param`
+  callbacks, and listens to Fastify's `tracing:fastify.request.handler` channel to wrap the route's
+  handler. Koa, Hono, h3 and Next.js await promises, which the point above covers.
+
+  What still only reports, with `outsideRequest: true` (and `request`, where the callback carries the
+  request's context): the callbacks a handler
+  itself starts (`fs.stat(path, () => ...)`, `setTimeout`, a query with a callback), where nothing catches
+  a throw; in Fastify, a hook that runs after a callback hook, and on Fastify 4 the route handler as well;
+  in Connect and a plain `node:http` handler, everything after a callback. A request whose body the
+  framework reads after the callback is in the request again from there, on all of them. On Bun, Express's
+  handlers block up to their first `await`, and Fastify's behind a callback only report.
+  `probeStatus().stats.notBlockedOutsideRequest` counts these.
+- A block that still ends up as an unhandled rejection (an Express 4 async route after an `await`, whose
+  promise Express never looks at) is answered with 403 on its request. One before the first `await` of
+  such a handler is settled by the runtime, so no `unhandledRejection` listener sees it. Other unhandled rejections in the same moment are
   left to the application's own `unhandledRejection` listeners or, without any, handled the way Node's
   `--unhandled-rejections` mode says. `--unhandled-rejections=strict` raises before any listener runs, so
   under it such a block stops the process: do not combine it with blocking probe rules. Nor with an
@@ -1841,6 +1862,9 @@ the platform runs without backtracking state for each iteration of a repetition:
 is `x{n}x*`. As written, such a repetition throws after about 6 million iterations. A repeated group that
 alternates between a single character and longer branches (`(?:a|bc)*`) keeps that state, and over a run of
 more than about 6 million of that character stops at a bound. A rule that does not block also has CPU caps per request and per second (see Probe rules).
+
+While a rule can block, a request costs about 10 µs of server CPU more in all; running its Express or
+Fastify handlers as steps of the request (see Probe rules) is 1 to 2 µs of that.
 
 The request context costs nothing while no rule needs it: the runtime switches it off. On Node 22, while a
 rule that can block is active, it adds about 50 ns to every `await` in a request: about three times the cost
