@@ -51,6 +51,17 @@ const scenarios = {
   async laterListener(res) { express4((req, res) => { const e = new EventEmitter(); e.on('go', async () => { await later(1); lib.parse('too long'); }); setTimeout(() => e.emit('go'), 1); setTimeout(() => res.end('ran'), 20); })(request(), res); },
   async fireAndForget(res) { express4((req, res) => { Promise.resolve().then(() => lib.parse('too long')); setTimeout(() => res.end('ran'), 20); })(request(), res); },
   async timer(res) { express4((req, res) => { setTimeout(() => lib.parse('too long'), 1); setTimeout(() => res.end('ran'), 20); })(request(), res); },
+  // A function host's own listener ends the process, whether it was there before the first block or came after.
+  async hostListener(res) {
+    const listen = () => process.prependListener('unhandledRejection', (error) => process.exit(error.message === 'own error' ? 77 : 128));
+    const block = async () => { const r = response(); express4(async (req, out) => { void (async () => { await later(1); lib.parse('too long'); })(); await later(20); out.end('ran'); })(request(), r); await later(40); return r.statusCode; };
+    if (!process.env.LATE) listen();
+    const statuses = [await block()];
+    if (process.env.LATE) listen();
+    statuses.push(await block());
+    res.body = statuses;
+    if (process.env.OWN_ERROR) { void Promise.reject(new Error('own error')); await later(20); }
+  },
   async syncRoute(res) { express4((req, res) => { lib.parse('too long'); res.end('ran'); })(request(), res); },
   async listeners(res) { express4((req, res) => { res.end(String(res.listenerCount('close'))); })(request(), res); },
   async plainNode(res) { protection.node({ inspectBody: false })(request(), res, () => { lib.parse('too long'); res.end('ran'); }); },
@@ -221,6 +232,15 @@ describe('a blocking probe rule never stops the process', () => {
       expect({ name, code }, stderr).toEqual({ name, code: 0 });
       expect({ name, status: result.status, events: result.events }).toEqual({ name, status: 200, events: [[false, true]] });
     }
+  });
+
+  it.each([{}, { LATE: '1' }])('keeps a block nobody awaited from a host listener that ends the process, and only a block %o', async (env) => {
+    const { code, result, stderr } = await run('hostListener', undefined, env);
+    expect(code, stderr).toBe(0);
+    // Before Node 24 this script, which calls the guard without a server, loses the request at the await: it reports.
+    const status = Number(process.versions.node.split('.')[0]) >= 24 ? 403 : 200;
+    expect(result.body).toEqual([status, status]);
+    expect((await run('hostListener', undefined, { ...env, OWN_ERROR: '1' })).code).toBe(77);
   });
 
   it('runs a request without a request context or response listeners while no rule may block', async () => {
