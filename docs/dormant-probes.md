@@ -563,7 +563,7 @@ bundle. Until then nothing is opened, fetched, timed or logged, so a script, a C
 The starter builds what a guard builds, for the probe rules alone: the same fetch and refresh, mode
 (`PATCHSTACK_MODE=dry-run`), `probes_off` and reports. The first requests wait for the first rules, as they do behind
 a guard (5 seconds at most); a block answers 403. **Request rules do not apply**: they need the guard. The app's log
-says `probe rules started without a guard`, the coverage header carries `start=self`, and `probes verify`
+says `probe rules started without a guard of this version`, the coverage header carries `start=self`, and `probes verify`
 and `protect --check` say it too.
 
 - **What it knows.** `.patchstackrc.json` and the guard's rules file may not ship, so the site UUID, the
@@ -574,6 +574,12 @@ and `protect --check` say it too.
   writes the starter again, so a credential or rules `setup` changed since are in the next one, also when no file needed
   instrumenting. With no credential at all the recorded rules apply as they were, and nothing updates them or
   switches them off from the service. With neither a site nor probe rules it does nothing.
+- **Whose it is.** A shared `node_modules` never lends one application another's site. The starter there runs
+  only for the package it was recorded for: the nearest `package.json` above the main script (above the working directory for
+  a tool such as `next start`) has the recorded name, in the recorded folder or a copy of it. A deployment with no
+  `package.json` counts only for a project without workspaces. A bundle's starter runs for the package that holds
+  the bundle. A site in the running application's own `.patchstackrc.json` wins over a recorded one, whose rules and
+  credential are then left alone. In doubt nothing starts.
 - **Where it is.** `node_modules/.patchstack-probes/` (also in `.output/server/node_modules` for Nitro and Nuxt),
   `.next/server/chunks/` (in `.next/standalone` too), and beside the server bundle in the output folder of a
   Vite, webpack, esbuild or tsup build. Treat it as server code, as the bundle itself: a build for a

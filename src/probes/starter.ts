@@ -17,6 +17,10 @@ import { RULES_FILES } from './rule-files.js';
 interface RecordedApp {
   /** The application's folder, from the folder the starter's reader resolves against (`base`). */
   dir: string;
+  /** Its package's name: how a copy of it is known, and another application is not. */
+  name?: string;
+  /** It is the project itself, with no workspace: no other application runs from its node_modules. */
+  alone?: true;
   siteUuid?: string;
   /**
    * One of its files holds or imports a guard that loads once the server already listens (`guardLoadsLate`). Not
@@ -68,13 +72,24 @@ function fallbackProbeRules(dir: string, credential: boolean): RecordedApp['rule
   return undefined;
 }
 
+function readPackageJson(dir: string): Record<string, unknown> | null {
+  try {
+    return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 /** What to record for the applications in `dirs`, their folders relative to `base`; the read-only credential with `credential`. */
 export function recordedApps(dirs: readonly string[], base: string, credential = true): RecordedApp[] {
   return [...new Set(dirs.map((dir) => resolve(dir)))].sort().map((dir) => {
     const site = findSiteUuidUp(dir);
     const rules = fallbackProbeRules(dir, credential);
+    const pkg = readPackageJson(dir);
     return {
       dir: relative(base, dir).split(sep).join('/') || '.',
+      ...(typeof pkg?.name === 'string' ? { name: pkg.name } : {}),
+      ...(dir === resolve(base) && pkg !== null && !('workspaces' in pkg) && !existsSync(join(dir, 'pnpm-workspace.yaml')) ? { alone: true as const } : {}),
       ...(site.found === 'uuid' ? { siteUuid: site.uuid } : {}),
       ...(guardLoadsLate(dir) ? { guard: true as const } : {}),
       ...(rules ? { rules } : {}),
@@ -114,5 +129,7 @@ export function starterSource(dirs: readonly string[], at: string, up: string): 
   if (open && JSON.stringify(recordedApps(dirs, resolve(at, up))) !== apps) {
     console.warn(`[patchstack] ${at} looks like a folder served to browsers, so the server code there gets no rules credential: without a guard it fetches live probe rules only with PATCHSTACK_API_KEY set where it runs. Build the server into a folder of its own.`);
   }
-  return `${readFileSync(file, 'utf8').replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '')}\nmodule.exports.start({ base: require("node:path").resolve(__dirname, ${JSON.stringify(up)}), apps: JSON.parse(${JSON.stringify(apps)}) });\n`;
+  // In a build's output, its node_modules included, the starter is this application's own.
+  const output = basename(dirname(at)) !== 'node_modules' || relative(resolve(at, up), resolve(dirs[0] ?? at)).startsWith('..');
+  return `${readFileSync(file, 'utf8').replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '')}\nmodule.exports.start({ base: require("node:path").resolve(__dirname, ${JSON.stringify(up)}),${output ? ' output: __dirname,' : ''} apps: JSON.parse(${JSON.stringify(apps)}) });\n`;
 }

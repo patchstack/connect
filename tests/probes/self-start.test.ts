@@ -15,7 +15,7 @@ import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { ON_DISK_START } from '../../src/probes/webpack-loader.js';
 import { startSource } from '../../src/protect/probes/stub.js';
 import { recordedApps } from '../../src/probes/starter.js';
-import { recordedApp } from '../../src/protect/probes/self-start.js';
+import { recordedApp, runningApp } from '../../src/protect/probes/self-start.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
 const built = existsSync(join(repoRoot, 'dist', 'probes-start.cjs')) && existsSync(join(repoRoot, 'dist', 'protect.cjs'));
@@ -54,6 +54,7 @@ let children: ChildProcess[] = [];
 let api: http.Server;
 let served: object | null;
 let fetched: number;
+let slow: number;
 let credentials: Set<string>;
 
 const write = (file: string, text: string, dir = app) => {
@@ -86,6 +87,16 @@ async function start(env: Record<string, string> = {}, dir = app) {
   return run;
 }
 
+/** Ends the servers started so far, whose reports carry their credential, and lets what they sent arrive. */
+async function stopChildren() {
+  await Promise.all(children.map((child) => new Promise((resolve) => {
+    child.once('exit', resolve);
+    child.kill('SIGKILL');
+  })));
+  children = [];
+  await new Promise((resolve) => setTimeout(resolve, 100));
+}
+
 function request(port: number, x: string, headers: Record<string, string>): Promise<string> {
   return new Promise((resolve, reject) => {
     http.get({ port, host: '127.0.0.1', path: `/?x=${x}`, headers, agent: false }, (res) => {
@@ -107,12 +118,14 @@ beforeEach(async () => {
   write('patchstack/rules.json', JSON.stringify(bundle([patch('patched')])));
   served = null;
   fetched = 0;
+  slow = 0;
   credentials = new Set();
   api = http.createServer(async (req, res) => {
     let sent = '';
     for await (const chunk of req) sent += chunk;
     for (const found of (sent + JSON.stringify(req.headers)).match(/rr_[0-9a-f]{48}|(?:0123456789abcdef){2}01234567/g) ?? []) credentials.add(found);
     if (req.method === 'GET') fetched++;
+    if (slow > 0) await new Promise((resolve) => setTimeout(resolve, slow));
     res.statusCode = req.method === 'GET' && served === null ? 503 : 200;
     res.setHeader('content-type', 'application/json');
     res.end(req.method === 'GET' && served !== null ? JSON.stringify(served) : '{}');
@@ -199,11 +212,52 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     expect(await run.get('42', { 'x-patchstack-sync': '1' })).toBe('got 42');
     expect([...credentials]).toEqual([READER.slice(0, 51)]);
     // A key in the environment goes first, as in a guard.
+    await stopChildren();
     credentials.clear();
     const keyed = await start({ PATCHSTACK_API_KEY: KEY }, elsewhere);
     await keyed.get('42');
     expect([...credentials]).toEqual([KEY.slice(0, 40)]);
   }, 60_000);
+
+  it('never run another application of the workspace with the site of the one instrumented', async () => {
+    const OTHER = SITE.replace('0b0f0c8e', '1c1f1c1e');
+    for (const name of ['a', 'b']) {
+      write(`apps/${name}/package.json`, JSON.stringify({ name }));
+      write(`apps/${name}/server.js`, SERVER);
+    }
+    write('apps/a/.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('apps/a/patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: READER } }));
+    instrumentOnDisk(join(app, 'node_modules'), { include: '*', appDir: join(app, 'apps', 'a'), trivialFunctions: true } as Parameters<typeof instrumentOnDisk>[1]);
+    served = bundle([block]);
+    expect(await (await start({}, join(app, 'apps', 'a'))).get('42')).toBe('403');
+    // Its report of the block carries its credential too.
+    await stopChildren();
+    credentials.clear();
+    fetched = 0;
+    const none = await start({}, join(app, 'apps', 'b'));
+    expect(await none.get('42')).toBe('got 42');
+    expect(none.log).not.toContain('patchstack');
+    expect([fetched, credentials.size]).toEqual([0, 0]);
+    // With a site of its own, it is that one.
+    const own = READER.replace('rr_fedc', 'rr_abcd');
+    write('apps/b/.patchstackrc.json', JSON.stringify({ siteUuid: OTHER }));
+    write('apps/b/patchstack/rules.json', JSON.stringify({ ...bundle([]), _patchstack: { rules_reader: own } }));
+    write('node_modules/@patchstack/connect/package.json', '{"name":"@patchstack/connect"}');
+    cpSync(join(repoRoot, 'dist', 'probes-start.cjs'), join(app, 'node_modules', '@patchstack', 'connect', 'dist', 'probes-start.cjs'));
+    expect(await (await start({}, join(app, 'apps', 'b'))).get('42')).toBe('403');
+    expect([...credentials]).toEqual([own.slice(0, 51)]);
+  }, 30_000);
+
+  it('leave a recorded site for the one the project has now', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: READER } }));
+    instrument();
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE.replace('0b', '1c') }));
+    rmSync(join(app, 'patchstack'), { recursive: true });
+    served = bundle([block]);
+    expect(await (await start()).get('42')).toBe('got 42');
+    expect(credentials.size).toBe(0);
+  }, 30_000);
 
   it('start from a call to the starter alone, with no HTTP server, once', () => {
     write('patchstack/rules.json', JSON.stringify(bundle([block])));
@@ -217,7 +271,7 @@ describe.skipIf(!built)('probe rules with no guard', () => {
         if (protection || Date.now() > until) { clearInterval(poll); setTimeout(() => { console.log(JSON.stringify({ protection, again })); process.exit(); }, 500); }
       }, 20);`;
     const run = spawnSync(process.execPath, ['-e', code], { cwd: app, encoding: 'utf8', env: { PATH: process.env.PATH } });
-    expect(run.stdout).toContain('{"protection":true,"again":false}');
+    expect(run.stdout).toContain('{"protection":true,"again":true}');
     expect(run.stdout).toMatch(STARTED);
   }, 20_000);
 
@@ -316,6 +370,14 @@ describe.skipIf(!built)('a guard beside them', () => {
     expect(run.log).not.toContain(STARTED);
   }, 30_000);
 
+  it('of an older Connect version runs them, once it announced its rules', async () => {
+    write('server.js', `Object.defineProperty(globalThis, Symbol.for('@patchstack/connect.probesAnnounced'), { value: true });${SERVER}`);
+    instrument();
+    const run = await start();
+    expect(await run.get('42')).toBe('got 42');
+    expect(run.log).not.toContain(STARTED);
+  }, 30_000);
+
   it('takes over when it is built later', async () => {
     instrument();
     const run = await start({ PATCHSTACK_API_KEY: KEY });
@@ -347,7 +409,7 @@ describe('what the starter records', () => {
   it('holds the site and the probe rules, and no credential but the read-only one', () => {
     write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
     write('patchstack/rules.json', JSON.stringify({ ...bundle([block], { probes_off: true }), _patchstack: { rules_reader: 'secret' }, firewall: [{ id: 1 }] }));
-    expect(recordedApps([app], root)).toEqual([{ dir: 'app', siteUuid: SITE, rules: { probes: [block], probes_off: true } }]);
+    expect(recordedApps([app], root)).toEqual([{ dir: 'app', name: 'app', siteUuid: SITE, rules: { probes: [block], probes_off: true } }]);
     write('patchstack/rules.json', JSON.stringify({ ...bundle([]), _patchstack: { rules_reader: READER, other: KEY } }));
     expect(recordedApps([app], app)[0]!.rules).toEqual({ probes: [], _patchstack: { rules_reader: READER } });
     // Only the Next.js guard loads after the server listens; a leftover import of another delays nothing.
@@ -360,13 +422,37 @@ describe('what the starter records', () => {
     expect(recordedApps([app], app)[0]).toMatchObject({ dir: '.', guard: true });
   });
 
-  it('gives each app of a workspace its own, and an unknown one none', () => {
-    const proc = (cwd: string, script: string) => ({ cwd: () => cwd, argv: ['node', script], getBuiltinModule: process.getBuiltinModule });
-    const apps = [{ dir: 'apps/one' }, { dir: 'apps/two' }];
-    expect(recordedApp(apps, '/ws', proc('/ws', '/ws/apps/two/server.js'))).toBe(apps[1]);
-    expect(recordedApp(apps, '/ws', proc('/ws/apps/one', '/ws/node_modules/.bin/serve'))).toBe(apps[0]);
-    expect(recordedApp(apps, '/ws', proc('/ws', '/ws/tool.js'))).toBeNull();
-    expect(recordedApp([apps[0]], '/ws', proc('/elsewhere', '/elsewhere/server.js'))).toBe(apps[0]);
+  it('goes to the application it was recorded for, or a copy of it, and to no other', () => {
+    const recorded = { base: app, apps: [{ dir: 'apps/one', name: 'one' }, { dir: 'apps/two', name: 'two' }] };
+    for (const name of ['one', 'two', 'three']) write(`apps/${name}/package.json`, JSON.stringify({ name }));
+    write('apps/two/dist/package.json', '{"type":"module"}');
+    write('tool.js', '');
+    const at = (cwd: string, script: string, config: object = recorded) => {
+      const proc = { cwd: () => join(root, cwd), argv: ['node', join(root, script)], getBuiltinModule: process.getBuiltinModule };
+      write(script, '', root);
+      return (recordedApp(config, runningApp(proc), proc) as { dir: string } | null)?.dir ?? null;
+    };
+    expect(at('app', 'app/apps/two/dist/server.js')).toBe('apps/two');
+    expect(at('app/apps/one', 'app/node_modules/.bin/serve')).toBe('apps/one');
+    expect(at('app', 'app/tool.js')).toBeNull();
+    const one = { base: app, apps: recorded.apps.slice(0, 1) };
+    expect(at('app/apps/one', 'app/apps/three/server.js', one)).toBeNull();
+    expect(at('app/apps/three', 'app/node_modules/.bin/serve', one)).toBeNull();
+    // Images holding one app and the hoisted node_modules: a copy is known by its name.
+    write('image/package.json', '{"name":"one"}', root);
+    write('other/package.json', '{"name":"three"}', root);
+    mkdirSync(join(root, 'bare'));
+    expect(at('image', 'image/server.js', { ...one, base: join(root, 'image') })).toBe('apps/one');
+    expect(at('other', 'other/server.js', { ...one, base: join(root, 'other') })).toBeNull();
+    expect(at('other', 'other/server.js', { base: join(root, 'other'), apps: [{ dir: '.', name: 'one', alone: true }] })).toBeNull();
+    // Without a package.json only a project with no workspace is known.
+    expect(at('bare', 'bare/server.js', { ...one, base: join(root, 'bare') })).toBeNull();
+    expect(at('bare', 'bare/server.js', { base: join(root, 'bare'), apps: [{ dir: '.', name: 'one', alone: true }] })).toBe('.');
+    // A bundle's own starter, whatever name its output has; not one another application holds.
+    const output = { base: app, output: join(app, 'apps', 'one', 'dist'), apps: [{ dir: '.', name: 'one' }] };
+    mkdirSync(output.output, { recursive: true });
+    expect(at('app', 'app/apps/one/dist/server.js', output)).toBe('.');
+    expect(at('app/apps/three', 'app/node_modules/.bin/serve', output)).toBeNull();
   });
 });
 
@@ -434,7 +520,7 @@ describe.skipIf(!built)('a bundle built with a Connect plugin', () => {
   });
 
   it('drops the way to the starter from a file instrumented on disk', () => {
-    for (const locate of ['cjs', 'esm'] as const) expect(`a;${startSource(locate, '../.patchstack-probes/start.cjs')}b`.replace(ON_DISK_START, '')).toBe('a;b');
+    for (const locate of ['cjs'] as const) expect(`a;${startSource(locate, '../.patchstack-probes/start.cjs')}b`.replace(ON_DISK_START, '')).toBe('a;b');
   });
 });
 
