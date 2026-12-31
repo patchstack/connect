@@ -11,7 +11,7 @@ import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file
 import { parsedSource, sourceCompiler } from './syntax.js';
 import { installTemplate } from './template-upgrade.js';
 import { recordRulesFile } from './rules-record.js';
-import { usesConnect } from './template-match.js';
+import { usesConnect, verifiedSources } from './template-match.js';
 
 export interface SeamSpec {
   templateName: string; // template copied to the seam target when none exists
@@ -81,10 +81,14 @@ export function missingRules(cwd: string, rules: string): VerifyResult['checks']
 
 /** Compare executable hook statements, not comments or strings that merely name a guard. */
 export function templateWiringPresent(cwd: string, file: string, template: string): boolean {
+  return verifiedSources(template).some((source) => wiringPresent(cwd, file, template, source));
+}
+
+function wiringPresent(cwd: string, file: string, template: string, source: string): boolean {
   const ts = sourceCompiler(cwd);
   if (!ts) return false;
   const actual = parsedSource(ts, file, read(join(cwd, file)));
-  const expected = parsedSource(ts, template, read(join(templatesDir(), template)));
+  const expected = parsedSource(ts, template, source);
   if (!actual || !expected) return false;
   const printer = ts.createPrinter({ removeComments: true });
   const emit = (node: import('typescript').Node, tree: import('typescript').SourceFile) => printer.printNode(ts.EmitHint.Unspecified, node, tree);

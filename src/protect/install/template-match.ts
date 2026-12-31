@@ -4,6 +4,19 @@ import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { read, templatesDir } from './util.js';
 import { stripComments } from './source-scope.js';
 
+/** What an earlier release wrote in place of a line that only a type check tells apart: still verified as it is. */
+const SAME_AT_RUNTIME: Record<string, { now: string; before: string }> = {
+  'generic-guard.ts': { now: 'headers as Record<string, string>, body: body ?? null }', before: 'headers as Record<string, string>, body }' },
+  'nuxt-middleware.ts': { now: 'body: body ?? null }', before: 'body: body ?? undefined }' },
+};
+
+/** The sources a file written from `template` is compared with. */
+export function verifiedSources(template: string): string[] {
+  const current = read(join(templatesDir(), template));
+  const same = SAME_AT_RUNTIME[template];
+  return same ? [current, current.replace(same.now, same.before)] : [current];
+}
+
 /**
  * Unknown executable helper code requires manual integration, not an automatic import.
  *
@@ -15,8 +28,7 @@ export function matchesGuardTemplate(cwd: string, file: string, template: string
   const ts = sourceCompiler(cwd);
   if (!ts) return false;
   const actual = canonical(ts, file, read(join(cwd, file)));
-  const expected = canonical(ts, template, read(join(templatesDir(), template)));
-  return actual !== null && expected !== null && actual === expected;
+  return actual !== null && verifiedSources(template).some((source) => canonical(ts, template, source) === actual);
 }
 
 /** Whether the file still loads Connect's guard: a helper or entry someone edited, not one written over. */

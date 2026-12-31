@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -659,6 +660,43 @@ describe('a workspace root', () => {
     expect(text(tree(dir))).toEqual(text(before));
     rmSync(path.join(dir, 'packages/jobs/.patchstackrc.json'));
     expect(build(dir)).toEqual({ ...NOTHING, repaired: ['packages/jobs/index.js'] });
+    expect(runVerify(dir).wired).toBe(true);
+  });
+});
+
+describe('an app with the guard 0.6.5 wrote', () => {
+  // The digests of the two templates as 0.6.5 published them.
+  const GENERIC = { template: 'generic-guard.ts', now: 'string>, body: body ?? null }', before: 'string>, body }', digest: '73b79ce977832e0e4b9c13ba4f202c29fa627ffe3c82636b7790fd88ea8e4b52' };
+  const NUXT = { template: 'nuxt-middleware.ts', now: 'body: body ?? null }', before: 'body: body ?? undefined }', digest: 'ef7e216716852b4ec38efc3ccbf9598176335f1b0e3ec03cac11f2e83e914968' };
+  const hono = {
+    'package.json': json({ name: 'a', type: 'module', dependencies: { hono: '^4.0.0' } }), 'tsconfig.json': '{ "compilerOptions": { "module": "esnext", "moduleResolution": "bundler", "resolveJsonModule": true } }\n',
+    'src/index.ts': "import { serve } from '@hono/node-server';\nimport { Hono } from 'hono';\nimport { protectFetch } from './patchstack/guard';\nconst app = new Hono();\nserve({ fetch: protectFetch(app.fetch) });\n",
+  };
+  it.each([
+    ['generic, wired by hand', hono, 'src/patchstack/guard.ts', GENERIC],
+    ['NestJS', STACKS.nestjs!.files, 'src/patchstack/guard.ts', GENERIC],
+    ['Nuxt', STACKS.nuxt!.files, 'server/middleware/patchstack.ts', NUXT],
+  ])('%s: passes the check, is left alone by install and build, and is upgraded by protect', (_name, files, guard, { template, now, before, digest }) => {
+    quiet();
+    const current = readFileSync(path.resolve(import.meta.dirname, '../../src/protect/templates', template), 'utf8');
+    const published = current.replace(now, before);
+    expect(createHash('sha256').update(published).digest('hex')).toBe(digest);
+    const dir = project(files);
+    runProtect(dir);
+    expect(read(dir, guard)).toBe(current);
+    put(dir, guard, published);
+    put(dir, '.patchstack-rules.json', json({ rules: JSON.parse(read(dir, '.patchstack-rules.json')).rules }));
+    const asPublished = tree(dir);
+    expect(runVerify(dir).wired).toBe(true);
+    expect(install(dir)).toEqual(NOTHING);
+    expect(build(dir)).toEqual(NOTHING);
+    expect(tree(dir)).toEqual(asPublished);
+    // Any other change to it is still for a person to look at.
+    put(dir, guard, published.replace('protection.fetchGuard()', 'protection.other()'));
+    expect(runVerify(dir).wired).toBe(false);
+    put(dir, guard, published);
+    runProtect(dir);
+    expect(read(dir, guard)).toBe(current);
     expect(runVerify(dir).wired).toBe(true);
   });
 });
