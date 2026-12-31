@@ -11,6 +11,9 @@ import { repairGuard } from '../../src/protect/install/repair.js';
 
 // A Cloudflare Worker without a framework: the default export of wrangler's `main` goes through the guard.
 
+// Setting up an app parses its sources and loads the compiler: over 5 seconds on a busy machine.
+vi.setConfig({ testTimeout: 30_000 });
+
 const dirs: string[] = [];
 afterEach(() => {
   dirs.splice(0).forEach((dir) => rmSync(dir, { recursive: true, force: true }));

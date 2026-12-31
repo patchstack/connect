@@ -37,7 +37,7 @@ import { clientBundlerBuild, scriptChain, scriptCommand, scriptsOnlyBuildClient,
 import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
-import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, UNSEEN } from '../../probes/verify.js';
+import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, startsNowhere, UNSEEN } from '../../probes/verify.js';
 import { guardWired, startNeedsKey, startsHere } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
@@ -1513,10 +1513,12 @@ function yarnClassic(cwd: string): boolean {
   }
 }
 
-const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)';
+const NO_GUARD = 'no source file imports the guard: ';
+const NO_GUARD_NOTE = `${NO_GUARD}the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)`;
 
 /** The line where no guard runs: whether the probes start themselves for the application in `cwd`, as far as its starter says. */
-function noGuardCheck(cwd: string, instrumented: boolean): ProbeCheck {
+function noGuardCheck(cwd: string, runtime: 'workers' | null, instrumented: boolean): ProbeCheck {
+  if (runtime === 'workers') return { group: 'probes', label: `${NO_GUARD}${startsNowhere(runtime)}`, ok: true, info: true };
   const starts = startsHere(cwd);
   // Files an earlier version instrumented have no starter: an install that runs the step again writes it.
   if (starts === null && instrumented) {
@@ -1727,8 +1729,8 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       ? [{ group: 'probes' as const, label: 'Yarn 1 runs postinstall only on an install that changes something', ok: false, optional: true,
         hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
       : []),
-    ...(runtime === null && !off && !guardWired(cwd)
-      ? [noGuardCheck(cwd, instrumented)]
+    ...((runtime === null || runtime === 'workers') && !off && !guardWired(cwd)
+      ? [noGuardCheck(cwd, runtime, instrumented)]
       : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),
@@ -1812,7 +1814,7 @@ function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: s
  */
 export function probeSetupLines(cwd: string, instrumented: boolean): string[] {
   const checks = probeChecks(cwd, instrumented);
-  if (checks.some((c) => c.info && c.label !== NO_GUARD_NOTE)) return [];
+  if (checks.some((c) => c.info && !c.label.startsWith(NO_GUARD))) return [];
   const failing = checks.filter((c) => !c.ok && c.said !== undefined);
   if (failing.length === 0) return ['dormant probes: ready. Your dependencies carry them now.'];
   return failing.map((c) => `dormant probes: ${c.said}`);
