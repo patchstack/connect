@@ -436,7 +436,7 @@ async function buildProtection(options) {
   const bootBudget = () => Math.max(1, Math.ceil(bootDeadline - monotonicNow()));
   // Resolved once and threaded through ctx: reading it is a filesystem hit on
   // runtimes that have one, and refreshes should not repeat it.
-  // `let`: both are replaced at boot when the site refuses the key (see below).
+  // `let`: both are replaced when the site refuses the key (see `leaveRefusedKey`).
   let pulseAuth = await resolvePulseAuth(options);
   // Rules are fetched with the site credential when there is one, and otherwise with the read-only
   // rules-reader shipped in the guard's own rules file — the case of a published app built without the
@@ -525,19 +525,13 @@ async function buildProtection(options) {
   const mergedSite = () => siteMerge?.mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite }) ?? null;
   const siteSources = () => mergedSite()?.sources ?? [];
   const probeRuntimeLoaded = probeRuntimeLoad ? await probeRuntimeLoad : false;
-  let bundle = await resolveRules(options, store, {
-    probes: probeFetchState(),
-    timeoutMs: bootBudget(),
-    boot: true,
-    pulseAuth: rulesAuth,
-    egress: !egressOff,
-    detectionState: preFetchState,
-  });
   // A key that this site refuses can never fetch its rules or report for it: a revoked key, or one made for
   // another project, such as a copy of the app that registered a site of its own and kept that site's key
-  // beside this site's UUID. A guard holding it is silently frozen on its bundled rules. The reader in the
+  // beside this site's UUID. A guard holding it is silently frozen on the rules it has. The reader in the
   // rules file was issued for THIS site, so the guard goes on exactly as an app deployed without the key does.
-  if (pulseAuth && reader && reader !== pulseAuth && /^API returned 40[13]$/.test(bundle.source?.reason ?? '')) {
+  // True when it did so now, which is once at most: asked at boot, and after a refresh the service refused.
+  const leaveRefusedKey = (source) => {
+    if (!pulseAuth || !reader || reader === pulseAuth || !/^API returned 40[13]$/.test(source?.reason ?? '')) return false;
     const message =
       'Patchstack: the API key this guard found was refused for site ' + options.siteUuid +
       ': it is invalid, revoked, or made for another project. The guard is fetching rules and reporting with the read-only ' +
@@ -548,6 +542,17 @@ async function buildProtection(options) {
     keyRefused = true;
     pulseAuth = undefined;
     rulesAuth = reader;
+    return true;
+  };
+  let bundle = await resolveRules(options, store, {
+    probes: probeFetchState(),
+    timeoutMs: bootBudget(),
+    boot: true,
+    pulseAuth: rulesAuth,
+    egress: !egressOff,
+    detectionState: preFetchState,
+  });
+  if (leaveRefusedKey(bundle.source)) {
     bundle = await resolveRules(options, store, {
       probes: probeFetchState(),
       timeoutMs: bootBudget(),
@@ -560,13 +565,14 @@ async function buildProtection(options) {
   // Reports the live deployment from the running server (host, and build when the guard carries one), so a
   // server-rendered app registers as deployed without waiting for a browser to load the widget. Uses the
   // same credential the rules fetch does; a no-op without one, or without a site.
-  const liveReporter = createLiveReporter({
+  const newLiveReporter = () => createLiveReporter({
     siteUuid: options.siteUuid,
     pulseAuth: rulesAuth,
     baseUrl: options.pulseRulesUrl,
     fetchImpl: options.fetchImpl,
     buildId: localBuildId,
   });
+  let liveReporter = newLiveReporter();
   let synchronization = bundle.synchronization ?? null;
   let lastCheckedAt = bundle.source?.ok ? Date.now() : null;
   // When the rules service last delivered or confirmed the rules in force, as resolved: the cache entry's
@@ -658,7 +664,7 @@ async function buildProtection(options) {
    * a later refresh, and an opt-out can appear in the environment under a running process. A state fixed
    * at startup leaves the first case silent for the life of the process.
    *
-   * The credential is resolved once at boot, so losing it mid-process does not change the state.
+   * The credential is resolved once at boot. Refused later, it gives way to the read-only one (`leaveRefusedKey`).
    *
    * Starts and stops the reporter accordingly. Stopping flushes what it holds — the events already
    * collected were collected while reporting was on, and dropping them would lose evidence rather than
@@ -2743,7 +2749,6 @@ async function buildProtection(options) {
   // rule. Loaded once, up front, only when a refresh path is enabled — a refresh-off production
   // guard never pulls in the scan pipeline; a load/report failure never blocks the rule refresh.
   let reporter = null;
-  // Not with a refused key: the manifest post reads the same key from the project and is refused every tick.
   if (refreshable && options.siteUuid && options.reportManifest !== false && cwd && !keyRefused) {
     try {
       ({ reportManifest: reporter } = await import('./refresh-manifest.js'));
@@ -2771,7 +2776,8 @@ async function buildProtection(options) {
   const performRefresh = async (fromRequest = false, generation = refreshGeneration) => {
     const superseded = () => generation !== refreshGeneration;
     if (refreshStopped) return {ok:false};
-    if (reporter && !fromRequest) {
+    // Not with a refused key: the manifest post reads the same key from the project and is refused every tick.
+    if (reporter && !fromRequest && !keyRefused) {
       try {
         await reporter(cwd);
       } catch (err) {
@@ -2781,17 +2787,26 @@ async function buildProtection(options) {
     // Derived from the origin in force, re-reading the environment, rather than resent from the last
     // reported value: an opt-out that appeared since the previous request has to travel on THIS one. Held
     // in a binding because the acknowledgement below compares against exactly what this request carried.
-    const declaredState = stateFor(currentOrigin).state;
+    let declaredState = stateFor(currentOrigin).state;
     await linkAwaitedProbes();
-    const next = await resolveRules(options, store, {
-    probes: probeFetchState(),
+    const resolve = () => resolveRules(options, store, {
+      probes: probeFetchState(),
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
       pulseAuth: rulesAuth,
       egress: !egressOff,
       detectionState: declaredState,
       superseded,
     });
+    let next = await resolve();
     if (refreshStopped || superseded()) return {ok:false};
+    // A key revoked while the app runs: everything built with it goes on with the reader, as after a restart.
+    if (leaveRefusedKey(next.source)) {
+      detections?.setCredential(rulesAuth);
+      liveReporter = newLiveReporter();
+      declaredState = stateFor(currentOrigin).state;
+      next = await resolve();
+      if (refreshStopped || superseded()) return {ok:false};
+    }
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
     rulesFetchedAt = typeof next.fetchedAt === 'number' ? next.fetchedAt : null;
@@ -2805,7 +2820,7 @@ async function buildProtection(options) {
     // Recomputed from the origin this refresh resolved. Within one process the reachable changes are a
     // rules source that STARTS being the platform's, and an opt-out appearing in the environment. It
     // cannot stop being the platform's: once a bundle has been accepted the memory tier holds it, so a
-    // later failed fetch still resolves to `cache`. The credential is resolved once at boot.
+    // later failed fetch still resolves to `cache`. A refused key gives way to the reader above.
     await applyAndAcknowledge(next.source?.origin, declaredState);
     // After the swap, and only after it: later detections belong to the bundle now running. A refresh
     // that fell back to the cached or bundled ruleset kept the previous rules, and `store.read()` then
