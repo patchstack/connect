@@ -16,4 +16,8 @@ export const FLAG_PREFIX: string;
 export const STUB_SOURCE: string;
 export function currentRegistry(): ProbeRegistryStub | null;
 export function ensureRegistry(): ProbeRegistryStub | null;
+export const STARTER_FILE: string;
+export const DISK_STARTER: string;
+export function startSource(locate: 'esm' | 'cjs', rel: string, map?: string | null): string;
+export function startWith(at: string): string;
 export function bannerSource(locate?: 'esm' | 'cjs' | null): string;

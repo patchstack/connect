@@ -7,11 +7,13 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 const SKIP = new Set(['node_modules', '.git', '.next', '.nuxt', '.output', '.svelte-kit', '.vercel', '.netlify', '.turbo', 'coverage', 'dist', 'build']);
-/** Where `protect` and the guard put rules files, read before the walk so a large tree cannot hide them. */
-const KNOWN = [
-  '.patchstack/patchstack-rules.json', 'patchstack.rules.json', 'src/patchstack.rules.json',
+/** Where `protect` puts a guard's rules file. */
+export const RULES_FILES = [
+  'patchstack.rules.json', 'src/patchstack.rules.json',
   'patchstack/rules.json', 'src/patchstack/rules.json', 'server/patchstack/rules.json', 'src/integrations/patchstack/rules.json',
 ];
+/** With the guard's cache: read before the walk, so a large tree cannot hide them. */
+const KNOWN = ['.patchstack/patchstack-rules.json', ...RULES_FILES];
 const MAX_DEPTH = 5;
 const MAX_ENTRIES = 20_000;
 const MAX_BYTES = 16 * 1024 * 1024;

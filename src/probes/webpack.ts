@@ -29,10 +29,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bannerSource, REGISTRY, REGISTRY_VERSION, STUB_SOURCE } from '../protect/probes/stub.js';
+import { bannerSource, REGISTRY, REGISTRY_VERSION, STARTER_FILE, startWith, STUB_SOURCE } from '../protect/probes/stub.js';
 import { defaultCacheDir } from './plan-cache.js';
 import { writeWhole } from './write-whole.js';
 import { wrapNextEntries } from './next-entry.js';
+import { starterSource } from './starter.js';
 import { TRANSFORM_VERSION } from './transform.js';
 import { DEFAULT_MANIFEST, DEPENDENCY_SCRIPT, EDGE_RUNTIME_CONDITIONS, ProbeBuildSession, advisoryListFor, edgeAllDependencies, probesDisabled, prologueEnd, type ProbeBuildOptions, type ProbeMapModule, type ProbeTarget } from './build.js';
 import { writeAdvisoryStamp } from './advisory-list.js';
@@ -60,7 +61,7 @@ interface Compiler {
   options: {
     module: { rules: unknown[] };
     target?: unknown;
-    output?: { module?: boolean; library?: { type?: string } };
+    output?: { path?: string; module?: boolean; library?: { type?: string } };
     context?: string;
     resolve?: { conditionNames?: unknown };
   };
@@ -211,10 +212,11 @@ export class PatchstackProbesWebpackPlugin {
             const adopted = module.buildInfo?.[`${BUILD_INFO_KEY}Adopted`] as Record<string, ProbeMapModule> | undefined;
             if (adopted && typeof adopted === 'object') for (const entry of Object.entries(adopted)) session.add(entry);
           }
-          const banner = session.banner(format) || (stubbed ? bannerSource(null) : '');
-          if (!banner) return;
+          if (!session.banner(format) && !stubbed) return;
+          const out = output?.path ?? process.cwd();
           for (const file of Object.keys(assets)) {
             if (!/\.(c|m)?js$/.test(file)) continue;
+            const banner = session.banner(format, file, out) || bannerSource(null);
             compilation.updateAsset(file, (old) => {
               const text = String(old.source());
               const replaced = new ReplaceSource(old);
@@ -224,6 +226,9 @@ export class PatchstackProbesWebpackPlugin {
           }
           const manifest = session.manifestName();
           if (manifest) compilation.emitAsset(manifest, new RawSource(JSON.stringify(session.manifest())));
+          const starterName = session.starterName();
+          const starter = starterName === null ? null : session.starter(typeof compiler.options.context === 'string' ? compiler.options.context : process.cwd(), out);
+          if (starterName !== null && starter !== null) compilation.emitAsset(starterName, new RawSource(starter));
         },
       );
     });
@@ -532,11 +537,11 @@ function wrapNextConfig<T extends NextConfigLike>(nextConfig: T, options: NextPr
   };
 }
 
-/** Every route's traced files, plus the probe map the server build writes. */
+/** Every route's traced files, plus the probe map and the starter the server build writes. */
 function withTracedProbeMap(includes: Record<string, string[]> | undefined, distDir: string): Record<string, string[]> {
-  const map = `./${relative('.', join(distDir, 'server', 'chunks', DEFAULT_MANIFEST)).split(sep).join('/')}`;
+  const files = [DEFAULT_MANIFEST, STARTER_FILE].map((name) => `./${relative('.', join(distDir, 'server', 'chunks', name)).split(sep).join('/')}`);
   const all = includes?.['/**'] ?? [];
-  return { ...includes, '/**': all.includes(map) ? all : [...all, map] };
+  return { ...includes, '/**': [...all, ...files.filter((file) => !all.includes(file))] };
 }
 
 /** The name instrumented modules import the shared stub by; the Turbopack config aliases it to the file. */
@@ -551,10 +556,11 @@ export const TURBOPACK_STUB = '@patchstack/connect/probes/turbopack-stub';
  */
 export function turbopackShared(distDir: string, cacheDir = defaultCacheDir()): { alias: string; records: string } {
   const project = process.cwd();
-  const map = relative(cacheDir, join(resolve(project, distDir), 'server', 'chunks', DEFAULT_MANIFEST)).split(sep).join('/');
+  const inChunks = (name: string) => relative(cacheDir, join(resolve(project, distDir), 'server', 'chunks', name)).split(sep).join('/');
   const guard = `typeof ${REGISTRY}=="object"&&${REGISTRY}&&${REGISTRY}.v===${REGISTRY_VERSION}`;
   // Built from a string, not `new URL(path, import.meta.url)`, which Turbopack would take for an asset to bundle.
-  const source = `${STUB_SOURCE}\nvar u=import.meta.url;${guard}&&typeof u=="string"&&${REGISTRY}.u(u.slice(0,u.lastIndexOf("/")+1)+${JSON.stringify(map)});\n`;
+  const at = (name: string) => `u.slice(0,u.lastIndexOf("/")+1)+${JSON.stringify(inChunks(name))}`;
+  const source = `${STUB_SOURCE}\nvar u=import.meta.url;${guard}&&typeof u=="string"&&${REGISTRY}.u(${at(DEFAULT_MANIFEST)});\ntypeof u=="string"&&${startWith(at(STARTER_FILE))}\n`;
   const file = join(cacheDir, `turbopack-stub-${createHash('sha256').update(source).digest('hex').slice(0, 12)}.mjs`);
   if (!existsSync(file) || readFileSync(file, 'utf8') !== source) writeWhole(file, source);
   const alias = relative(project, file).split(sep).join('/');
@@ -572,17 +578,17 @@ function afterCompile(previous: AfterCompile | undefined, records: string | unde
     if (typeof previous === 'function') await previous(context);
     const dist = isAbsolute(context.distDir) ? context.distDir : resolve(context.projectDir, context.distDir);
     wrapNextEntries(join(dist, 'server'));
-    if (records !== undefined) gatherProbeMap(join(dist, 'server'), records);
+    if (records !== undefined) gatherProbeMap(join(dist, 'server'), records, context.projectDir);
   };
 }
 
 /**
  * Write `<server>/chunks/patchstack-probes.json` from the records of the modules a Turbopack build
  * emitted: the keys come from the registrations in its output, so records left by earlier builds are
- * not carried. A module registered without names whose record is missing is reported: its probes would
+ * not carried. The starter for `project` goes beside it (`starter.ts`). A module registered without names whose record is missing is reported: its probes would
  * have no names, so no rule could target them.
  */
-export function gatherProbeMap(server: string, records: string): { modules: number; missing: string[] } {
+export function gatherProbeMap(server: string, records: string, project = process.cwd()): { modules: number; missing: string[] } {
   const keys = new Set<string>();
   const unnamed = new Set<string>();
   const traces: string[] = [];
@@ -632,15 +638,22 @@ export function gatherProbeMap(server: string, records: string): { modules: numb
     const file = join(server, 'chunks', DEFAULT_MANIFEST);
     mkdirSync(join(server, 'chunks'), { recursive: true });
     writeFileSync(file, JSON.stringify({ version: 2, transform: TRANSFORM_VERSION, modules }));
-    // Turbopack traced each route's files while it compiled, before the map existed: list it in every
-    // route's trace, so standalone and serverless output carry it.
+    const beside = [file];
+    const starter = starterSource([project], dirname(file), relative(dirname(file), project).split(sep).join('/') || '.');
+    if (starter !== null) {
+      beside.push(join(server, 'chunks', STARTER_FILE));
+      writeFileSync(beside[1]!, starter);
+    }
+    // Turbopack traced each route's files while it compiled, before these existed: list them in every
+    // route's trace, so standalone and serverless output carry them.
     for (const trace of traces) {
       try {
         const data = JSON.parse(readFileSync(trace, 'utf8')) as { files?: unknown };
         if (!Array.isArray(data.files)) continue;
-        const entry = relative(dirname(trace), file).split(sep).join('/');
-        if (data.files.includes(entry)) continue;
-        data.files.push(entry);
+        const listed = data.files;
+        const entries = beside.map((one) => relative(dirname(trace), one).split(sep).join('/')).filter((entry) => !listed.includes(entry));
+        if (entries.length === 0) continue;
+        listed.push(...entries);
         writeFileSync(trace, JSON.stringify(data));
       } catch {
         // A trace that does not read is Next.js's to report.

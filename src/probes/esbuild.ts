@@ -188,7 +188,12 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
       build.onEnd(async (result) => {
         if (starting !== null) await starting;
         if ((result.errors?.length ?? 0) > 0 || result.success === false) return;
-        const banner = session.banner(format);
+        const root = initial.absWorkingDir ?? process.cwd();
+        const outdir = (bun ? build.config?.outdir ?? initial.outdir : initial.outdir) ?? (initial.outfile ? dirname(initial.outfile) : '.');
+        const out = isAbsolute(outdir) ? outdir : join(root, outdir);
+        // Only where Node runs the output: the starter goes beside the probe map.
+        const starts = !bun || initial.target === 'node';
+        const bannerFor = (path: string) => session.banner(format, starts && path !== '<stdout>' ? path : undefined, out);
         if (bun && inMemory) {
           // Each output is a Blob the caller reads: put a new one in its place, with the same fields.
           const outputs = result.outputs ?? [];
@@ -198,7 +203,7 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
             const text = await output.text();
             if (!text.includes(PLACEHOLDER)) continue;
             const fields = Object.fromEntries(['path', 'kind', 'hash', 'loader', 'sourcemap'].map((key) => [key, (output as Record<string, unknown>)[key]]));
-            outputs[i] = Object.assign(new Blob([placeBanner(text, banner)], { type: output.type }), fields);
+            outputs[i] = Object.assign(new Blob([placeBanner(text, bannerFor(output.path))], { type: output.type }), fields);
           }
         } else if (bun) {
           for (const output of result.outputs ?? []) {
@@ -210,7 +215,7 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
             } catch {
               continue;
             }
-            if (text.includes(PLACEHOLDER)) await writeFile(path, placeBanner(text, banner));
+            if (text.includes(PLACEHOLDER)) await writeFile(path, placeBanner(text, bannerFor(path)));
           }
         } else if (result.outputFiles) {
           for (const output of result.outputFiles) {
@@ -218,7 +223,7 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
             if (!/\.(c|m)?js$/.test(output.path) && output.path !== '<stdout>') continue;
             const text = new TextDecoder().decode(output.contents);
             if (!text.includes(PLACEHOLDER)) continue;
-            const contents = new TextEncoder().encode(placeBanner(text, banner));
+            const contents = new TextEncoder().encode(placeBanner(text, bannerFor(output.path)));
             Object.defineProperty(output, 'contents', { value: contents, configurable: true });
             Object.defineProperty(output, 'text', { value: new TextDecoder().decode(contents), configurable: true });
           }
@@ -227,15 +232,17 @@ export function patchstackProbesEsbuild(options: EsbuildProbeOptions = {}): Esbu
             if (!/\.(c|m)?js$/.test(output)) continue;
             const path = isAbsolute(output) ? output : join(initial.absWorkingDir ?? process.cwd(), output);
             const text = await readFile(path, 'utf8');
-            if (text.includes(PLACEHOLDER)) await writeFile(path, placeBanner(text, banner));
+            if (text.includes(PLACEHOLDER)) await writeFile(path, placeBanner(text, bannerFor(path)));
           }
         }
         const manifest = session.manifestName();
         if (!manifest || (bun && inMemory)) return;
-        const dir = (bun ? build.config?.outdir ?? initial.outdir : initial.outdir) ?? (initial.outfile ? dirname(initial.outfile) : '.');
-        const path = join(isAbsolute(dir) ? dir : join(initial.absWorkingDir ?? process.cwd(), dir), manifest);
+        const path = join(out, manifest);
         if (!inMemory) {
           await writeFile(path, JSON.stringify(session.manifest()));
+          const starterName = starts ? session.starterName() : null;
+          const starter = starterName === null ? null : session.starter(root, out);
+          if (starterName !== null && starter !== null) await writeFile(join(out, starterName), starter);
         } else if (result.outputFiles && (initial.outdir || initial.outfile)) {
           // Names asked for in the probe map of an in-memory build: it goes with the other output files.
           const text = JSON.stringify(session.manifest());

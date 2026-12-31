@@ -68,7 +68,7 @@ export function patchstackProbesNitro(options: NitroProbeOptions = {}): { name: 
           // The list the Rollup build used: looked up once per process, for the project.
           const advisoryList = await advisoryListFor(buildOptions, root);
           try {
-            const result = instrumentOnDisk(modules, { ...tracedOptions(buildOptions), advisoryList });
+            const result = instrumentOnDisk(modules, { ...tracedOptions(buildOptions), advisoryList, starterFor: [root] });
             console.log(`[patchstack] dormant probes: instrumented ${result.instrumented} files of the server's traced dependencies`);
           } catch (error) {
             console.warn(`[patchstack] dormant probes: the server's traced dependencies were left without probes (${(error as Error)?.message ?? error}); run \`patchstack-connect probes instrument ${modules}\``);

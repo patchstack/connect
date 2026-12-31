@@ -5,9 +5,10 @@
 // transforms to the same text in every build, process and worker, and a bundler may cache it. The probe
 // map is assembled from whatever modules end up in the build, transformed now or taken from a cache.
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { probesSwitchedOffByEnvironment, switchSetting } from '../protect/probes/switch.js';
-import { bannerSource } from '../protect/probes/stub.js';
+import { bannerSource, STARTER_FILE, startSource } from '../protect/probes/stub.js';
+import { starterSource } from './starter.js';
 import { PROBE_MAP_FILE } from '../protect/probes/core.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { resolveAdvisoryList, type AdvisoryList, type AdvisoryListSource } from './advisory-list.js';
@@ -322,11 +323,32 @@ export class ProbeBuildSession {
   /**
    * The registry stub for the top of each output chunk, and — when names live in the probe map and the
    * chunk runs on Node — where the chunk is, so the runtime can find the map. Empty when nothing was
-   * instrumented.
+   * instrumented. `chunk` is the chunk's path from the output folder `out`: with it, the chunk also carries
+   * the way to the starter (`starter`) the build writes there; a build that keeps its output in memory writes
+   * none, and its chunks look for the one in node_modules.
    */
-  banner(format: 'esm' | 'cjs' | null): string {
+  banner(format: 'esm' | 'cjs' | null, chunk?: string, out = '/'): string {
     if (this.modules.size === 0) return '';
-    return bannerSource(this.names === 'manifest' && this.target === 'node' ? format : null);
+    const stub = bannerSource(this.names === 'manifest' && this.target === 'node' ? format : null);
+    if (this.target !== 'node' || format === null || chunk === undefined) return stub;
+    const from = (file: string) => relative(dirname(resolve(out, chunk)), resolve(out, file)).split(sep).join('/');
+    const map = this.starterName() === null ? null : this.manifestName();
+    return stub + startSource(format, from(this.starterName() ?? STARTER_FILE), map === null ? null : from(map));
+  }
+
+  /** The starter's file name, beside the probe map; null where the build writes no map or runs elsewhere than on Node. */
+  starterName(): string | null {
+    const map = this.manifestName();
+    return map === null || this.target !== 'node' || this.names !== 'manifest' ? null : join(dirname(map), STARTER_FILE).split(sep).join('/');
+  }
+
+  /**
+   * The starter for the application in `root`, for the output folder `out`: what runs the probe rules where
+   * no guard does (`starter.ts`). Null where this copy of Connect has none.
+   */
+  starter(root: string, out: string): string | null {
+    const at = dirname(join(out, this.starterName() ?? STARTER_FILE));
+    return starterSource([root], at, relative(at, root).split(sep).join('/') || '.');
   }
 
   manifest(): ProbeMap {

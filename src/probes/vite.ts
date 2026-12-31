@@ -111,7 +111,7 @@ export interface ProbePlugin {
     options?: { ssr?: boolean },
   ): { code?: string; map?: unknown; meta: Record<string, unknown> } | null;
   shouldTransformCachedModule(this: PluginContextLike, module: { id: string; meta?: Record<string, unknown> }): boolean;
-  intro(this: PluginContextLike): string;
+  intro(this: PluginContextLike, chunk?: { fileName?: string }): string;
   renderStart(this: PluginContextLike, output: { format?: string }): void;
   generateBundle(this: PluginContextLike): void;
   writeBundle(this: PluginContextLike, output: { dir?: string; file?: string }, bundle: Record<string, unknown>): void;
@@ -291,14 +291,14 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       formats.set(envKey(this), output?.format === 'cjs' || output?.format === 'commonjs' ? 'cjs' : output?.format === 'es' || output?.format === 'esm' || output?.format === 'module' ? 'esm' : null);
     },
     // `intro` rather than `banner`: it goes after a CommonJS chunk's 'use strict', which must stay first.
-    intro() {
+    intro(chunk) {
       const s = sessions.get(envKey(this));
       if (!s) return '';
       if (!collected.has(envKey(this))) {
         collect(this, s);
         collected.add(envKey(this));
       }
-      return s.banner(formats.get(envKey(this)) ?? null);
+      return s.banner(formats.get(envKey(this)) ?? null, chunk?.fileName);
     },
     generateBundle() {
       const s = sessions.get(envKey(this));
@@ -313,9 +313,15 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       // Vite drops assets from server builds unless `build.ssrEmitAssets` is set, so write the map directly.
       const s = sessions.get(envKey(this));
       const fileName = s?.manifestName();
-      if (!s || !fileName || fileName in bundle) return;
       const dir = output.dir ?? (output.file ? dirname(output.file) : null);
-      if (!dir) return;
+      if (!s || !fileName || !dir) return;
+      const starterName = s.starterName();
+      const starter = starterName === null ? null : s.starter(options.advisoryRoot ?? config.root ?? process.cwd(), dir);
+      if (starterName !== null && starter !== null) {
+        mkdirSync(dirname(join(dir, starterName)), { recursive: true });
+        writeFileSync(join(dir, starterName), starter);
+      }
+      if (fileName in bundle) return;
       const path = join(dir, fileName);
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, JSON.stringify(s.manifest()));
