@@ -91,7 +91,7 @@ function protectFetch(handler) {
     // The handler, and nothing around it: an exception the app throws is the app's, not a protection
     // failure, and must not be read as one or answered twice.
     if (!active) return handler(request, ...rest);
-    const blocked = await active.fetchGuard()(request);
+    const blocked = await active.fetchGuard()(request, ...rest);
     if (blocked) return blocked;
     // Response rules can be scoped to a route or a method, and the engine can only apply that scope if it is
     // given the request the response belongs to. Passed through here for that reason: without it a scoped

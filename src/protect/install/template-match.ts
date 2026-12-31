@@ -7,15 +7,19 @@ import { stripComments } from './source-scope.js';
 /** Koa's middleware, which 0.6.5 wrote without a probe request: its guard works, and `protect` upgrades it. */
 const KOA = { now: 'return protection.probeRequest(ctx.req, () => next(), ctx.res);', before: 'return next();' };
 
+/** The Fetch wrapper, which 0.6.5 wrote without passing on the host's own arguments. */
+const FETCH = { now: 'fetchGuard()(request, ...rest);', before: 'fetchGuard()(request);' };
+
 /** The lines the last release wrote differently, for a guard that still works as it is: verified, not reported. */
 const LAST_RELEASE: Record<string, { now: string; before: string }[]> = {
   'generic-guard.ts': [
     KOA,
+    FETCH,
     { now: 'req: { method?: string; url?: string };\n  res: object;', before: 'req: unknown;' },
     { now: 'headers as Record<string, string>, body: body ?? null }', before: 'headers as Record<string, string>, body }' },
   ],
-  'generic-guard.js': [KOA],
-  'generic-guard.cjs': [KOA],
+  'generic-guard.js': [KOA, FETCH],
+  'generic-guard.cjs': [KOA, FETCH],
   'nuxt-middleware.ts': [{ now: 'body: body ?? null }', before: 'body: body ?? undefined }' }],
 };
 

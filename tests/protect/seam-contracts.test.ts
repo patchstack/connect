@@ -76,6 +76,10 @@ describe('executable scaffold verification', () => {
 });
 
 describe('the request a response seam passes on', () => {
+  it.each(['ts', 'js', 'cjs'])('goes to the screen with the host arguments that carry waitUntil (generic-guard.%s)', (ext) => {
+    expect(template(`generic-guard.${ext}`)).toContain('.fetchGuard()(request, ...rest)');
+  });
+
   it('is threaded through every generated seam', () => {
     // Asserted per template because each is scaffolded independently: the one an app receives is the one
     // that has to carry it, and fixing three of four leaves a stack silently unscoped.

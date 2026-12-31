@@ -333,6 +333,9 @@ index 07a61a6..6f74457 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
+@@ -82 +94 @@ function protectFetch(handler) {
+-    const blocked = await active.fetchGuard()(request);
++    const blocked = await active.fetchGuard()(request, ...rest);
 @@ -87 +99,3 @@ function protectFetch(handler) {
 -    return active.screenResponse(await handler(request, ...rest), request);
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
@@ -450,6 +453,9 @@ index 175d516..69c0fa2 100644
 +// reaches the rules source: the last ones fetched for this same site, with any switch or probe rules
 +// accepted since, else the bundled ones, and the site's hostnames and values with them.
 +startGuardProbeRules(psOptions());
+@@ -84 +103 @@ export function protectFetch(handler) {
+-    const blocked = await active.fetchGuard()(request);
++    const blocked = await active.fetchGuard()(request, ...rest);
 @@ -89 +108,3 @@ export function protectFetch(handler) {
 -    return active.screenResponse(await handler(request, ...rest), request);
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
@@ -567,6 +573,9 @@ index ed50fff..dd9fbc3 100644
 +// `any` for the arguments after the request: a handler's own types for them (Hono's env and execution
 +// context, a Worker's) are kept in H, which is what this returns.
 +export function protectFetch<H extends (request: Request, ...rest: any[]) => unknown>(handler: H): H {
+@@ -88 +102 @@ export function protectFetch<H extends (request: Request, ...rest: unknown[]) =>
+-    const blocked = await protection.fetchGuard()(request);
++    const blocked = await protection.fetchGuard()(request, ...rest);
 @@ -93 +107,3 @@ export function protectFetch<H extends (request: Request, ...rest: unknown[]) =>
 -    return protection.screenResponse(await handler(request, ...rest) as Response, request);
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,

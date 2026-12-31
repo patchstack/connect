@@ -36,7 +36,7 @@ import { renderBlockPage } from './block-page.js';
 // Rule lifecycle (source / tiered store / refresh) lives in ./rules/ — this file stays focused on
 // composing the engine + guards and running the three screening phases.
 import { parameterProblem } from './rules/contract.js';
-import { makeStore } from './rules/store.js';
+import { makeStore, nodeBuiltin } from './rules/store.js';
 import { HOLD_PROBE_RULES, resolveRules } from './rules/source.js';
 import { startRefresh, startRecovery, makeRefreshHandler, serialise } from './rules/refresh.js';
 import { createDetectionReporter } from './detections.js';
@@ -2820,18 +2820,33 @@ async function buildProtection(options) {
   // framework holds open ignores them, and a refresh that never settled would stop every later one: no new
   // rules and no switch-off for the life of the process.
   const refreshSettleMs = Math.max(60_000, 2 * (Number(options.refreshTimeoutMs) > 0 ? Number(options.refreshTimeoutMs) : 30_000));
+  // The bound is kept on the clock as well: a host that ends a request's work with its response ends the
+  // refresh and the timer below together. Shorter there for a refresh a request started, whose fetches have
+  // the request's budget: the next one due must not wait for it.
+  let activeUntil = 0;
+  const refreshBound = (ms) => {
+    let timer;
+    const expired = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false }), Math.ceil(ms));
+      timer?.unref?.();
+    });
+    return { expired, clear: () => clearTimeout(timer) };
+  };
   const runRefreshTick = (fromRequest = false) => {
-    if (activeRefresh) return fromRequest ? activeRefresh : activeRefresh.catch(() => {}).then(() => runRefreshTick());
+    const left = activeUntil - monotonicNow();
+    if (activeRefresh && left > 0) {
+      if (fromRequest) return activeRefresh;
+      const bound = refreshBound(left);
+      return Promise.race([activeRefresh, bound.expired]).catch(() => {}).then(() => { bound.clear(); return runRefreshTick(); });
+    }
     // From outside any render this one started in: Next.js holds a fetch made inside a prerender open.
     const generation = ++refreshGeneration;
     const work = outsideRender(() => performRefresh(fromRequest, generation));
-    let timer;
-    const expired = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ ok: false }), refreshSettleMs);
-      timer?.unref?.();
-    });
-    activeRefresh = Promise.race([work, expired]).finally(() => { clearTimeout(timer); activeRefresh = null; });
-    return activeRefresh;
+    const bound = refreshBound(refreshSettleMs);
+    activeUntil = monotonicNow() + (fromRequest ? 2 * requestBudget : refreshSettleMs);
+    const current = Promise.race([work, bound.expired]).finally(() => { bound.clear(); if (activeRefresh === current) activeRefresh = null; });
+    activeRefresh = current;
+    return current;
   };
 
   requestRefresher = requestRefresh(() => runRefreshTick(true), {
@@ -3250,18 +3265,29 @@ function edgeRuntimeContext() {
 }
 
 /**
+ * The Workers runtime's own `waitUntil`, which acts on the request being served, or null. A framework on a
+ * Worker (Astro, SvelteKit, React Router, Nuxt) calls its middleware without the execution context.
+ */
+function workerContext() {
+  const workers = nodeBuiltin('cloudflare:workers');
+  return typeof workers?.waitUntil === 'function' ? workers : null;
+}
+
+/**
  * The host's way to keep work alive after the response (`waitUntil` on Cloudflare Workers), or null.
  *
  * Hosts offer it in different places, so it is found by shape: an execution-context argument beside the
  * request (a Worker's own `fetch(request, env, ctx)`), on the request itself, where Nitro and srvx put
  * it (`request.waitUntil`, `request.runtime.cloudflare.context`) because they call the app with the
- * request alone, in Vercel's request context, or on Supabase's `EdgeRuntime` global. A host that refuses the
+ * request alone, in the Workers runtime itself, in Vercel's request context, or on Supabase's `EdgeRuntime`
+ * global. A host that refuses the
  * work is treated as offering none.
  */
 function hostWaitUntil(request, hostArgs) {
   const ctx = hostArgs.find((arg) => arg && typeof arg === 'object' && typeof arg.waitUntil === 'function')
     ?? (request && typeof request.waitUntil === 'function' ? request : null)
     ?? (typeof request?.runtime?.cloudflare?.context?.waitUntil === 'function' ? request.runtime.cloudflare.context : null)
+    ?? workerContext()
     ?? vercelRequestContext()
     ?? edgeRuntimeContext();
   if (!ctx) return null;

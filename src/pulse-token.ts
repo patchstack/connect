@@ -40,7 +40,7 @@ export function parsePulseAuth(credential: string): { clientId: string; clientSe
 }
 
 const cached = new Map<string, { token: string; expiresAt: number }>();
-const inflight = new Map<string, Promise<string | null>>();
+const inflight = new Map<string, { exchange: Promise<string | null>; startedAt: number }>();
 
 function cacheKey(tokenUrl: string, credential: string): string {
   return `${tokenUrl}\n${credential}`;
@@ -119,7 +119,8 @@ async function exchangeToken(config: Config, fetchImpl: typeof fetch): Promise<s
     return existing.token;
   }
   const pending = inflight.get(key);
-  if (pending !== undefined) return pending;
+  // One older than its own timeout is not coming: a Worker ends what a request began with its response.
+  if (pending !== undefined && performance.now() - pending.startedAt <= config.timeoutMs) return pending.exchange;
 
   const credentials = parsePulseAuth(config.pulseAuth);
   if (credentials === null) return null;
@@ -170,10 +171,10 @@ async function exchangeToken(config: Config, fetchImpl: typeof fetch): Promise<s
 
       return body!.access_token as string;
     } finally {
-      if (inflight.get(key) === exchange) inflight.delete(key);
+      if (inflight.get(key)?.exchange === exchange) inflight.delete(key);
     }
   })();
-  inflight.set(key, exchange);
+  inflight.set(key, { exchange, startedAt: performance.now() });
 
   return exchange;
 }
