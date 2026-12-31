@@ -7,7 +7,8 @@ import { join, dirname, resolve } from 'node:path';
 import { read, log } from './util.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { nodeLoadsRules } from './json-imports.js';
-import { genericDir, scaffoldGeneric } from './generic.js';
+import { missingRules } from './seam.js';
+import { genericDir, guardIsImported, scaffoldGeneric } from './generic.js';
 import { findAppInstance, importSpecifier, type AppInstance } from './find-app.js';
 import {
   isTopLevelLine,
@@ -21,7 +22,7 @@ import {
 import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, statementPosition, type Compiler } from './syntax.js';
-import { matchesGuardTemplate } from './template-match.js';
+import { matchesGuardTemplate, usesConnect } from './template-match.js';
 import { guardInsertLine, hoistGuardBinding, loadsBeforeGuard } from './guard-first.js';
 import { guardInstallsHooks } from './probes.js';
 import { instrumentedOnDisk } from '../../probes/disk.js';
@@ -546,6 +547,9 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     .filter((other) => !serverIsGuarded(cwd, spec, other, dir))
     .map((other) => other.relPath);
 
+  // Wired in another file or by hand, the guard is not for `protect` to add a second time.
+  const guardPath = target ? join(cwd, dir, target.file) : '';
+  const byHand = scaffolded && !(state.importAtTopLevel && state.callInAppScope) && guardIsImported(cwd, guardPath, spec.importName);
   // The guard's load-time hooks add probes only to what runs after them: a package the entry requires or
   // imports above the guard runs without any where no install or build step added them (in an ES module
   // entry, a CommonJS package imported below the guard is compiled after it). Only where the hooks run
@@ -560,14 +564,16 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     wired: scaffolded && helperVerified && wired && noEarlyRoutes && unguarded.length === 0 && rulesLoad?.ok !== false,
     checks: [
       { label: `${spec.label} guard scaffolded`, ok: scaffolded, hint: 'run `patchstack-connect protect`' },
-      { label: 'guard helper implementation verified', ok: helperVerified, hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
+      { label: 'guard helper implementation verified', ok: helperVerified, ...(scaffolded && usesConnect(guardPath) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
       ...(rulesLoad ? [rulesLoad] : []),
-      { label: `guard registered on the ${spec.label}`, ok: wired, hint: spec.manualHint },
+      ...(scaffolded ? missingRules(cwd, `${dir}/rules.json`) : []),
+      { label: `guard registered on the ${spec.label}`, ok: wired, ...(byHand ? { repair: 'leave' as const } : state.importAtTopLevel && state.callInAppScope ? { repair: 'warn' as const } : {}), hint: spec.manualHint },
       ...(entry && entry.others.length > 0
         ? [
             {
               label: 'every server in this project has a guard',
               ok: unguarded.length === 0,
+              repair: 'warn' as const,
               hint:
                 unguarded.length === 0
                   ? 'nothing to do'
@@ -580,6 +586,7 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
             {
               label: 'every route registered after the guard',
               ok: noEarlyRoutes,
+              repair: 'warn' as const,
               hint: noEarlyRoutes
                 ? 'nothing to do'
                 : earlyRouteAdvice(early, entry ? spec.call(entry.appVar).trim() : ''),

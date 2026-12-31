@@ -2,7 +2,8 @@
 //
 // `protect-edits.json`, in the guard's `patchstack` directory, holds the text `protect` inserted into
 // tsconfig.json. `.patchstack-rules.json`, at the project's root, holds a digest of each rules file as
-// `protect` or `setup` last wrote it.
+// `protect` or `setup` last wrote it, and that `protect` connected the guard, so an install or build can
+// put it back (see repair.ts).
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -62,8 +63,38 @@ export function readRulesRecord(cwd: string): Record<string, string> {
   return rules !== null && typeof rules === 'object' ? (rules as Record<string, string>) : {};
 }
 
-export function writeRulesRecord(cwd: string, rules: Record<string, string>): void {
-  writeProjectFileSync(cwd, join(cwd, RULES_RECORD), `${JSON.stringify({ rules }, null, 2)}\n`, { encoding: 'utf8' });
+export function writeRulesRecord(cwd: string, rules: Record<string, string>, guard = readGuardRecord(cwd)): void {
+  writeProjectFileSync(cwd, join(cwd, RULES_RECORD), `${JSON.stringify({ rules, ...(guard === undefined ? {} : { guard }) }, null, 2)}\n`, { encoding: 'utf8' });
+}
+
+/**
+ * What `protect` left at the project's root: the guard connected, with the parts of the probe wiring it put
+ * in; `not-connected`, a guard scaffolded and left to finish by hand; `removed`, taken out by `protect
+ * --remove` with files left for a person. Undefined where no release that records it has run.
+ */
+export type GuardRecord = { adapter: string; probes: string[] } | 'not-connected' | 'removed';
+
+export function readGuardRecord(cwd: string): GuardRecord | undefined {
+  try {
+    const { guard } = JSON.parse(readFileSync(join(cwd, RULES_RECORD), 'utf8')) as { guard?: unknown };
+    if (guard === 'not-connected' || guard === 'removed') return guard;
+    const { adapter, probes } = (guard ?? {}) as { adapter?: unknown; probes?: unknown };
+    return typeof adapter === 'string' ? { adapter, probes: Array.isArray(probes) ? probes.filter((part) => typeof part === 'string') : [] } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Record `guard`. Nothing is written where the record already says so. */
+export function recordGuard(cwd: string, guard: GuardRecord): void {
+  if (JSON.stringify(readGuardRecord(cwd)) === JSON.stringify(guard)) return;
+  let rules: Record<string, string> = {};
+  try {
+    rules = readRulesRecord(cwd);
+  } catch {
+    // None yet, or unreadable: written again.
+  }
+  writeRulesRecord(cwd, rules, guard);
 }
 
 /** Record the rules file at `path` (absolute) as just written. */
@@ -77,4 +108,16 @@ export function recordRulesFile(cwd: string, path: string): void {
     // An unreadable record is written again with this file in it.
   }
   writeRulesRecord(cwd, { ...rules, [relative(cwd, path).split(sep).join('/')]: digest });
+}
+
+const GUARD_FILES = [
+  ...['patchstack', 'src/patchstack', 'server/patchstack', 'src/integrations/patchstack'].flatMap((dir) => ['ts', 'js', 'mjs', 'cjs'].map((ext) => `${dir}/guard.${ext}`)),
+  'app/patchstack/guard.server.ts', 'src/patchstack/guard.server.ts',
+  'patchstack.next.ts', 'patchstack.next.js', 'src/patchstack.next.ts', 'src/patchstack.next.js',
+  'server/middleware/patchstack.ts', 'server/middleware/patchstack.js',
+];
+
+/** The guard files `protect` writes that are in the app at `cwd`. */
+export function guardFilesIn(cwd: string): string[] {
+  return GUARD_FILES.filter((file) => existsSync(join(cwd, file)));
 }

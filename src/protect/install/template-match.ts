@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { read, templatesDir } from './util.js';
+import { stripComments } from './source-scope.js';
 
 /**
  * Unknown executable helper code requires manual integration, not an automatic import.
@@ -16,6 +17,11 @@ export function matchesGuardTemplate(cwd: string, file: string, template: string
   const actual = canonical(ts, file, read(join(cwd, file)));
   const expected = canonical(ts, template, read(join(templatesDir(), template)));
   return actual !== null && expected !== null && actual === expected;
+}
+
+/** Whether the file still loads Connect's guard: a helper or entry someone edited, not one written over. */
+export function usesConnect(path: string): boolean {
+  return existsSync(path) && stripComments(read(path)).includes('@patchstack/connect/protect');
 }
 
 /** `createProtection` options whose `false` only switches a report off. The templates set `reportManifest: false`

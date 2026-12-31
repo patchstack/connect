@@ -305,6 +305,7 @@ function verify(cwd: string): VerifyResult {
     wired: present && rulesPresent,
     checks: [
       { label: 'Next middleware request guard has a catch-all matcher', ok: present,
+        ...(mw.exists && (/patchstack\.next|@patchstack\/connect\/protect/.test(source)) ? { repair: 'leave' as const } : {}),
         hint: routing?.kind === 'custom'
           ? `${routing.file} sets ${routing.key}, which changes the paths the middleware sees: wire the guard into ${mw.relFile} by hand for that routing`
           : mw.exists && !source.includes(NEXT_MARKER) && !source.includes('#region patchstack-next (')
@@ -315,7 +316,7 @@ function verify(cwd: string): VerifyResult {
         : []),
       { label: 'fallback rules co-located with the guard', ok: rulesPresent, hint: 'run `patchstack-connect protect`' },
       { label: `App Router request/response wiring: ${inventory.files.length - missing.length - still.length}/${inventory.files.length - still.length} route files${still.length ? `, and ${still.length} static, or that may be, left as they are` : ''}`,
-        ok: missing.length === 0 && !inventory.incomplete, optional: true,
+        ok: missing.length === 0 && !inventory.incomplete, optional: true, repair: 'add',
         hint: `requests are screened by the middleware without it; run protect again after adding routes; manually integrate unsupported handlers: ${missing.join(', ') || 'inventory incomplete'}` },
       ...(wrappedStatic.length > 0 ? [{ label: 'static route handlers are left static', ok: false, optional: true,
         hint: `run \`patchstack-connect protect\` to take the guard off: ${wrappedStatic.join(', ')}` }] : []),

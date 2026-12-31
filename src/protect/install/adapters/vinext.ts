@@ -11,7 +11,8 @@ import type { Adapter, VerifyResult, WireOptions, WireResult } from '../types.js
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
-import { matchesGuardTemplate } from '../template-match.js';
+import { matchesGuardTemplate, usesConnect } from '../template-match.js';
+import { stripComments } from '../source-scope.js';
 import { installTemplate } from '../template-upgrade.js';
 import { readWorkerMain } from './tanstack.js';
 
@@ -212,8 +213,9 @@ function verify(cwd: string): VerifyResult {
   const source = file && existsSync(join(cwd, file)) ? read(join(cwd, file)) : null;
   const entry = !!ts && !!file && source !== null && (source === CREATED_SOURCE || unwrapWorkerEntry(ts, file, source) !== null);
   const checks = [
-    { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)), hint: 'run `patchstack-connect protect`' },
-    { label: `the Worker entry passes requests through the guard (${file ?? 'main'})`, ok: entry, hint: main ? `run \`patchstack-connect protect\`; the Worker runs \`${main.value}\` (\`main\` in ${main.file})` : 'no Worker `main` found in the Vite or wrangler config' },
+    { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)),
+      ...(usesConnect(join(cwd, GUARD)) && existsSync(join(cwd, RULES)) ? { repair: 'leave' as const } : {}), hint: 'run `patchstack-connect protect`' },
+    { label: `the Worker entry passes requests through the guard (${file ?? 'main'})`, ok: entry, ...(source !== null && /\bprotectFetch\s*\(/.test(stripComments(source)) ? { repair: 'leave' as const } : {}), hint: main ? `run \`patchstack-connect protect\`; the Worker runs \`${main.value}\` (\`main\` in ${main.file})` : 'no Worker `main` found in the Vite or wrangler config' },
   ];
   return { wired: checks.every((c) => c.ok), checks };
 }

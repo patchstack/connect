@@ -130,6 +130,13 @@ const plainJsonImport = (source: string) =>
   source.replace(JSON_LOADS.attribute, JSON_IMPORT).replace(JSON_LOADS.require, JSON_IMPORT);
 const normalized = (source: string) => plainJsonImport(source).replace(identity, 'const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";');
 
+/** Whether `file` is this template as this or an earlier release wrote it, its site aside. */
+export function writtenFromTemplate(cwd: string, file: string, template: string): boolean {
+  const text = normalized(read(join(cwd, file)));
+  return text === normalized(read(join(templatesDir(), template)))
+    || (PREVIOUS[template] ?? []).includes(createHash('sha256').update(text).digest('hex'));
+}
+
 /** Install a missing helper or upgrade a known unmodified one, retaining its baked site UUID. */
 export function installTemplate(cwd: string, file: string, template: string, jsonLoad: JsonLoad = 'import'): boolean {
   const plain = read(join(templatesDir(), template));

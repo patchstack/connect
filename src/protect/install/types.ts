@@ -52,6 +52,12 @@ export interface VerifyCheck {
    * Its `ok` is true, so it never fails the command.
    */
   info?: boolean;
+  /**
+   * What an install or build does where this fails (see repair.ts). Absent: the guard is not connected, and
+   * is put back. `add`: running the installer again adds what is missing. `warn`: the guard is connected and
+   * something is beside it, which only a person can change. `leave`: a person's own wiring, or a known limit.
+   */
+  repair?: 'add' | 'warn' | 'leave';
 }
 
 export interface VerifyResult {

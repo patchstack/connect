@@ -9,7 +9,7 @@ import { bakeSiteUuid, hasDependency, read, templatesDir } from './util.js';
 import type { WireOptions, VerifyResult } from './types.js';
 import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
-import { matchesGuardTemplate } from './template-match.js';
+import { matchesGuardTemplate, usesConnect } from './template-match.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
@@ -319,7 +319,7 @@ const GUARD_EXPORTS = ['protectFetch', 'patchstackMiddleware', 'patchstackHeader
  * comments removed, string CONTENTS blanked, and the declarations themselves excluded from the search for
  * a use. What is left is what executes.
  */
-function importsAndUsesGuard(source: string, sourcePath: string, guardDir: string, packageIsModule: boolean, nodeTs = false): boolean {
+function importsAndUsesGuard(source: string, sourcePath: string, guardDir: string, packageIsModule: boolean, nodeTs = false, exports: readonly string[] = GUARD_EXPORTS): boolean {
   const code = stripComments(source);
   // Same length as `code`, so a match found here can be read back out of `code` — which is how the module
   // specifier is recovered after being blanked.
@@ -340,7 +340,7 @@ function importsAndUsesGuard(source: string, sourcePath: string, guardDir: strin
   const direct = new Set<string>();
   const namespaces = new Set<string>();
   for (const declaration of declarations) {
-    const bound = boundNames(declaration.text);
+    const bound = boundNames(declaration.text, exports);
     for (const name of bound.direct) direct.add(name);
     for (const name of bound.namespaces) namespaces.add(name);
   }
@@ -355,7 +355,7 @@ function importsAndUsesGuard(source: string, sourcePath: string, guardDir: strin
   // A use is a call or being passed somewhere — both put the guard in the request path, and neither is the
   // import line. A namespace binding has to reach one of the screening exports THROUGH it, because the
   // object itself says nothing about which member the app went on to use.
-  const members = GUARD_EXPORTS.map(escapeForRegExp).join('|');
+  const members = exports.map(escapeForRegExp).join('|');
 
   return (
     [...direct].some((name) => new RegExp(`\\b${escapeForRegExp(name)}\\s*[(),]`).test(body)) ||
@@ -410,7 +410,7 @@ function specifierOf(declaration: string): string | null {
  * `namespaces` are whole-module bindings: `import * as g`, `import g from`, `const g = require(...)`. What
  * they bind says nothing about which member the app used, so the caller asks for a member call instead.
  */
-function boundNames(declaration: string): { direct: string[]; namespaces: string[] } {
+function boundNames(declaration: string, exports: readonly string[]): { direct: string[]; namespaces: string[] } {
   const direct: string[] = [];
   const namespaces: string[] = [];
   const clause =
@@ -422,7 +422,7 @@ function boundNames(declaration: string): { direct: string[]; namespaces: string
   if (braced !== undefined) {
     for (const part of braced.split(',')) {
       const [exported, local] = splitBinding(part);
-      if (!isGuardExport(exported)) continue;
+      if (!exports.includes(exported)) continue;
       if (/^[A-Za-z_$][\w$]*$/.test(local)) direct.push(local);
     }
   }
@@ -447,10 +447,6 @@ function splitBinding(part: string): [string, string] {
   const [exported, ...rest] = part.split(separator);
 
   return [(exported ?? '').trim(), (rest.join(separator) ?? '').trim()];
-}
-
-function isGuardExport(name: string): boolean {
-  return (GUARD_EXPORTS as readonly string[]).includes(name);
 }
 
 function escapeForRegExp(value: string): string {
@@ -485,7 +481,7 @@ export function genericVerify(cwd: string): VerifyResult {
     wired: scaffolded && helperVerified && imported && rulesLoad?.ok !== false,
     checks: [
       { label: 'generic guard scaffolded', ok: scaffolded, hint: 'run `patchstack-connect protect`' },
-      { label: 'guard helper implementation verified', ok: helperVerified, hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
+      { label: 'guard helper implementation verified', ok: helperVerified, ...(present && usesConnect(join(cwd, dir, present)) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
       ...(rulesLoad ? [rulesLoad] : []),
       {
         label: 'guard imported and called in a server entry',
@@ -523,7 +519,7 @@ const NON_RUNTIME_DIRS = new Set([
  * the running app. Still not a parser — it cannot prove the wrapped handler is the one the platform serves
  * — and the printed plan says which edit remains, rather than the check claiming more than it established.
  */
-function guardIsImported(cwd: string, guardPath: string): boolean {
+export function guardIsImported(cwd: string, guardPath: string, exported?: string): boolean {
   const guardDir = dirname(guardPath);
   const packageIsModule = packageIsEsm(cwd);
   const nodeTs = nodeRunsTypeScript(cwd);
@@ -552,7 +548,7 @@ function guardIsImported(cwd: string, guardPath: string): boolean {
       if (st.isDirectory()) walk(p, depth + 1);
       else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(name) && p !== guardPath) {
         try {
-          if (importsAndUsesGuard(readFileSync(p, 'utf8'), p, guardDir, packageIsModule, nodeTs)) found = true;
+          if (importsAndUsesGuard(readFileSync(p, 'utf8'), p, guardDir, packageIsModule, nodeTs, exported === undefined ? GUARD_EXPORTS : [exported])) found = true;
         } catch {
           /* ignore */
         }

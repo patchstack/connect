@@ -7,7 +7,8 @@ import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
 import type { Adapter } from '../types.js';
-import { matchesGuardTemplate } from '../template-match.js';
+import { matchesGuardTemplate, usesConnect } from '../template-match.js';
+import { stripComments } from '../source-scope.js';
 
 const ENTRY = 'src/server.ts';
 const GUARD = 'src/patchstack/guard.ts';
@@ -331,7 +332,10 @@ export const tanstackAdapter: Adapter = {
       : null;
     const wired = !problem && !workerProblem && !!ts && existsSync(join(cwd,ENTRY)) && wiredEntry(ts,read(join(cwd,ENTRY)))
       && matchesGuardTemplate(cwd,GUARD,'fetch-guard.ts') && existsSync(join(cwd,'src/patchstack/rules.json'));
-    return {wired,checks:[{label:'TanStack server Fetch boundary wired',ok:wired,hint:problem ?? workerProblem ?? 'run protect; manually review unsupported custom server entries'},
+    // An entry that passes its requests to the guard, or builds its own protection, in a shape of the app's.
+    const entry = !workerProblem && existsSync(join(cwd,ENTRY)) && existsSync(join(cwd,'src/patchstack/rules.json')) ? stripComments(read(join(cwd,ENTRY))) : '';
+    const byHand = ownProtection(entry) || (/\bprotectFetch\s*\(/.test(entry) && usesConnect(join(cwd,GUARD)));
+    return {wired,checks:[{label:'TanStack server Fetch boundary wired',ok:wired,...(byHand ? {repair:'leave' as const} : {}),hint:problem ?? workerProblem ?? 'run protect; manually review unsupported custom server entries'},
       {label:'browser-direct services and separately deployed functions are not covered by this entry',ok:true,unverifiable:true,hint:'install protection at each independently exposed backend; retain backend authorization and RLS'}]};
   },
 };

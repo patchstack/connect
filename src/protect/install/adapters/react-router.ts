@@ -12,7 +12,8 @@ import {
   middlewareFlagFor,
   reactRouterConfigFile,
 } from '../react-router-middleware.js';
-import { matchesGuardTemplate } from '../template-match.js';
+import { matchesGuardTemplate, usesConnect } from '../template-match.js';
+import { stripComments } from '../source-scope.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
@@ -166,6 +167,10 @@ function verify(cwd: string): VerifyResult {
     && matchesGuardTemplate(cwd, guardRel(rootRel), TEMPLATE)
     && existsSync(join(cwd, rulesRel(rootRel)));
 
+  // The root passes requests to a guard someone edited, or in a shape of its own.
+  const byHand = rootRel !== null && stripComments(read(join(cwd, rootRel))).split(IMPORT_NAME).length > 2
+    && usesConnect(join(cwd, guardRel(rootRel))) && existsSync(join(cwd, rulesRel(rootRel)));
+
   // A wired middleware export does nothing until React Router's middleware future flag is on, so the flag
   // is part of being wired — not an optional extra. Versions that need none (v8) pass this trivially.
   const flag = middlewareFlagFor(cwd);
@@ -174,6 +179,7 @@ function verify(cwd: string): VerifyResult {
   const checks: VerifyResult['checks'] = [{
     label: 'React Router root middleware wired',
     ok: rootWired,
+    ...(byHand ? { repair: 'leave' as const } : {}),
     hint: rootRel === null
       ? 'React Router root route not found (app/root.tsx or src/root.tsx)'
       : `run \`patchstack-connect protect\`; a hand-defined middleware export needs ${IMPORT_NAME} added manually`,
