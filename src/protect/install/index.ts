@@ -26,10 +26,11 @@ import { fastifyAdapter } from './adapters/fastify.js';
 import { expressAdapter } from './adapters/express.js';
 import { scaffoldGeneric, wiringPlan, genericVerify, genericScaffoldFiles } from './generic.js';
 import { bundledRulesReader, reportingChecks } from './reporting.js';
-import { browserOnlyWorkspaceMember, enclosingWorkspaceRoot, hasInstrumentStep, removeInstrumentStep, wireBrowserMember, wireProbes } from './probes.js';
+import { browserOnlyWorkspaceMember, enclosingWorkspaceRoot, hasInstrumentStep, probeParts, removeInstrumentStep, wireBrowserMember, wireProbes } from './probes.js';
+import { guardFilesIn, readGuardRecord, recordGuard } from './rules-record.js';
 import { hasResolvableCredential, read } from './util.js';
 import { inHostedBuilder } from '../../go-live.js';
-import type { Adapter, VerifyCheck, WireOptions, ProtectResult, VerifyReport } from './types.js';
+import type { Adapter, VerifyCheck, VerifyResult, WireOptions, ProtectResult, VerifyReport } from './types.js';
 
 // Registry — order = match priority (most specific first): framework meta-frameworks before the
 // bare server libraries (a SvelteKit/Astro app may also carry express/fastify as a transitive dep).
@@ -58,8 +59,8 @@ const ADAPTERS: Adapter[] = [
  * changed nothing makes way for the next: a TanStack Start app whose Supabase layout is not the one the
  * specific adapter is written for is still a TanStack Start app with a server entry.
  */
-function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
-  const matching = ADAPTERS.filter((a) => a.detect(cwd));
+export function wireAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
+  const matching = matchingAdapters(cwd);
   let first: ProtectResult | null = null;
   for (const candidate of matching) {
     const result = candidate.wire(cwd, opts);
@@ -80,6 +81,25 @@ function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
     first = withManual({ ...first, changed: [...first.changed, ...probes.changed] }, probes.manual);
   }
   return first;
+}
+
+/** The adapters that recognise the app at `cwd`, most specific first. */
+export const matchingAdapters = (cwd: string): Adapter[] => ADAPTERS.filter((a) => a.detect(cwd));
+
+/** The checks that fail because the guard is not connected, rather than for something beside it. */
+export const brokenChecks = (result: VerifyResult): VerifyCheck[] =>
+  result.checks.filter((check) => !check.ok && !check.optional && !check.unverifiable && check.group === undefined && check.repair === undefined);
+
+/** `wireAdapters`, with what it came to recorded, so an install or build knows what it may put back. */
+function tryAdapters(cwd: string, opts: WireOptions): ProtectResult | null {
+  const hadGuard = guardFilesIn(cwd).length > 0;
+  const result = wireAdapters(cwd, opts);
+  if (result === null) return null;
+  const adapter = result.status === 'wired' ? result.adapter : matchingAdapters(cwd).find((a) => brokenChecks(a.verify(cwd)).length === 0)?.name;
+  if (adapter !== undefined) recordGuard(cwd, { adapter, probes: opts.probes ? probeParts(cwd) : [] });
+  // An earlier connection stays on record: the app may be one edit away from being wired again.
+  else if (guardFilesIn(cwd).length > 0 && (!hadGuard || readGuardRecord(cwd) === 'removed')) recordGuard(cwd, 'not-connected');
+  return result;
 }
 
 /**
@@ -188,7 +208,7 @@ function wireAsBrowserMember(cwd: string): { changed: string[]; manual?: string[
  * app's requests from a runtime of its own: no adapter wires it, and a generic guard would not be in the
  * request path, while probe wiring would only add probe code to the browser bundle.
  */
-function encoreApp(cwd: string): string | null {
+export function encoreApp(cwd: string): string | null {
   for (const dir of [cwd, ...workspacePackageDirs(cwd)]) {
     let deps: Record<string, unknown> = {};
     try {

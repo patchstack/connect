@@ -122,6 +122,7 @@ import {
   type ClaimResult,
 } from './claim.js';
 import { runProtect, runVerify } from './protect/install/index.js';
+import { repairGuard } from './protect/install/repair.js';
 import { isPnpmWorkspaceRoot, workspaceRootWithSite } from './protect/install/workspaces.js';
 import { formatRuntimeCheck, probeProof, runRuntimeCheck, runtimeExitCode, selfTestFailsStrict, SELF_TEST_LINE } from './protect/install/runtime/check.js';
 import { runMap } from './map-command.js';
@@ -135,7 +136,8 @@ import { checkActivation } from './activation-check.js';
 import { syncSetupProtection } from './setup-sync.js';
 import { prepareDeploy } from './prepare-deploy.js';
 import { verifyDeploy } from './verify-deploy.js';
-import { isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } from './build-hook.js';
+import { reportTrigger } from './report-context.js';
+import { checksGuard, isInstallOrBuildHook, isPreBundleBuildHook, undeliveredReportLines } from './build-hook.js';
 import { applyBuildStamp, applyManifestChecksum } from './build-stamp.js';
 import { detectStack, type StackDescriptor } from './stack.js';
 import { PatchstackError, type StoreManifestResponse } from './types.js';
@@ -2887,6 +2889,9 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  // Before the command, which may move to the workspace's root: a package's build checks that package.
+  if (checksGuard(args.command, args.positional[0])) checkGuard(args.command === 'probes' ? path.resolve(args.positional[1] ?? '.') : process.cwd());
+
   // Inside a workspace package (apps/web) of a repo whose root records the site, these read and write the
   // package's own config, which names no site: run them at the root, where the site and setup live.
   if (ROOT_COMMANDS.has(args.command)) {
@@ -2929,6 +2934,25 @@ async function main(): Promise<number> {
     return code;
   } finally {
     await noticeUnloggedRun(args, code);
+  }
+}
+
+/**
+ * Put back a guard the app has lost, ahead of the bundler, and say so in one line. The change is in the
+ * folder the build runs in: a deploy's own copy, or the project where the build runs there.
+ */
+function checkGuard(dir: string): void {
+  try {
+    const { repaired, nextBuild, warnings } = repairGuard(dir, { install: reportTrigger() === 'install' });
+    if (repaired.length > 0) {
+      const named = `${repaired.slice(0, 4).join(', ')}${repaired.length > 4 ? ` and ${repaired.length - 4} more` : ''}`;
+      console.log(`patchstack: part of the Patchstack protection was missing and has been put back in ${named}. Commit the change, or run \`npx @patchstack/connect protect\` in the project, to keep it.${nextBuild ? ' The build step applies from the next run.' : ''}`);
+    }
+    if (warnings.length > 0) {
+      console.warn(`patchstack: ${warnings.slice(0, 2).join('; ')}${warnings.length > 2 ? `; and ${warnings.length - 2} more` : ''}. Run \`npx @patchstack/connect protect --check\` for what to do. Continuing.`);
+    }
+  } catch {
+    // Never in the way of an install or build.
   }
 }
 

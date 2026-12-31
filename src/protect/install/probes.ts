@@ -25,7 +25,7 @@ import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:p
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import type tsType from 'typescript';
-import { writeProjectFileSync } from '../../safe-file.js';
+import { removeFileSync, writeProjectFileSync } from '../../safe-file.js';
 import { constantValue, parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { compiler, NO_COMPILER } from '../../probes/transform.js';
 import { instrumentingApps, NAMES_INSTRUMENT, reconcileAfterRemoval, STEP_SCRIPTS } from '../../probes/workspace.js';
@@ -971,6 +971,22 @@ function folderLostHint(script: string, step: string): string {
   const { endWhy } = scriptChain(script);
   return `dormant probes: the build script ends in a folder not known here${endWhy === null ? ' (outside the package)' : ` (after \`${endWhy}\`)`}; add \`${step}\` with the package's folder after the build`;
 }
+
+/** The parts of the probe wiring in place at `cwd`: the `probes instrument` step, the build plugins, Next.js's hook. */
+export function probeParts(cwd: string): string[] {
+  const text = (files: readonly string[]) => files.filter((file) => existsSync(join(cwd, file))).map((file) => read(join(cwd, file))).join('\n');
+  const configs = text([...conventionalViteConfigs(cwd), ...['next', 'nuxt', 'astro'].flatMap((name) => EXTENSIONS.map((ext) => `${name}.config.${ext}`))]);
+  return [
+    ...(hasInstrumentStep(cwd) ? ['step'] : []),
+    ...(/\b(patchstackProbes|patchstackProbesNuxt|withPatchstackProbes)\b/.test(configs) ? ['plugin'] : []),
+    ...(configs.includes(ORIGINALS_PLUGIN) ? ['originals'] : []),
+    ...(esbuildBuildFiles(cwd).some((file) => read(join(cwd, file)).includes(ESBUILD_PLUGIN)) ? ['esbuild'] : []),
+    ...(/\binstall(?:Next|Node)ServerSeam\b/.test(text(HOOKS)) ? ['hook'] : []),
+  ];
+}
+
+/** Whether an app `stack` wires gets a build plugin as well as the step. */
+export const hasBuildPlugin = (stack: string): boolean => STACKS[stack] !== undefined;
 
 /** Whether a script of the app at `cwd` runs `probes instrument`, however it was written. */
 export function hasInstrumentStep(cwd: string): boolean {
@@ -2165,7 +2181,7 @@ function unwrapNextConfig(cwd: string): string[] {
 function unwireOriginals(cwd: string): string[] {
   const created = join(cwd, ORIGINALS_CONFIG_FILE);
   if (existsSync(created) && read(created) === ORIGINALS_CONFIG) {
-    rmSync(created);
+    removeFileSync(created);
     return [ORIGINALS_CONFIG_FILE];
   }
   return unwireArrayConfig(cwd, ORIGINALS_PLUGIN);
