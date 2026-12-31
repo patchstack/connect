@@ -84,7 +84,8 @@ function wrapServer(proto, seam) {
     const hold = type === 'request' && typeof seam.hold === 'function' ? seam.hold(Boolean(req.headers?.[SYNC_HEADER])) : null;
     if (hold) {
       // On a tick of its own, so what a listener throws stays an uncaught exception, not a rejection.
-      const go = () => nodeProcess().nextTick(() => serve(this, ps, req, target, type, args));
+      // A client that left meanwhile gets no handler: its `close` is past, and nothing would end the work.
+      const go = () => nodeProcess().nextTick(() => (target.destroyed ? undefined : serve(this, ps, req, target, type, args)));
       hold.then(go, go);
       return true;
     }

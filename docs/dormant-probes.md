@@ -562,7 +562,7 @@ bundle. Until then nothing is opened, fetched, timed or logged, so a script, a C
 
 The starter builds what a guard builds, for the probe rules alone: the same fetch and refresh, mode
 (`PATCHSTACK_MODE=dry-run`), `probes_off` and reports. The first requests wait for the first rules, as they do behind
-a guard (5 seconds at most); a block answers 403. **Request rules do not apply**: they need the guard. The app's log
+a guard (5 seconds at most), and one whose client left meanwhile is dropped; a block answers 403. **Request rules do not apply**: they need the guard. The app's log
 says `probe rules started without a guard of this version`, the coverage header carries `start=self`, and `probes verify`
 and `protect --check` say it too.
 

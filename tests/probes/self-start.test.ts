@@ -272,6 +272,22 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     expect(await (await start()).get('42')).toBe('403');
   }, 30_000);
 
+  it('run no handler for a client that left while its request waited for the rules', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('server.js', SERVER.replace("if (x === 'late')", "if (x === 'gone') console.log('handled gone');\n  if (x === 'late')"));
+    instrument();
+    slow = 1_000;
+    served = bundle([block]);
+    const run = await start({ PATCHSTACK_API_KEY: KEY });
+    const port = Number(/port (\d+)/.exec(run.log)![1]);
+    await new Promise<void>((resolve) => {
+      const left = http.get({ port, host: '127.0.0.1', path: '/?x=gone', agent: false }).on('error', () => resolve());
+      setTimeout(() => left.destroy(), 200);
+    });
+    expect(await run.get('42')).toBe('403');
+    expect(run.log).not.toContain('handled gone');
+  }, 30_000);
+
   it('start from a call to the starter alone, with no HTTP server, once', () => {
     write('patchstack/rules.json', JSON.stringify(bundle([block])));
     instrument();
