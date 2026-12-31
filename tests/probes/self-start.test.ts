@@ -259,6 +259,19 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     expect(credentials.size).toBe(0);
   }, 30_000);
 
+  it('start where every dependency is an ES module, whose files name no `import.meta`', async () => {
+    write('node_modules/lib/package.json', '{"name":"lib","version":"1.0.0","type":"module","exports":"./index.js"}');
+    write('node_modules/lib/index.js', 'export function parse(value) { return "got " + value; }\nexport default { parse };\n');
+    write('patchstack/rules.json', JSON.stringify(bundle([{ ...block, probe: { package: 'lib', function: 'parse' } }])));
+    write('server.js', SERVER.replace("require('lib')", "require('lib').default"));
+    instrument();
+    const code = readFileSync(join(app, 'node_modules', 'lib', 'index.js'), 'utf8');
+    expect(code).toContain('net.server.socket');
+    // Jest's transforms make such a file CommonJS, where it is a syntax error.
+    expect(code).not.toContain('import.meta');
+    expect(await (await start()).get('42')).toBe('403');
+  }, 30_000);
+
   it('start from a call to the starter alone, with no HTTP server, once', () => {
     write('patchstack/rules.json', JSON.stringify(bundle([block])));
     instrument();
@@ -520,7 +533,7 @@ describe.skipIf(!built)('a bundle built with a Connect plugin', () => {
   });
 
   it('drops the way to the starter from a file instrumented on disk', () => {
-    for (const locate of ['cjs'] as const) expect(`a;${startSource(locate, '../.patchstack-probes/start.cjs')}b`.replace(ON_DISK_START, '')).toBe('a;b');
+    for (const locate of ['cjs', null] as const) expect(`a;${startSource(locate, '../.patchstack-probes/start.cjs')}b`.replace(ON_DISK_START, '')).toBe('a;b');
   });
 });
 

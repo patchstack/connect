@@ -18,7 +18,7 @@ const ADOPTED_KEY = 'patchstackProbesAdopted';
 const STUB_KEY = 'patchstackProbesStub';
 
 /** The start snippet of a file `probes instrument` wrote (`startSource`), whatever its path. */
-export const ON_DISK_START = new RegExp(startSource('cjs', '').split('return __dirname')[0]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + 'return [^;]*?start\\.cjs"\\}\\);');
+export const ON_DISK_START = new RegExp(startSource(null, '').slice(0, -'}));'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:return [^;]*?start\\.cjs")?\\}\\)\\);');
 
 interface LoaderContext {
   resourcePath: string;

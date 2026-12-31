@@ -704,7 +704,7 @@ function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'mani
     const name = JSON.stringify(stubModule);
     return `${plan.esm ? `;import ${name};` : `;require(${name});`}${call}`;
   }
-  return mode === 'inline' ? `;${STUB_SOURCE}${call}${starter === undefined ? '' : startSource(plan.esm ? 'esm' : 'cjs', starter)}` : call;
+  return mode === 'inline' ? `;${STUB_SOURCE}${call}${starter === undefined ? '' : startSource(plan.esm ? null : 'cjs', starter)}` : call;
 }
 
 function preludePosition(ts: typeof TS, sf: TS.SourceFile): number {

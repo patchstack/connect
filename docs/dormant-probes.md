@@ -599,7 +599,10 @@ and `protect --check` say it too.
   handler without a request on a Node HTTP server (connect the guard there), Cloudflare Workers and other edge
   runtimes, Bun and Deno, HTTP/2 servers, code that runs before the first connection, and a bundle made from
   dependencies instrumented on disk without a Connect build plugin, where it is deployed without
-  `node_modules`: add the plugin for your bundler.
+  `node_modules`: add the plugin for your bundler. Instrumented ES modules on disk do not name the starter's path
+  (`import.meta` breaks tools that turn them into CommonJS), so a file tracer finds it through any instrumented
+  CommonJS dependency; where every traced dependency is an ES module, add
+  `node_modules/.patchstack-probes/start.cjs` to the traced files. Next.js and Nitro output have it anyway.
 
 ### Fetch-style frameworks, edge and serverless
 

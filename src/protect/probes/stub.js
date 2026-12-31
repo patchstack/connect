@@ -113,28 +113,34 @@ const NEXT_STARTER = `.next/server/chunks/${STARTER_FILE}`;
  * did; not under NODE_ENV=test at all, where each test file can have a global scope of its own.
  *
  * `rel` is the starter's path from this file's folder. It is written as a literal beside `__dirname` or
- * `import.meta.url`, the form a file tracer (Vercel's and Netlify's nft) reads, so a traced deployment ships
- * it. Where a bundler moved the code, the starter is looked for once from the working directory and the main
- * script up. Where there is none yet, the next connection looks again if more code has loaded since.
+ * `import.meta.url`, the form a file tracer (nft) reads, so traced output has the file. `locate` null leaves it out: an
+ * ES module on disk may be read by a tool that makes it CommonJS (Jest's transforms), which refuses
+ * `import.meta`. The starter is also looked for once from the working directory and the main script up; one
+ * that knows nothing of this application gives way to the next. Where there is none yet, the next
+ * connection looks again if more code has loaded since.
  * `map`, the probe map's path from there, is named for the tracer alone: without it no probe has a name.
  */
 export function startSource(locate, rel, map = null) {
+  if (locate === null) return startWith('');
   const at = (file) => (locate === 'esm' ? `import.meta.url+${JSON.stringify(`/../${file}`)}` : `__dirname+${JSON.stringify(`/${file}`)}`);
   return startWith(map === null ? at(rel) : `${at(map)},${at(rel)}`);
 }
 
-/** `startSource`, given the expression for the starter's path or `file:` URL. */
+/**
+ * `startSource`, given the expression for the starter's path or `file:` URL. Only the first file runs the
+ * function that listens; it stands without parentheses of its own, so the others do not compile it.
+ */
 export function startWith(at) {
-  return `${GUARD}&&(function(p,a){try{a=a();if(p.z){p.z.push(a);return}p.z=[a];var P=globalThis.process,B=P.getBuiltinModule,c=B("node:diagnostics_channel"),w=0,` +
+  return `${GUARD}&&(${REGISTRY}.z||function(p){try{p.z=[];var P=globalThis.process,B=P.getBuiltinModule,c=B("node:diagnostics_channel"),w=0,` +
     'n=["net.server.socket","http.server.request.start"];if(P.env.NODE_ENV=="test"){p.z={push:n.at};return}' +
     'n.forEach(function(h){c.subscribe(h,f)});' +
     'function f(m){try{if(!p.z.length)return;var s=m.server||m.socket.server,q=p.z,h=B("node:path"),i,d;if(!s||!(s.listenerCount("request")||s.listenerCount("upgrade")))return;p.z=[];' +
     `if(!w++)["${DISK_STARTER}","${NEXT_STARTER}","${INSTALLED_STARTER}"].forEach(function(k){for(i=0,d="./";i<8;i++,d+="../")q.push(h.resolve(P.cwd(),d,k),h.resolve(P.argv[1]||"/","..",d,k))});` +
     // The files of one node_modules all point at one starter: each path is tried once.
-    'i={};q.forEach(function(d){if(p.z.push==n.at)return;try{d=h.resolve(/^file:/.test(d)?B("node:url").fileURLToPath(d):d);if(i[d])return;i[d]=1;' +
-    'if(/start\\.cjs$/.test(d)&&B("node:fs").existsSync(d)){B("node:module").createRequire(d)(d).start();' +
+    'i={};q.forEach(function(d){if(p.z.push==n.at)return;try{if(d.call)d=d();d=h.resolve(/^file:/.test(d)?B("node:url").fileURLToPath(d):d);if(i[d])return;i[d]=1;' +
+    'if(/start\.cjs$/.test(d)&&B("node:fs").existsSync(d)&&B("node:module").createRequire(d)(d).start()){' +
     'p.z={push:n.at};n.forEach(function(h){c.unsubscribe(h,f)})}}catch(e){}})}catch(e){}}' +
-    `}catch(e){}})(${REGISTRY},function(){return ${at}});`;
+    `}catch(e){}}(${REGISTRY}),${REGISTRY}.z&&${REGISTRY}.z.push(function(){${at === '' ? '' : `return ${at}`}}));`;
 }
 
 /**
