@@ -2946,7 +2946,7 @@ function checkGuard(dir: string): void {
     const { repaired, nextBuild, warnings } = repairGuard(dir, { install: reportTrigger() === 'install' });
     if (repaired.length > 0) {
       const named = `${repaired.slice(0, 4).join(', ')}${repaired.length > 4 ? ` and ${repaired.length - 4} more` : ''}`;
-      console.log(`patchstack: part of the Patchstack protection was missing and has been put back in ${named}. Commit the change, or run \`npx @patchstack/connect protect\` in the project, to keep it.${nextBuild ? ' The build step applies from the next run.' : ''}`);
+      console.log(`patchstack: part of the Patchstack protection was missing and has been put back in ${named}. Commit it to keep it; to stop this, run \`npx @patchstack/connect protect --remove\` or set "repairGuard": false in .patchstackrc.json.${nextBuild ? ' The build step applies from the next run.' : ''}`);
     }
     if (warnings.length > 0) {
       console.warn(`patchstack: ${warnings.slice(0, 2).join('; ')}${warnings.length > 2 ? `; and ${warnings.length - 2} more` : ''}. Run \`npx @patchstack/connect protect --check\` for what to do. Continuing.`);

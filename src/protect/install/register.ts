@@ -547,9 +547,13 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     .filter((other) => !serverIsGuarded(cwd, spec, other, dir))
     .map((other) => other.relPath);
 
-  // Wired in another file or by hand, the guard is not for `protect` to add a second time.
+  // Wired in another file or by hand, the guard is not for `protect` to add a second time. A file that starts
+  // a server of its own guards that one, not this; one that only creates an app may be mounted here.
   const guardPath = target ? join(cwd, dir, target.file) : '';
-  const byHand = scaffolded && !(state.importAtTopLevel && state.callInAppScope) && guardIsImported(cwd, guardPath, spec.importName);
+  const others = new Set((entry?.others ?? []).map((other) => join(cwd, other.relPath)));
+  const importedOutside = (skip: (file: string, source: string) => boolean) => guardIsImported(cwd, guardPath, spec.importName, skip);
+  const byHand = scaffolded && !(state.importAtTopLevel && state.callInAppScope) && importedOutside((file) => others.has(file));
+  const onAnotherApp = byHand && entry !== null && !importedOutside((file, source) => file !== join(cwd, entry.relPath) && spec.appRe.test(source));
   // The guard's load-time hooks add probes only to what runs after them: a package the entry requires or
   // imports above the guard runs without any where no install or build step added them (in an ES module
   // entry, a CommonJS package imported below the guard is compiled after it). Only where the hooks run
@@ -567,7 +571,7 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
       { label: 'guard helper implementation verified', ok: helperVerified, ...(scaffolded && usesConnect(guardPath) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
       ...(rulesLoad ? [rulesLoad] : []),
       ...(scaffolded ? missingRules(cwd, `${dir}/rules.json`) : []),
-      { label: `guard registered on the ${spec.label}`, ok: wired, ...(byHand ? { repair: 'leave' as const } : state.importAtTopLevel && state.callInAppScope ? { repair: 'warn' as const } : {}), hint: spec.manualHint },
+      { label: `guard registered on the ${spec.label}`, ok: wired, ...(onAnotherApp ? { repair: 'warn' as const } : byHand ? { repair: 'leave' as const } : state.importAtTopLevel && state.callInAppScope ? { repair: 'warn' as const } : {}), hint: onAnotherApp ? `${entry.relPath} creates an app without the guard — ${spec.manualHint}` : spec.manualHint },
       ...(entry && entry.others.length > 0
         ? [
             {

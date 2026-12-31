@@ -143,6 +143,29 @@ describe('a guard an app has lost is put back', () => {
     expect(runVerify(dir).wired).toBe(true);
   });
 
+  it('guards a new server file that `start` names, beside the old one', () => {
+    quiet();
+    const dir = expressApp();
+    runProtect(dir);
+    const old = read(dir, 'server.js');
+    put(dir, 'main.js', EXPRESS_AGAIN);
+    put(dir, 'package.json', read(dir, 'package.json').replace('node server.js', 'node main.js'));
+    expect(build(dir)).toMatchObject({ repaired: ['main.js'], warnings: [] });
+    expect(read(dir, 'server.js')).toBe(old);
+    expect(runVerify(dir).wired).toBe(true);
+    expect(build(dir)).toEqual(NOTHING);
+  });
+
+  it('warns where the guard is on an app of another file that may be mounted', () => {
+    quiet();
+    const dir = expressApp({ 'server.js': EXPRESS.replace('app.listen(3000);', "import http from 'node:http';\nhttp.createServer(app).listen(3000);") });
+    runProtect(dir);
+    put(dir, 'main.js', EXPRESS_AGAIN);
+    put(dir, 'package.json', read(dir, 'package.json').replace('node server.js', 'node main.js'));
+    expect(build(dir)).toEqual({ ...NOTHING, warnings: ['main.js creates an app without the guard'] });
+    expect(read(dir, 'main.js')).toBe(EXPRESS_AGAIN);
+  });
+
   it('wraps a new Next.js route where the rest is connected', () => {
     quiet();
     const dir = project(STACKS.nextjs!.files);
@@ -339,6 +362,31 @@ describe('what cannot be put back is said, and nothing is half written', () => {
     expect(contents()).toEqual(before);
   });
 
+  it.each([
+    ['React Router without a server', STACKS['react-router']!, { 'react-router.config.ts': "import type { Config } from '@react-router/dev/config';\nexport default {\n  ssr: false,\n} satisfies Config;\n" }],
+    ['a Next.js static export', STACKS.nextjs!, { 'next.config.mjs': "const nextConfig = { output: 'export' };\nexport default nextConfig;\n" }],
+  ])('an app that became %s', (_name, { files, lost }, config) => {
+    quiet();
+    const dir = project(files);
+    expect(runProtect(dir).status).toBe('wired');
+    for (const [file, text] of Object.entries({ ...lost, ...config })) {
+      if (text === null) rmSync(path.join(dir, file)); else put(dir, file, text);
+    }
+    const before = tree(dir);
+    expect(build(dir)).toEqual(NOTHING);
+    expect(tree(dir)).toEqual(before);
+    // `protect` itself wires no such app either.
+    const fresh = project({ ...files, ...config });
+    const plain = tree(fresh);
+    expect(runProtect(fresh, { probes: true }).status).toBe('not-applicable');
+    expect(tree(fresh)).toEqual(plain);
+    expect(runVerify(fresh).applicable).toBe(false);
+    // A server beside it is what gets the guard.
+    const { dependencies, ...rest } = JSON.parse(files['package.json']!) as { dependencies: Record<string, string> };
+    const beside = project({ ...files, ...config, 'package.json': json({ ...rest, type: 'module', dependencies: { ...dependencies, express: '^5.0.0' } }), 'server.js': EXPRESS });
+    expect(runProtect(beside)).toMatchObject({ status: 'wired', adapter: 'express' });
+  });
+
   it('a second server with no guard', () => {
     quiet();
     const dir = expressApp();
@@ -439,7 +487,7 @@ describe.skipIf(!existsSync(cli))('the build log', () => {
     };
     expect(run()).toEqual({ status: 0, lines: [] });
     expect(read(dir, 'server.js')).toBe(EXPRESS_AGAIN);
-    expect(run('build')).toEqual({ status: 0, lines: [expect.stringContaining('put back in server.js')] });
+    expect(run('build')).toEqual({ status: 0, lines: [expect.stringMatching(/put back in server\.js\..*protect --remove` or set "repairGuard": false in \.patchstackrc\.json\./)] });
     expect(run('build')).toEqual({ status: 0, lines: [] });
   });
 });

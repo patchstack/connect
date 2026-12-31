@@ -519,7 +519,7 @@ const NON_RUNTIME_DIRS = new Set([
  * the running app. Still not a parser — it cannot prove the wrapped handler is the one the platform serves
  * — and the printed plan says which edit remains, rather than the check claiming more than it established.
  */
-export function guardIsImported(cwd: string, guardPath: string, exported?: string): boolean {
+export function guardIsImported(cwd: string, guardPath: string, exported?: string, skip?: (file: string, source: string) => boolean): boolean {
   const guardDir = dirname(guardPath);
   const packageIsModule = packageIsEsm(cwd);
   const nodeTs = nodeRunsTypeScript(cwd);
@@ -548,7 +548,8 @@ export function guardIsImported(cwd: string, guardPath: string, exported?: strin
       if (st.isDirectory()) walk(p, depth + 1);
       else if (/\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(name) && p !== guardPath) {
         try {
-          if (importsAndUsesGuard(readFileSync(p, 'utf8'), p, guardDir, packageIsModule, nodeTs, exported === undefined ? GUARD_EXPORTS : [exported])) found = true;
+          const source = readFileSync(p, 'utf8');
+          if (!skip?.(p, source) && importsAndUsesGuard(source, p, guardDir, packageIsModule, nodeTs, exported === undefined ? GUARD_EXPORTS : [exported])) found = true;
         } catch {
           /* ignore */
         }
