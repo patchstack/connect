@@ -635,7 +635,7 @@ index ed50fff..dd9fbc3 100644
 +    // HEAD, is screened as POST.
 +    const method = /^(?:CONNECT|TRACE|TRACK)$/i.test(ctx.method) || (body !== undefined && /^(?:GET|HEAD)$/i.test(ctx.method)) ? "POST" : ctx.method;
 +    const path = ctx.originalUrl.startsWith("/") ? ctx.originalUrl : ctx.path + ctx.search;
-+    const request = new Request("http://localhost" + path, { method, headers: headers as Record<string, string>, body });
++    const request = new Request("http://localhost" + path, { method, headers: headers as Record<string, string>, body: body ?? null });
 +    blocked = await protection.fetchGuard()(request, ctx.req);
 +  } catch (err) {
 +    // A request that cannot be put to the rules is refused rather than passed on unscreened.
@@ -741,6 +741,9 @@ index 47d50e4..d07453e 100644
 +    setResponseHeader(event, "content-type", "text/plain");
 +    return answered;
 +  }
+@@ -75 +81 @@ export default defineEventHandler(async (event) => {
+-  const request = new Request(getRequestURL(event), { method, headers: event.headers, body: body ?? undefined });
++  const request = new Request(getRequestURL(event), { method, headers: event.headers, body: body ?? null });
 diff --git a/src/protect/templates/react-router-guard.server.ts b/src/protect/templates/react-router-guard.server.ts
 index 2eb0fc6..212a7c9 100644
 --- a/src/protect/templates/react-router-guard.server.ts

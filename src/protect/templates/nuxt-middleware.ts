@@ -78,7 +78,7 @@ export default defineEventHandler(async (event) => {
   const method = event.method ?? "GET";
   // readRawBody caches on the event, so your route handlers can still read the body.
   const body = method !== "GET" && method !== "HEAD" ? await readRawBody(event) : undefined;
-  const request = new Request(getRequestURL(event), { method, headers: event.headers, body: body ?? undefined });
+  const request = new Request(getRequestURL(event), { method, headers: event.headers, body: body ?? null });
   const blocked = await protection.fetchGuard()(request);
   if (blocked) {
     setResponseStatus(event, blocked.status);
