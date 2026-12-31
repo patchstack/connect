@@ -378,7 +378,7 @@ describe('a guard whose key this site refuses, shipped with a rules reader', () 
     await protection.stop();
   });
 
-  it('asks once per refresh when the reader is refused as well, and keeps its rules', async () => {
+  it('keeps the key and its rules where the reader is refused as well, and goes on with the key once it is let in', async () => {
     const answers = { key: 200, reader: 200 };
     const { protection, calls } = await guardWithKey(200, answers);
     Object.assign(answers, { key: 403, reader: 403 });
@@ -386,9 +386,10 @@ describe('a guard whose key this site refuses, shipped with a rules reader', () 
     const asked = () => calls.splice(0).filter((c) => c.url.includes('/rules/')).length;
     expect(await protection.refresh()).toMatchObject({ ok: false, origin: 'cache' });
     expect(asked()).toBe(2);
-    await protection.refresh();
-    expect(asked()).toBe(1);
     expect(await protection.fetchGuard()(new Request('https://app.test/?q=live-attack'))).toMatchObject({ status: 403 });
+    Object.assign(answers, { key: 200 });
+    expect(await protection.refresh()).toMatchObject({ ok: true });
+    expect(asked()).toBe(1);
     await protection.stop();
   });
 

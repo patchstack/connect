@@ -530,8 +530,9 @@ async function buildProtection(options) {
   // beside this site's UUID. A guard holding it is silently frozen on the rules it has. The reader in the
   // rules file was issued for THIS site, so the guard goes on exactly as an app deployed without the key does.
   // True when it did so now, which is once at most: asked at boot, and after a refresh the service refused.
+  const refusesKey = (source) => Boolean(pulseAuth && reader) && reader !== pulseAuth && /^API returned 40[13]$/.test(source?.reason ?? '');
   const leaveRefusedKey = (source) => {
-    if (!pulseAuth || !reader || reader === pulseAuth || !/^API returned 40[13]$/.test(source?.reason ?? '')) return false;
+    if (!refusesKey(source)) return false;
     const message =
       'Patchstack: the API key this guard found was refused for site ' + options.siteUuid +
       ': it is invalid, revoked, or made for another project. The guard is fetching rules and reporting with the read-only ' +
@@ -2787,25 +2788,28 @@ async function buildProtection(options) {
     // Derived from the origin in force, re-reading the environment, rather than resent from the last
     // reported value: an opt-out that appeared since the previous request has to travel on THIS one. Held
     // in a binding because the acknowledgement below compares against exactly what this request carried.
-    let declaredState = stateFor(currentOrigin).state;
+    const declaredState = stateFor(currentOrigin).state;
     await linkAwaitedProbes();
-    const resolve = () => resolveRules(options, store, {
+    const resolve = (credential) => resolveRules(options, store, {
       probes: probeFetchState(),
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
-      pulseAuth: rulesAuth,
+      pulseAuth: credential,
       egress: !egressOff,
       detectionState: declaredState,
       superseded,
     });
-    let next = await resolve();
+    let next = await resolve(rulesAuth);
     if (refreshStopped || superseded()) return {ok:false};
     // A key revoked while the app runs: everything built with it goes on with the reader, as after a restart.
-    if (leaveRefusedKey(next.source)) {
-      detections?.setCredential(rulesAuth);
-      liveReporter = newLiveReporter();
-      declaredState = stateFor(currentOrigin).state;
-      next = await resolve();
+    // Only once the reader is let in: a service that refuses both for a moment says nothing about the key.
+    if (refusesKey(next.source)) {
+      const read = await resolve(reader);
       if (refreshStopped || superseded()) return {ok:false};
+      if (read.source?.ok && leaveRefusedKey(next.source)) {
+        detections?.setCredential(rulesAuth);
+        liveReporter = newLiveReporter();
+        next = read;
+      }
     }
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
