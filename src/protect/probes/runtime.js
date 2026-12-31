@@ -189,7 +189,7 @@ function defaultReport(event) {
   if (event.inconclusive) verb = 'could not finish checking';
   else if (event.action === 'patch') verb = event.patched ? 'patched' : event.patchError ? 'could not patch' : 'would patch';
   else if (event.unsafeConfiguration) verb = 'found an unsafe configuration passed to';
-  else if (event.outsideRequest) verb = 'flagged (outside a request, so not blocked)';
+  else if (event.outsideRequest) verb = event.request ? 'flagged (in a callback that catches no error, so not blocked)' : 'flagged (outside a request, so not blocked)';
   console.warn(`[patchstack] probe rule ${event.ruleId} ${verb} ${event.unsafeConfiguration ? '' : 'a call to '}${event.probe}`);
 }
 

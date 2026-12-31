@@ -13,7 +13,10 @@ export function describeProbeEvent(event) {
   else if (event.outsideRequest) verb = 'flagged';
   else if (event.action === 'block' && event.mode !== 'block') verb = 'would block (monitor mode)';
   const where = event.request ? ` in ${event.request.method ?? '?'} ${event.request.path ?? '?'}` : '';
-  let why = event.outsideRequest ? ', outside a request it could answer, so not blocked' : '';
+  // In a request, it is where the call ran that lets it through: nothing there would catch the error.
+  let why = !event.outsideRequest ? '' : event.request
+    ? ', in a callback where stopping the call could end the process, so not blocked'
+    : ', outside a request it could answer, so not blocked';
   if (event.action === 'patch') {
     if (event.patchError) why = `: ${event.patchError}; ${event.blocked ? 'the call was blocked' : 'the call ran unchanged'}`;
     else if (Array.isArray(event.changes) && event.changes.length > 0) {
