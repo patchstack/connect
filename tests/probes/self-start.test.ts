@@ -815,4 +815,20 @@ describe.skipIf(!built)('probes verify', () => {
     rmSync(join(app, 'node_modules', '.patchstack-probes', 'start.cjs'));
     expect(lines('a')).toContain('the probes in node_modules do not start themselves yet');
   });
+
+  it.each([
+    ['wrangler.jsonc', '{ "main": "src/index.ts" }', 'on Cloudflare Workers'],
+    ['cloudflare.config.ts', 'export default {};', 'on Cloudflare Workers'],
+    ['package.json', '{"name":"app","scripts":{"start":"bun server.ts","postinstall":"patchstack-connect probes instrument"}}', 'under Bun'],
+  ])('and neither says so for %s, where they do not', (file, text, where) => {
+    write('package.json', '{"name":"app","scripts":{"postinstall":"patchstack-connect probes instrument"}}');
+    write(file, text);
+    instrument();
+    const verified = formatProbeVerify(verifyProbes(app)).join('\n');
+    const checked = probeChecks(app, true).map((c) => c.label).join('\n');
+    for (const said of file === 'package.json' ? [verified] : [verified, checked]) {
+      expect(said).toContain(`${where} the probes do not start themselves: neither probe rules nor request rules are active`);
+      expect(said).not.toContain('with a Node HTTP server');
+    }
+  });
 });

@@ -25,6 +25,7 @@ import { writtenFromTemplate } from './template-upgrade.js';
 import type { Adapter, VerifyCheck } from './types.js';
 import { collectProtectLog, read } from './util.js';
 import { workspacePackageDirs } from './workspaces.js';
+import { deploysWorker } from './wrangler-build.js';
 
 export interface GuardRepair {
   /** Files changed, relative to where the command runs. */
@@ -216,7 +217,7 @@ function missingProbes(dir: string, adapter: Adapter | null): { parts: string[];
   if (adapter === null || probesOptedOut(dir) || probesSwitchedOffByEnvironment()) return none;
   const record = readGuardRecord(dir);
   const present = probeParts(dir);
-  if (typeof record === 'object') return { parts: record.probes.filter((part) => !present.includes(part)), known: true };
+  if (typeof record === 'object') return { parts: record.probes.filter((part) => !present.includes(part) && (part !== 'wrangler' || deploysWorker(dir))), known: true };
   if (record !== undefined || present.length === 0) return none;
   return { parts: (hasBuildPlugin(adapter.name) ? ['step', 'plugin'] : ['step']).filter((part) => !present.includes(part)), known: false };
 }

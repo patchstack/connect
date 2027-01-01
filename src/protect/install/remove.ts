@@ -7,7 +7,6 @@
 // `protect` recorded that it turned it on. What cannot be taken back exactly is listed for a person.
 
 import { existsSync, lstatSync, readdirSync, rmSync, rmdirSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
@@ -19,7 +18,9 @@ import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SC
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
 import { unwireTanstackEntry, unwireWorkerMain } from './adapters/tanstack.js';
 import { unwireVinext } from './adapters/vinext.js';
+import { unwireWorker } from './adapters/worker.js';
 import { matchesGuardTemplate } from './template-match.js';
+import { workspacePackageDirs } from './workspaces.js';
 import { NEXT_PROXY_STUB, unwireNextSource } from './adapters/next-source.js';
 import { nextRouteFiles } from './adapters/next.js';
 
@@ -162,10 +163,10 @@ function unwireRegions(source: string, isGuard: (specifier: string) => boolean):
 }
 
 /** Output directories a build of this project writes, where a compiled copy of the guard can be left behind. */
-function outputDirs(cwd: string): string[] {
+export function outputDirs(cwd: string): string[] {
   const dirs = new Set(['dist', 'build', 'out']);
   try {
-    const ts = createRequire(join(cwd, 'package.json'))('typescript') as typeof tsType;
+    const ts = sourceCompiler(cwd)!;
     const config = ts.readConfigFile(join(cwd, 'tsconfig.json'), ts.sys.readFile);
     const outDir = (config.config as { compilerOptions?: { outDir?: unknown } } | undefined)?.compilerOptions?.outDir;
     if (typeof outDir === 'string') dirs.add(relative(cwd, resolve(cwd, outDir)).split(sep).join('/'));
@@ -278,9 +279,21 @@ export function removeProtection(cwd: string): RemovalResult {
   result.removed.push(...vinext.removed);
   result.manual.push(...vinext.manual);
   if (vinext.removed.length > 0) removeEmptyDir(join(cwd, 'worker'));
+  for (const dir of [cwd, ...workspacePackageDirs(cwd)]) {
+    const worker = unwireWorker(dir);
+    const at = (text: string) => join(relative(cwd, dir), text).split(sep).join('/');
+    result.changed.push(...worker.changed.map(at));
+    result.manual.push(...worker.manual.map(at));
+  }
   const ts = sourceCompiler(cwd);
   const walked = walk(cwd);
   const dirs = walked.dirs;
+  // An entry the config no longer names, or names for one environment, is wrapped still.
+  for (const file of walked.files.filter((name) => SOURCE.test(name))) {
+    const worker = unwireWorker(cwd, file);
+    result.changed.push(...worker.changed);
+    result.manual.push(...worker.manual.filter((step) => !result.manual.includes(step)));
+  }
   // The Next.js route handlers protect wired, found as protect finds them: at any depth, in any folder.
   const files = [...new Set([...walked.files, ...nextRouteFiles(cwd)])];
   const guardFiles = new Set<string>();

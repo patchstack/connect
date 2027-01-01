@@ -10,10 +10,14 @@ import type { WireOptions, VerifyResult } from './types.js';
 import type { GuardModuleQuery } from './source-scope.js';
 import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file.js';
 import { matchesGuardTemplate, usesConnect } from './template-match.js';
+import { reachesGuard, type Reach } from './guard-reach.js';
+import { sourceCompiler } from './syntax.js';
+import { WORKER_WRAPPER, workerEntries, workerEntry } from './worker-entry.js';
+import { CF_CONFIG } from './wrangler-build.js';
 import { installTemplate } from './template-upgrade.js';
 import { allowJsonImports, allowTsImports, jsonImportStyle, nodeLoadsRules, tsProject } from './json-imports.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
-import { recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
+import { outputDirs, recordTsconfigEdit, recordTsImportsEdit } from './remove.js';
 import { recordRulesFile } from './rules-record.js';
 import { noRequestEntry } from '../../architecture.js';
 import {
@@ -210,6 +214,7 @@ export function wiringPlan(cwd: string, dir: string): string {
     `  • Node http:        http.createServer((req, res) => patchstackHeadersMiddleware(req, res, () => handler(req, res)))`,
     '    (patchstackHeadersMiddleware leaves the body to the app: rule conditions on the request body do not apply there;',
     '    patchstackKoa screens the body the parser kept or parsed, not uploaded files, and not the response)',
+    ...workerSteps(cwd, dir),
     '  Import the guard first in that file, above its other imports (only a line that loads .env stays above it).',
     ...nitroSteps(cwd, dir, target.specifier),
     ...directusSteps(cwd, dir, target.specifier),
@@ -222,6 +227,12 @@ export function wiringPlan(cwd: string, dir: string): string {
     ...workerEnvNote(cwd),
   ];
   return lines.join('\n');
+}
+
+/** A Cloudflare Worker whose entry `protect` leaves to a person, and what to write in it. */
+function workerSteps(cwd: string, dir: string): string[] {
+  const entry = workerEntry(cwd);
+  return entry?.problem ? [`  • Cloudflare Worker: ${entry.problem}`, `                      (protectFetch is exported by ${dir}/guard)`] : [];
 }
 
 /**
@@ -276,7 +287,7 @@ function directusSteps(cwd: string, dir: string, specifier: string): string[] {
  * compatibility date on, or with the `nodejs_compat_populate_process_env` flag.
  */
 export function workerEnvNote(cwd: string): string[] {
-  const file = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'].find((name) => existsSync(join(cwd, name)));
+  const file = [CF_CONFIG, 'wrangler.toml', 'wrangler.json', 'wrangler.jsonc'].find((name) => existsSync(join(cwd, name)));
   if (!file) return [];
   let text: string;
   try {
@@ -285,7 +296,7 @@ export function workerEnvNote(cwd: string): string[] {
     return [];
   }
   const flag = (name: string) => new RegExp(`["']${name}["']`).test(text);
-  const date = /compatibility_date["']?\s*[=:]\s*["'](\d{4}-\d{2}-\d{2})["']/.exec(text)?.[1];
+  const date = /compatibility_?date["']?\s*[=:]\s*["'](\d{4}-\d{2}-\d{2})["']/i.exec(text)?.[1];
   const filled = !flag('nodejs_compat_do_not_populate_process_env')
     && (flag('nodejs_compat_populate_process_env') || ((flag('nodejs_compat') || flag('nodejs_compat_v2')) && date !== undefined && date >= '2025-04-01'));
   if (filled) return [];
@@ -453,6 +464,63 @@ function escapeForRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
+/** The entry `protect` wrapped guards its default export alone. */
+const managedWorker = (source: string): boolean => source.includes(`function ${WORKER_WRAPPER}`);
+
+/** Whether the module at `entries`, or one of the app's it imports, uses the guard in `dir`. `visit` is given the code read. */
+function entryReach(cwd: string, entries: string[], dir: string, visit?: (code: string) => void): Reach {
+  const ts = sourceCompiler(cwd);
+  if (!ts) return 'unknown';
+  const packageIsModule = packageIsEsm(cwd);
+  const nodeTs = nodeRunsTypeScript(cwd);
+  try {
+    return reachesGuard(cwd, ts, entries, (path, source, asDefault) => (asDefault || !managedWorker(source))
+      && importsAndUsesGuard(source, path, join(cwd, dir), packageIsModule, nodeTs), visit);
+  } catch {
+    return 'unknown'; // an older compiler of the app's own, or a folder this cannot read
+  }
+}
+
+/**
+ * Whether the Worker entry `file` is guarded. Where an import could not be followed, a guard wired by hand
+ * anywhere in the app counts; the wrapper of an entry the config no longer names does not.
+ */
+export function workerEntryGuarded(cwd: string, file: string): boolean {
+  const dir = genericDir(cwd);
+  const reach = entryReach(cwd, [file], dir);
+  return reach === 'guarded' || (reach === 'unknown' && guardIsImported(cwd, join(cwd, dir, 'guard.ts'), undefined, (_path, source) => managedWorker(source)));
+}
+
+/**
+ * The server file the app's start command names, where that serves requests and does not reach the guard.
+ * A command that names no file or a build's output, a file that starts another, or an import that could not be
+ * followed says nothing.
+ */
+function unguardedStart(cwd: string, dir: string): string[] {
+  const text = (file: string): string => { try { return read(join(cwd, file)); } catch { return ''; } };
+  let scripts: Record<string, unknown> = {};
+  try { scripts = (JSON.parse(text('package.json')) as { scripts?: Record<string, unknown> }).scripts ?? {}; } catch { /* no readable manifest */ }
+  const { start } = scripts;
+  if (typeof start !== 'string') return [];
+  const commands = Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === 'string');
+  // What a build writes holds the guard compiled or bundled, not as an import of the guard file.
+  const outputs = [...outputDirs(cwd), ...commands.flatMap(([, command]) =>
+    [...command.matchAll(/(?:^|\s)(?:--out-?(?:file|dir)|-o|-d)[=\s]+["']?(?:\.\/)?([\w./@-]+)/gi)].map((match) => match[1]!.replace(/\/$/, '')))];
+  const built = (file: string): boolean => /(?:^|\/)(?:node_modules|dist|build|out|\.\w+)\//.test(file)
+    || outputs.some((output) => file === output || file.startsWith(`${output}/`));
+  const filesIn = (command: string): string[] => (command.match(/[\w./@-]+\.(?:[cm]?[jt]s|[jt]sx)\b/g) ?? [])
+    .map((file) => file.replace(/^\.\//, ''))
+    .filter((file) => !/^(?:\/|\.\.\/)/.test(file) && !built(file) && existsSync(join(cwd, file)));
+  const files = [...new Set(filesIn(start))];
+  if (files.length === 0) return [];
+  // An image, a process file or a script such as `start:prod` may start another server than `start` does.
+  const others = commands.filter(([name]) => /^(?:start[:-]|serve$)/.test(name)).map(([, command]) => command);
+  const deployed = filesIn([text('Dockerfile'), text('Procfile'), ...others].join('\n'));
+  let serves = false;
+  const reach = entryReach(cwd, [...files, ...deployed], dir, (code) => { serves ||= /\.\s*listen\s*\(|\bserve\s*\(|\bcreateServer\s*\(/.test(maskStringContents(code)); });
+  return reach === 'unguarded' && serves ? files : [];
+}
+
 export function genericVerify(cwd: string): VerifyResult {
   const dir = genericDir(cwd);
   const target = genericGuardTarget(cwd);
@@ -462,9 +530,14 @@ export function genericVerify(cwd: string): VerifyResult {
   const scaffolded = present !== undefined;
   const template = present?.endsWith('.ts') ? 'generic-guard.ts' : present?.endsWith('.cjs') ? 'generic-guard.cjs' : 'generic-guard.js';
   const helperVerified = !!present && matchesGuardTemplate(cwd, `${dir}/${present}`, template);
-  const imported = scaffolded && guardIsImported(cwd, join(cwd, dir, present));
+  // The files the deploy starts are what has to use the guard, where they are known.
+  const entries = scaffolded ? workerEntries(cwd) : [];
+  const somewhere = scaffolded && (entries.length > 0 || guardIsImported(cwd, join(cwd, dir, present)));
+  const unguarded = entries.length > 0 ? entries.filter((file) => !workerEntryGuarded(cwd, file)) : somewhere ? unguardedStart(cwd, dir) : [];
+  const imported = somewhere && unguarded.length === 0;
   const rulesLoad = present === 'guard.ts' ? nodeLoadsRules(cwd, `${dir}/${present}`) : null;
   const workerEnv = workerEnvNote(cwd);
+  const workerProblem = imported ? null : workerEntry(cwd)?.problem;
   // Nothing takes HTTP requests (a queue worker): there is no request path to put the guard in.
   if (scaffolded && helperVerified && !imported && noRequestEntry(cwd)) {
     return {
@@ -484,9 +557,9 @@ export function genericVerify(cwd: string): VerifyResult {
       { label: 'guard helper implementation verified', ok: helperVerified, ...(present && usesConnect(join(cwd, dir, present)) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
       ...(rulesLoad ? [rulesLoad] : []),
       {
-        label: 'guard imported and called in a server entry',
+        label: `guard imported and called in a server entry${unguarded.length > 0 ? ` (not in ${unguarded.join(', ')})` : ''}`,
         ok: imported,
-        hint: `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
+        hint: workerProblem ? `${workerProblem} (protectFetch is exported by ${dir}/guard)` : `import { protectFetch } (or patchstackMiddleware, patchstackKoa for Koa, or patchstackHeadersMiddleware for plain node:http) from "./${dir}/${present ?? target.specifier}" and wire it into your request path — an import that is never called screens nothing`,
       },
       ...(workerEnv.length > 0
         ? [{ label: "the Worker's process.env carries the guard's settings", ok: false, optional: true, hint: workerEnv.map((line) => line.trim()).join(' ').replace(/^Warning: /, '') }]

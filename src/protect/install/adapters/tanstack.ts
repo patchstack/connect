@@ -27,7 +27,7 @@ type WorkerMain = { value: string; start: number; end: number };
 export function readWorkerMain(cwd: string, file: string, source: string): WorkerMain | null {
   if (file.endsWith('.toml')) {
     const [root] = source.split(/^\s*\[/m, 1);
-    const matches = [...(root ?? '').matchAll(/^[ \t]*main[ \t]*=[ \t]*("[^"\r\n]*")[ \t]*(?:#.*)?$/gm)];
+    const matches = [...(root ?? '').matchAll(/^[ \t]*main[ \t]*=[ \t]*("[^"\r\n]*"|'[^'\r\n]*')[ \t]*(?:#.*)?$/gm)];
     const match = matches.length === 1 ? matches[0] : undefined;
     const quoted = match?.[1];
     if (!match || quoted === undefined) return null;

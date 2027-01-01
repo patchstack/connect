@@ -40,6 +40,14 @@ export function matchesGuardTemplate(cwd: string, file: string, template: string
   return actual !== null && verifiedSources(template).some((source) => canonical(ts, template, source) === actual);
 }
 
+/** Whether two pieces of source are the same code, comments and formatting aside. */
+export function sameCode(ts: Compiler, file: string, a: string, b: string): boolean {
+  // The printer keeps a list a formatter broke over lines, and its trailing comma.
+  const plain = (source: string) => canonical(ts, file, source)?.replace(/\s+/g, '').replace(/,(?=[}\])])/g, '');
+  const one = plain(a);
+  return one !== undefined && one === plain(b);
+}
+
 /** Whether the file still loads Connect's guard: a helper or entry someone edited, not one written over. */
 export function usesConnect(path: string): boolean {
   return existsSync(path) && stripComments(read(path)).includes('@patchstack/connect/protect');

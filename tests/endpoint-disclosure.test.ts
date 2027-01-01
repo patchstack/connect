@@ -119,11 +119,15 @@ const NOT_AN_ENDPOINT: Record<string, { why: string; files: string[] }> = {
   },
   rules: {
     why: 'a file the scaffolder writes beside the guard in the target app, and `protect --remove` deletes',
-    files: ['src/protect/install/register.ts', 'src/protect/install/generic.ts', 'src/protect/install/remove.ts'],
+    files: ['src/protect/install/register.ts', 'src/protect/install/adapters/worker.ts', 'src/protect/install/generic.ts', 'src/protect/install/remove.ts'],
+  },
+  index: {
+    why: "the module name a folder import resolves to in the app's source",
+    files: ['src/protect/install/worker-entry.ts'],
   },
   guard: {
     why: 'the guard file the scaffolder writes into the target app',
-    files: ['src/protect/install/rules-record.ts', 'src/protect/install/generic.ts'],
+    files: ['src/protect/install/rules-record.ts', 'src/protect/install/adapters/worker.ts', 'src/protect/install/worker-entry.ts', 'src/protect/install/generic.ts'],
   },
 };
 

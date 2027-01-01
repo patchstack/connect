@@ -24,6 +24,8 @@ const linked = (path: string) => {
   }
 };
 
+/** Cloudflare's own CLI, and its Vite plugin, read this file and no wrangler config. */
+export const CF_CONFIG = 'cloudflare.config.ts';
 const CONFIGS = ['wrangler.toml', 'wrangler.json', 'wrangler.jsonc'];
 const STEP = /npx --offline @patchstack\/connect probes instrument --include "[^"]*" --best-effort/;
 const TOML_HEADER = /^\s*\[\s*build\s*\]\s*(?:#.*)?$/;
@@ -146,6 +148,8 @@ function buildOverride(file: string, text: string): string | null {
 
 /** A Worker: a wrangler config that names a `main` script. */
 export function deploysWorker(cwd: string): boolean {
+  // Not told from a wrangler config that is there and no longer read.
+  if (existsSync(join(cwd, CF_CONFIG))) return false;
   const file = wranglerConfig(cwd);
   if (file === null) return false;
   const text = read(join(cwd, file));
@@ -212,6 +216,9 @@ const manual = (file: string, step: string) => {
   log(hint);
   return { changed: [], hint };
 };
+
+/** Whether wrangler's build command runs the instrument step. */
+export const instrumentsInWrangler = (cwd: string): boolean => deploysWorker(cwd) && STEP.test(wranglerBuildCommand(cwd) ?? '');
 
 /** Put the instrument step in front of wrangler's build command, or make it the command. */
 export function wireWranglerBuild(cwd: string, include: string): { changed: string[]; hint: string | null } {

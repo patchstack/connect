@@ -11,7 +11,7 @@
 // bundler inlined them. A guard whose rules file is not beside it, or whose bundle made `import.meta.url`
 // empty, starts with no local rules.
 import * as fs from 'node:fs';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { inflateRawSync } from 'node:zlib';
 import { isBuiltin } from 'node:module';
 import * as path from 'node:path';
@@ -23,7 +23,7 @@ import { BUNDLER_RUNTIME, dependencyImports, entryFiles, LONG_LINE, narrowedBuil
 import { DISK_STARTER, STARTER_FILE } from '../protect/probes/stub.js';
 import { needsKey, startedApps } from './starter.js';
 import { resolveEntry } from '../protect/install/runtime/entry.js';
-import { wranglerConfig } from '../protect/install/wrangler-build.js';
+import { CF_CONFIG, wranglerConfig } from '../protect/install/wrangler-build.js';
 
 export interface ProbeVerifyReport {
   dir: string;
@@ -105,6 +105,9 @@ const startsItself = ({ startsFor, startsKeyless }: Pick<ProbeVerifyReport, 'sta
   if (ready.length === 0) return `${keyless}, and request rules are not`;
   return `${STARTS_ITSELF}; set up for ${list(ready)}, and off in any other package${startsKeyless.length > 0 ? `; ${keyless}` : ''}`;
 };
+/** Where no guard runs on a runtime the starter does nothing in: the guard is the only way to any rule. */
+export const startsNowhere = (runtime: 'bun' | 'deno' | 'workers'): string =>
+  `${runtime === 'workers' ? 'on Cloudflare Workers' : runtime === 'bun' ? 'under Bun' : 'under Deno'} the probes do not start themselves: neither probe rules nor request rules are active`;
 /** The starter `probes instrument` and the build plugins write. */
 const STARTER = new RegExp(`(?:^|/)(?:${DISK_STARTER}|${STARTER_FILE})$`.replace(/\./g, '\\.'));
 /** A guard `protect` generates, by its path. */
@@ -191,7 +194,7 @@ export function startRuntime(dir: string): 'bun' | 'deno' | 'workers' | null {
   const command = start ?? /"start"\s*:\s*"([^"]*)"/.exec(deno ?? '')?.[1] ?? '';
   if (/^\s*deno\s/.test(command)) return 'deno';
   if (/^\s*bunx?\s+--bun\b/.test(command) || /^\s*bun\s+(?:run\s+)?(?:-\S+\s+)*\S+\.[cm]?[jt]sx?(?:\s|$)/.test(command)) return 'bun';
-  if (wranglerConfig(dir) !== null) return 'workers';
+  if (wranglerConfig(dir) !== null || existsSync(join(dir, CF_CONFIG))) return 'workers';
   return null;
 }
 
@@ -718,14 +721,16 @@ export function formatProbeVerify(report: ProbeVerifyReport, selfTest?: string |
         : '  ? self-test canary not in this output (no guard bundled here, or an older Connect)',
   );
   if (report.rules.length === 0) {
-    lines.push(report.startsItself
+    lines.push(report.startsItself && report.runtime !== null
+      ? `  ! no Patchstack guard found here: ${startsNowhere(report.runtime)}`
+      : report.startsItself
       ? `  ! no Patchstack guard found here: ${startsItself(report)}`
       : '  ? no Patchstack guard found here: the fallback rules were not checked');
   } else {
     for (const rules of report.rules) lines.push(`  ${rules.ok ? '✓' : '✗'} fallback rules for ${rules.file}: ${rules.how}`);
   }
   for (const guard of report.unimportedGuards) {
-    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)${report.startsItself ? `; until then ${startsItself(report)}` : ''}`);
+    lines.push(`  ✗ ${guard} is not imported by any file here: the guard never runs — import it in the server entry (\`npx @patchstack/connect protect --check\` says where)${report.startsItself ? `; until then ${report.runtime === null ? startsItself(report) : startsNowhere(report.runtime)}` : ''}`);
   }
   const bundle = report.entryBundle;
   if (bundle !== undefined) {

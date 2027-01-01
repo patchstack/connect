@@ -795,11 +795,32 @@ do: selecting the right object, checking that the recipient may read it, and ten
 the application's responsibility, as does the database query. Apply it before any cache keyed only
 by the resource, or the first recipient's projection is served to the next one.
 
+### Cloudflare Workers without a framework
+
+`protect` reads `main` in `wrangler.jsonc`, `wrangler.json` or `wrangler.toml` (with a `cloudflare.config.ts`,
+its `entrypoint`, where that is a plain string) and passes that module's default export through the guard:
+`export default { fetch }`, a named object, an app such as Hono's, with or without
+`satisfies ExportedHandler<Env>`. `env`, `ctx` and `this`, the other handlers (`scheduled`, `queue`, `email`,
+`tail`) and named exports such as Durable Objects stay as they are, and `protect --remove` gives the file back.
+A framework with an adapter of its own is wired by that adapter instead.
+
+It leaves these to you, and `protect` and `protect --check` print what to write: a `WorkerEntrypoint` class, the
+service-worker syntax, a re-exported default, a `main` that names build output or differs between
+environments, and a default export whose value the source does not show.
+
+The guard counts as wired where every entry the config names uses it, in the entry itself or in a file of the app
+that it imports. When `main` changes to another file, the next install or build wraps that one. Where another
+environment or `cloudflare.config.ts` names an entry without the guard, `protect --check` fails and names it, and
+installs and builds warn.
+
+The guard is the only way to any rule here: the probes [start themselves](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md#without-a-guard-probes-that-start-themselves)
+only on Node, so a Worker without the guard runs neither request rules nor probe rules.
+
 ### A guard the app has lost is put back
 
 A rewrite of a server file, by a person, a merge or an app builder, can drop the lines that connect the guard,
 and the app keeps working without it. So the install and build steps already in `package.json` (`scan`, or the
-`probes` steps) first check that the guard is still connected, and put it back before the bundler reads the
+`probes` steps, also in wrangler's build command) first check that the guard is still connected, and put it back before the bundler reads the
 source: the import and registration, a guard, rules, middleware or proxy file that is gone, new Next.js route
 files, the dormant-probe build plugin and step. Where only some of our lines are left, or a file moved to
 another folder with its import, the rest is completed. One line in the log names the files. Nothing is
@@ -816,10 +837,11 @@ written, and nothing is said, while all is well. An app that is already set up g
   `npx @patchstack/connect protect` in the project once and commit the result.
 - **A build never fails over it.** What cannot be put back is left as it was, with a warning: a file the parser
   cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a name of ours used for
-  something else, a second server, a folder that cannot be written, a stack wired by hand such as Hono. A
-  guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
+  something else, a second server, a folder that cannot be written, a server wired by hand (Hono on Node,
+  say), also when the `start` script now names another server file. A guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
   `npx @patchstack/connect protect --check` for what to do. Until the guard is back, probe rules still apply where
   the probes [start themselves](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md#without-a-guard-probes-that-start-themselves); request rules do not.
+  On Cloudflare Workers neither do.
 - **In a workspace, each package is checked on its own.** The root's guard is not put into a package, unless
   `protect` found the root's app there; `"repairGuard": false` in that package leaves it alone.
 - **To switch it off,** as the log line says, take the guard out with `protect --remove`, or keep it and set `"repairGuard": false` in `.patchstackrc.json`, of the app or its workspace root.
