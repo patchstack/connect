@@ -31,6 +31,9 @@ const NODE_SERVERS_EDGE = fileURLToPath(new URL('../src/protect/node-servers.edg
 // The probe runtime's Node HTTP server seam, likewise: the edge build takes `server-seam.edge.js`.
 const SERVER_SEAM = /^\.\/(?:probes\/)?server-seam(\.js)?$/;
 const SERVER_SEAM_EDGE = fileURLToPath(new URL('../src/protect/probes/server-seam.edge.js', import.meta.url));
+// Requests a hosted function gives a compiled Next.js entry itself: Node only, likewise.
+const ENTRY_REQUESTS = /^\.\/entry-requests(\.js)?$/;
+const ENTRY_REQUESTS_EDGE = fileURLToPath(new URL('../src/protect/probes/entry-requests.edge.js', import.meta.url));
 // The startup reader of generated Node guards reads the rule cache from disk: the edge build takes
 // `startup.edge.js`, which applies nothing.
 const STARTUP = /^\.\/rules\/startup(\.js)?$/;
@@ -48,6 +51,7 @@ const stubNodeOnly = {
     build.onResolve({ filter: NODE_ONLY_LOCAL }, toStub);
     build.onResolve({ filter: NODE_SERVERS }, () => ({ path: NODE_SERVERS_EDGE }));
     build.onResolve({ filter: SERVER_SEAM }, () => ({ path: SERVER_SEAM_EDGE }));
+    build.onResolve({ filter: ENTRY_REQUESTS }, () => ({ path: ENTRY_REQUESTS_EDGE }));
     build.onResolve({ filter: STARTUP }, () => ({ path: STARTUP_EDGE }));
     // The probe self-test runs on Node only; the edge build carries no canary.
     build.onResolve({ filter: /^@patchstack\/connect\/probe-canary$/ }, () => ({ path: PROBE_CANARY_EDGE }));

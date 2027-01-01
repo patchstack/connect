@@ -26,17 +26,12 @@
 import { installProbeRuntime, PROBE_BLOCKED_CODE } from './runtime.js';
 import { refuseResponse, refuseUpgrade } from './refuse.js';
 import { followRequest, stopFollowing } from './request-steps.js';
+import { entryRequest, nodeRequest } from './entry-requests.js';
 
 const MARK = Symbol.for('@patchstack/connect.probeServerSeam');
 const BODY_EVENTS = new Set(['data', 'end', 'readable']);
 
 const isBlock = (error) => error !== null && typeof error === 'object' && error.code === PROBE_BLOCKED_CODE;
-
-function pathOf(url) {
-  if (typeof url !== 'string') return null;
-  const at = url.search(/[?#]/);
-  return (at === -1 ? url : url.slice(0, at)).slice(0, 512);
-}
 
 /**
  * Node's `process`, read through `globalThis`: edge bundlers (Next.js middleware) warn on `process.<name>`
@@ -84,28 +79,8 @@ function wrapServer(proto, seam) {
     const ps = installProbeRuntime();
     if (!ps) return own.call(this, type, ...args);
     const refuse = type === 'upgrade' ? refuseUpgrade : refuseResponse;
-    // For `$request.host`, read only when a check asks: the runtime takes the forwarded host only from a
-    // peer the application trusts as its proxy.
-    const hostOf = () => {
-      const headers = req.headers;
-      const forwarded = headers?.['x-forwarded-host'];
-      return {
-        host: typeof headers?.host === 'string' ? headers.host : undefined,
-        forwardedHost: typeof forwarded === 'string' ? forwarded : undefined,
-        peer: typeof req.socket?.remoteAddress === 'string' ? req.socket.remoteAddress : undefined,
-      };
-    };
-    const request = {
-      method: typeof req.method === 'string' ? req.method : null,
-      path: pathOf(req.url),
-      host: hostOf,
-      inputs: (coordinate) => queryInputs(req.url, coordinate),
-      response: target,
-      awaited: true,
-      onBlock: () => refuse(target),
-    };
     try {
-      return ps.runInRequest(request, () => {
+      return ps.runInRequest(nodeRequest(req, target, refuse), () => {
         const frame = typeof ps.requestFrame === 'function' ? ps.requestFrame() : null;
         if (frame === null) {
           stopFollowing();
@@ -175,12 +150,17 @@ function bindBodyStream(dest, frame, seam) {
   }
 }
 
+/** The probe request a Node request belongs to: the one this seam opened, or its Next.js entry's. */
+function frameOf(req, seam) {
+  return seam.frames.get(req) ?? (entryRequest(req) === null ? undefined : installProbeRuntime()?.entryFrame?.(req) ?? undefined);
+}
+
 function wrapIncoming(proto, seam) {
   if (!proto) return;
   const inherited = proto.emit;
   if (!seam.wrapped.has(proto) && typeof inherited === 'function' && !inherited[MARK]) {
     const emit = function (type, ...args) {
-      const frame = BODY_EVENTS.has(type) ? seam.frames.get(this) : undefined;
+      const frame = BODY_EVENTS.has(type) ? frameOf(this, seam) : undefined;
       if (frame === undefined) return inherited.call(this, type, ...args);
       return resumed(frame, this, inherited, type, args);
     };
@@ -192,7 +172,7 @@ function wrapIncoming(proto, seam) {
   const pipe = proto.pipe;
   if (typeof pipe === 'function' && !pipe[MARK]) {
     const bound = function (dest, ...rest) {
-      const frame = seam.frames.get(this);
+      const frame = frameOf(this, seam);
       if (frame !== undefined) bindBodyStream(dest, frame, seam);
       return pipe.call(this, dest, ...rest);
     };
@@ -214,26 +194,4 @@ export function installNodeServerSeam() {
   if (https?.Server?.prototype) wrapServer(https.Server.prototype, seam);
   if (http.IncomingMessage?.prototype) wrapIncoming(http.IncomingMessage.prototype, seam);
   return true;
-}
-
-/**
- * The values of a request's query string at a `fromRequest` coordinate (`query`, `get.<name>`), for a
- * request the seam sees before any framework parsed it; null for the body and anything else, which the
- * seam cannot read without consuming it.
- */
-function queryInputs(url, coordinate) {
-  if (typeof url !== 'string' || typeof coordinate !== 'string') return null;
-  const at = url.indexOf('?');
-  if (coordinate !== 'query' && !coordinate.startsWith('get.')) return null;
-  if (at === -1) return [];
-  let params;
-  try {
-    params = new URLSearchParams(url.slice(at + 1, at + 1 + 65536));
-  } catch {
-    return null;
-  }
-  // As many as a `fromRequest` check reads; past that it reads the check as inconclusive.
-  if (coordinate === 'query') return [...params.values()].slice(0, 8192);
-  const name = coordinate.slice(4);
-  return name === '*' ? [...params.values()].slice(0, 8192) : params.getAll(name).slice(0, 8192);
 }

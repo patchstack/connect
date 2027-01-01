@@ -20,10 +20,14 @@ export function refuseResponse(response) {
   try {
     if (response.headersSent) {
       // The status has gone out; the only way to stop the rest is to cut the response off.
-      response.destroy?.();
-      return;
-    }
-    if (!response.writableEnded) {
+      if (response.socket || response.stream) {
+        response.destroy?.();
+        return;
+      }
+      // A hosted function's own response class has no connection to cut, and its reader would wait for the
+      // rest: it ends here.
+      response.end?.();
+    } else if (!response.writableEnded) {
       // Nothing the server set before the block goes out with the 403: no cookies, and no caching
       // headers that would let a cache serve the 403 to other clients.
       const names = typeof response.getHeaderNames === 'function' ? response.getHeaderNames() : [];
@@ -40,6 +44,9 @@ export function refuseResponse(response) {
     for (const name of ['writeHead', 'setHeader', 'removeHeader', 'appendHeader', 'flushHeaders', 'writeContinue', 'writeEarlyHints']) {
       if (typeof response[name] === 'function') response[name] = self;
     }
+    // A response of a hosted function reads its status when it is sent, after the server's own 500 page set one.
+    const status = response.statusCode;
+    Object.defineProperty(response, 'statusCode', { get: () => status, set() {}, enumerable: true, configurable: true });
     // Callbacks still run, so code that waits for a write or the end goes on.
     response.write = (...args) => {
       runCallback(args);

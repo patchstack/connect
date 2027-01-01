@@ -1804,11 +1804,17 @@ const EARLIER_HOOK_START = '  // Patchstack dormant probes (added by patchstack-
 const ASYNC_HOOK_START = '  // Patchstack dormant probes (added by patchstack-connect protect, which made register() async).';
 const HOOK_END = '  // End of Patchstack dormant probes.';
 
+/** Waits for the guard's first rules on hosts that start a process for a request, and only there. */
+const AWAIT_GUARD = 'if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) await guard;';
+/** The line versions before this one wrote in its place. */
+const EARLIER_GUARD_LINE = /^([ \t]*)void (\(await import\("[^"\n]+"\)\)\.getPatchstackProtection\(\)\.catch\(\(\) => \{\}\);)[ \t]*(\r?)$/m;
+
 /**
  * The block `register()` runs: in Next.js's Node server (not the edge runtime, and not while building),
  * install the request seam, so probe blocks inside Next.js are answered 403, and create the guard in this
  * process, where Next.js's own instrumented files run, so probe rules apply to them. The guard is not
- * awaited: the server does not wait for its first rule fetch. Nothing here can stop the server starting.
+ * awaited by a server, which listens at once; in a hosted function a request starts the process, and waits for
+ * the first rule fetch as it does behind the guard (a few seconds at most). Nothing here can stop the server starting.
  * A `register()` that is not `async` is made so, and Next.js awaits it, so the seam is in place before the
  * first request; the start marker records that. Where a return type that is not a Promise rules `async`
  * out (`: void`), the block runs in an `async` arrow it starts instead, and the declaration stays as written.
@@ -1817,7 +1823,9 @@ function hookBlock(guard: string, inArrow = false, eol = '\n', madeAsync = false
   const body = [
     'try {',
     '  (await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();',
-    `  void (await import("${guard}")).getPatchstackProtection().catch(() => {});`,
+    `  const guard = (await import("${guard}")).getPatchstackProtection().catch(() => {});`,
+    '  // A function starts with a request, which waits for its rules; a server listens at once.',
+    `  ${AWAIT_GUARD}`,
     '} catch (error) {',
     '  console.warn("[patchstack] dormant probes not started:", error);',
     '}',
@@ -1883,6 +1891,12 @@ export function wireNextInstrumentation(cwd: string): ProbeWiring {
     return { changed: [...scaffolded, file], hint: instrumentationHookHint(cwd) };
   }
   const source = read(join(cwd, file));
+  if ([HOOK_START, ASYNC_HOOK_START, EARLIER_HOOK_START].some((marker) => source.includes(marker)) && EARLIER_GUARD_LINE.test(source)) {
+    const updated = source.replace(EARLIER_GUARD_LINE, (_, indent: string, start: string, cr: string) => `${indent}const guard = ${start}${cr}\n${indent}// A function starts with a request, which waits for its rules; a server listens at once.${cr}\n${indent}${AWAIT_GUARD}${cr}`);
+    writeProjectFileSync(cwd, file, updated);
+    log(`updated the Next.js server seam in ${file}`);
+    return { changed: [...scaffolded, file], hint: null };
+  }
   if (source.includes(HOOK_START) || source.includes(ASYNC_HOOK_START) || source.includes(EARLIER_HOOK_START) || /\binstall(?:Next|Node)ServerSeam\b/.test(source)) return { changed: scaffolded, hint: null };
   const ts = sourceCompiler(cwd);
   if (!ts) return manual('no TypeScript parser to read instrumentation with');

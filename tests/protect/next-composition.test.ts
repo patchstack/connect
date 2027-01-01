@@ -450,6 +450,176 @@ export async function GET() { return new Response('private-value'); }
     expect(nextSourceWired(ts, 'route.ts', generated + '\nexport const PUT = externalHandler;', '../../../patchstack.next', true)).toBe(false);
   });
 
+  describe('handlers that are not async or have a return type', () => {
+    const shapes: Record<string, string> = {
+      'not async': `export function GET() { return new Response('private-value'); }\n`,
+      'not async, with parameters': `export function POST(request: Request, context: { params: Promise<{ id: string }> }) { void context; if (!request.body) return Response.json({ none: 1 }); return request.text().then((t) => new Response(t)); }\n`,
+      'not async arrow': `export const GET = (request: Request) => { return new Response(new URL(request.url).pathname + 'private-value'); };\n`,
+      'Promise<Response>': `export async function GET(): Promise<Response> { return new Response('private-value'); }\n`,
+      'Response': `export function GET(request: Request): Response { void request; return new Response('private-value'); }\n`,
+      'Promise without async': `export function GET(): Promise<Response> { return Promise.resolve(new Response('private-value')); }\n`,
+      'NextResponse': `import { NextResponse } from 'next/server';\nexport function GET(): NextResponse { return NextResponse.json({ v: 'private-value' }); }\n`,
+      'a type only the annotation uses': `import { NextResponse, type NextRequest } from 'next/server';\ntype Body = { v: string } | { error: string };\nexport async function POST(request: NextRequest): Promise<NextResponse<Body>> {\n  if (request.nextUrl.searchParams.has('no')) return NextResponse.json({ error: 'no' }, { status: 400 });\n  return NextResponse.json({ v: 'private-value' });\n}\n`,
+      'a union, over lines': `import { NextResponse } from 'next/server';\nexport const GET = async (): Promise<\n  NextResponse<{ v: string }> | Response\n> => { return new Response('private-value'); };\n`,
+    };
+
+    it.each(Object.entries(shapes))('wires and restores exactly: %s', (_name, source) => {
+      const composed = composeNextRoute(ts, 'route.ts', source, './guard')!;
+      expect(composed).not.toBeNull();
+      expect(nextSourceWired(ts, 'route.ts', composed, './guard', true)).toBe(true);
+      expect(nextProbesScoped(ts, 'route.ts', composed, true)).toBe(true);
+      expect(nextSource.unwireNextSource(ts, 'route.ts', composed, true)).toBe(source);
+    });
+
+    it('compiles under strict TypeScript', () => {
+      const dir = fixture();
+      put(dir, 'guard.ts', `export interface Protection { probeRequest<T>(request: Request, fn: () => T): T }
+export declare function getPatchstackProtection(): Promise<Protection | null>;
+export declare function screenPatchstackRequest(request: Request, protection: Protection): Promise<Response | null>;
+export declare function screenPatchstackResponse(response: Response | Promise<Response>, request: Request, protection: Protection | null): Promise<Response>;
+`);
+      // The parts of Next.js's types the handlers use.
+      put(dir, 'next-server.d.ts', `declare module 'next/server' {
+  export class NextRequest extends Request { readonly nextUrl: URL }
+  export class NextResponse<Body = unknown> extends Response { private readonly body_: Body; readonly cookies: Map<string, string>; static json<T>(body: T, init?: ResponseInit): NextResponse<T> }
+}
+`);
+      const files = Object.values(shapes).map((source, i) => {
+        put(dir, `route${i}.ts`, composeNextRoute(ts, 'route.ts', source, './guard')!);
+        return join(dir, `route${i}.ts`);
+      });
+      const program = ts.createProgram([...files, join(dir, 'next-server.d.ts')], {
+        strict: true, noUnusedLocals: true, noUnusedParameters: true, noImplicitReturns: true, noEmit: true, types: [], skipLibCheck: true,
+        target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+        lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
+      });
+      expect(ts.getPreEmitDiagnostics(program).map(d => `${d.file?.fileName.split('/').pop()}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`)).toEqual([]);
+    }, 30_000);
+
+    it('screens and runs them as the async ones', async () => {
+      const api = await load(composeNextRoute(ts, 'route.ts', shapes['Response']!, './guard.mjs')!, GUARD_STUB);
+      expect(await (await api.GET(new Request('https://app.example/a'))).text()).toBe('[redacted]');
+      expect((await api.GET(new Request('https://app.example/a', { headers: { 'x-test-deny': '1' } }))).status).toBe(403);
+    });
+
+    it.each([
+      ['a type that may be something else', `type R = Response;\nexport async function GET(): Promise<R> { return new Response(); }`],
+      ['a Response of its own', `import { Response } from './own';\nexport function GET(): Response { return new Response(); }`],
+      ['a caller in the file', `export function GET() { return new Response(); }\nexport const status = () => GET().status;`],
+      ['a type on the variable', `export const GET: (r: Request) => Response = (r) => { return new Response(r.url); };`],
+    ])('leaves %s alone', (_name, source) => {
+      expect(composeNextRoute(ts, 'route.ts', source, './guard')).toBeNull();
+    });
+
+    it('does not take back a return type changed since', () => {
+      const composed = composeNextRoute(ts, 'route.ts', shapes['NextResponse']!, './guard')!;
+      expect(composed).toContain('Promise<Response | (NextResponse)>');
+      expect(nextSource.unwireNextSource(ts, 'route.ts', composed.replace('(NextResponse)>', '(NextResponse | Other)>'), true)).toBeNull();
+    });
+  });
+
+  describe('handlers Next.js serves as static', () => {
+    const wired = (file: string, source: string, staticByDefault = false) => composeNextRoute(ts, file, source, './guard', true, { staticByDefault });
+    const GET = `export async function GET() { return Response.json({ at: 1 }); }\n`;
+    const POST = `export async function POST(request: Request) { return Response.json(await request.json()); }\n`;
+
+    it.each([
+      ['force-static', `export const dynamic = 'force-static';\n${GET}`],
+      ['force-static, whose every method gets a request without headers', `export const dynamic = 'force-static' as const;\n${GET}${POST}`],
+      ['error', `export const dynamic = "error";\nexport function GET() { return Response.json({}); }\n`],
+      ['a dynamic nobody can read', `export const dynamic = MODE;\n${GET}`],
+      ['revalidate', `export const revalidate = 60;\n${GET}`],
+      ['revalidate = false', `export const revalidate = false;\nexport async function GET(request: Request) { return new Response(request.url); }\n`],
+      ['generateStaticParams', `export function generateStaticParams() { return [{ id: 'a' }]; }\nexport async function GET(_: Request, { params }: { params: Promise<{ id: string }> }) { return Response.json(await params); }\n`],
+    ])('leaves them: %s', (_name, source) => {
+      expect(wired('app/a/route.ts', source)).toBeNull();
+      expect(nextSourceWired(ts, 'app/a/route.ts', source, './guard', true)).toBe(true);
+      expect(nextSource.nextRouteStatic(ts, 'app/a/route.ts', source, false)).toBe(true);
+    });
+
+    it.each([
+      ['force-dynamic', `export const dynamic = 'force-dynamic';\nexport const revalidate = 60;\n${GET}`],
+      ['revalidate = 0', `export const revalidate = 0;\n${GET}`],
+      ['a GET that reads the request', `export async function GET(request: Request) { return new Response(request.url); }\n`],
+      ['a GET beside a POST', GET + POST],
+    ])('wires what runs on every request, whatever the default: %s', (_name, source) => {
+      expect(wired('app/a/route.ts', source, true)).toContain('psProtection');
+    });
+
+    it('reads the default: a GET that reads nothing of the request, outside a path with a parameter', () => {
+      const unused = `export async function GET(_request: Request) { return Response.json({ at: 1 }); }\n`;
+      for (const source of [GET, unused]) {
+        expect(wired('app/a/route.ts', source, true)).toBeNull();
+        expect(wired('app/a/route.ts', source, false)).toContain('psProtection');
+        expect(wired('app/[id]/route.ts', source, true)).toContain('psProtection');
+      }
+    });
+
+    it('wires the other methods beside one, and says so of the file', () => {
+      const source = `export const revalidate = 60;\n${GET}${POST}`;
+      const composed = wired('app/a/route.ts', source)!;
+      expect(composed).toContain(GET);
+      expect(composed.match(/const psProtection/g)).toHaveLength(1);
+      expect(nextSourceWired(ts, 'app/a/route.ts', composed, './guard', true)).toBe(true);
+      expect(nextProbesScoped(ts, 'app/a/route.ts', composed, true)).toBe(true);
+      expect(nextSource.unwireNextSource(ts, 'app/a/route.ts', composed, true)).toBe(source);
+    });
+
+    const project = (files: Record<string, string>, next = '^15.0.0') => {
+      const dir = fixture();
+      put(dir, 'package.json', JSON.stringify({ type: 'module', dependencies: { next } }));
+      for (const [file, source] of Object.entries(files)) put(dir, file, source);
+      return dir;
+    };
+    const check = (dir: string, label: string) => runVerify(dir).checks.find((c) => c.label.startsWith(label));
+
+    it('takes the wrapper of an earlier version off them, and keeps it on the rest of the file', () => {
+      const source = `export const revalidate = 60;\n${GET}${POST}`;
+      const dir = project({ 'app/a/route.ts': source, 'app/b/route.ts': GET });
+      runProtect(dir);
+      const now = read(dir, 'app/a/route.ts');
+      // As a version that wrapped every handler left the file.
+      const earlier = composeNextRoute(ts, 'app/a/route.ts', source.replace('export const revalidate = 60;\n', ''), '../../patchstack.next')!;
+      put(dir, 'app/a/route.ts', earlier.replace('export async function GET', 'export const revalidate = 60;\nexport async function GET'));
+      expect(check(dir, 'static route handlers')).toMatchObject({ ok: false, optional: true, hint: expect.stringContaining('app/a/route.ts') });
+      runProtect(dir);
+      expect(read(dir, 'app/a/route.ts').match(/const psProtection/g)).toHaveLength(1);
+      expect(nextSource.unwireNextSource(ts, 'app/a/route.ts', read(dir, 'app/a/route.ts'), true)).toBe(source);
+      expect(now.match(/const psProtection/g)).toHaveLength(1);
+      expect(check(dir, 'static route handlers')).toBeUndefined();
+      const settled = read(dir, 'app/a/route.ts');
+      runProtect(dir);
+      expect(read(dir, 'app/a/route.ts')).toBe(settled);
+    });
+
+    it('goes by the installed Next.js and its config, and reports no gap', () => {
+      const shapes: Array<[string, string, string]> = [['^14.2.0', 'export default {};', GET], ['^16.0.0', 'export default { cacheComponents: true };', GET]];
+      for (const [next, config, left] of shapes) {
+        const dir = project({ 'next.config.mjs': config, 'app/a/route.ts': left, 'app/b/route.ts': POST }, next);
+        runProtect(dir);
+        expect(read(dir, 'app/a/route.ts')).toBe(left);
+        expect(check(dir, 'App Router')).toMatchObject({ ok: true, label: expect.stringContaining('1/1 route files, and 1 static left as they are') });
+      }
+      const dir = project({ 'next.config.mjs': 'export default { cacheComponents: false };', 'app/a/route.ts': GET }, '^16.0.0');
+      runProtect(dir);
+      expect(read(dir, 'app/a/route.ts')).toContain('psProtection');
+    });
+
+    it('leaves a handler another file imports, where the wrapper would change how it is called', () => {
+      const sync = `export function GET() { return Response.json({ at: 1 }); }\n`;
+      const dir = project({
+        'app/a/route.ts': sync, 'app/b/route.ts': sync, 'app/c/route.ts': sync, 'app/d/route.ts': POST,
+        'tests/a.test.ts': `import { GET } from '../app/a/route';\nGET().status;\n`,
+        'lib/b.ts': `import { GET } from "@/app/b/route.js";\nGET().status;\n`,
+        'lib/d.ts': `import { POST } from '../app/d/route';\nvoid POST;\n`,
+      });
+      runProtect(dir);
+      expect([read(dir, 'app/a/route.ts'), read(dir, 'app/b/route.ts')]).toEqual([sync, sync]);
+      expect(read(dir, 'app/c/route.ts')).toContain('psProtection');
+      expect(read(dir, 'app/d/route.ts')).toContain('psProtection');
+    });
+  });
+
   it('reports JSX route files as a manual integration gap', () => {
     const dir = fixture();
     put(dir, 'app/api/view/route.tsx', `export async function GET() { return new Response('example'); }`);
@@ -486,7 +656,7 @@ export async function POST(request: Request) {
   });
 
   it.each([
-    `export async function POST(request: Request): Promise<Response> { return delegated(request); }`,
+    `export async function POST(request: Request): Promise<Handled> { return delegated(request); }`,
     `export { POST } from './webhook';`,
     `export const { GET, POST } = handlers;`,
     `export const POST = withAuth(handler);`,

@@ -411,7 +411,8 @@ canary once with an observer on its probe and logs one line, `[patchstack] probe
 - `not_instrumented`: it carries none. The build or install that should add probes did not run on this
   path (no build plugin in the server bundle, no `probes instrument`, no load-time hooks).
 - `hooks_missing`: it carries a probe, but the probe globals were never set up in this process.
-- `partial`: working, but the guard's load-time hooks counted packages that loaded before them and carry
+- `partial`: working, but this hosted function's requests pass no request seam, so a block only reports
+  (see Next.js in hosted functions), or the guard's load-time hooks counted packages that loaded before them and carry
   no probes, or that probe rules target and loaded without probes (see "How probes get into the
   production build"): the guard's import is not first in the entry, an ES module entry imports them
   statically, or a rule arrived after its package loaded. Also where the start entry (`node <file>`) is a
@@ -604,14 +605,17 @@ preload, which many hosts do not let an app set:
   export async function register() {
     if (process.env.NEXT_RUNTIME === "nodejs" && process.env.NEXT_PHASE !== "phase-production-build") {
       (await import("@patchstack/connect/probes/next-server")).installNodeServerSeam();
-      void (await import("./patchstack.next")).getPatchstackProtection();
+      const guard = (await import("./patchstack.next")).getPatchstackProtection();
+      if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) await guard;
     }
   }
   ```
 
   The second line creates the guard in the server's own process, where Next.js's instrumented files
-  run, so probe rules apply to them; it is not awaited, so the server does not wait for its first rules
-  fetch. `protect` writes all three for a Next.js app (see the installer row below).
+  run, so probe rules apply to them. A server does not wait for its first rules fetch. A hosted function,
+  which a request starts, does (2 seconds at most, then it runs on its fallback rules while the fetch is
+  made again in the background), so that first request has the live rules.
+  `protect` writes all three for a Next.js app (see the installer row below).
 
 The seam is the Node server seam above. Next.js catches what its handlers throw and would answer a block with its own 500
 page, or close an upgrade socket; the seam answers 403 the moment a probe blocks instead, and discards
@@ -630,6 +634,29 @@ node --import @patchstack/connect/probes/next .next/standalone/server.js
 It installs the load-time hooks with `include: ['*', 'profile:nextjs']` (the default set plus Next.js's
 Node server and request runtimes) and the seam. `installNextServerSeam` is the seam's earlier name and
 still works.
+
+### Next.js in hosted functions (Vercel, Netlify, AWS adapters)
+
+A hosting platform's function has no HTTP server of its own to dispatch through: its launcher calls the
+compiled entry of a route, `handler(req, res)`, itself, and each function is a process with a guard of its
+own. So `withPatchstackProbes` adds a few lines to every Node entry of a production build
+(`.next/server/app/**`, `.next/server/pages/**`), with webpack and Turbopack, in the step Next.js runs
+after compiling (`compiler.runAfterProductionCompile`, chained after the config's own). They keep the
+request and its response in an `AsyncLocalStorage` around the handler and do nothing else, whatever the
+rules; where a probe rule matches and no probe request is open, the runtime makes one from them. A request
+that came through Node's HTTP server already has one, so `next start` and `server.js` are as before.
+
+- Route handlers (wrapped by the guard or not), pages and server components, Server Actions, Pages Router
+  pages and API routes answer a block with 403, also when the rule arrives while a function's first
+  request runs, and also what Partial Prerendering renders per request.
+- Once a streamed response has started, its status cannot change: the rest is cut off.
+- What runs after the response (`after()`), and a page rendered at build time or in the background, only
+  reports. Edge functions are left as they are.
+- Before a request's handler the guard brings rules up to date that are older than the refresh interval,
+  as it does for a request it screens.
+- It needs Next.js 15.4 or later. On an earlier one a rule blocks in the route handlers the guard wraps
+  and only reports elsewhere. The guard notices requests that reach a blocking rule with no seam around
+  them on Vercel: it says so once, the self-test is `partial`, and `probeStatus().requestContext` is false.
 
 ### How probes get into the production build
 
@@ -1553,10 +1580,9 @@ function from mock versions of a vulnerable and a fixed function.
   `@sveltejs/kit/node` from `node_modules`, so `probes instrument` before the build reaches it (the
   installer does that); and Nuxt's build-generated route-rule matcher (`#build/route-rules.mjs`), which
   no rule needs: `getRouteRules` in `nuxt/dist/app`, which calls it, is in `profile:nitro`.
-- The Next.js seam is tested under `next start` and the standalone `server.js`. Hosted function runtimes
-  (Vercel, Netlify) are not: where their launcher does not dispatch through Node's HTTP server, a probe in
-  a server component or page only reports, outside the routes the guard wraps itself. The traced output
-  those hosts deploy carries the instrumented files, as the standalone output does.
+- The Next.js seam is tested under `next start`, the standalone `server.js`, and by calling the entries of
+  a `vercel build` output the way Vercel's launchers do. For Netlify and OpenNext on AWS it is tested with
+  Next.js's server given those adapters' own request and response classes, not on the platforms.
 - `probes instrument` from `postinstall` does not run where installs skip scripts (`npm ci
   --ignore-scripts`); put it in the build script there. Where Connect is only a devDependency, a
   production install (`npm ci --omit=dev`) has no `patchstack-connect` to run: the postinstall the
@@ -1641,7 +1667,8 @@ function from mock versions of a vulnerable and a fixed function.
 - A blocked call throws. In an async function that is a rejected promise; in a generator it surfaces on the
   first `next()`, not at the call.
 - Blocking needs a request context. Without `AsyncLocalStorage` (it is global on Workers with Node
-  compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so.
+  compatibility and on Next.js edge) rules only report, and `probeStatus().requestContext` says so. It says so too in a hosted function whose
+  requests reach a blocking rule with no seam around them.
 - Next.js on Cloudflare through OpenNext: a probe rule blocks in the route handlers the guard wraps. Pages
   and server actions render after the proxy has handed the request on, outside a request a rule could
   answer, so a match there is reported and the call goes on. `protect` and `protect --check` say so.

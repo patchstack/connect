@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { cpSync, existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { fixturesRoot, scratchDir } from './helpers.js';
@@ -45,6 +45,8 @@ const freePort = () =>
 function environment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, NEXT_TELEMETRY_DISABLED: '1' };
   delete env.NODE_OPTIONS;
+  // The test runner's own; `next` sets one.
+  delete env.NODE_ENV;
   return env;
 }
 
@@ -113,7 +115,7 @@ describe.skipIf(why !== null)(why ? `a Next.js app deployed without a preload (s
   });
 
   it('wires the build script, the config and instrumentation.ts', () => {
-    expect(JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).scripts.build).toBe('patchstack-connect probes instrument --include "*,profile:nextjs" && next build');
+    expect(JSON.parse(readFileSync(join(app, 'package.json'), 'utf8')).scripts.build).toBe('patchstack-connect probes instrument --include "*,profile:advisories,profile:nextjs,profile:next-externals" --best-effort && next build');
     expect(readFileSync(join(app, 'instrumentation.ts'), 'utf8')).toContain('installNodeServerSeam()');
     expect(readFileSync(join(app, 'node_modules', 'next', 'dist', 'server', 'base-server.js'), 'utf8')).toContain('__patchstack_probes');
   });
@@ -136,4 +138,58 @@ describe.skipIf(why !== null)(why ? `a Next.js app deployed without a preload (s
     children.push(await start([join(standalone, 'server.js')], standalone, port));
     await checks(port);
   }, 120_000);
+
+  it('blocks with 403 where a host calls the compiled entries itself, from the first request of a process', () => {
+    // No HTTP server: a function of a hosting platform loads one entry and calls its handler.
+    const script = `
+      const { IncomingMessage, ServerResponse } = require('node:http');
+      require('next/dist/server/node-environment');
+      const { handler } = require('./.next/server/' + process.argv[1] + '.js');
+      const call = async (q) => {
+        const req = Object.assign(new IncomingMessage(null), { url: process.argv[2] + '?q=' + q, method: 'GET', headers: { host: 'app.example' } });
+        req.push(null);
+        const res = new ServerResponse(req);
+        res.write = () => true;
+        const ended = new Promise((resolve) => { const end = res.end; res.end = function (...args) { resolve(); return end.apply(this, args); }; });
+        await Promise.race([ended, Promise.resolve(handler(req, res, { waitUntil() {} })).catch(() => {})]);
+        return res.statusCode;
+      };
+      (async () => { const out = []; for (const q of ['too-long', 'ok', 'too-long']) out.push(await call(q)); console.log('STATUS ' + out); process.exit(0); })();`;
+    const env = { ...environment(), NODE_ENV: 'production', VERCEL: '1' };
+    const statuses = Object.fromEntries([['app/page', '/'], ['app/api/echo/route', '/api/echo'], ['pages/api/legacy', '/api/legacy']].map(([entry, path]) => {
+      const output = execFileSync(process.execPath, ['-e', script, entry!, path!], { cwd: join(app, '.next', 'standalone'), env, encoding: 'utf8' });
+      return [path, /STATUS (.*)/.exec(output)?.[1]];
+    }));
+    expect(statuses).toEqual({ '/': '403,200,403', '/api/echo': '403,200,403', '/api/legacy': '403,200,403' });
+  }, 120_000);
+});
+
+describe.skipIf(why !== null)('static route handlers in a real build', () => {
+  const scratch = scratchDir('next-static');
+  const app = join(scratch.dir, 'app');
+  afterAll(() => scratch.remove());
+
+  it('stay static, and the build passes, once protect has run', () => {
+    cpSync(join(fixturesRoot, 'next-deploy'), app, { recursive: true, filter: (from) => !from.endsWith('README.md') });
+    execFileSync('cp', [process.platform === 'darwin' ? '-Rc' : '-R', modules!, join(app, 'node_modules')]);
+    cpSync(join(app, 'lib'), join(app, 'node_modules', 'lib'), { recursive: true });
+    const body = (async: boolean) => `export ${async ? 'async ' : ''}function GET() { return Response.json({ at: Date.now() }); }\n`;
+    const routes: Record<string, string> = {
+      forced: `export const dynamic = 'force-static';\n${body(true)}`,
+      error: `export const dynamic = 'error';\n${body(false)}`,
+      kept: `export const revalidate = 60;\n${body(false)}`,
+      mixed: `export const dynamic = 'force-static';\nexport async function POST(request) { return Response.json(await request.json()); }\n`,
+      live: `export async function GET(request) { return new Response(request.url); }\n`,
+    };
+    for (const [name, source] of Object.entries(routes)) {
+      mkdirSync(join(app, 'app', name), { recursive: true });
+      writeFileSync(join(app, 'app', name, 'route.js'), source);
+    }
+    runProtect(app, { probes: true });
+    execFileSync('npm', ['run', 'build'], { cwd: app, env: environment(), stdio: 'pipe' });
+    const prerendered = Object.keys(JSON.parse(readFileSync(join(app, '.next', 'prerender-manifest.json'), 'utf8')).routes);
+    expect(prerendered).toEqual(expect.arrayContaining(['/forced', '/error', '/kept']));
+    expect(readFileSync(join(app, 'app', 'mixed', 'route.js'), 'utf8')).toBe(routes.mixed);
+    expect(readFileSync(join(app, 'app', 'live', 'route.js'), 'utf8')).toContain('psProtection');
+  }, 300_000);
 });

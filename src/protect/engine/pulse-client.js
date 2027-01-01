@@ -3,6 +3,7 @@ import { clearPulseToken, pulseAuthHeader } from '../../pulse-token.js';
 import { canonicalBuildId } from '../../build-id.js';
 import { readBoundedJson } from './response-json.js';
 import { ruleRequestHeaders, ruleVariant, monotonicNow } from './rule-request.js';
+import { activeClock } from './active-clock.js';
 
 const DEFAULT_BASE_URL = 'https://api.patchstack.com/monitor/pulse';
 // Said once per process: where there is no `process`, the rule endpoint cannot come from the environment.
@@ -55,8 +56,10 @@ export class PulseRuleClient {
   #etagVariant;
   #egress;
   #probes;
+  #boot;
 
-  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl, probes, egress } = {}) {
+  constructor({ siteUuid, baseUrl, cacheTtl, etag, etagVariant, timeoutMs, pulseAuth, detectionState, buildId, fetchImpl, probes, egress, boot } = {}) {
+    this.#boot = boot === true;
     // Bounded so app STARTUP can't hang on a slow API: hosted platforms fail a deploy whose health
     // check is slow, and we always have a cache/bundled fallback to boot from.
     this.#timeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30_000;
@@ -101,17 +104,33 @@ export class PulseRuleClient {
     }
   }
 
+  /**
+   * The rules, or `success: false`. A fetch that failed after the process stood still (a hosted function
+   * frozen between requests) says nothing about the service: it is tried again at once, and where that ends
+   * the same way the answer says `interrupted`, for the caller not to back off from it. A boot does not try
+   * again: nothing protects the app until it is over. It takes one standstill for an app busy starting.
+   */
   async getRules() {
+    const first = await this.#fetchOnce();
+
+    return first.interrupted === true && !this.#boot ? this.#fetchOnce() : first;
+  }
+
+  async #fetchOnce() {
     const now = Date.now();
     if (this.#cache && this.#cacheTime !== null && now - this.#cacheTime < this.#ttlEffective) {
       return this.#cache;
     }
     // One budget for the whole call: the credential exchange, the rules request and a retry after a
     // refused token all come out of it, so a boot is never held longer than the timeout it was given.
-    const deadline = monotonicNow() + this.#timeoutMs;
-    const remaining = () => Math.max(0, Math.ceil(deadline - monotonicNow()));
+    const clock = activeClock(this.#timeoutMs, this.#boot ? 1 : 0);
+    const settle = async (answer) => {
+      const result = await this.#settle(answer, now);
+
+      return !result.success && clock.interrupted() ? { ...result, interrupted: true } : result;
+    };
     try {
-      const first = await this.#request(remaining);
+      const first = await this.#request(clock);
       // A cached token can stop being valid before it expires: the credential may have been rotated or
       // revoked. The server's 401 is authoritative over the local expiry, so the token is dropped and a
       // fresh one asked for once, within what is left of the budget.
@@ -121,8 +140,8 @@ export class PulseRuleClient {
         clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
         const key = `${this.#baseUrl}\n${this.#pulseAuth}`;
         const refusedAt = freshTokenRefused.get(key);
-        if (remaining() > 0 && (refusedAt === undefined || monotonicNow() - refusedAt >= REFUSED_RETRY_MS)) {
-          const second = await this.#request(remaining);
+        if (clock.remaining() > 0 && !clock.interrupted() && (refusedAt === undefined || monotonicNow() - refusedAt >= REFUSED_RETRY_MS)) {
+          const second = await this.#request(clock);
           if (second.response.status === 401 && second.authenticated) {
             clearPulseToken({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl });
             if (freshTokenRefused.size >= 64) freshTokenRefused.clear();
@@ -131,21 +150,24 @@ export class PulseRuleClient {
             freshTokenRefused.delete(key);
           }
 
-          return await this.#settle(second, now);
+          return await settle(second);
         }
       }
 
-      return await this.#settle(first, now);
+      return await settle(first);
     } catch (err) {
       return {
         success: false,
         error: err.name === 'TimeoutError' ? 'Request timed out' : err.message,
         firewall: [], whitelists: [], whitelist_keys: {},
+        ...(clock.interrupted() ? { interrupted: true } : {}),
       };
+    } finally {
+      clock.stop();
     }
   }
 
-  async #request(remaining) {
+  async #request(clock) {
     const url = `${this.#baseUrl}/rules/${encodeURIComponent(this.#siteUuid)}`;
     const fetchRules = this.#fetchImpl ?? globalThis.fetch;
     // Sent without an `Authorization` header when no credential resolved or the exchange failed.
@@ -156,7 +178,7 @@ export class PulseRuleClient {
       // The exchange keeps its own full timeout: it is shared with concurrent callers, and one caller with
       // little time left stops waiting for it here rather than cutting it short for all of them.
       pulseAuthHeader({ pulseAuth: this.#pulseAuth, endpoint: this.#baseUrl, timeoutMs: this.#timeoutMs }, fetchRules),
-      remaining(),
+      clock.signal,
     );
     const headers = { Accept: 'application/json', ...auth, ...ruleRequestHeaders() };
     // Claimed only on an authenticated request. Fetching rules must never hinge on getting a token
@@ -201,9 +223,8 @@ export class PulseRuleClient {
     const variant = ruleVariant(headers);
     const conditional = Boolean(this.#etag) && (this.#etagVariant === undefined || this.#etagVariant === variant);
     if (conditional) headers['If-None-Match'] = this.#etag;
-    const budget = remaining();
-    if (budget <= 0) throw Object.assign(new Error('Request timed out'), { name: 'TimeoutError' });
-    const response = await fetchRules(url, { method: 'GET', headers, signal: AbortSignal.timeout(budget) });
+    clock.signal.throwIfAborted();
+    const response = await fetchRules(url, { method: 'GET', headers, signal: clock.signal });
 
     return { response, variant, conditional, authenticated: typeof auth.Authorization === 'string' };
   }
@@ -317,16 +338,18 @@ export function mapRulesStateOf(headers) {
 }
 
 /**
- * Settle `promise`, or fail as timed out once `ms` has passed. The credential exchange is shared between
+ * Settle `promise`, or fail as timed out once `signal` aborts. The credential exchange is shared between
  * callers and carries its own timeout, so a caller with less time left than that stops waiting for it here.
  */
-function withinBudget(promise, ms) {
-  let timer;
+function withinBudget(promise, signal) {
+  let expire;
   const expired = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error('Request timed out'), { name: 'TimeoutError' })), ms);
+    expire = () => reject(signal.reason);
+    if (signal.aborted) expire();
+    else signal.addEventListener('abort', expire, { once: true });
   });
 
-  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+  return Promise.race([promise, expired]).finally(() => signal.removeEventListener('abort', expire));
 }
 
 /** @param {unknown} data @returns {{ enforcement?: 'block'|'dry-run' }} */

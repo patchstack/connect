@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
-import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRouteStatic, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, unwrapStaticNextRoute, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { recordRulesFile } from '../rules-record.js';
 
@@ -80,6 +80,39 @@ function routes(cwd: string): { files: string[]; incomplete: boolean } {
 /** The App Router route handlers `protect` wires, wherever they are, with `/` separators. */
 export function nextRouteFiles(cwd: string): string[] {
   return routes(cwd).files.map((file) => file.split(sep).join('/'));
+}
+
+/** Whether a GET that reads nothing of the request is static: before Next.js 15, and with Cache Components. */
+function staticByDefault(cwd: string): boolean {
+  if ((nextMajor(cwd) ?? 0) < 15) return true;
+  return ['js', 'mjs', 'ts', 'cjs'].some((ext) => {
+    const file = join(cwd, `next.config.${ext}`);
+    return existsSync(file) && /\b(?:cacheComponents|dynamicIO)\b(?!["']?\s*:\s*false)/.test(read(file));
+  });
+}
+
+/** The route files that other source of the app imports (a test, a helper), read by their import paths alone. */
+function importedRoutes(cwd: string, files: string[]): Set<string> {
+  const known = new Map(files.map((file) => [file.replace(/\\/g, '/').replace(/\.[jt]sx?$/, ''), file]));
+  const found = new Set<string>();
+  let visited = 0;
+  const walk = (rel: string) => {
+    if (++visited > 5000) return;
+    for (const entry of readdirSync(join(cwd, rel), { withFileTypes: true })) {
+      if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const child = join(rel, entry.name);
+      if (entry.isDirectory()) walk(child);
+      else if (entry.isFile() && /\.[cm]?[jt]sx?$/.test(entry.name)) {
+        for (const [, path] of read(join(cwd, child)).matchAll(/["']([^"'\n]*\/route)(?:\.[jt]sx?)?["']/g)) {
+          // A path of its own folder, or behind an alias (`@/app/…`): the part after the alias names the file.
+          const name = path!.startsWith('.') ? join(dirname(child), path!).replace(/\\/g, '/') : path!.replace(/^[^/]*\//, '');
+          for (const [route, file] of known) if (route === name || (!path!.startsWith('.') && route.endsWith(`/${name}`))) found.add(file);
+        }
+      }
+    }
+  };
+  if (known.size > 0) try { walk('.'); } catch { /* What was read so far. */ }
+  return found;
 }
 
 /**
@@ -193,11 +226,20 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const routing = ts ? nextRouting(cwd, ts) : null;
   if (routing?.kind === 'unreadable') log(`the guard's catch-all matcher assumes standard routing: ${routingReview(routing.file)}`);
   const inventory = routes(cwd);
+  const byDefault = staticByDefault(cwd);
+  const imported = importedRoutes(cwd, inventory.files);
   for (const file of inventory.files) {
     const source = read(join(cwd, file));
     if (source.includes(ROUTE_MARKER)) {
       if (ts) ensureGuard();
-      const scoped = ts && !guardConflict ? scopeNextProbes(ts, file, source, importFrom(file, mw.guard), true) : null;
+      const freed = ts && !guardConflict ? unwrapStaticNextRoute(ts, file, source, importFrom(file, mw.guard), marked, byDefault) : null;
+      if (freed) {
+        writeProjectFileSync(cwd, join(cwd, file), freed);
+        changed.push(file);
+        log(`${file}: took the guard off what Next.js serves as static, which it kept from being static`);
+        continue;
+      }
+      const scoped = ts && !guardConflict ? scopeNextProbes(ts, file, source, importFrom(file, mw.guard), true, byDefault) : null;
       if (scoped) {
         writeProjectFileSync(cwd, join(cwd, file), scoped);
         changed.push(file);
@@ -206,8 +248,10 @@ function wire(cwd: string, opts: WireOptions): WireResult {
       continue;
     }
     const composed = ts && !guardConflict && /\.(?:ts|js)$/.test(file)
-      && composeNextRoute(ts, file, source, importFrom(file, mw.guard), marked);
-    if (composed) {
+      && composeNextRoute(ts, file, source, importFrom(file, mw.guard), marked, { staticByDefault: byDefault, imported: imported.has(file) });
+    if (ts && !composed && nextRouteStatic(ts, file, source, byDefault)) {
+      log(`left ${file} as it is: Next.js serves it as static, which reading the request would end; the middleware screens its requests`);
+    } else if (composed) {
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, file), composed);
       changed.push(file);
@@ -240,12 +284,16 @@ function verify(cwd: string): VerifyResult {
   const present = !!(legacy || composed);
   const rulesPresent = existsSync(join(cwd, mw.rules));
   const inventory = routes(cwd);
+  const byDefault = staticByDefault(cwd);
   const missing = inventory.files.filter(file => !(ts && shared
-    && nextSourceWired(ts, file, read(join(cwd, file)), importFrom(file, mw.guard), true)));
+    && nextSourceWired(ts, file, read(join(cwd, file)), importFrom(file, mw.guard), true, byDefault)));
+  const still = ts ? inventory.files.filter(file => !missing.includes(file) && nextRouteStatic(ts, file, read(join(cwd, file)), byDefault)) : [];
+  const wrappedStatic = ts && shared ? inventory.files.filter(file => !still.includes(file)
+    && unwrapStaticNextRoute(ts, file, read(join(cwd, file)), importFrom(file, mw.guard), hasScreenedMarker(read(join(cwd, mw.guard))), byDefault) !== null) : [];
   // A wired handler whose body does not run as a probe request only reports a probe rule's match where no
   // Node server seam is around it (an edge route, the middleware).
   const unscoped = ts ? [...(composed ? [mw.relFile] : []), ...inventory.files.filter(file => !missing.includes(file))]
-    .filter(file => !nextProbesScoped(ts, file, read(join(cwd, file)), file !== mw.relFile)) : [];
+    .filter(file => !nextProbesScoped(ts, file, read(join(cwd, file)), file !== mw.relFile, byDefault)) : [];
   // The middleware screens every request; route files add response filtering on top. A route file this
   // could not compose is a gap in that extra coverage, reported, and not a reason to call the app unguarded.
   return {
@@ -261,9 +309,11 @@ function verify(cwd: string): VerifyResult {
         ? [{ label: 'Next.js config routing options read', ok: false, optional: true, hint: routingReview(routing.file) }]
         : []),
       { label: 'fallback rules co-located with the guard', ok: rulesPresent, hint: 'run `patchstack-connect protect`' },
-      { label: `App Router request/response wiring: ${inventory.files.length - missing.length}/${inventory.files.length} route files`,
+      { label: `App Router request/response wiring: ${inventory.files.length - missing.length - still.length}/${inventory.files.length - still.length} route files${still.length ? `, and ${still.length} static left as they are` : ''}`,
         ok: missing.length === 0 && !inventory.incomplete, optional: true,
         hint: `requests are screened by the middleware without it; run protect again after adding routes; manually integrate unsupported handlers: ${missing.join(', ') || 'inventory incomplete'}` },
+      ...(wrappedStatic.length > 0 ? [{ label: 'static route handlers are left static', ok: false, optional: true,
+        hint: `run \`patchstack-connect protect\` to take the guard off: ${wrappedStatic.join(', ')}` }] : []),
       { label: 'wired handlers run as probe requests, so a probe rule can block in them', ok: unscoped.length === 0, optional: true,
         hint: `run \`patchstack-connect protect\` to update: ${unscoped.join(', ')}` },
       { label: 'rendered pages, Server Actions and Pages API response filtering are not verified', ok: true, unverifiable: true,
