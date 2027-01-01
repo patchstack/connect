@@ -26,9 +26,17 @@
 //   ({ a }, b) => a + b     becomes     (__psa0,__psa1)=>(({ a }, b) => {…probe(__psa0,b)… return a + b;})(__psa0,__psa1)
 //
 // The original arrow is unchanged inside it: its defaults run in the same order, `this`, `arguments`,
-// `super` and `new.target` are the enclosing ones as before, an async arrow still returns its own promise,
-// and the wrapper keeps the arrow's name (it stands where the arrow stood) and `length` (parameters from
-// the first default on are defaulted to undefined).
+// `super` and `new.target` are the enclosing ones as before, and the wrapper keeps the arrow's name (it
+// stands where the arrow stood) and `length` (parameters from the first default on are defaulted to
+// undefined).
+//
+// An async arrow is not wrapped: a second async function settles later than the first, and a plain one is no
+// AsyncFunction, which libraries look for. It takes the arguments under the names itself, and destructures
+// them in a rest pattern whose one key the rest array never has, so that its default is what is read:
+//
+//   async ({ a }, b) => a + b     becomes     async (__psa0,__psa1,...{__psa:[{ a }, b]=[__psa0,__psa1]}) => {…probe(__psa0,b)… return a + b;}
+//
+// Where such an arrow has a rest parameter of its own there is no room for the pattern, and it gets no probe.
 //
 // A file's key is a hash of its probe ID prefix (package, version, path) and its source, so the same file
 // gets the same globals in every build, every process and every worker, whatever order files are
@@ -64,7 +72,7 @@ import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 export const INSTRUMENTED_HEADER = ['/*patchstack', 'instrumented*/'].join(':');
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 14;
+export const TRANSFORM_VERSION = 15;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -124,7 +132,7 @@ export interface ArrowWrap {
   params: number;
   length: number;
   rest: boolean;
-  /** The arrow is async, so its wrapper is. */
+  /** The arrow is async: it takes the names itself, with no arrow around it (see the header). */
   async: boolean;
 }
 
@@ -164,9 +172,9 @@ export const Op = {
   ReturnOpen: 3,
   /** …`),__psf?__psf.r(__psv,this):__psv)`. */
   ReturnClose: 4,
-  /** Before an arrow that destructures a parameter: `(__psa0,__psa1=void 0)=>(`. */
+  /** Before an arrow that destructures a parameter: `(__psa0,__psa1=void 0)=>(`; in an async one's list, `__psa0,...{__psa:[`. */
   WrapOpen: 5,
-  /** …and after it: `)(__psa0,__psa1)`. */
+  /** …and after it: `)(__psa0,__psa1)`; at the end of the async one's list, `]=[__psa0]}`. */
   WrapClose: 6,
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
@@ -210,9 +218,12 @@ export interface ProbePlan {
  * its probe could not see the value passed (a rule aimed at it finds no probe, and says so);
  * `server-function`, a React Server Function (`'use server'`, `'use cache'`) that reads `arguments`,
  * calls `eval` or destructures a parameter: the probe could only see its arguments through `arguments`, or
- * a wrapper, which the framework's compiler refuses there.
+ * a wrapper, which the framework's compiler refuses there;
+ * `async-rest`, an async arrow that destructures a parameter and has a rest parameter: no form of it keeps
+ * both the value passed and the promise's timing; `async-types`, one in TypeScript with a type or a `?` on a
+ * parameter, which cannot move into the pattern that takes the arguments.
  */
-export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form' | 'own-arguments' | 'server-function';
+export type SkipReason = 'trivial' | 'asm' | 'source-read' | 'export-form' | 'own-arguments' | 'server-function' | 'async-rest' | 'async-types';
 
 export interface SkippedFunction {
   /** Named as a probe would be. */
@@ -220,7 +231,7 @@ export interface SkippedFunction {
   reason: SkipReason;
 }
 
-const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form', 'own-arguments', 'server-function'] satisfies SkipReason[];
+const SKIP_REASONS: readonly string[] = ['trivial', 'asm', 'source-read', 'export-form', 'own-arguments', 'server-function', 'async-rest', 'async-types'] satisfies SkipReason[];
 
 export type PreludeMode =
   /** Registers the probes; the build adds the registry stub once per output chunk. */
@@ -492,7 +503,7 @@ export function checkPlan(
     if (site.wrap !== undefined) {
       const w = site.wrap;
       if (!w || !Number.isSafeInteger(w.params) || !Number.isSafeInteger(w.length) || typeof w.rest !== 'boolean' || typeof w.async !== 'boolean') return 'bad wrapper';
-      if (w.params < 1 || w.params > MAX_WRAP_PARAMS || w.length < 0 || w.length > w.params || (w.rest && w.length === w.params)) return 'bad wrapper';
+      if (w.params < 1 || w.params > MAX_WRAP_PARAMS || w.length < 0 || w.length > w.params || (w.rest && (w.async || w.length === w.params))) return 'bad wrapper';
     }
   }
   let last = -1;
@@ -586,11 +597,11 @@ function opText(plan: ProbePlan, kind: Op, k: number): string {
     case Op.ReturnClose:
       return `),__psf?__psf.r(__psv,${self}):__psv)`;
     case Op.WrapOpen:
-      // The wrapper of an async arrow is async too: libraries tell the two apart (async's `map` waits for a
-      // callback from a function that is not), and `await` hands on the value or the rejection.
-      return site.wrap!.async ? `async (${wrapperNames(site.wrap!, true)})=>await (` : `(${wrapperNames(site.wrap!, true)})=>(`;
+      // An async arrow stays the one function it was: libraries tell it from a plain one (async's `map` waits
+      // for a callback from those), and another promise around its own would settle later.
+      return site.wrap!.async ? `${wrapperNames(site.wrap!, true)},...{__psa:[` : `(${wrapperNames(site.wrap!, true)})=>(`;
     case Op.WrapClose:
-      return `)(${wrapperNames(site.wrap!, false)})`;
+      return site.wrap!.async ? `]=[${wrapperNames(site.wrap!, false)}]}` : `)(${wrapperNames(site.wrap!, false)})`;
   }
 }
 
@@ -1477,14 +1488,17 @@ class Planner {
     // `arguments` or an arrow wrapper (which would also export a function that is not async).
     const server = (ts.isBlock(body) && serverPrologue(ts, body.statements)) || (outer === null && serverPrologue(ts, this.sf.statements));
     const serverSkip = server && (opaque || /\b(?:arguments|eval)\b/.test(this.text.slice(body.pos, body.end)));
-    const trivial = asm || sourceRead || this.quiet > 0 || ownArguments || serverSkip || (!this.trivialFunctions && this.isTrivial(fn));
+    const wrap = arrow && opaque ? this.arrowWrap(fn) : undefined;
+    const asyncRest = wrap !== undefined && wrap.async && wrap.rest;
+    const asyncTypes = wrap !== undefined && wrap.async && fn.parameters.some((p) => p.type !== undefined || p.questionToken !== undefined);
+    const trivial = asm || sourceRead || this.quiet > 0 || ownArguments || serverSkip || asyncRest || asyncTypes || (!this.trivialFunctions && this.isTrivial(fn));
     const k = trivial ? -1 : this.probes.length;
     const frame: FnFrame = { k, arrow, derivedCtor, outer, usesArguments: false };
 
     this.frame = frame;
     this.names.push(base);
     if (trivial) {
-      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : ownArguments ? 'own-arguments' : serverSkip ? 'server-function' : 'trivial' });
+      this.skipped.push({ name, reason: exportForm ? 'export-form' : asm ? 'asm' : sourceRead || this.quiet > 0 ? 'source-read' : ownArguments ? 'own-arguments' : serverSkip ? 'server-function' : asyncRest ? 'async-rest' : asyncTypes ? 'async-types' : 'trivial' });
       // The functions inside one whose text is read are part of that text: they are named, so the names
       // after them stay the same, but get no probe either.
       if (sourceRead) this.quiet++;
@@ -1501,7 +1515,6 @@ class Planner {
         endLine: this.sf.getLineAndCharacterOfPosition(Math.max(start, fn.end - 1)).line + 1,
       });
       const generator = (fn as { asteriskToken?: TS.AsteriskToken }).asteriskToken !== undefined;
-      const wrap = arrow && opaque ? this.arrowWrap(fn) : undefined;
       const site: ProbeSite = {
         args: null,
         noThis: arrow || derivedCtor || server,
@@ -1512,8 +1525,8 @@ class Planner {
       };
       if (wrap) site.wrap = wrap;
       this.sites.push(site);
-      // From the arrow's first token (`async` included) to its end, so the wrapper stands where it stood.
-      if (wrap) this.ops.push([fn.getStart(this.sf), Op.WrapOpen, k]);
+      // Around the arrow, so the wrapper stands where it stood; around an async arrow's parameters.
+      if (wrap) this.ops.push([wrap.async ? fn.parameters.pos : fn.getStart(this.sf), Op.WrapOpen, k]);
       if (ts.isBlock(body)) {
         this.ops.push([this.bodyStart(body), Op.Entry, k]);
         for (const parameter of fn.parameters) this.visit(parameter);
@@ -1526,7 +1539,7 @@ class Planner {
         this.visit(body);
         this.ops.push([body.end, Op.ConciseClose, k]);
       }
-      if (wrap) this.ops.push([fn.end, Op.WrapClose, k]);
+      if (wrap) this.ops.push([wrap.async ? fn.parameters.end : fn.end, Op.WrapClose, k]);
       // Decided once the body has been read: what the probe passes depends on whether it uses `arguments`.
       site.args = this.argumentsList(fn, frame);
       // Where the probe passes `arguments`, a parameter with a default holds a value `arguments` does not:

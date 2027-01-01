@@ -64,6 +64,53 @@ describe('a build script that bundles the server for Node', () => {
     expect(rolled("export default [{ input: 'server.js', output: { dir: 'dist' } }, { input: 'app.js', output: { dir: 'dist' } }];\n")).toBe(false);
   });
 
+  it('knows a rollup build of several inputs for Node by the built-ins it leaves out', () => {
+    const rolled = (input: string, external: string, dir = 'release/node') => {
+      const at = app('rollup -c');
+      const manifest = JSON.parse(readFileSync(join(at, 'package.json'), 'utf8'));
+      manifest.scripts.start = `node ${dir}/server.js`;
+      writeFileSync(join(at, 'package.json'), JSON.stringify(manifest));
+      writeFileSync(join(at, 'rollup.config.js'), `export default { input: ${input}, output: { dir: '${dir}', format: 'es' }, ${external} };\n`);
+      wireProbes(at, 'express');
+      return buildScript(at).split(' && ').findIndex((part) => / probes instrument /.test(part)) === 1;
+    };
+    const NODE = "external: (id) => id.startsWith('node:') || id.includes('patchstack')";
+    expect(rolled("['server.js', 'jobs.js']", NODE)).toBe(true);
+    expect(rolled("['server.js', 'jobs.js']", 'external: [/^node:/]', 'dist')).toBe(true);
+    expect(rolled("{ server: 'src/main.js', jobs: 'src/jobs.js' }", "external: ['http', 'fs']")).toBe(true);
+    // Nothing says it is for Node, an input for the browser, inputs it cannot read, or none the start script runs.
+    expect(rolled("['server.js', 'jobs.js']", 'plugins: []')).toBe(false);
+    expect(rolled("['server.js', 'client.js']", NODE)).toBe(false);
+    expect(rolled("['server.js', ...pages]", NODE)).toBe(false);
+    expect(rolled("['main.js', 'jobs.js']", NODE)).toBe(false);
+  });
+
+  it('knows a tsup build that bundles dependencies for Node, and keeps any other apart', () => {
+    const built = (config: string, build = 'tsup') => {
+      const dir = app(`${build} && cp -R patchstack dist/`);
+      writeFileSync(join(dir, 'tsup.config.ts'), config);
+      const said: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((line: unknown) => { said.push(String(line)); });
+      try {
+        wireProbes(dir, 'express');
+      } finally {
+        spy.mockRestore();
+      }
+      const parts = buildScript(dir).split(' && ');
+      return { first: parts.findIndex((part) => / probes instrument /.test(part)) < parts.indexOf(build), warned: / runs tsup, and its config does not show/.test(said.join('\n')) };
+    };
+    const FIRST = { first: true, warned: false };
+    expect(built("export default { entry: ['server.js', 'jobs.js'], platform: 'node', noExternal: ['express'] };\n")).toEqual(FIRST);
+    expect(built("export default { entry: ['src/server.ts'], noExternal: [/.*/] };\n")).toEqual(FIRST);
+    expect(built("export default { entry: ['src/index.ts'], noExternal: [/.*/] };\n", 'tsup --platform node')).toEqual(FIRST);
+    // A browser build in the same config, or one that may be.
+    expect(built("export default [{ entry: ['server.js'], platform: 'node', noExternal: ['express'] }, { entry: ['app.js'], platform: 'browser' }];\n")).toEqual({ first: false, warned: true });
+    expect(built("export default [{ entry: ['server.js'], platform: 'node', noExternal: ['express'] }, { entry: ['app.js'] }];\n")).toEqual({ first: false, warned: true });
+    expect(built("export default { entry: ['server.js', 'client.js'], noExternal: ['express'] };\n")).toEqual({ first: false, warned: true });
+    // Dependencies stay outside by default: the step after the build reaches them.
+    expect(built("export default { entry: ['server.js'], platform: 'node' };\n")).toEqual({ first: false, warned: false });
+  });
+
   it('puts the originals back straight after the bundle where a browser build follows it, instruments again at the end, once, and removal takes it all out', () => {
     const original = `${BUNDLE} && vite build`;
     const dir = app(original);

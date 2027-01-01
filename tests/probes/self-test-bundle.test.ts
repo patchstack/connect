@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
 import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { uninstrumentedEntryBundle } from '../../src/protect/probes/self-test.js';
+import { REGISTRY_VERSION } from '../../src/protect/probes/stub.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
 // The self-test where the server runs from a bundle of its dependencies. The canary loads from
@@ -107,15 +108,15 @@ describe.skipIf(!built)('the probe self-test where the server runs from a bundle
 
 describe('a start entry that loads its bundle from a chunk beside it', () => {
   const FLAG = 'if(typeof $psaaaaaaaaaa0=="function")$psaaaaaaaaaa0(void 0);';
-  const start = (files: Record<string, string>): string | null => {
+  const start = (files: Record<string, string>, entry = 'server.js'): string | null => {
     const { dir, remove } = scratchDir('self-test-chunks');
     try {
       for (const [name, text] of Object.entries(files)) {
         mkdirSync(join(dir, name, '..'), { recursive: true });
         writeFileSync(join(dir, name), text);
       }
-      vi.spyOn(process, 'argv', 'get').mockReturnValue([process.execPath, join(dir, 'server.js')]);
-      return uninstrumentedEntryBundle()?.replace(/\\/g, '/').split('/').pop() ?? null;
+      vi.spyOn(process, 'argv', 'get').mockReturnValue([process.execPath, join(dir, entry)]);
+      return uninstrumentedEntryBundle()?.file.replace(/\\/g, '/').split('/').pop() ?? null;
     } finally {
       vi.restoreAllMocks();
       remove();
@@ -131,6 +132,118 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     expect(start({ 'server.js': "import './app.js';\n", 'app.js': big })).toBe('app.js');
   });
 
+  it('is found in a small build whose files neither carry probes nor import a dependency', () => {
+    const manifest = JSON.stringify({ dependencies: { hono: '5', '@patchstack/connect': '1' }, devDependencies: { rollup: '4' } });
+    const dist = (app: string, pkg = manifest) => start({
+      'package.json': pkg,
+      'dist/server.js': "import{protectFetch}from'./patchstack/guard.js';const{start}=await import('./app-1.js');start(protectFetch);\n",
+      'dist/patchstack/guard.js': "import { createProtection } from '@patchstack/connect/protect';\n",
+      'dist/app-1.js': app,
+    }, 'dist/server.js');
+    expect(dist("import{createServer}from'node:http';export const start=()=>{};\n")).toBe('server.js');
+    // An example in a comment the bundler kept is no import.
+    expect(dist("/**\n * import { Hono } from 'hono'\n */\nexport const start = () => {};\n")).toBe('server.js');
+    expect(dist(`/*! licence */import{Hono}from"hono";export const start=()=>{};\n`)).toBeNull();
+    expect(dist("import { app } from '#app';\nexport const start = () => {};\n")).toBeNull();
+    expect(dist(FLAG)).toBeNull();
+    // Without a bundler that builds servers the files are the app's own: its dependencies are the browser's,
+    // or load by a computed name, or in a worker.
+    const own = (fields: object) => JSON.stringify({ dependencies: { hono: '5' }, ...fields });
+    for (const app of ["import{createServer}from'node:http';export const start=()=>{};\n", 'export const start = (name) => import(`./${name}.js`);\n', "import { Worker } from 'node:worker_threads';\nexport const start = () => new Worker(new URL('./app.js', import.meta.url));\n"]) {
+      expect(dist(app, own({ scripts: { build: 'tsc' }, devDependencies: { typescript: '5' } }))).toBeNull();
+      expect(dist(app, own({ scripts: { build: 'vite build && tsc -p server' }, devDependencies: { vite: '7' } }))).toBeNull();
+      expect(dist(app, own({ scripts: { build: 'vite build && vite build --outDir dist --ssr src/server.ts' } }))).toBe('server.js');
+      expect(dist(app, own({ scripts: { build: 'node build.mjs' }, devDependencies: { tsup: '8' } }))).toBe('server.js');
+    }
+    // Nor is a server that imports nothing, where it is plainly the app's own source.
+    expect(start({ 'package.json': manifest, 'server.js': "require('node:http').createServer().listen(0);\n" })).toBeNull();
+    expect(start({ 'package.json': '{"dependencies":{"@patchstack/connect":"1"}}', 'dist/server.js': "import 'node:http';\n" }, 'dist/server.js')).toBeNull();
+  });
+
+  it('is a chunk whose notes place dependency code in it, whatever another carries', () => {
+    const query = '// node_modules/qs/lib/parse.js\nvar require_parse = __commonJS({\n  "node_modules/qs/lib/parse.js"(exports2, module2) {\n    module2.exports = function(str) {\n      return decode(str);\n    };\n  }\n});\n';
+    const two = (text: string, manifest = '{"dependencies":{"qs":"6"}}') => start({ 'package.json': manifest, 'server.js': "require('./app.js');\n", 'app.js': `// node_modules/hono/dist/hono.js\n${FLAG}\nrequire('./query.js');\n`, 'query.js': text });
+    expect(two(query)).toBe('query.js');
+    expect(two(query.replaceAll('node_modules/qs', '../../node_modules/.pnpm/qs@6.14.0/node_modules/qs'))).toBe('query.js');
+    expect(two('// node_modules/kit/index.js\nvar Box = class {\n  open(text) {\n    return decode(text);\n  }\n};\n')).toBe('query.js');
+    expect(two(query.replace('module2.exports =', `${FLAG} module2.exports =`))).toBeNull();
+    // Code no probe goes in: data, small getters, a framework's internals, the app's own after it, Connect.
+    expect(two("// node_modules/codes/index.js\nvar codes = { ok: 200 };\nvar id = (x) => x.id;\nfunction same(x) {\n  return x;\n}\n\n// src/own.js\nfunction own(x) {\n  return codes[lookup(x)];\n}\n")).toBeNull();
+    for (const name of ['react', '@patchstack/connect']) expect(two(query.replaceAll('node_modules/qs', `node_modules/${name}`))).toBeNull();
+    // webpack names modules another chunk holds where it loads them.
+    const webpack = (body: string) => `/***/ "./node_modules/qs/lib/parse.js":\n/*!***!*\\\n  !*** ./node_modules/qs/lib/parse.js ***!\n  \\***/\n/***/ ((module, __unused_webpack_exports, __webpack_require__) => {\n\n${body}\n\n/***/ })\n`;
+    expect(two('/***/ "./own.js":\n/***/ ((module, exports, __webpack_require__) => {\nconst qs = __webpack_require__(/*! qs */ "./node_modules/qs/lib/index.js"); exports.f = function (s) { return qs.parse(s); };\n/***/ })\n')).toBeNull();
+    expect(two(webpack('module.exports = { a: 1 };'))).toBeNull();
+    expect(two(webpack('module.exports = function (str) { return decode(str); };'))).toBe('query.js');
+    // Newer webpack writes a method, with no colon after the module's id.
+    const method = (body: string) => webpack(body).replace('parse.js":', 'parse.js"').replace('/***/ ((module, __unused_webpack_exports, __webpack_require__) => {', '(module, __unused_webpack_exports, __webpack_require__) {');
+    expect(two(method('module.exports = { a: 1 };'))).toBeNull();
+    expect(two(method('module.exports = function (str) { return decode(str); };'))).toBe('query.js');
+    // The build plugin's options may leave packages without probes on purpose: the probe map beside
+    // the build, or above its chunks, says so.
+    for (const [text, expected] of [['{"version":2,"narrowed":true,"modules":{}}', null], ['{"version":2,"modules":{}}', 'query.js'], ['{', 'query.js']] as const) {
+      expect(start({
+        'package.json': '{"dependencies":{"qs":"6"}}', 'dist/server.js': `${FLAG}\nrequire('./chunks/query.js');\n`, 'dist/chunks/query.js': query, 'dist/patchstack-probes.json': text,
+      }, 'dist/server.js')).toBe(expected);
+    }
+    // So may a step that names some packages.
+    expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"hono\\""}}')).toBeNull();
+    expect(two(query, '{"dependencies":{},"scripts":{"build":"patchstack-connect probes instrument --include \\"*,profile:hono\\" --best-effort"}}')).toBe('query.js');
+  });
+
+  it('is not a large entry of the app\'s own that imports dependencies whose probes are live', () => {
+    const live = (text: string, name = 'server.js') => {
+      const registry = { v: REGISTRY_VERSION, m: [['k', 1, 'qs@6.14.0:lib/parse.js:']] };
+      vi.stubGlobal('__patchstack_probes', registry);
+      try {
+        return start({ 'package.json': '{"dependencies":{"qs":"6"}}', [name]: text }, name);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    };
+    const own = `import qs from 'qs';\n${big}`;
+    expect(live(own)).toBeNull();
+    // Without live probes, a dependency it imports, or a source file's shape, size still tells.
+    expect(start({ 'package.json': '{"dependencies":{"qs":"6"}}', 'server.js': own })).toBe('server.js');
+    expect(live(big)).toBe('server.js');
+    expect(live(own, 'dist/server.js')).toBe('server.js');
+    expect(live(`${own}function getDefaultExportFromCjs(x) { return x; }\n`)).toBe('server.js');
+    expect(live(`${own}${'var a=1;'.repeat(400)}\n`)).toBe('server.js');
+    expect(live(`${own}// node_modules/qs/lib/parse.js\n`)).toBe('server.js');
+  });
+
+  it('is none in a file only another NODE_ENV loads, and still one behind any other condition', () => {
+    const preview = '// node_modules/qs/lib/parse.js\nmodule.exports = function (s) { return decode(s); };\n';
+    const server = (line: string, env?: string) => {
+      vi.stubEnv('NODE_ENV', env);
+      try {
+        return start({ 'server.js': `require('express');\n${line}\n`, 'preview.cjs': preview });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    };
+    const dev = "if (process.env.NODE_ENV === 'development')";
+    for (const line of [`${dev} require('./preview.cjs')`, `${dev}\n  require('./preview.cjs');`, `${dev} {\n  const p = require('./preview.cjs');\n  p('x');\n}`]) {
+      expect(server(line, 'production')).toBeNull();
+      expect(server(line)).toBeNull();
+      expect(server(line, 'development')).toBe('preview.cjs');
+    }
+    expect(server('if (process.env.NODE_ENV !== "production") await import("./preview.cjs");', 'production')).toBeNull();
+    expect(server('if (process.env.NODE_ENV !== "production") await import("./preview.cjs");')).toBe('preview.cjs');
+    for (const line of [
+      "if (process.env.PREVIEW) require('./preview.cjs');",
+      "if (process.env.NODE_ENV === 'development' || process.env.PREVIEW) require('./preview.cjs');",
+      "app.get('/', () => require('./preview.cjs'));",
+      "if (process.env.NODE_ENV === 'production') require('./preview.cjs');",
+      `${dev} start();\nrequire('./preview.cjs');`,
+      `${dev} start()\nrequire('./preview.cjs');`,
+      `${dev} { start(); } else { require('./preview.cjs'); }`,
+      `// ${dev}\nrequire('./preview.cjs');`,
+      `/*\n${dev}\n*/ require('./preview.cjs');`,
+      `${dev} require('./preview.cjs');\nrequire('./preview.cjs');`,
+    ]) expect(server(line, 'production'), line).toBe('preview.cjs');
+  });
+
   it('is none where any of its files carries a probe, or it only loads its own code', () => {
     expect(start({ 'server.js': "import './a.js'; import './b.js';\n", 'a.js': big, 'b.js': FLAG })).toBeNull();
     expect(start({ 'server.js': "import './a.js'; import './missing.js'; import 'qs';\n", 'a.js': "import './server.js';\n" })).toBeNull();
@@ -140,7 +253,7 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
 });
 
 describe('the start entry taken for a bundle of dependency code', () => {
-  const entry = (text: string): string | null => {
+  const entry = (text: string): ReturnType<typeof uninstrumentedEntryBundle> => {
     const { dir, remove } = scratchDir('self-test-entry');
     try {
       const file = join(dir, 'server.js');

@@ -102,6 +102,14 @@ describe('build sessions', () => {
     expect(out.code.match(/__psv=\(/g)).toHaveLength(2);
   });
 
+  it('say in the probe map where the options leave packages without probes', () => {
+    const narrowed = (options: object, target?: 'node' | 'edge') => new ProbeBuildSession(options, target).manifest().narrowed;
+    for (const options of [{}, { include: '*' }, { include: ['*', 'profile:nextjs'], exclude: [] }]) expect(narrowed(options)).toBeUndefined();
+    for (const options of [{ include: ['hono'] }, { include: [] }, { exclude: ['qs'] }, { include: '*', exclude: ['qs'] }]) expect(narrowed(options)).toBe(true);
+    expect(narrowed({ edgeAllDependencies: true }, 'edge')).toBeUndefined();
+    expect(narrowed({ edgeAllDependencies: false }, 'edge')).toBe(true);
+  });
+
   it('describe every module by key in the probe map, and keep names out of the code for Node targets', () => {
     const session = new ProbeBuildSession();
     const file = join(fixture, 'node_modules', 'edgecases', 'index.js');

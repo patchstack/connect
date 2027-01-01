@@ -4147,7 +4147,7 @@ function runProbeSelfTest() {
   const bundle = result === 'working' ? uninstrumentedEntryBundle() : null;
   if (bundle !== null) result = 'partial';
   if (!recordSelfTest(result)) return;
-  console.info(`[patchstack] probe self-test: ${result} (${bundle === null ? SELF_TEST_NOTES[result] : `the start entry ${bundle} bundles dependency code with no probes: build it with the Connect build plugin, or run \`probes instrument\` before the bundler`})`);
+  console.info(`[patchstack] probe self-test: ${result} (${bundle === null ? SELF_TEST_NOTES[result] : `the start entry ${bundle.file} ${bundle.unseen ? 'and the files it loads carry no probes and import none of the app\'s dependencies, which a bundler may have put in them' : 'bundles dependency code with no probes'}: build it with the Connect build plugin, or run \`probes instrument\` before the bundler`})`);
   // The guard's load-time hooks instrument dependencies as they load: nothing on disk is stale for them.
   if (globalThis[Symbol.for('@patchstack/connect.probeHooksInstalled')] === true) return;
   startStalenessCheck(typeof proc.cwd === 'function' ? proc.cwd() : undefined).then((found) => {

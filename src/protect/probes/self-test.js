@@ -5,7 +5,7 @@
 //   - `working`: the canary carries a probe and the observer saw the call;
 //   - `partial` (recorded by the guard, never returned here): working, but the guard's load-time hooks
 //     counted packages that loaded before them and carry no probes, or the start entry is a bundle of
-//     dependency code with no probe in it (`uninstrumentedEntryBundle`);
+//     dependency code with no probe in it, or may be one (`uninstrumentedEntryBundle`);
 //   - `not_instrumented`: the canary as loaded carries no probe, so neither, most likely, does the rest of
 //     the app's dependency code on this path (no `probes instrument`, no build plugin, no load-time hooks);
 //   - `hooks_missing`: the canary carries a probe, but its probe global was never defined (the registry
@@ -14,7 +14,7 @@
 // The canary has no probe rule of its own, and the result is kept for the process.
 import canaryModule from '@patchstack/connect/probe-canary';
 import { probesSwitchedOff } from './core.js';
-import { entryFiles } from './entry-files.js';
+import { dependencyImports, entryFiles, narrowedBuild, narrowStep, notedPackages } from './entry-files.js';
 import { currentRegistry } from './stub.js';
 
 const RESULT = Symbol.for('@patchstack/connect.probeSelfTest');
@@ -98,13 +98,30 @@ function dependencyProbes() {
   return (currentRegistry()?.m ?? []).some((module) => !String(module?.[2]).startsWith('@patchstack/connect@'));
 }
 
+/** The nearest package.json above `from` that lists dependencies (a build output can hold one that does not), and its folder. */
+function appManifest(fs, path, from) {
+  for (let dir = from; ; dir = path.dirname(dir)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
+      if (manifest?.dependencies || manifest?.devDependencies) return { root: dir, manifest };
+    } catch {
+      // None here, or not one to read.
+    }
+    if (dir === path.dirname(dir)) return { root: from, manifest: null };
+  }
+}
+
 /**
  * The start entry (`node <file>`), or a file it loads (`entryFiles`), where that is a bundle of dependency
- * code and none of them carries a probe: a file outside node_modules with a bundler's notes on the
- * dependency files it inlines, or of at least `BUNDLE_SIZE` (for one the entry loads, only where no
- * dependency registered a probe either, as an app can have a large file of its own). The canary loads from
+ * code with no probe: one whose bundler's notes place dependency code in it, whatever the others carry
+ * (each can be a build of its own), or, where none of them carries a probe, a file outside node_modules with a bundler's notes on the
+ * dependency files it inlines, or of at least `BUNDLE_SIZE` (only where no
+ * dependency registered a probe either, for one the entry loads or an entry that is plainly source and
+ * imports a dependency, as an app can have a large file of its own). The canary loads from
  * node_modules, so it can pass while the code that serves requests runs from such a bundle without probes.
- * Its path, or null (on Node without `process.getBuiltinModule`, too). Reads each file once; never throws.
+ * The start entry too where nothing tells whether it is one (`unseen`): no file it runs carries a probe or
+ * imports a dependency, and no dependency registered one.
+ * `{ file, unseen }`, or null (on Node without `process.getBuiltinModule`, too). Reads each file once; never throws.
  */
 export function uninstrumentedEntryBundle() {
   try {
@@ -116,12 +133,26 @@ export function uninstrumentedEntryBundle() {
     if (/[\\/]node_modules[\\/]/.test(file)) return null;
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size > 256 * 1024 * 1024) return null;
+    const path = proc.getBuiltinModule('node:path');
+    const app = appManifest(fs, path, path.dirname(file));
+    const imports = dependencyImports(path, proc.getBuiltinModule('node:module').isBuiltin, app.root, app.manifest);
+    const narrow = narrowStep(app.manifest);
     let bundle = null;
-    for (const part of entryFiles(fs, proc.getBuiltinModule('node:path'), file)) {
-      if (ENTRY_FLAG.test(part.text)) return null;
-      if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && (part.entry || !dependencyProbes())))) bundle = part.file;
+    let probed = false;
+    let bare = null;
+    for (const part of entryFiles(fs, path, file, proc.env?.NODE_ENV)) {
+      if (ENTRY_FLAG.test(part.text)) {
+        probed = true;
+        continue;
+      }
+      if (bare === null && !narrow && notedPackages(part.text).length > 0 && !narrowedBuild(fs, path, part.file)) bare = part.file;
+      if (probed) continue;
+      imports.add(part);
+      if (bundle === null && (bundleNotes(part.text) || (part.size >= BUNDLE_SIZE && !(dependencyProbes() && (!part.entry || imports.written()))))) bundle = part.file;
     }
-    return bundle;
+    if (probed || bare !== null) return bare === null ? null : { file: bare, unseen: false };
+    if (bundle !== null) return { file: bundle, unseen: false };
+    return /\.[cm]?js$/.test(file) && imports.unseen() && !dependencyProbes() ? { file, unseen: true } : null;
   } catch {
     return null;
   }

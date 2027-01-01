@@ -115,6 +115,7 @@
     "AGENT-INSTALL.md",
     "LICENSE"
   ],
+  "preferUnplugged": true,
   "scripts": {
     "build": "tsup && node scripts/build-edge.mjs && node scripts/copy-protect-templates.mjs",
     "verify:edge": "node scripts/verify-edge-platform.mjs",

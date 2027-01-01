@@ -4,7 +4,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, write
 import { join } from 'node:path';
 import { crc32, deflateRawSync } from 'node:zlib';
 import { patchstackProbesEsbuild } from '../../src/probes/esbuild.js';
-import { instrumentOnDisk } from '../../src/probes/disk.js';
+import { instrumentOnDisk, restoreOnDisk } from '../../src/probes/disk.js';
 import { probeVerifyPassed, readZip, verifyProbes } from '../../src/probes/verify.js';
 import { repoRoot, scratchDir } from './helpers.js';
 
@@ -689,6 +689,117 @@ describe.skipIf(!built)('probes verify: guards, runtimes and output folders', ()
       // Nor is the server Next.js writes for standalone output, with the app's config on one line.
       writeFileSync(join(dir, 'dist', 'server.js'), `const nextConfig = {"alias":"./node_modules/.cache/patchstack-probes/stub.mjs"${',"a":1'.repeat(500)}};\nprocess.env.__NEXT_PRIVATE_STANDALONE_CONFIG = JSON.stringify(nextConfig);\n`);
       expect(verifyProbes(dir).entryBundle).toBeUndefined();
+    } finally {
+      remove();
+    }
+  });
+
+  it('fails a file with dependency code and no probes beside one that carries them, by name', async () => {
+    const { dir, remove } = scratchDir('verify-two-builds');
+    try {
+      const esbuild = await import('esbuild');
+      app(dir, GUARD_BESIDE);
+      withScripts(dir, { build: 'node build.mjs', start: 'node release/server.cjs' });
+      writeFileSync(join(dir, 'server.cjs'), "const { shout } = require('tiny-dep');\nconsole.log(shout(require('./query.cjs').ask('ok')));\n");
+      writeFileSync(join(dir, 'query.cjs'), "exports.ask = (text) => require('tiny-dep').shout(text);\n");
+      const build = (name: string, plugin: boolean) => esbuild.build({
+        entryPoints: [join(dir, name)], bundle: true, platform: 'node', format: 'cjs', outfile: join(dir, 'release', name), absWorkingDir: dir, logLevel: 'silent',
+        external: name === 'server.cjs' ? ['./query.cjs'] : [], plugins: plugin ? [patchstackProbesEsbuild({ include: ['*'] }) as never] : [],
+      });
+      await build('server.cjs', true);
+      await build('query.cjs', false);
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'release/query.cjs', packages: ['tiny-dep'], instrumented: false, chunk: true });
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("✗ release/query.cjs, which the start script's entry loads, bundles tiny-dep without probes");
+      expect(run.status).toBe(1);
+      await build('query.cjs', true);
+      expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/server.cjs', instrumented: true });
+    } finally {
+      remove();
+    }
+  });
+
+  it('passes a chunk without probes where the plugin was told to leave its packages out', async () => {
+    const { dir, remove } = scratchDir('verify-narrowed-plugin');
+    try {
+      const esbuild = await import('esbuild');
+      app(dir, GUARD_BESIDE);
+      cpSync(join(dir, 'node_modules', 'tiny-dep'), join(dir, 'node_modules', 'left-out'), { recursive: true });
+      writeFileSync(join(dir, 'node_modules', 'left-out', 'package.json'), JSON.stringify({ name: 'left-out', version: '1.0.0', main: 'index.js' }));
+      withScripts(dir, { build: 'node build.mjs', start: 'node release/server.js' });
+      writeFileSync(join(dir, 'server.mjs'), "import './patchstack/guard.mjs';\nimport { shout } from 'tiny-dep';\nconst { ask } = await import('./query.mjs');\nconsole.log(shout(ask('ok')));\n");
+      writeFileSync(join(dir, 'query.mjs'), "import { shout } from 'left-out';\nexport const ask = (text) => shout(text);\n");
+      const build = (options: object) => esbuild.build({
+        entryPoints: [join(dir, 'server.mjs')], bundle: true, splitting: true, platform: 'node', format: 'esm', outdir: join(dir, 'release'), chunkNames: 'chunks/[name]-[hash]',
+        absWorkingDir: dir, logLevel: 'silent', external: ['typescript', '@patchstack/connect/*', './patchstack/*'], plugins: [patchstackProbesEsbuild(options) as never],
+      });
+      for (const options of [{ exclude: ['left-out'] }, { include: ['tiny-dep'] }]) {
+        restoreOnDisk(dir);
+        rmSync(join(dir, 'release'), { recursive: true, force: true });
+        await build(options);
+        cpSync(join(dir, 'patchstack'), join(dir, 'release', 'patchstack'), { recursive: true });
+        instrumentOnDisk(dir, {});
+        expect(verifyProbes(dir).entryBundle).toMatchObject({ file: 'release/server.js', instrumented: true });
+        expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      }
+      // A map that does not say so, as an older version writes it, leaves the chunk to be judged by its probes.
+      const map = join(dir, 'release', 'patchstack-probes.json');
+      const { narrowed, ...older } = JSON.parse(readFileSync(map, 'utf8'));
+      expect(narrowed).toBe(true);
+      writeFileSync(map, JSON.stringify(older));
+      expect(verifyProbes(dir).entryBundle).toMatchObject({ packages: ['left-out'], instrumented: false, chunk: true });
+    } finally {
+      remove();
+    }
+  });
+
+  it('passes a build that bundles only the app\'s own code and guard, and leaves packages external', async () => {
+    const { dir, remove } = scratchDir('verify-packages-external');
+    try {
+      const esbuild = await import('esbuild');
+      app(dir, GUARD_INLINED);
+      instrumentOnDisk(dir, {});
+      withScripts(dir, { build: 'tsup', start: 'node dist/server.mjs' });
+      const build = (external: Record<string, unknown>) => esbuild.build({ entryPoints: [join(dir, 'server.mjs')], bundle: true, platform: 'node', format: 'esm', outfile: join(dir, 'dist', 'server.mjs'), absWorkingDir: dir, logLevel: 'silent', legalComments: 'none', ...external });
+      await build({ packages: 'external' });
+      expect(verifyProbes(dir).entryBundle).toBeUndefined();
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      // Connect alone left out: the dependencies are in it.
+      for (const minifyWhitespace of [false, true]) {
+        restoreOnDisk(dir);
+        await build({ external: ['@patchstack/connect'], minifyWhitespace });
+        instrumentOnDisk(dir, {});
+        expect(cli(['probes', 'verify', dir]).status).toBe(1);
+      }
+    } finally {
+      remove();
+    }
+  });
+
+  it('cannot pass a build whose files neither carry probes nor import a dependency', () => {
+    const { dir, remove } = scratchDir('verify-unseen');
+    try {
+      app(dir, GUARD_BESIDE);
+      instrumentOnDisk(dir, {});
+      withScripts(dir, { build: 'rollup -c', start: 'node release/server.js' });
+      mkdirSync(join(dir, 'release'), { recursive: true });
+      const chunk = (text: string) => writeFileSync(join(dir, 'release', 'app-1.js'), text);
+      writeFileSync(join(dir, 'release', 'server.js'), "const { app } = await import('./app-1.js');\napp();\n");
+      chunk('export const app=()=>String(1).toUpperCase();\n');
+      expect(verifyProbes(dir).entryBundle).toEqual({ file: 'release/server.js', packages: [], instrumented: false, unreadable: true, unseen: true });
+      const run = cli(['probes', 'verify', dir]);
+      expect(run.stdout).toContain("? the start script's entry release/server.js and the files it loads carry no probes and import none of the app's dependencies");
+      expect(run.status).toBe(2);
+      expect(probeVerifyPassed(verifyProbes(dir), 'working')).toBe(false);
+      // The same files from a compiler are the app's own.
+      withScripts(dir, { build: 'tsc', start: 'node release/server.js' });
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      withScripts(dir, { build: 'rollup -c', start: 'node release/server.js' });
+      // One that leaves its dependencies in node_modules, or carries their probes, passes.
+      chunk("import { shout } from 'tiny-dep';\nexport const app = () => shout('ok');\n");
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
+      chunk('__patchstack_probes.r("k",1,"tiny-dep@1.0.0:index.js:",0);export const app=()=>{};\n');
+      expect(cli(['probes', 'verify', dir]).status).toBe(0);
     } finally {
       remove();
     }

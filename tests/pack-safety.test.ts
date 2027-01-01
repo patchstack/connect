@@ -20,6 +20,10 @@ const npmignore = readFileSync(path.join(root, '.npmignore'), 'utf8')
   .map((l) => l.trim());
 
 describe('npm publish safety', () => {
+  it('asks Yarn Plug\'n\'Play to unpack it, as Node reads the runtime verifier\'s preload before Yarn can open archives', () => {
+    expect(pkg.preferUnplugged).toBe(true);
+  });
+
   it('ships via a strict "files" allowlist (no catch-all that could pull in examples/)', () => {
     expect(Array.isArray(pkg.files)).toBe(true);
     expect(pkg.files.length).toBeGreaterThan(0);
