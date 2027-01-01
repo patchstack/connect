@@ -47,6 +47,11 @@ appears to require publishing private context, stop and ask for a public-safe ab
 This is guidance, not enforcement. Secret scanning catches credentials; nothing catches a paragraph of
 architecture, so the review above is the only control that covers it.
 
+## Architecture decisions
+
+- Before changing something an ADR covers, read it in `docs/adrs/` and follow it. If the change goes against it, say so and propose a superseding ADR instead of quietly diverging.
+- When a change makes a decision that is hard to reverse or that others must follow, propose an ADR in the same PR from `docs/adrs/0000-template.md`; `docs/adrs/README.md` lists when one is needed. ADRs here are public: record only what the public boundary above allows.
+
 ## Where the rest of the guidance lives
 
 - `CLAUDE.md` — commands, the tested install prompt, comment and explanation style, releasing.
