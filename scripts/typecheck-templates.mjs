@@ -13,15 +13,6 @@ import { mkdirSync, rmSync, copyFileSync, writeFileSync, readdirSync } from 'nod
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-// Templates checked without one option, and why (see tsconfig.relaxed.json below).
-const RELAXED = {
-  // exactOptionalPropertyTypes: the generic guard goes into a project of unknown shape; the strict
-  // TanStack Start templates (guard.ts, fetch-guard.ts) are the ones written where it is on.
-  'generic-guard.ts': 'exactOptionalPropertyTypes',
-  // exactOptionalPropertyTypes: Nuxt's generated tsconfig does not turn it on.
-  'nuxt-middleware.ts': 'exactOptionalPropertyTypes',
-};
-
 const ROOT = process.cwd();
 const TEMPLATES = join(ROOT, 'src/protect/templates');
 const OUT = join(ROOT, '.template-typecheck');
@@ -93,19 +84,7 @@ writeFileSync(
         paths: { '@patchstack/connect/protect': ['./protect-types'] },
       },
       include: ['*.ts'],
-      exclude: Object.keys(RELAXED),
     },
-    null,
-    2,
-  ),
-);
-
-// Each of these is checked with all of the options above but the one named, which no framework's
-// default scaffold turns on for the file the template is written to.
-writeFileSync(
-  join(OUT, 'tsconfig.relaxed.json'),
-  JSON.stringify(
-    { extends: './tsconfig.json', compilerOptions: { exactOptionalPropertyTypes: false }, include: [...Object.keys(RELAXED), 'shims.d.ts', 'protect-types.d.ts'], exclude: [] },
     null,
     2,
   ),
@@ -114,7 +93,6 @@ writeFileSync(
 const tsc = join(ROOT, 'node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc');
 try {
   execFileSync(tsc, ['--noEmit', '-p', join(OUT, 'tsconfig.json')], { stdio: 'inherit' });
-  execFileSync(tsc, ['--noEmit', '-p', join(OUT, 'tsconfig.relaxed.json')], { stdio: 'inherit' });
   console.log(`template typecheck: OK (${templates.length} templates)`);
   rmSync(OUT, { recursive: true, force: true });
 } catch {

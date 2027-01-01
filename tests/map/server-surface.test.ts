@@ -145,6 +145,13 @@ describe('a static build, only when one is named', () => {
     })).toBe('unknown');
   });
 
+  it('does not read SvelteKit as static where its config names a server adapter too', async () => {
+    expect(await stateOf({
+      'package.json': JSON.stringify({ devDependencies: { '@sveltejs/kit': '2', '@sveltejs/adapter-static': '3', '@sveltejs/adapter-node': '5', vite: '5' } }),
+      'svelte.config.js': "import node from '@sveltejs/adapter-node';\nimport fixed from '@sveltejs/adapter-static';\nexport default { kit: { adapter: process.env.STATIC ? fixed() : node() } };",
+    })).toBe('unknown');
+  });
+
   it('does not read Vite as static when an SSR companion is installed', async () => {
     // Vite builds client-only apps and underpins several server frameworks, so `vite` alone is not a
     // static build. A companion that adds SSR vetoes the reading — conservative in the direction that

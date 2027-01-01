@@ -243,7 +243,8 @@ patchstack-connect guide [--full]                  Show this project's setup sta
 patchstack-connect protect                         Install/reconcile the always-on runtime exploit
                                                    guard. Auto-wires supported server stacks;
                                                    use --check to verify or --demo for local rules.
-                                                   Also run by setup; never run by scan/guide/mark-build.
+                                                   Also run by setup. An install or build script puts back
+                                                   a guard it connected and the app has lost.
                                                    --check reads your source and never runs the app.
                                                    --check --runtime STARTS THE APP on a loopback
                                                    port and sends it one request, to establish that
@@ -338,8 +339,8 @@ as they are, since reading the request would end that or fail the build: `dynami
 `nextUrl.pathname`, beside `generateStaticParams` or `revalidate`, in a static export, before Next.js 15 or
 with `cacheComponents`. The middleware screens their requests. Where only something the handler calls could tell (a helper that reads cookies), `protect` says the
 route may be static: `export const dynamic = "force-dynamic"` has it wired. Running `protect` again takes the
-wrapper of an earlier version off a file that says it is static (`force-static`, `error`, `generateStaticParams`,
-a static export), and off no other. Re-run `protect` after adding routes. Unsupported handlers remain unchanged;
+wrapper of an earlier version off a file that says it is static (`force-static`, `error`, `generateStaticParams`),
+and off no other; in an app that became a static export, `protect --remove` takes out all of it. The next build adds the guard to new routes too, or re-run `protect`. Unsupported handlers remain unchanged;
 `protect --check` lists the gaps (marked `!`) instead of reporting complete route coverage. They do not
 fail the check: the middleware screens every request, and route-level response filtering is the extra
 coverage they miss.
@@ -794,6 +795,35 @@ do: selecting the right object, checking that the recipient may read it, and ten
 the application's responsibility, as does the database query. Apply it before any cache keyed only
 by the resource, or the first recipient's projection is served to the next one.
 
+### A guard the app has lost is put back
+
+A rewrite of a server file, by a person, a merge or an app builder, can drop the lines that connect the guard,
+and the app keeps working without it. So the install and build steps already in `package.json` (`scan`, or the
+`probes` steps) first check that the guard is still connected, and put it back before the bundler reads the
+source: the import and registration, a guard, rules, middleware or proxy file that is gone, new Next.js route
+files, the dormant-probe build plugin and step. Where only some of our lines are left, or a file moved to
+another folder with its import, the rest is completed. One line in the log names the files. Nothing is
+written, and nothing is said, while all is well. An app that is already set up gets this by upgrading Connect.
+
+- **Only what Connect connected before.** `protect` records that in `.patchstack-rules.json`: commit it. An app
+  that never had a guard, or had it taken out with `protect --remove`, is not touched. Nor is
+  one that now builds without a server: a Next.js `output: 'export'`, React Router with `ssr: false`.
+  Where our lines are still in it and can break that build, one line in the log says to run `protect --remove`.
+- **What still works is left alone.** Next.js route handlers that are static, or may be, get no guard. Where an earlier
+  version wrapped one that says it is static, `protect --check` names it and running `protect` again takes the wrapper off.
+- **The change is made where the build runs.** On your machine or in an app builder that is your source: commit
+  it. On a hosting platform it is that deploy's own copy, repaired again on each deploy: run
+  `npx @patchstack/connect protect` in the project once and commit the result.
+- **A build never fails over it.** What cannot be put back is left as it was, with a warning: a file the parser
+  cannot read, a `hooks.server.ts` or middleware of your own where the guard's was, a name of ours used for
+  something else, a second server, a folder that cannot be written, a stack wired by hand such as Hono. A
+  guard put back below routes registered earlier in the file does not cover those, and the line says so. Run
+  `npx @patchstack/connect protect --check` for what to do. Until the guard is back, probe rules still apply where
+  the probes [start themselves](https://github.com/patchstack/connect/blob/main/docs/dormant-probes.md#without-a-guard-probes-that-start-themselves); request rules do not.
+- **In a workspace, each package is checked on its own.** The root's guard is not put into a package, unless
+  `protect` found the root's app there; `"repairGuard": false` in that package leaves it alone.
+- **To switch it off,** as the log line says, take the guard out with `protect --remove`, or keep it and set `"repairGuard": false` in `.patchstackrc.json`, of the app or its workspace root.
+
 ### Verifying the guard at runtime (opt-in)
 
 `protect --check` reads the app's source. That establishes the guard is imported and called on a
@@ -908,6 +938,8 @@ Two files, because one value is public and the other is not.
 ```
 
 `"widget"` is optional. `scan` treats a missing value as `true`; `setup` writes `false` for a new project unless run with `--widget`. `false` stops Connect from adding the Patchstack Connector tag (see *The Patchstack Connector*).
+
+`"repairGuard"` is optional. `false` stops install and build scripts from putting back a guard the app has lost (see *A guard the app has lost is put back*).
 
 Connect also keeps two fields there itself. `"claimUrl"` is the link that connects the site to your Patchstack account, saved when the site is created so it is not lost with the terminal output. Once `scan`, `status` or `claim` sees the site connected, the link is removed and `"claimed": true` takes its place, which is how `guide` knows without asking Patchstack.
 

@@ -77,17 +77,26 @@ export const SERVER_DEPENDENCIES = [
   '@remix-run/node', '@remix-run/server-runtime', 'nitro', 'nitropack', '@adonisjs/core', 'directus',
 ];
 
+const KIT_CONFIGS = ['svelte.config.js', 'svelte.config.mjs', 'svelte.config.ts'];
+const VITE_CONFIGS = ['vite.config.js', 'vite.config.mjs', 'vite.config.ts', 'vite.config.mts'];
+
 /**
- * Frameworks that ship BOTH modes, where another dependency decides which one this project is.
+ * Whether a SvelteKit app is built by `@sveltejs/adapter-static` and nothing else.
  *
- * `@sveltejs/kit` is the case that made this necessary: every static SvelteKit app has it alongside
- * `@sveltejs/adapter-static`, so treating kit as an unconditional server dependency made a real static
- * SvelteKit project permanently `unknown` — and the test that "proved" the adapter worked installed the
- * adapter with no kit, which is not a package set anyone ships.
+ * The dependency alone does not say so: an app can choose between it and a server adapter when it builds, so
+ * the config has to name it and no other adapter. A leftover dependency on another (`adapter-auto`, from the
+ * template) says nothing, so only the config is asked. With no config here, the dependency decides.
  */
-export const CONDITIONAL_SERVER_DEPENDENCIES: Array<{ dep: string; staticWhen: string }> = [
-  { dep: '@sveltejs/kit', staticWhen: '@sveltejs/adapter-static' },
-];
+export function svelteKitStatic(cwd: string, deps: Record<string, string>): boolean {
+  if (deps['@sveltejs/kit'] === undefined || deps['@sveltejs/adapter-static'] === undefined) return false;
+  const code = (files: string[]) => files.map((file) => {
+    try { return stripComments(readFileSync(join(cwd, file), 'utf8')); } catch { return ''; }
+  }).join('\n');
+  const adapters = (text: string) => [...text.matchAll(/(['"`])([^'"`\n]*adapter[^'"`\n]*)\1/gi)].map((match) => match[2]!);
+  const kit = code(KIT_CONFIGS);
+  const named = [...adapters(kit), ...adapters(code(VITE_CONFIGS))];
+  return (kit.trim() === '' || named.length > 0) && named.every((name) => name === '@sveltejs/adapter-static');
+}
 
 /**
  * Packages a hand-written HTML site may carry and still be one: this package, and type checking.
@@ -386,9 +395,25 @@ function nextExportsStatically(cwd: string, manifest: Manifest, ts: TsModule | u
   // Scripts are JSON strings — no comments to be fooled by.
   if (/\bnext\s+export\b/.test(scripts)) return 'next export (build script)';
 
+  return nextExportConfig(cwd, ts);
+}
+
+const NEXT_CONFIGS = ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs'];
+const REACT_ROUTER_CONFIGS = ['react-router.config.ts', 'react-router.config.mts', 'react-router.config.js', 'react-router.config.mjs'];
+
+/** A Next.js static export: middleware never runs, and a route handler that reads its request fails the build. */
+export const nextExportConfig = (cwd: string, ts: TsModule | undefined): string | null =>
+  configSets(cwd, ts, NEXT_CONFIGS, 'output', (value) => ts!.isStringLiteralLike(value) && value.text === 'export', "output: 'export'");
+
+/** React Router's SPA mode: the build has no server, and fails on a `middleware` export in the root route. */
+export const reactRouterSpaConfig = (cwd: string, ts: TsModule | undefined): string | null =>
+  configSets(cwd, ts, REACT_ROUTER_CONFIGS, 'ssr', (value) => value.kind === ts!.SyntaxKind.FalseKeyword, 'ssr: false');
+
+/** `label` and the file, where the object one of `files` exports sets `key` to a value `matches` accepts. */
+function configSets(cwd: string, ts: TsModule | undefined, files: string[], key: string, matches: (value: any) => boolean, label: string): string | null {
   if (ts === undefined) return null; // no compiler available: nothing is claimed from the config
 
-  for (const file of ['next.config.js', 'next.config.mjs', 'next.config.ts', 'next.config.cjs']) {
+  for (const file of files) {
     let text: string;
     try {
       text = readFileSync(join(cwd, file), 'utf8');
@@ -398,7 +423,7 @@ function nextExportsStatically(cwd: string, manifest: Manifest, ts: TsModule | u
 
     try {
       const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
-      if (exportedConfigIsStatic(sf, ts)) return `output: 'export' (${file})`;
+      if (exportedConfigSets(sf, ts, key, matches)) return `${label} (${file})`;
     } catch { /* unparseable config claims nothing */ }
   }
 
@@ -406,18 +431,23 @@ function nextExportsStatically(cwd: string, manifest: Manifest, ts: TsModule | u
 }
 
 /**
- * `output: 'export'` on the object this module actually exports.
+ * `key` with a value `matches` accepts, on the object this module actually exports.
  *
  * Alias following is cycle-safe by construction. `const a = b; const b = a; export default a` would
  * otherwise recurse until the stack gave out, and while the surrounding catch turns that into a
  * conservative `unknown`, a malformed config should be an ordinary answer rather than an exception used as
  * control flow — a thrown RangeError also discards any signal found before it.
+ *
+ * No, wherever the file may set another value later: in doubt an app has a server.
  */
-function exportedConfigIsStatic(sf: any, ts: TsModule): boolean {
+function exportedConfigSets(sf: any, ts: TsModule, wanted: string, matches: (value: any) => boolean): boolean {
   const objects: any[] = [];
   const followed = new Set<string>();
+  let doubt = false;
 
   const collectFrom = (expr: any): void => {
+    // `{...} satisfies Config`, `({...} as Config)`
+    while (expr && (ts.isSatisfiesExpression(expr) || ts.isAsExpression(expr) || ts.isParenthesizedExpression(expr))) expr = expr.expression;
     if (!expr) return;
     if (ts.isObjectLiteralExpression(expr)) { objects.push(expr); return; }
     // `export default withPlugins({...})` / `module.exports = withMDX(config)`
@@ -427,8 +457,10 @@ function exportedConfigIsStatic(sf: any, ts: TsModule): boolean {
       const name = expr.text;
       if (followed.has(name)) return; // already resolved, or part of a cycle
       followed.add(name);
+      let declared = 0;
       const visit = (node: any): void => {
         if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) {
+          if (++declared > 1) doubt = true;
           collectFrom(node.initializer);
         }
         ts.forEachChild(node, visit);
@@ -451,17 +483,36 @@ function exportedConfigIsStatic(sf: any, ts: TsModule): boolean {
   };
   findExports(sf);
 
+  // `config.output = …`, `delete config.output`, `config = …`
+  const changes = (target: any): boolean =>
+    (ts.isPropertyAccessExpression(target) && target.name.text === wanted)
+    || (ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression) && target.argumentExpression.text === wanted)
+    || (ts.isIdentifier(target) && followed.has(target.text));
+  const findChanges = (node: any): void => {
+    if (ts.isDeleteExpression(node) ? changes(node.expression)
+      : ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && changes(node.left)) doubt = true;
+    ts.forEachChild(node, findChanges);
+  };
+  findChanges(sf);
+  if (doubt) return false;
+
+  let set = false;
   for (const object of objects) {
+    let here = false;
     for (const property of object.properties) {
-      if (!ts.isPropertyAssignment(property)) continue;
+      if (ts.isSpreadAssignment(property)) {
+        if (here) return false;
+        continue;
+      }
       const key = property.name;
-      const keyName = ts.isIdentifier(key) || ts.isStringLiteralLike(key) ? key.text : undefined;
-      if (keyName !== 'output') continue;
-      if (ts.isStringLiteralLike(property.initializer) && property.initializer.text === 'export') return true;
+      if (!key || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key)) || key.text !== wanted) continue;
+      if (!ts.isPropertyAssignment(property) || !matches(property.initializer)) return false;
+      here = true;
     }
+    set ||= here;
   }
 
-  return false;
+  return set;
 }
 
 /**
@@ -505,13 +556,7 @@ function serverDependencySignals(cwd: string, ts: TsModule | undefined): Surface
   const deps = { ...manifest.dependencies, ...manifest.devDependencies };
   const found = SERVER_DEPENDENCIES.filter((dep) => deps[dep] !== undefined);
 
-  // Both-mode frameworks: present, but not a server dependency when the project also installs the
-  // dependency that makes it static.
-  for (const conditional of CONDITIONAL_SERVER_DEPENDENCIES) {
-    if (deps[conditional.dep] !== undefined && deps[conditional.staticWhen] === undefined) {
-      found.push(conditional.dep);
-    }
-  }
+  if (deps['@sveltejs/kit'] !== undefined && !svelteKitStatic(cwd, deps)) found.push('@sveltejs/kit');
 
   // An SSR companion turns a static bundler into a server stack, so it vetoes the static reading the same
   // way a server framework does. `vite` alone is not a static build.

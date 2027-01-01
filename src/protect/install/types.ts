@@ -10,6 +10,8 @@ export interface WireOptions {
   demo?: boolean;
   /** Also add dormant probes to the app's build. The CLI turns this on unless `--no-probes`; off when unset. */
   probes?: boolean;
+  /** Set by the check of a build (`repair.ts`): what works, if in an earlier version's shape, is left to `protect`. */
+  repair?: boolean;
 }
 
 export interface WireResult {
@@ -52,6 +54,14 @@ export interface VerifyCheck {
    * Its `ok` is true, so it never fails the command.
    */
   info?: boolean;
+  /**
+   * What an install or build does where this fails (see repair.ts). Absent: the guard is not connected, and
+   * is put back. `add`: running the installer again adds what is missing. `warn`: the guard is connected and
+   * something is beside it, which only a person can change. `leave`: a person's own wiring, or a known limit.
+   */
+  repair?: 'add' | 'warn' | 'leave';
+  /** What the build says of a failed `warn` check, in place of the start of its hint. */
+  warning?: string;
 }
 
 export interface VerifyResult {

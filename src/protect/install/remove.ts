@@ -13,7 +13,7 @@ import type tsType from 'typescript';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { read, templatesDir } from './util.js';
 import { sourceCompiler } from './syntax.js';
-import { EDITS_FILE, readEdits, readRulesRecord, RULES_RECORD, rulesDigest, updateEdits, writeRulesRecord } from './rules-record.js';
+import { EDITS_FILE, guardFilesIn, readEdits, readRulesRecord, recordGuard, RULES_RECORD, rulesDigest, updateEdits, writeRulesRecord } from './rules-record.js';
 import { stripComments } from './source-scope.js';
 import { DEV_WRAPPER, MAP_COMMAND, MARK_BUILD_COMMAND, PACKAGE_CHANGE_SCRIPT, SCAN_COMMAND } from '../../own-scripts.js';
 import { CLIENT_TUNNEL } from './adapters/tanstack-supabase.js';
@@ -481,13 +481,26 @@ export function removeProtection(cwd: string): RemovalResult {
     removeRulesFile(cwd, file, recorded, result);
     if (basename(dirname(file)) === 'patchstack') removeEmptyDir(join(cwd, dirname(file)));
   }
-  // The record goes with the last rules file it names; the entries of the files kept stay.
+  // The record goes with the last rules file it names; the entries of the files kept stay. While guard files
+  // are left for a person, it says the guard was removed, so no build puts it back.
   if (rulesRecord) {
     const kept = Object.fromEntries(Object.entries(recorded).filter(([rel]) => existsSync(join(cwd, rel))));
-    if (Object.keys(kept).length === 0) {
+    if (Object.keys(kept).length === 0 && guardFilesIn(cwd).length === 0) {
       rmSync(join(cwd, RULES_RECORD), { force: true });
       result.removed.push(RULES_RECORD);
-    } else writeRulesRecord(cwd, kept);
+    } else writeRulesRecord(cwd, kept, 'removed');
+  } else if (guardFilesIn(cwd).length > 0) recordGuard(cwd, 'removed');
+  // A workspace package has a record of its own.
+  for (const file of files) {
+    if (basename(file) !== RULES_RECORD || file === RULES_RECORD) continue;
+    const dir = join(cwd, dirname(file));
+    let rules: string[] = [];
+    try { rules = Object.keys(readRulesRecord(dir)); } catch { /* nothing it names is known */ }
+    if (guardFilesIn(dir).length > 0 || rules.some((rel) => existsSync(join(dir, rel)))) recordGuard(dir, 'removed');
+    else {
+      rmSync(join(cwd, file), { force: true });
+      result.removed.push(file);
+    }
   }
 
   // A compiled copy of a guard that is gone, left in build output by a build that does not clean it.

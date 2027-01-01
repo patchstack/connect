@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { transformSync } from 'esbuild';
 import ts from 'typescript';
 import { runProtect, runVerify } from '../../src/protect/install/index.js';
+import { removeProtection } from '../../src/protect/install/remove.js';
 import { composeNextMiddleware, composeNextRoute, nextProbesScoped, nextSourceWired, scopeNextProbes, standardNextRouting } from '../../src/protect/install/adapters/next-source.js';
 import { transformProbes } from '../../src/probes/transform.js';
 import { extractInputMap } from '../../src/map/extract.js';
@@ -625,11 +626,15 @@ export declare function screenPatchstackResponse(response: Response | Promise<Re
         expect(read(dir, 'app/a/route.ts')).toBe(left);
         expect(check(dir, 'App Router')).toMatchObject({ ok: true, label: expect.stringContaining('1/1 route files, and 1 static, or that may be, left as they are') });
       }
+      // A static export has no server to guard: nothing is wired, and the removal takes out what was.
       const out = project({ 'next.config.mjs': "export default { output: 'export' };", 'app/a/route.ts': GET }, '^15.0.0');
-      runProtect(out);
-      earlier(out, 'app/a/route.ts', `// A static export.\n${GET}`);
-      runProtect(out);
-      expect(read(out, 'app/a/route.ts')).not.toContain('psProtection');
+      expect(runProtect(out).status).toBe('not-applicable');
+      expect(read(out, 'app/a/route.ts')).toBe(GET);
+      const exported = `// A static export.\n${GET}`;
+      earlier(out, 'app/a/route.ts', exported);
+      expect(read(out, 'app/a/route.ts')).toContain('psProtection');
+      removeProtection(out);
+      expect(read(out, 'app/a/route.ts')).toBe(exported);
       const dir = project({ 'next.config.mjs': 'export default { cacheComponents: false };', 'app/a/route.ts': GET }, '^16.0.0');
       runProtect(dir);
       expect(read(dir, 'app/a/route.ts')).toContain('psProtection');

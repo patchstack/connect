@@ -10,8 +10,9 @@ import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js
 import type { Adapter, VerifyResult, WireOptions, WireResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
+import { followGuard, soundSource, usesName, type GuardImport } from '../sound-source.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
-import { matchesGuardTemplate } from '../template-match.js';
+import { matchesGuardTemplate, usesConnect } from '../template-match.js';
 import { installTemplate } from '../template-upgrade.js';
 import { readWorkerMain } from './tanstack.js';
 
@@ -85,6 +86,19 @@ function block(file: string): string {
   ].join('\n');
 }
 
+const guardImport = (file: string): GuardImport => ({ names: ['protectFetch'], specifier: guardSpecifier(file), guard: /patchstack\/guard$/ });
+
+/** The entry without the half of the wiring a rewrite or a merge kept, so all of it goes in again: the block, or the call alone. */
+function withoutHalf(ts: Compiler, file: string, source: string): string {
+  const managed = block(file);
+  const tree = parsedSource(ts, file, source);
+  const call = tree ? exportAssignment(ts, tree)?.expression : undefined;
+  if (!tree || !call) return source;
+  const called = ts.isCallExpression(call) && call.expression.getText(tree) === WRAPPER && call.arguments.length === 1;
+  if (source.includes(managed)) return called ? source : source.includes(`\n${managed}`) ? source.replace(`\n${managed}`, () => '') : source.replace(`${managed}\n`, () => '');
+  return called && !source.includes(`function ${WRAPPER}`) ? source.slice(0, call.getStart(tree)) + call.arguments[0]!.getText(tree) + source.slice(call.end) : source;
+}
+
 function exportAssignment(ts: Compiler, tree: tsType.SourceFile): tsType.ExportAssignment | null {
   const exports = tree.statements.filter(ts.isExportAssignment);
   return exports.length === 1 && !exports[0]!.isExportEquals ? exports[0]! : null;
@@ -100,7 +114,7 @@ export function wrapWorkerEntry(ts: Compiler, file: string, source: string): str
   let out = source.slice(0, expression.getStart(tree)) + `${WRAPPER}(${expression.getText(tree)})` + source.slice(expression.end);
   const at = tree.statements.filter(ts.isImportDeclaration).at(-1)?.end ?? 0;
   out = out.slice(0, at) + (at === 0 ? '' : '\n') + block(file) + (at === 0 ? '\n' : '') + out.slice(at);
-  return parsedSource(ts, file, out) ? out : null;
+  return soundSource(ts, file, out, source) ? out : null;
 }
 
 /** The entry without what `protect` added; null where it is not exactly that. */
@@ -170,8 +184,10 @@ function wire(cwd: string, opts: WireOptions): WireResult {
     return { ok: false, changed: [] };
   }
   const previous = own !== null ? read(join(cwd, own)) : null;
-  const wired = previous !== null && (previous === CREATED_SOURCE || unwrapWorkerEntry(ts, file, previous) !== null);
-  const next = previous === null ? CREATED_SOURCE : wired ? previous : wrapWorkerEntry(ts, file, previous);
+  // Moved to another folder, an entry keeps an import that names the guard from the old one.
+  const kept = previous === null ? null : followGuard(ts, cwd, file, previous, guardImport(file));
+  const wired = kept !== null && (kept === CREATED_SOURCE || unwrapWorkerEntry(ts, file, kept) !== null);
+  const next = kept === null ? CREATED_SOURCE : wired ? kept : wrapWorkerEntry(ts, file, withoutHalf(ts, file, kept));
   if (next === null) {
     log(`vinext: ${file} has no \`export default\` this can wrap, or already uses protectFetch; wrap its Fetch handler with \`protectFetch\` from patchstack/guard.ts by hand.`);
     return { ok: false, changed: [] };
@@ -205,6 +221,13 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   return { ok: true, changed: [...new Set(changed)] };
 }
 
+/** Whether the app's own entry passes requests to the guard in a shape of its own, and what it uses of ours is all there. */
+function byHand(ts: Compiler | null, cwd: string, file: string, source: string): boolean {
+  const tree = ts && soundSource(ts, file, source);
+  return !!ts && !!tree && usesName(ts, tree, 'protectFetch')
+    && followGuard(ts, cwd, file, source, guardImport(file)) === source && withoutHalf(ts, file, source) === source;
+}
+
 function verify(cwd: string): VerifyResult {
   const ts = sourceCompiler(cwd);
   const main = ts && workerMain(cwd, ts);
@@ -212,8 +235,9 @@ function verify(cwd: string): VerifyResult {
   const source = file && existsSync(join(cwd, file)) ? read(join(cwd, file)) : null;
   const entry = !!ts && !!file && source !== null && (source === CREATED_SOURCE || unwrapWorkerEntry(ts, file, source) !== null);
   const checks = [
-    { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)), hint: 'run `patchstack-connect protect`' },
-    { label: `the Worker entry passes requests through the guard (${file ?? 'main'})`, ok: entry, hint: main ? `run \`patchstack-connect protect\`; the Worker runs \`${main.value}\` (\`main\` in ${main.file})` : 'no Worker `main` found in the Vite or wrangler config' },
+    { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)),
+      ...(usesConnect(join(cwd, GUARD)) && existsSync(join(cwd, RULES)) ? { repair: 'leave' as const } : {}), hint: 'run `patchstack-connect protect`' },
+    { label: `the Worker entry passes requests through the guard (${file ?? 'main'})`, ok: entry, ...(source !== null && byHand(ts, cwd, file!, source) ? { repair: 'leave' as const } : {}), hint: main ? `run \`patchstack-connect protect\`; the Worker runs \`${main.value}\` (\`main\` in ${main.file})` : 'no Worker `main` found in the Vite or wrangler config' },
   ];
   return { wired: checks.every((c) => c.ok), checks };
 }

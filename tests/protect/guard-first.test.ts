@@ -349,6 +349,7 @@ describe('an entry wired with the guard below other imports', () => {
 
     expect(wire(expressAdapter, cwd).ok).toBe(true);
     expect(readFileSync(join(cwd, 'server.js'), 'utf8')).toBe(shared);
+    expect(expressAdapter.verify(cwd).wired).toBe(true);
   });
 });
 

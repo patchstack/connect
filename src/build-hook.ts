@@ -52,6 +52,28 @@ export function isPreBundleBuildHook(env: NodeJS.ProcessEnv = process.env, cwd =
 }
 
 /**
+ * Whether this step is the one that checks the guard (see protect/install/repair.ts) in the running install
+ * or build script, so a script with several of Connect's steps checks it once: the scan, which comes ahead of
+ * the bundler, else the first `probes` step. A direct run never does: it was not asked to change a file.
+ */
+export function checksGuard(command: string, action: string | undefined, env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): boolean {
+  const trigger = reportTrigger(env);
+  if (trigger === 'other' || env.npm_lifecycle_event === 'postbuild') return false;
+  if (command === 'scan') return true;
+  if (command !== 'probes' || (action !== 'restore' && action !== 'instrument')) return false;
+  let scripts: Record<string, unknown> = {};
+  try {
+    scripts = (JSON.parse(readFileSync(join(cwd, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> }).scripts ?? {};
+  } catch { /* the check itself copes without */ }
+  const event = trigger === 'install' ? env.npm_lifecycle_event ?? 'postinstall' : 'build';
+  // pnpm and Yarn 2 and later run no `prebuild`.
+  const before = event === 'build' && /^(?:npm|bun|yarn\/1)\b/.test(env.npm_config_user_agent ?? '') ? scripts.prebuild : undefined;
+  const text = [before, scripts[event]].filter((script) => typeof script === 'string').join(' && ');
+  if (/\bpatchstack-connect scan\b/.test(text)) return false;
+  return action === 'restore' || !/\bprobes restore\b/.test(text);
+}
+
+/**
  * The name of the hosted builder whose publish this copy is, when it holds no key because that is how
  * the builder publishes, or null.
  *

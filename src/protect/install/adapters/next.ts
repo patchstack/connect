@@ -6,7 +6,11 @@ import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRouteKeptWired, nextRouteStatic, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, unwrapStaticNextRoute, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER, type StaticByDefault } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
+import { mendGuardImport, soundSource } from '../sound-source.js';
+import { stripComments } from '../source-scope.js';
+import { parsedSource } from '../syntax.js';
 import { recordRulesFile } from '../rules-record.js';
+import { buildsWithoutServer } from '../../../architecture.js';
 
 function middlewareInfo(cwd: string) {
   const candidates = entryFiles(cwd);
@@ -113,6 +117,11 @@ function importedRoutes(cwd: string, files: string[]): Set<string> {
   return found;
 }
 
+/** The route handlers that carry our wrapper: it reads the request, which a static export refuses. */
+export function wiredNextRoutes(cwd: string): string[] {
+  return nextRouteFiles(cwd).filter((file) => read(join(cwd, file)).includes(ROUTE_MARKER));
+}
+
 /**
  * What the Next.js config says about routing, read without running it. `custom`: it names an option that
  * changes the paths middleware sees (URL-normalization overrides and custom routing need framework-specific
@@ -143,10 +152,43 @@ const routingReview = (file: string) =>
 
 function sharedGuardPresent(file: string): boolean {
   if (!existsSync(file)) return false;
-  const source = read(file);
+  const source = stripComments(read(file));
   return source.includes('export async function getPatchstackProtection')
     && source.includes('export async function screenPatchstackResponse')
     && source.includes('import { createProtection } from "@patchstack/connect/protect"');
+}
+
+/** The source with the generated import made whole (see `mendGuardImport`), where the helper has every name it uses. */
+function mended(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>, file: string, source: string, guard: string): string {
+  const out = mendGuardImport(ts, cwd, file, source, { names: GUARD_EXPORTS, specifier: importFrom(file, guard), guard: /patchstack\.next(?:\.js)?$/ });
+  const helper = existsSync(join(cwd, guard)) ? read(join(cwd, guard)) : null;
+  const added = GUARD_EXPORTS.filter((name) => out.split(name).length > source.split(name).length);
+  return added.every((name) => helper === null || new RegExp(`export (?:async )?function ${name}\\b`).test(helper)) ? out : source;
+}
+const GUARD_EXPORTS = ['getPatchstackProtection', 'screenPatchstackRequest', 'screenPatchstackResponse', 'forwardPatchstackScreened'];
+
+/** Whether only some of the wiring is left in a file: an import nothing uses or that finds nothing, or a use without the import. */
+function halfWired(cwd: string, ts: NonNullable<ReturnType<typeof nextCompiler>>, file: string, source: string, guard: string): boolean {
+  return GUARD_EXPORTS.some((name) => source.includes(name))
+    && (soundSource(ts, file, source) === null || mended(cwd, ts, file, source, guard) !== source);
+}
+
+/** Whether the middleware `protect` writes as a whole file still screens every request: read from its code, not its comments. */
+function generatedMiddleware(ts: ReturnType<typeof nextCompiler>, file: string, source: string): boolean {
+  const tree = ts && parsedSource(ts, file, source);
+  if (!ts || !tree) {
+    const code = stripComments(source);
+    return ['await protection.fetchGuard()(request)', 'if (blocked) return blocked', 'matcher: "/:path*"'].every((part) => code.includes(part));
+  }
+  const found = new Set<string>();
+  const visit = (node: import('typescript').Node): void => {
+    if (ts.isAwaitExpression(node) && node.getText(tree) === 'await protection.fetchGuard()(request)') found.add('screens');
+    if (ts.isIfStatement(node) && /^if \(blocked\) return blocked\b/.test(node.getText(tree))) found.add('refuses');
+    if (ts.isPropertyAssignment(node) && node.name.getText(tree) === 'matcher' && ts.isStringLiteral(node.initializer) && node.initializer.text === '/:path*') found.add('matches');
+    ts.forEachChild(node, visit);
+  };
+  visit(tree);
+  return found.size === 3;
 }
 
 function hasScreenedMarker(source: string): boolean {
@@ -188,7 +230,8 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   // one keeps its exports, and new wiring then screens in both middleware and route handlers, as before.
   if (existsSync(guardPath) && !guardConflict && mw.guard.endsWith('.ts') && installTemplate(cwd, mw.guard, 'next-guard.ts')) changed.push(mw.guard);
   const marked = !existsSync(guardPath) || hasScreenedMarker(read(guardPath));
-  const existing = mw.exists ? read(join(cwd, mw.relFile)) : '';
+  const written = mw.exists ? read(join(cwd, mw.relFile)) : '';
+  const existing = ts && mw.exists && !guardConflict ? mended(cwd, ts, mw.relFile, written, mw.guard) : written;
   if (!mw.exists) {
     if (/proxy\.[jt]s$/.test(mw.relFile)) {
       const composed = ts && !guardConflict && composeNextMiddleware(ts, mw.relFile, NEXT_PROXY_STUB, importFrom(mw.relFile, mw.guard), marked);
@@ -207,6 +250,10 @@ function wire(cwd: string, opts: WireOptions): WireResult {
       writeProjectFileSync(cwd, join(cwd, mw.relFile), scoped);
       changed.push(mw.relFile);
       log(`${mw.relFile}: the middleware now runs as a probe request`);
+    } else if (existing !== written) {
+      writeProjectFileSync(cwd, join(cwd, mw.relFile), existing);
+      changed.push(mw.relFile);
+      log(`${mw.relFile}: put the guard's import back`);
     } else log(`${mw.relFile} already has a Patchstack guard — left as-is`);
     if (ts && existing.includes(NEXT_MARKER)) ensureGuard();
   } else {
@@ -217,6 +264,8 @@ function wire(cwd: string, opts: WireOptions): WireResult {
       changed.push(mw.relFile);
       log(`composed ${mw.relFile}: request guard first; existing middleware keeps its original matcher scope`);
     } else {
+      // Wired by hand around the helper, which is then all that can be missing.
+      if (ts && !existsSync(guardPath) && /["']\.\/patchstack\.next(?:\.js)?["']/.test(written)) ensureGuard();
       log(`left ${mw.relFile} untouched: middleware/export/matcher shape needs manual integration${ts ? '' : ' (install typescript to enable source-aware composition)'}. Add a guard before application middleware and preserve its routing scope; protect --check reports this gap.`);
     }
   }
@@ -227,10 +276,11 @@ function wire(cwd: string, opts: WireOptions): WireResult {
   const byDefault = staticByDefault(cwd);
   const imported = importedRoutes(cwd, inventory.files);
   for (const file of inventory.files) {
-    const source = read(join(cwd, file));
+    const text = read(join(cwd, file));
+    const source = ts && !guardConflict ? mended(cwd, ts, file, text, mw.guard) : text;
     if (source.includes(ROUTE_MARKER)) {
       if (ts) ensureGuard();
-      const freed = ts && !guardConflict ? unwrapStaticNextRoute(ts, file, source, importFrom(file, mw.guard), marked, byDefault) : null;
+      const freed = ts && !guardConflict && !opts.repair ? unwrapStaticNextRoute(ts, file, source, importFrom(file, mw.guard), marked, byDefault) : null;
       if (freed) {
         writeProjectFileSync(cwd, join(cwd, file), freed);
         changed.push(file);
@@ -242,6 +292,10 @@ function wire(cwd: string, opts: WireOptions): WireResult {
         writeProjectFileSync(cwd, join(cwd, file), scoped);
         changed.push(file);
         log(`${file}: the handler now runs as a probe request`);
+      } else if (source !== text) {
+        writeProjectFileSync(cwd, join(cwd, file), source);
+        changed.push(file);
+        log(`${file}: put the guard's import back`);
       }
       if (ts && nextRouteKeptWired(ts, file, scoped ?? source, byDefault)) {
         log(`${file} keeps its guard, and so runs on every request: if Next.js should serve it as static, add \`export const dynamic = "force-static"\` and run protect again`);
@@ -281,9 +335,8 @@ function verify(cwd: string): VerifyResult {
   const ts = nextCompiler(cwd);
   const source = mw.exists ? read(join(cwd, mw.relFile)) : '';
   const shared = sharedGuardPresent(join(cwd, mw.guard));
-  const legacy = source.includes('#region patchstack-next (')
-    && source.includes('await protection.fetchGuard()(request)') && source.includes('if (blocked) return blocked')
-    && source.includes('matcher: "/:path*"');
+  const legacy = source.includes('#region patchstack-next (') && generatedMiddleware(ts, mw.relFile, source);
+  const code = stripComments(source);
   const routing = ts ? nextRouting(cwd, ts) : null;
   const composed = ts && shared && routing?.kind !== 'custom' && nextSourceWired(ts, mw.relFile, source, importFrom(mw.relFile, mw.guard));
   const present = !!(legacy || composed);
@@ -295,6 +348,8 @@ function verify(cwd: string): VerifyResult {
   const still = ts ? inventory.files.filter(file => !missing.includes(file) && nextRouteStatic(ts, file, read(join(cwd, file)), byDefault)) : [];
   const wrappedStatic = ts && shared ? inventory.files.filter(file => !still.includes(file)
     && unwrapStaticNextRoute(ts, file, read(join(cwd, file)), importFrom(file, mw.guard), hasScreenedMarker(read(join(cwd, mw.guard))), byDefault) !== null) : [];
+  // What is left of the wiring in these is no gap to accept: a handler can fail, or answer unscreened.
+  const partly = ts ? missing.filter(file => halfWired(cwd, ts, file, read(join(cwd, file)), mw.guard)) : [];
   // A wired handler whose body does not run as a probe request only reports a probe rule's match where no
   // Node server seam is around it (an edge route, the middleware).
   const unscoped = ts ? [...(composed ? [mw.relFile] : []), ...inventory.files.filter(file => !missing.includes(file))]
@@ -305,6 +360,8 @@ function verify(cwd: string): VerifyResult {
     wired: present && rulesPresent,
     checks: [
       { label: 'Next middleware request guard has a catch-all matcher', ok: present,
+        ...(mw.exists && (existsSync(join(cwd, mw.guard)) || !/patchstack\.next/.test(code)) && /patchstack\.next|@patchstack\/connect\/protect/.test(code)
+          && !(ts && halfWired(cwd, ts, mw.relFile, source, mw.guard)) ? { repair: 'leave' as const } : {}),
         hint: routing?.kind === 'custom'
           ? `${routing.file} sets ${routing.key}, which changes the paths the middleware sees: wire the guard into ${mw.relFile} by hand for that routing`
           : mw.exists && !source.includes(NEXT_MARKER) && !source.includes('#region patchstack-next (')
@@ -315,10 +372,15 @@ function verify(cwd: string): VerifyResult {
         : []),
       { label: 'fallback rules co-located with the guard', ok: rulesPresent, hint: 'run `patchstack-connect protect`' },
       { label: `App Router request/response wiring: ${inventory.files.length - missing.length - still.length}/${inventory.files.length - still.length} route files${still.length ? `, and ${still.length} static, or that may be, left as they are` : ''}`,
-        ok: missing.length === 0 && !inventory.incomplete, optional: true,
+        ok: missing.length === 0 && !inventory.incomplete, optional: true, repair: 'add',
         hint: `requests are screened by the middleware without it; run protect again after adding routes; manually integrate unsupported handlers: ${missing.join(', ') || 'inventory incomplete'}` },
       ...(wrappedStatic.length > 0 ? [{ label: 'static route handlers are left static', ok: false, optional: true,
         hint: `run \`patchstack-connect protect\` to take the guard off: ${wrappedStatic.join(', ')}` }] : []),
+      ...(partly.length > 0
+        ? [{ label: 'route handlers keep all of the guard they were given', ok: false, optional: true, repair: 'warn' as const,
+          warning: `only part of the guard is left in ${partly.join(', ')}, which can fail or answer unscreened`,
+          hint: `only part of the guard is left in ${partly.join(', ')}: put its import from patchstack.next back, or take out the rest of it, and run \`patchstack-connect protect\`` }]
+        : []),
       { label: 'wired handlers run as probe requests, so a probe rule can block in them', ok: unscoped.length === 0, optional: true,
         hint: `run \`patchstack-connect protect\` to update: ${unscoped.join(', ')}` },
       { label: 'rendered pages, Server Actions and Pages API response filtering are not verified', ok: true, unverifiable: true,
@@ -330,5 +392,5 @@ function verify(cwd: string): VerifyResult {
 }
 
 export const nextAdapter: Adapter = {
-  name: 'nextjs', label: 'Next.js', detect: cwd => hasDependency(cwd, 'next') && !hasDependency(cwd, 'vinext'), wire, verify,
+  name: 'nextjs', label: 'Next.js', detect: cwd => hasDependency(cwd, 'next') && !hasDependency(cwd, 'vinext') && buildsWithoutServer(cwd, 'nextjs') === null, wire, verify,
 };

@@ -9,6 +9,7 @@
 import { existsSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { log, read } from './util.js';
+import { writeProjectFileSync } from '../../safe-file.js';
 import { expandScripts } from './deploy-paths.js';
 
 /** The comment above the RUN line `protect` adds: removal finds the line by it. */
@@ -319,14 +320,14 @@ export function wireDockerfiles(cwd: string, include: string): { changed: string
     }
     if (stage === null || needs !== 'line') {
       if (text !== read0) {
-        writeFileSync(join(cwd, file), text);
+        writeProjectFileSync(cwd, file, text);
         changed.push(file);
       }
       continue;
     }
     const lines = text.split('\n');
     lines.splice(stage.after + 1, 0, DOCKER_MARK, dockerInstrumentLine(include));
-    writeFileSync(join(cwd, file), lines.join('\n'));
+    writeProjectFileSync(cwd, file, lines.join('\n'));
     changed.push(file);
   }
   return { changed, hint: hints.length > 0 ? hints.join('\n') : null };

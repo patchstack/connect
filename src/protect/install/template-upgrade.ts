@@ -97,6 +97,7 @@ const PREVIOUS: Record<string, string | readonly string[]> = {
     'e2beb775a8bbbac1d5523018910d43b557c090f7f2c8e6bda782e9dedfd78b65',
     '0669f06d6caded234acc8b3c0abe08dd81bd238d43b3b918505acf007746334f',
     '6ef205eb7bc6bb0a41c468c1017bffe8d3ec50a6066637be274c86cecdfaf122',
+    'ef7e216716852b4ec38efc3ccbf9598176335f1b0e3ec03cac11f2e83e914968',
   ],
   'react-router-guard.server.ts': [
     'c2291e602c71a1cd577c677d5f6d198b03a9724a446c614d1c63958e4fc8aca4',
@@ -129,6 +130,13 @@ const JSON_LOADS: Record<JsonLoad, string> = {
 const plainJsonImport = (source: string) =>
   source.replace(JSON_LOADS.attribute, JSON_IMPORT).replace(JSON_LOADS.require, JSON_IMPORT);
 const normalized = (source: string) => plainJsonImport(source).replace(identity, 'const PS_SITE_UUID = "__PATCHSTACK_SITE_UUID__";');
+
+/** Whether `file` is this template as this or an earlier release wrote it, its site aside. */
+export function writtenFromTemplate(cwd: string, file: string, template: string): boolean {
+  const text = normalized(read(join(cwd, file)));
+  return text === normalized(read(join(templatesDir(), template)))
+    || (PREVIOUS[template] ?? []).includes(createHash('sha256').update(text).digest('hex'));
+}
 
 /** Install a missing helper or upgrade a known unmodified one, retaining its baked site UUID. */
 export function installTemplate(cwd: string, file: string, template: string, jsonLoad: JsonLoad = 'import'): boolean {

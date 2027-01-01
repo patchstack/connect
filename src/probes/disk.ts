@@ -849,8 +849,10 @@ const LOCK_WAIT_MS = 120_000;
  * Take the folder's lock, waiting up to `waitMs` for another run to release it, or say who holds it.
  * Returns the release. A lock left by a run that died (its process is gone) is taken over.
  */
-function lock(root: string, waitMs = 0): () => void {
-  const path = join(root, LOCK_FILE);
+const lock = (root: string, waitMs = 0): (() => void) => lockFolder(root, waitMs, LOCK_FILE);
+
+export function lockFolder(root: string, waitMs: number, name: string): () => void {
+  const path = join(root, name);
   const until = Date.now() + waitMs;
   const pause = new Int32Array(new SharedArrayBuffer(4));
   let fd: number | undefined;
@@ -888,7 +890,13 @@ const EMPTY_LOCK_STALE_MS = 5_000;
 const LOCK_STALE_MS = 10 * 60_000;
 
 /** When this machine started, in milliseconds since the epoch: a process id names a process only until a restart. */
-const bootedAt = (): number => Math.round(Date.now() - uptime() * 1000);
+const bootedAt = (): number => {
+  try {
+    return Math.round(Date.now() - uptime() * 1000);
+  } catch {
+    return 0; // A sandbox that hides it: the same for every run there.
+  }
+};
 /** How far two readings of the boot time of one machine may differ. */
 const BOOT_DRIFT_MS = 60_000;
 

@@ -3,11 +3,13 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js';
 import { constantValue, sourceCompiler, parsedSource, type Compiler } from '../syntax.js';
+import { mendGuardImport, soundSource, usesName } from '../sound-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
 import type { Adapter } from '../types.js';
-import { matchesGuardTemplate } from '../template-match.js';
+import { matchesGuardTemplate, usesConnect } from '../template-match.js';
+import { stripComments } from '../source-scope.js';
 
 const ENTRY = 'src/server.ts';
 const GUARD = 'src/patchstack/guard.ts';
@@ -207,7 +209,7 @@ export function composeTanstackEntry(ts: Compiler, source: string): string | nul
   const patched = source.slice(0, fetch.getStart(tree)) + replacement + source.slice(fetch.end);
   const insertion = tree.statements.filter(ts.isImportDeclaration).at(-1)?.end ?? 0;
   const result = patched.slice(0, insertion) + '\n' + IMPORT + '\n' + patched.slice(insertion);
-  return parsedSource(ts, ENTRY, result) ? result : null;
+  return soundSource(ts, ENTRY, result, source) ? result : null;
 }
 
 /**
@@ -291,7 +293,8 @@ export const tanstackAdapter: Adapter = {
       log(`${ENTRY} creates its own Patchstack protection, so it was left untouched. Setup keeps the rules file it passes current, read-only rules credential included, so it fetches rule updates without a key. To use the managed guard instead, remove that code (the createProtection call and that rules file) and run protect again.`);
       return {ok:false,changed:[]};
     }
-    const next = wiredEntry(ts, previous) ? previous : composeTanstackEntry(ts, previous);
+    const mended = mendGuardImport(ts, cwd, ENTRY, previous, { names: ['protectFetch'], specifier: './patchstack/guard', guard: /patchstack\/guard$/ });
+    const next = wiredEntry(ts, mended) ? mended : composeTanstackEntry(ts, mended);
     if (!next) { log('Custom TanStack server entry left untouched; wrap its final Fetch boundary manually.'); return {ok:false,changed:[]}; }
     const changed: string[] = [];
     ensureProjectDirectorySync(cwd, join(cwd, 'src/patchstack'));
@@ -331,7 +334,11 @@ export const tanstackAdapter: Adapter = {
       : null;
     const wired = !problem && !workerProblem && !!ts && existsSync(join(cwd,ENTRY)) && wiredEntry(ts,read(join(cwd,ENTRY)))
       && matchesGuardTemplate(cwd,GUARD,'fetch-guard.ts') && existsSync(join(cwd,'src/patchstack/rules.json'));
-    return {wired,checks:[{label:'TanStack server Fetch boundary wired',ok:wired,hint:problem ?? workerProblem ?? 'run protect; manually review unsupported custom server entries'},
+    // An entry that passes its requests to the guard, or builds its own protection, in a shape of the app's.
+    const entry = !workerProblem && existsSync(join(cwd,ENTRY)) && existsSync(join(cwd,'src/patchstack/rules.json')) ? stripComments(read(join(cwd,ENTRY))) : '';
+    const tree = ts && entry ? soundSource(ts,ENTRY,entry) : null;
+    const byHand = ownProtection(entry) || (!!ts && !!tree && usesName(ts,tree,'protectFetch') && usesConnect(join(cwd,GUARD)));
+    return {wired,checks:[{label:'TanStack server Fetch boundary wired',ok:wired,...(byHand ? {repair:'leave' as const} : {}),hint:problem ?? workerProblem ?? 'run protect; manually review unsupported custom server entries'},
       {label:'browser-direct services and separately deployed functions are not covered by this entry',ok:true,unverifiable:true,hint:'install protection at each independently exposed backend; retain backend authorization and RLS'}]};
   },
 };

@@ -131,6 +131,7 @@ function bodiesCheck(cwd: string, entryCode: string): VerifyResult['checks'][num
   return {
     label: 'request bodies screened on every route',
     ok: false,
+    repair: 'leave',
     hint:
       `the guard does not see the request bodies of ${named}: ${routes.length === 1 ? 'its handler reads' : 'their handlers read'} the body itself` +
       (advice.length > 0 ? `; ${advice.join('; ')}` : '') +

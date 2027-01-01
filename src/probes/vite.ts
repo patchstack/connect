@@ -92,10 +92,17 @@ interface DevConfig {
   optimizeDeps: { rolldownOptions: { plugins: unknown[] } } | { esbuildOptions: { plugins: unknown[] } };
 }
 
-/** A Vite plugin, which is also a Rollup plugin. Typed structurally: Connect does not depend on either. */
+/**
+ * A Vite plugin, which is also a Rollup plugin, as a config sees it. Its hooks are left out: Connect depends
+ * on neither, and hooks declared here would have to fit the types of every Vite version an app may have.
+ */
 export interface ProbePlugin {
   name: string;
   enforce: 'pre';
+}
+
+/** The hooks the plugin has, with what it reads of each argument. */
+interface ProbePluginHooks extends ProbePlugin {
   config(
     this: { meta?: { rolldownVersion?: string } } | void,
     config: UserConfigLike,
@@ -213,7 +220,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
     return s;
   };
 
-  return {
+  const hooks: ProbePluginHooks = {
     name: 'patchstack:probes',
     enforce: 'pre',
     async config(user, env) {
@@ -327,6 +334,7 @@ export function patchstackProbes(options: ViteProbeOptions = {}): ProbePlugin {
       writeFileSync(path, JSON.stringify(s.manifest()));
     },
   };
+  return hooks;
 }
 
 /**

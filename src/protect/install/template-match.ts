@@ -2,6 +2,29 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parsedSource, sourceCompiler, type Compiler } from './syntax.js';
 import { read, templatesDir } from './util.js';
+import { stripComments } from './source-scope.js';
+
+/** Koa's middleware, which 0.6.5 wrote without a probe request: its guard works, and `protect` upgrades it. */
+const KOA = { now: 'return protection.probeRequest(ctx.req, () => next(), ctx.res);', before: 'return next();' };
+
+/** The lines the last release wrote differently, for a guard that still works as it is: verified, not reported. */
+const LAST_RELEASE: Record<string, { now: string; before: string }[]> = {
+  'generic-guard.ts': [
+    KOA,
+    { now: 'req: { method?: string; url?: string };\n  res: object;', before: 'req: unknown;' },
+    { now: 'headers as Record<string, string>, body: body ?? null }', before: 'headers as Record<string, string>, body }' },
+  ],
+  'generic-guard.js': [KOA],
+  'generic-guard.cjs': [KOA],
+  'nuxt-middleware.ts': [{ now: 'body: body ?? null }', before: 'body: body ?? undefined }' }],
+};
+
+/** The sources a file written from `template` is compared with. */
+export function verifiedSources(template: string): string[] {
+  const current = read(join(templatesDir(), template));
+  const lines = LAST_RELEASE[template];
+  return lines ? [current, lines.reduce((source, { now, before }) => source.replace(now, before), current)] : [current];
+}
 
 /**
  * Unknown executable helper code requires manual integration, not an automatic import.
@@ -14,8 +37,12 @@ export function matchesGuardTemplate(cwd: string, file: string, template: string
   const ts = sourceCompiler(cwd);
   if (!ts) return false;
   const actual = canonical(ts, file, read(join(cwd, file)));
-  const expected = canonical(ts, template, read(join(templatesDir(), template)));
-  return actual !== null && expected !== null && actual === expected;
+  return actual !== null && verifiedSources(template).some((source) => canonical(ts, template, source) === actual);
+}
+
+/** Whether the file still loads Connect's guard: a helper or entry someone edited, not one written over. */
+export function usesConnect(path: string): boolean {
+  return existsSync(path) && stripComments(read(path)).includes('@patchstack/connect/protect');
 }
 
 /** `createProtection` options whose `false` only switches a report off. The templates set `reportManifest: false`

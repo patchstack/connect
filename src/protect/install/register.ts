@@ -7,7 +7,8 @@ import { join, dirname, resolve } from 'node:path';
 import { read, log } from './util.js';
 import { nodeRunsTypeScript } from './node-typescript.js';
 import { nodeLoadsRules } from './json-imports.js';
-import { genericDir, scaffoldGeneric } from './generic.js';
+import { missingRules } from './seam.js';
+import { genericDir, guardIsImported, scaffoldGeneric } from './generic.js';
 import { findAppInstance, importSpecifier, type AppInstance } from './find-app.js';
 import {
   isTopLevelLine,
@@ -21,7 +22,8 @@ import {
 import type { WireOptions, WireResult, VerifyResult } from './types.js';
 import { writeProjectFileSync } from '../../safe-file.js';
 import { parsedSource, sourceCompiler, statementPosition, type Compiler } from './syntax.js';
-import { matchesGuardTemplate } from './template-match.js';
+import { followGuard, soundSource } from './sound-source.js';
+import { matchesGuardTemplate, usesConnect } from './template-match.js';
 import { guardInsertLine, hoistGuardBinding, loadsBeforeGuard } from './guard-first.js';
 import { guardInstallsHooks } from './probes.js';
 import { instrumentedOnDisk } from '../../probes/disk.js';
@@ -227,7 +229,7 @@ function wiringState(
   const anchorIndex = anchor ? maskedLines.reduce((last, _line, index) => anchoredAt(maskedLines, index, anchor) ? index : last, -1) : -1;
 
   return {
-    importAtTopLevel: importIndex !== -1 && isTopLevelLine(code, importIndex),
+    importAtTopLevel: (importIndex !== -1 && isTopLevelLine(code, importIndex)) || importsGuard(source, spec.importName, fileRel, guard),
     callInAppScope: callIndex !== -1 && (spec.callInside
       ? appIndex !== -1 && (callIndex === appIndex + 1 || inSameBlockAfter(code, appIndex + 1, callIndex))
       : inSameBlockAfter(code, appIndex, callIndex)),
@@ -235,6 +237,26 @@ function wiringState(
     callIndex,
     appIndex,
   };
+}
+
+/** Whether a top-level statement binds the guard's name from the guard module, whatever shares its line or splits it over several. */
+function importsGuard(source: string, importName: string, fileRel: string, guard: GuardLocation): boolean {
+  if (!source.includes(importName)) return false;
+  const ts = sourceCompiler(guard.cwd);
+  const tree = ts && parsedSource(ts, fileRel, source);
+  if (!ts || !tree) return false;
+  return tree.statements.some((node) => {
+    if (ts.isImportDeclaration(node)) {
+      const names = node.importClause?.namedBindings;
+      return !node.importClause?.isTypeOnly && !!names && ts.isNamedImports(names)
+        && names.elements.some((element) => !element.isTypeOnly && element.name.text === importName)
+        && ts.isStringLiteral(node.moduleSpecifier) && namesGuardModule(node.moduleSpecifier.text, fileRel, guard);
+    }
+    return ts.isVariableStatement(node) && node.declarationList.declarations.some(({ name, initializer }) =>
+      ts.isObjectBindingPattern(name) && name.elements.some((element) => ts.isIdentifier(element.name) && element.name.text === importName)
+      && !!initializer && ts.isCallExpression(initializer) && initializer.expression.getText(tree) === 'require'
+      && !!initializer.arguments[0] && ts.isStringLiteralLike(initializer.arguments[0]) && namesGuardModule(initializer.arguments[0].text, fileRel, guard));
+  });
 }
 
 /**
@@ -349,6 +371,18 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
     changed.push(entry.relPath);
     log(`${entry.relPath}: the guard's import now names guard.ts, the file Node loads when it runs the TypeScript itself`);
   }
+  const importLine = target.importLine(
+    spec.importName,
+    importSpecifier(entry.relPath, `${dir}/${target.file}`, target.preserveExtension),
+  );
+  // An entry moved to another folder keeps an import that names the guard from the old one.
+  const followed = followGuard(compiler, cwd, entry.relPath, s, { names: [spec.importName], specifier: /["']([^"']+)["']/.exec(importLine)![1]!, guard: /patchstack\/guard(?:\.[cm]?[jt]s)?$/ });
+  if (followed !== s && soundSource(compiler, entry.relPath, followed, s)) {
+    writeProjectFileSync(cwd, p, followed, { encoding: 'utf8' });
+    s = followed;
+    changed.push(entry.relPath);
+    log(`${entry.relPath}: the guard's import now names ${dir}/${target.file} from where the file is`);
+  }
   const state = wiringState(s, spec, entry.appVar, entry.relPath, { cwd, guardDir: dir });
   const isGuard = (specifier: string): boolean => namesGuardModule(specifier, entry.relPath, { cwd, guardDir: dir });
   if (state.importAtTopLevel && state.callInAppScope) {
@@ -404,10 +438,6 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
     source = isolated;
   }
 
-  const importLine = target.importLine(
-    spec.importName,
-    importSpecifier(entry.relPath, `${dir}/${target.file}`, target.preserveExtension),
-  );
   const lines = source.split('\n');
 
   // The guard binding has to land at MODULE scope. A `require()` inside a helper reads the same as one at
@@ -454,8 +484,8 @@ export function wireRegister(cwd: string, opts: WireOptions, spec: RegisterSpec)
   }
 
   const patched = lines.join('\n');
-  if (!parsedSource(compiler, entry.relPath, patched)) {
-    log(`${entry.relPath} would not parse after patching — left untouched; ${spec.manualHint}`);
+  if (!soundSource(compiler, entry.relPath, patched, s)) {
+    log(`${entry.relPath} would not parse after patching, or uses a name this adds — left untouched; ${spec.manualHint}`);
     return { ok: false, changed };
   }
   writeProjectFileSync(cwd, p, patched, { encoding: 'utf8' });
@@ -546,6 +576,13 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     .filter((other) => !serverIsGuarded(cwd, spec, other, dir))
     .map((other) => other.relPath);
 
+  // Wired in another file or by hand, the guard is not for `protect` to add a second time. A file that starts
+  // a server of its own guards that one, not this; one that only creates an app may be mounted here.
+  const guardPath = target ? join(cwd, dir, target.file) : '';
+  const others = new Set((entry?.others ?? []).map((other) => join(cwd, other.relPath)));
+  const importedOutside = (skip: (file: string, source: string) => boolean) => guardIsImported(cwd, guardPath, spec.importName, skip);
+  const byHand = scaffolded && !(state.importAtTopLevel && state.callInAppScope) && importedOutside((file) => others.has(file));
+  const onAnotherApp = byHand && entry !== null && !importedOutside((file, source) => file !== join(cwd, entry.relPath) && spec.appRe.test(source));
   // The guard's load-time hooks add probes only to what runs after them: a package the entry requires or
   // imports above the guard runs without any where no install or build step added them (in an ES module
   // entry, a CommonJS package imported below the guard is compiled after it). Only where the hooks run
@@ -560,14 +597,16 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
     wired: scaffolded && helperVerified && wired && noEarlyRoutes && unguarded.length === 0 && rulesLoad?.ok !== false,
     checks: [
       { label: `${spec.label} guard scaffolded`, ok: scaffolded, hint: 'run `patchstack-connect protect`' },
-      { label: 'guard helper implementation verified', ok: helperVerified, hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
+      { label: 'guard helper implementation verified', ok: helperVerified, ...(scaffolded && usesConnect(guardPath) ? { repair: 'leave' as const } : {}), hint: 'preserved custom helpers require manual review of their exports and request/response screening' },
       ...(rulesLoad ? [rulesLoad] : []),
-      { label: `guard registered on the ${spec.label}`, ok: wired, hint: spec.manualHint },
+      ...(scaffolded ? missingRules(cwd, `${dir}/rules.json`) : []),
+      { label: `guard registered on the ${spec.label}`, ok: wired, ...(onAnotherApp ? { repair: 'warn' as const } : byHand ? { repair: 'leave' as const } : state.importAtTopLevel && state.callInAppScope ? { repair: 'warn' as const } : {}), hint: onAnotherApp ? `${entry.relPath} creates an app without the guard — ${spec.manualHint}` : spec.manualHint },
       ...(entry && entry.others.length > 0
         ? [
             {
               label: 'every server in this project has a guard',
               ok: unguarded.length === 0,
+              repair: 'warn' as const,
               hint:
                 unguarded.length === 0
                   ? 'nothing to do'
@@ -580,6 +619,8 @@ export function verifyRegister(cwd: string, spec: RegisterSpec): VerifyResult {
             {
               label: 'every route registered after the guard',
               ok: noEarlyRoutes,
+              repair: 'warn' as const,
+              warning: `routes registered above the guard in ${entry?.relPath} are not covered`,
               hint: noEarlyRoutes
                 ? 'nothing to do'
                 : earlyRouteAdvice(early, entry ? spec.call(entry.appVar).trim() : ''),

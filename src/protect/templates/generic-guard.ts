@@ -176,7 +176,7 @@ export async function patchstackKoa(ctx: KoaContext, next: () => Promise<unknown
     // HEAD, is screened as POST.
     const method = /^(?:CONNECT|TRACE|TRACK)$/i.test(ctx.method) || (body !== undefined && /^(?:GET|HEAD)$/i.test(ctx.method)) ? "POST" : ctx.method;
     const path = ctx.originalUrl.startsWith("/") ? ctx.originalUrl : ctx.path + ctx.search;
-    const request = new Request("http://localhost" + path, { method, headers: headers as Record<string, string>, body });
+    const request = new Request("http://localhost" + path, { method, headers: headers as Record<string, string>, body: body ?? null });
     blocked = await protection.fetchGuard()(request, ctx.req);
   } catch (err) {
     // A request that cannot be put to the rules is refused rather than passed on unscreened.

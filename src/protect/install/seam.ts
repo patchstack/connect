@@ -11,6 +11,7 @@ import { copyProjectFileSync, ensureProjectDirectorySync } from '../../safe-file
 import { parsedSource, sourceCompiler } from './syntax.js';
 import { installTemplate } from './template-upgrade.js';
 import { recordRulesFile } from './rules-record.js';
+import { usesConnect, verifiedSources } from './template-match.js';
 
 export interface SeamSpec {
   templateName: string; // template copied to the seam target when none exists
@@ -67,18 +68,27 @@ export function verifySeam(cwd: string, spec: SeamSpec): VerifyResult {
   return {
     wired: present && rulesPresent,
     checks: [
-      { label: `${spec.seamLabel} wiring verified`, ok: present, hint: `run \`patchstack-connect protect\`; customized hooks need manual verification (${spec.target})` },
+      { label: `${spec.seamLabel} wiring verified`, ok: present, ...(existing && usesConnect(join(cwd, existing)) ? { repair: 'leave' as const } : {}), hint: `run \`patchstack-connect protect\`; customized hooks need manual verification (${spec.target})` },
       { label: 'rules co-located with the guard', ok: rulesPresent, hint: 'run `patchstack-connect protect`' },
     ],
   };
 }
 
+/** Said only where the rules file a guard starts from is gone; the guard screens without it until it fetches rules. */
+export function missingRules(cwd: string, rules: string): VerifyResult['checks'] {
+  return existsSync(join(cwd, rules)) ? [] : [{ label: `fallback rules beside the guard (${rules})`, ok: false, optional: true, repair: 'add', hint: 'run `patchstack-connect protect`' }];
+}
+
 /** Compare executable hook statements, not comments or strings that merely name a guard. */
 export function templateWiringPresent(cwd: string, file: string, template: string): boolean {
+  return verifiedSources(template).some((source) => wiringPresent(cwd, file, template, source));
+}
+
+function wiringPresent(cwd: string, file: string, template: string, source: string): boolean {
   const ts = sourceCompiler(cwd);
   if (!ts) return false;
   const actual = parsedSource(ts, file, read(join(cwd, file)));
-  const expected = parsedSource(ts, template, read(join(templatesDir(), template)));
+  const expected = parsedSource(ts, template, source);
   if (!actual || !expected) return false;
   const printer = ts.createPrinter({ removeComments: true });
   const emit = (node: import('typescript').Node, tree: import('typescript').SourceFile) => printer.printNode(ts.EmitHint.Unspecified, node, tree);

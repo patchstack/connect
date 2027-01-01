@@ -137,7 +137,9 @@ export class PatchstackProbesWebpackPlugin {
     this.options = options;
   }
 
-  apply(compiler: Compiler): void {
+  /** `given`: the compiler of webpack or Rspack, not typed here, so it fits either's own types. */
+  apply(given: unknown): void {
+    const compiler = given as Compiler;
     const target = this.options.target ?? targetOf(compiler.options.target);
     // With probes off a browser build still takes the originals: files an earlier `probes instrument`
     // changed stay on disk until it runs again.

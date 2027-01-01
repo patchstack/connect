@@ -9,8 +9,9 @@ import { bakeSiteUuid, hasDependency, log, read, templatesDir } from '../util.js
 import type { Adapter, VerifyResult, WireOptions, WireResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
 import { recordRulesFile } from '../rules-record.js';
+import { soundSource, usesName } from '../sound-source.js';
 import { parsedSource, sourceCompiler, type Compiler } from '../syntax.js';
-import { matchesGuardTemplate } from '../template-match.js';
+import { matchesGuardTemplate, usesConnect } from '../template-match.js';
 import { installTemplate } from '../template-upgrade.js';
 
 const GUARD = 'src/patchstack/guard.ts';
@@ -64,16 +65,18 @@ function patchStart(ts: Compiler, file: string, source: string): string | null {
   const property = config.properties.filter((p) => ts.isPropertyAssignment(p) && p.name.getText(tree) === 'requestMiddleware');
   if (property.length !== 1 || !ts.isPropertyAssignment(property[0]!) || !ts.isArrayLiteralExpression(property[0].initializer)) return null;
   const list = property[0].initializer;
-  if (list.elements.some((e) => e.getText(tree) === 'patchstackGuard')) return source.includes('// #region patchstack-guard') ? source : null;
+  const listed = list.elements.some((e) => e.getText(tree) === 'patchstackGuard');
+  const managed = source.includes('// #region patchstack-guard');
+  if (listed && managed) return soundSource(ts, file, source) ? source : null;
   // After the app's error capture, which goes first so it sees what the others throw.
   const first = list.elements[0];
   const at = first && /^errorCapture/i.test(first.getText(tree)) ? first.end : list.getStart(tree) + 1;
   const insert = first && at === first.end ? ', patchstackGuard' : list.elements.length > 0 ? 'patchstackGuard, ' : 'patchstackGuard';
   const statement = declaration!.parent.parent;
   const before = statement.getStart(tree);
-  let out = source.slice(0, at) + insert + source.slice(at);
-  out = out.slice(0, before) + BLOCK + '\n\n' + out.slice(before);
-  return parsedSource(ts, file, out) ? out : null;
+  let out = listed ? source : source.slice(0, at) + insert + source.slice(at);
+  if (!managed) out = out.slice(0, before) + BLOCK + '\n\n' + out.slice(before);
+  return soundSource(ts, file, out, source) ? out : null;
 }
 
 function wire(cwd: string, opts: WireOptions): WireResult {
@@ -110,10 +113,12 @@ function verify(cwd: string): VerifyResult {
   const ts = sourceCompiler(cwd);
   const file = startFile(cwd);
   const source = file ? read(join(cwd, file)) : '';
+  const tree = ts && file ? soundSource(ts, file, source) : null;
   const registered = !!ts && !!file && source.includes('// #region patchstack-guard') && patchStart(ts, file, source) === source;
   const checks = [
-    { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)), hint: 'run `patchstack-connect protect`' },
-    { label: `request middleware registered in ${file ?? 'src/start.js'}`, ok: registered, hint: `run \`patchstack-connect protect\` to add it to ${file ?? 'src/start.js'}` },
+    { label: 'guard scaffolded and unchanged', ok: matchesGuardTemplate(cwd, GUARD, 'fetch-guard.ts') && existsSync(join(cwd, RULES)),
+      ...(usesConnect(join(cwd, GUARD)) && existsSync(join(cwd, RULES)) ? { repair: 'leave' as const } : {}), hint: 'run `patchstack-connect protect`' },
+    { label: `request middleware registered in ${file ?? 'src/start.js'}`, ok: registered, ...(!!ts && !!tree && usesName(ts, tree, 'patchstackGuard') ? { repair: 'leave' as const } : {}), hint: `run \`patchstack-connect protect\` to add it to ${file ?? 'src/start.js'}` },
   ];
   return { wired: checks.every((c) => c.ok), checks };
 }

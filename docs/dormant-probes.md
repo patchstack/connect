@@ -555,6 +555,7 @@ packets), which belongs to no request: rules there need `scope: "caller"` (below
 ### Without a guard: probes that start themselves
 
 An application can lose its guard: the server file is written again without it, or it was never connected.
+Installs and builds put back a guard `protect` connected, where they can; elsewhere the application runs without one.
 Its probe rules then start themselves. Each file `probes instrument` writes, and each chunk of a Node
 server bundle a build plugin writes, carries a short snippet after the registry stub. The first one to
 load listens on two of Node's diagnostics channels (`net.server.socket`, `http.server.request.start`), and
