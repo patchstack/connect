@@ -387,21 +387,23 @@ describe('probe rules delivered with the rule bundle', () => {
       expect(events.filter((e) => e.outsideRequest)).toEqual([]);
       expect(probeStatus()!.stats).toMatchObject({ blocked: 4, notBlockedOutsideRequest: 0 });
 
-      // An application listener of its own may end the process on any unhandled rejection: there a block
-      // in the unawaited promise chain only reports. The body parser's block is synchronous and still 403.
-      const own = () => {};
+      // An application listener of its own may end the process on any unhandled rejection, or report it as
+      // error trackers do by default: it never sees a block, which is answered 403 all the same.
+      const seen: unknown[] = [];
+      const own = (error: unknown) => seen.push(error);
       process.on('unhandledRejection', own);
       const server = http.createServer(routes(protection.express()));
       await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
       const { port } = server.address() as any;
       try {
-        expect(await send(port, '/async?q=too-long')).toEqual({ status: 200, text: 'async too-long' });
+        expect((await send(port, '/async?q=too-long')).status).toBe(403);
         expect((await send(port, '/body', 'too long')).status).toBe(403);
       } finally {
         await new Promise((r) => server.close(r));
         process.removeListener('unhandledRejection', own);
       }
-      expect(probeStatus()!.stats).toMatchObject({ blocked: 5, notBlockedOutsideRequest: 1 });
+      expect(probeStatus()!.stats).toMatchObject({ blocked: 6, notBlockedOutsideRequest: 0 });
+      expect(seen).toEqual([]);
     } finally {
       for (const listener of runners) process.on('unhandledRejection', listener as never);
       await protection.stop();

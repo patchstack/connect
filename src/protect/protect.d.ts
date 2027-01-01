@@ -686,7 +686,10 @@ export interface ProbeEvent {
   patchError?: string;
   /** The check ran out of budget or met text past its size cap: neither a pass nor a violation. Never blocks. */
   inconclusive?: true;
-  /** A blocking rule matched outside a request, where a throw would reach no handler, so it only reported. */
+  /**
+   * A blocking rule matched where a throw would reach no handler, so it only reported: outside a request, or,
+   * with `request` set, in a callback the request's own code started.
+   */
   outsideRequest?: true;
   /** A `configuration` rule matched: the application passed an unsafe setting to the target. Never blocks. */
   unsafeConfiguration?: true;
@@ -726,7 +729,7 @@ export interface ProbeStatus {
   /** Files whose keys collided; their probes stay off. */
   conflicts: number;
   rules: Array<{ id: string; class?: string; advisory?: string; action: string; mode: string; phase: string; probes: number }>;
-  stats: { hits: number; violations: number; blocked: number; inconclusive: number; notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number; /** Calls a paused rule (one whose checks used too much CPU) did not check. */ paused: number };
+  stats: { hits: number; violations: number; blocked: number; inconclusive: number; /** Blocking matches that only reported, as a throw there would reach no handler (see `outsideRequest`). */ notBlockedOutsideRequest: number; /** Blocks whose error nothing handled, kept from ending the process. */ contained: number; /** Matches of `configuration` rules. */ unsafeConfiguration: number; /** Calls a patch rule changed. */ patched: number; /** Patches that could not be applied, so the call ran unchanged. */ patchFailed: number; /** Calls a paused rule (one whose checks used too much CPU) did not check. */ paused: number };
 }
 
 export interface ProbeActivateOptions {
