@@ -338,7 +338,7 @@ index 07a61a6..6f74457 100644
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
 +    // answers 403.
 +    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
-@@ -93,0 +108,65 @@ function patchstackMiddleware(req, res, next) {
+@@ -93,0 +108,66 @@ function patchstackMiddleware(req, res, next) {
 +  screenNode(req, res, next, { screenResponses: true });
 +}
 +
@@ -400,14 +400,15 @@ index 07a61a6..6f74457 100644
 +
 +    return;
 +  }
-+  return next();
++  // The rest of the request runs as a probe request: a probe rule that blocks inside it answers 403.
++  return protection.probeRequest(ctx.req, () => next(), ctx.res);
 +}
 +
 +function screenNode(req, res, next, nodeOptions) {
-@@ -111 +190 @@ function patchstackMiddleware(req, res, next) {
+@@ -111 +191 @@ function patchstackMiddleware(req, res, next) {
 -      (active) => active.node({ screenResponses: true })(req, res, carryOn),
 +      (active) => active.node(nodeOptions)(req, res, carryOn),
-@@ -137 +216 @@ function patchstackMiddleware(req, res, next) {
+@@ -137 +217 @@ function patchstackMiddleware(req, res, next) {
 -module.exports = { getProtection, protectFetch, patchstackMiddleware };
 +module.exports = { getProtection, protectFetch, patchstackMiddleware, patchstackHeadersMiddleware, patchstackKoa };
 diff --git a/src/protect/templates/generic-guard.js b/src/protect/templates/generic-guard.js
@@ -454,7 +455,7 @@ index 175d516..69c0fa2 100644
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
 +    // answers 403.
 +    return active.screenResponse(await active.probeRequest(request, () => handler(request, ...rest)), request);
-@@ -95,0 +117,65 @@ export function patchstackMiddleware(req, res, next) {
+@@ -95,0 +117,66 @@ export function patchstackMiddleware(req, res, next) {
 +  screenNode(req, res, next, { screenResponses: true });
 +}
 +
@@ -516,11 +517,12 @@ index 175d516..69c0fa2 100644
 +
 +    return;
 +  }
-+  return next();
++  // The rest of the request runs as a probe request: a probe rule that blocks inside it answers 403.
++  return protection.probeRequest(ctx.req, () => next(), ctx.res);
 +}
 +
 +function screenNode(req, res, next, nodeOptions) {
-@@ -113 +199 @@ export function patchstackMiddleware(req, res, next) {
+@@ -113 +200 @@ export function patchstackMiddleware(req, res, next) {
 -      (active) => active.node({ screenResponses: true })(req, res, carryOn),
 +      (active) => active.node(nodeOptions)(req, res, carryOn),
 diff --git a/src/protect/templates/generic-guard.ts b/src/protect/templates/generic-guard.ts
@@ -570,7 +572,7 @@ index ed50fff..dd9fbc3 100644
 +    // The handler runs as a probe request: a probe rule that blocks inside it, before or after an await,
 +    // answers 403.
 +    return protection.screenResponse(await protection.probeRequest(request, () => handler(request, ...rest)) as Response, request);
-@@ -100,0 +117,82 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
+@@ -100,0 +117,84 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
 +  screenNode(req, res, next, { screenResponses: true });
 +}
 +
@@ -592,7 +594,8 @@ index ed50fff..dd9fbc3 100644
 +  request: { rawBody?: unknown; body?: unknown };
 +  path: string;
 +  search: string;
-+  req: unknown;
++  req: { method?: string; url?: string };
++  res: object;
 +  status: number;
 +  type: string;
 +  body: unknown;
@@ -649,11 +652,12 @@ index ed50fff..dd9fbc3 100644
 +
 +    return;
 +  }
-+  return next();
++  // The rest of the request runs as a probe request: a probe rule that blocks inside it answers 403.
++  return protection.probeRequest(ctx.req, () => next(), ctx.res);
 +}
 +
 +function screenNode(req: unknown, res: unknown, next: (err?: unknown) => void, nodeOptions: { screenResponses: boolean; inspectBody?: boolean }) {
-@@ -118 +216 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
+@@ -118 +218 @@ export function patchstackMiddleware(req: unknown, res: unknown, next: (err?: un
 -      (protection) => (protection.node({ screenResponses: true }) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
 +      (protection) => (protection.node(nodeOptions) as (a: unknown, b: unknown, c: (e?: unknown) => void) => void)(req, res, carryOn),
 diff --git a/src/protect/templates/guard.ts b/src/protect/templates/guard.ts

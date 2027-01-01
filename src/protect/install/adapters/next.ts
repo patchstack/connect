@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { bakeSiteUuid, hasDependency, read, log, templatesDir } from '../util.js';
 import type { Adapter, WireOptions, WireResult, VerifyResult } from '../types.js';
 import { copyProjectFileSync, ensureProjectDirectorySync, writeProjectFileSync } from '../../../safe-file.js';
-import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRouteStatic, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, unwrapStaticNextRoute, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER } from './next-source.js';
+import { composeNextMiddleware, composeNextRoute, nextCompiler, nextProbesScoped, nextRouteKeptWired, nextRouteStatic, nextRoutingKey, nextSourceWired, scopeNextProbes, standardNextRouting, unwrapStaticNextRoute, NEXT_MARKER, NEXT_PROXY_STUB, ROUTE_MARKER, type StaticByDefault } from './next-source.js';
 import { installTemplate } from '../template-upgrade.js';
 import { recordRulesFile } from '../rules-record.js';
 
@@ -82,13 +82,11 @@ export function nextRouteFiles(cwd: string): string[] {
   return routes(cwd).files.map((file) => file.split(sep).join('/'));
 }
 
-/** Whether a GET that reads nothing of the request is static: before Next.js 15, and with Cache Components. */
-function staticByDefault(cwd: string): boolean {
-  if ((nextMajor(cwd) ?? 0) < 15) return true;
-  return ['js', 'mjs', 'ts', 'cjs'].some((ext) => {
-    const file = join(cwd, `next.config.${ext}`);
-    return existsSync(file) && /\b(?:cacheComponents|dynamicIO)\b(?!["']?\s*:\s*false)/.test(read(file));
-  });
+/** Whether a GET that reads nothing of the request is static: before Next.js 15, with Cache Components, and in a static export. */
+function staticByDefault(cwd: string): StaticByDefault {
+  const configs = ['js', 'mjs', 'ts', 'cjs'].map((ext) => join(cwd, `next.config.${ext}`)).filter((file) => existsSync(file)).map((file) => read(file));
+  if (configs.some((text) => /\boutput\b["']?\s*:\s*["'`]export["'`]/.test(text))) return 'export';
+  return (nextMajor(cwd) ?? 0) < 15 || configs.some((text) => /\b(?:cacheComponents|dynamicIO)\b(?!["']?\s*:\s*false)/.test(text));
 }
 
 /** The route files that other source of the app imports (a test, a helper), read by their import paths alone. */
@@ -245,17 +243,24 @@ function wire(cwd: string, opts: WireOptions): WireResult {
         changed.push(file);
         log(`${file}: the handler now runs as a probe request`);
       }
+      if (ts && nextRouteKeptWired(ts, file, scoped ?? source, byDefault)) {
+        log(`${file} keeps its guard, and so runs on every request: if Next.js should serve it as static, add \`export const dynamic = "force-static"\` and run protect again`);
+      }
       continue;
     }
     const composed = ts && !guardConflict && /\.(?:ts|js)$/.test(file)
       && composeNextRoute(ts, file, source, importFrom(file, mw.guard), marked, { staticByDefault: byDefault, imported: imported.has(file) });
-    if (ts && !composed && nextRouteStatic(ts, file, source, byDefault)) {
-      log(`left ${file} as it is: Next.js serves it as static, which reading the request would end; the middleware screens its requests`);
+    const still = ts && !composed ? nextRouteStatic(ts, file, source, byDefault) : null;
+    if (still) {
+      log(still === 'declared'
+        ? `left ${file} as it is: Next.js serves it as static, which reading the request would end; the middleware screens its requests`
+        : `left ${file} as it is: it may be static, which reading the request would end; the middleware screens its requests. If it runs on every request (something it calls reads cookies or headers), add \`export const dynamic = "force-dynamic"\` and run protect again to wire it`);
     } else if (composed) {
       ensureGuard();
       writeProjectFileSync(cwd, join(cwd, file), composed);
       changed.push(file);
-      log(`wired ${file} (request checks + response filtering)`);
+      const uncached = /\bexport const revalidate\s*=\s*[1-9]/.test(source) ? '; it runs on every request, whatever its `revalidate` says' : '';
+      log(`wired ${file} (request checks + response filtering)${uncached}`);
     } else {
       log(`left ${file} untouched: wrap its request and final Response manually; protect --check reports this response-filtering gap.`);
     }
@@ -309,7 +314,7 @@ function verify(cwd: string): VerifyResult {
         ? [{ label: 'Next.js config routing options read', ok: false, optional: true, hint: routingReview(routing.file) }]
         : []),
       { label: 'fallback rules co-located with the guard', ok: rulesPresent, hint: 'run `patchstack-connect protect`' },
-      { label: `App Router request/response wiring: ${inventory.files.length - missing.length - still.length}/${inventory.files.length - still.length} route files${still.length ? `, and ${still.length} static left as they are` : ''}`,
+      { label: `App Router request/response wiring: ${inventory.files.length - missing.length - still.length}/${inventory.files.length - still.length} route files${still.length ? `, and ${still.length} static, or that may be, left as they are` : ''}`,
         ok: missing.length === 0 && !inventory.incomplete, optional: true,
         hint: `requests are screened by the middleware without it; run protect again after adding routes; manually integrate unsupported handlers: ${missing.join(', ') || 'inventory incomplete'}` },
       ...(wrappedStatic.length > 0 ? [{ label: 'static route handlers are left static', ok: false, optional: true,

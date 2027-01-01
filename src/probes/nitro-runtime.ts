@@ -5,6 +5,13 @@
 //
 // Edge-safe: it reaches only the probe runtime, which has no static Node imports.
 import { runInProbeRequest } from '../protect/probes/runtime.js';
+import { startState } from '../protect/probes/start-state.js';
+
+/**
+ * How many requests may be the one that builds the guard: its middleware does, on the first request that
+ * reaches it, which this handler has begun by then. Bounded for an application without one.
+ */
+const EARLY_REQUESTS = 100;
 
 const MARK = Symbol.for('@patchstack/connect.nitroProbeRequests');
 
@@ -29,9 +36,11 @@ export default function patchstackProbeRequests(nitroApp: NitroAppLike): void {
   const app = nitroApp?.h3App;
   const handler = app?.handler;
   if (!app || typeof handler !== 'function' || (handler as unknown as Record<symbol, unknown>)[MARK]) return;
+  let early = EARLY_REQUESTS;
   const wrapped = function (this: unknown, event: H3EventLike) {
     const method = typeof event?.method === 'string' ? event.method : event?.node?.req?.method;
-    return runInProbeRequest({ method: typeof method === 'string' ? method : null, path: pathOf(event), awaited: true }, () => handler.call(this, event));
+    if (early > 0) early = startState().ready ? 0 : early - 1;
+    return runInProbeRequest({ method: typeof method === 'string' ? method : null, path: pathOf(event), awaited: true, early: early > 0 }, () => handler.call(this, event));
   };
   Object.defineProperty(wrapped, MARK, { value: true });
   app.handler = wrapped;

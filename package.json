@@ -117,7 +117,7 @@
   ],
   "preferUnplugged": true,
   "scripts": {
-    "build": "tsup && node scripts/build-edge.mjs && node scripts/copy-protect-templates.mjs",
+    "build": "tsup && node scripts/build-edge.mjs && node scripts/build-starter.mjs && node scripts/copy-protect-templates.mjs",
     "verify:edge": "node scripts/verify-edge-platform.mjs",
     "dev": "tsup --watch",
     "test": "vitest run",

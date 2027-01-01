@@ -45,10 +45,12 @@ import { hostname, uptime } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { packageFileOf } from './build.js';
 import { FRAMEWORK_PACKAGES, NEXT_DEFAULT_EXTERNALS, NEXT_EXTERNAL_TOOLS, fileFilter, patchSiteFilter } from './include.js';
-import { compiler, planProbes, renderPlan, INSTRUMENTED_HEADER } from './transform.js';
+import { compiler, planProbes, renderPlan, INSTRUMENTED_HEADER, type ProbePlan } from './transform.js';
 import { STUB_SOURCE } from '../protect/probes/stub.js';
 import { returnProbesFor } from './advisory-packages.js';
 import { workspacePackageDirs } from '../protect/install/workspaces.js';
+import { starterSource } from './starter.js';
+import { writeWhole } from './write-whole.js';
 import type { AdvisoryList } from './advisory-list.js';
 
 /** The Connect version, defined by the builds and the test runner from package.json. */
@@ -58,6 +60,8 @@ const CONNECT_VERSION = typeof __PATCHSTACK_CONNECT_VERSION__ === 'string' && __
 /** Where the journal and the originals live, inside the `node_modules` folder they describe. */
 export const DISK_JOURNAL_DIR = '.patchstack-probes';
 const JOURNAL_FILE = 'journal.ndjson';
+/** The starter the instrumented files load where no guard runs the probe rules (`starter.ts`); goes with the folder. */
+export const DISK_STARTER_FILE = 'start.cjs';
 /** The settings the files in the journal were instrumented with. */
 const SETTINGS_FILE = 'settings.json';
 /**
@@ -121,6 +125,11 @@ export interface DiskProbeOptions {
    * so a run for one leaves out nothing another needs.
    */
   appDir?: string | readonly string[];
+  /**
+   * The applications whose site and fallback probe rules the starter records (`starter.ts`), where they are
+   * not `appDir`: a build that instruments a copy of its dependencies (Nitro). Default: `appDir`.
+   */
+  starterFor?: readonly string[];
   /** For tests: the packages the app's probe rules target, instead of reading its rules files. */
   rulePackages?: readonly string[];
   /** Report what would change without writing anything. */
@@ -348,7 +357,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
           result.unchanged++;
           continue;
         }
-        const code = renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code;
+        const code = renderOnDisk(root, file, source, plan);
         carries(file, found.rel);
         result.instrumented++;
         result.probes += plan.probes.length;
@@ -365,6 +374,7 @@ export function instrumentOnDisk(dir: string, options: DiskProbeOptions = {}): D
       }
       if (earlier !== null && earlier !== settings && result.already > alreadyBefore) result.settingsChanged = true;
       if (!options.dryRun && existsSync(join(root, DISK_JOURNAL_DIR))) {
+        writeStarter(root, options.starterFor ?? (typeof options.appDir === 'object' ? options.appDir : [options.appDir ?? dirname(root)]));
         writeInventory(root, {
           connect: version,
           packages: Object.fromEntries([...carried.keys()].sort().flatMap((folder) => {
@@ -1008,6 +1018,24 @@ function repairStubs(
   return repaired;
 }
 
+/** A file's code with its probes, the registry stub and the way to the starter beside the journal. */
+function renderOnDisk(root: string, file: string, source: string, plan: ProbePlan): string {
+  const starter = relative(dirname(file), join(root, DISK_JOURNAL_DIR, DISK_STARTER_FILE)).split(sep).join('/');
+  return renderPlan(source, plan, { prelude: 'inline', names: 'inline', starter }).code;
+}
+
+/** Write the starter for `apps`, where it changed. A folder that takes none leaves the probes to a guard. */
+function writeStarter(root: string, apps: readonly string[]): void {
+  try {
+    const at = join(root, DISK_JOURNAL_DIR);
+    const file = join(at, DISK_STARTER_FILE);
+    const source = starterSource(apps, at, '../..');
+    if (source !== null && (!existsSync(file) || readFileSync(file, 'utf8') !== source)) writeWhole(file, source);
+  } catch {
+    // The files are instrumented as they should be.
+  }
+}
+
 /**
  * `file` planned again from its kept original with `settings`: the new code and its probe count,
  * or null where the original is not kept, does not match its hash, or no longer plans.
@@ -1024,7 +1052,7 @@ function planFromOriginal(
     const source = utf8(original);
     const plan = source === null ? null : planProbes(source, { file, ...settings });
     if (!plan || source === null || plan.prefix.startsWith('(unknown)@')) return null;
-    return { code: renderPlan(source, plan, { prelude: 'inline', names: 'inline' }).code, probes: plan.probes.length };
+    return { code: renderOnDisk(root, file, source, plan), probes: plan.probes.length };
   } catch {
     return null;
   }

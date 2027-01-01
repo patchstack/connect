@@ -63,7 +63,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type * as TS from 'typescript';
 import { probeIdPrefix, packageInfo, type PackageInfo } from './package-info.js';
-import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
+import { FLAG_PREFIX, REGISTRY, startSource, STUB_SOURCE } from '../protect/probes/stub.js';
 
 /**
  * The comment every instrumented file carries, once, where its prelude goes. Joined at run time, so that
@@ -72,7 +72,7 @@ import { FLAG_PREFIX, REGISTRY, STUB_SOURCE } from '../protect/probes/stub.js';
 export const INSTRUMENTED_HEADER = ['/*patchstack', 'instrumented*/'].join(':');
 
 /** Bumped whenever the emitted code or the probe naming changes, so caches and keys keyed on it change too. */
-export const TRANSFORM_VERSION = 15;
+export const TRANSFORM_VERSION = 16;
 
 /** Characters of the SHA-256 kept as a function's fingerprint. */
 export const FINGERPRINT_LENGTH = 8;
@@ -256,6 +256,11 @@ export interface RenderOptions {
   names?: 'inline' | 'manifest';
   /** The module a `shared` prelude imports. */
   stubModule?: string;
+  /**
+   * With `prelude: 'inline'`, the path from this file's folder to the starter (`starter.ts`), for a file Node
+   * runs where it stands (`probes instrument`): it then starts the probe rules where no guard runs them.
+   */
+  starter?: string;
   sourceMap?: boolean;
   /** `sources[0]` of the emitted map. Defaults to the file's base name. */
   sourceName?: string;
@@ -531,7 +536,7 @@ export function renderPlan(source: string, plan: ProbePlan, options: RenderOptio
     text: opText(plan, kind, k),
   }));
   // The header goes first at the prelude's place, whether or not there is a prelude.
-  const prelude = preludeText(plan, options.prelude ?? 'register', options.names ?? 'inline', options.stubModule);
+  const prelude = preludeText(plan, options.prelude ?? 'register', options.names ?? 'inline', options.stubModule, options.starter);
   edits.push({ pos: plan.preludeAt, side: 1, seq: -2, text: INSTRUMENTED_HEADER + prelude });
   edits.sort((a, b) => a.pos - b.pos || a.side - b.side || a.seq - b.seq);
 
@@ -683,7 +688,7 @@ export function registrationFlags(plan: ProbePlan): number {
  * The per-module registration: key, probe count, ID prefix, its flags, and —
  * when the names travel inline — the names as a JSON array and the fingerprints as one string.
  */
-function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'manifest', stubModule?: string): string {
+function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'manifest', stubModule?: string, starter?: string): string {
   if (mode === 'none') return '';
   if (mode === 'shared' && stubModule === undefined) throw new Error('a shared prelude needs the stub module');
   const fields = [JSON.stringify(plan.key), String(plan.probes.length), JSON.stringify(plan.prefix), String(registrationFlags(plan))];
@@ -699,7 +704,7 @@ function preludeText(plan: ProbePlan, mode: PreludeMode, names: 'inline' | 'mani
     const name = JSON.stringify(stubModule);
     return `${plan.esm ? `;import ${name};` : `;require(${name});`}${call}`;
   }
-  return mode === 'inline' ? `;${STUB_SOURCE}${call}` : call;
+  return mode === 'inline' ? `;${STUB_SOURCE}${call}${starter === undefined ? '' : startSource(plan.esm ? null : 'cjs', starter)}` : call;
 }
 
 function preludePosition(ts: typeof TS, sf: TS.SourceFile): number {

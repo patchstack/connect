@@ -304,62 +304,85 @@ function segmentConfig(ts: Compiler, sf: tsType.SourceFile, name: string): strin
   return undefined;
 }
 
-/** Whether `fn` reads its first parameter, or any argument in a way that does not name it. */
+/** Whether `fn` reads its request, or any argument in a way that does not name it. The method and `nextUrl.pathname` keep a route static. */
 function readsRequest(ts: Compiler, fn: tsType.FunctionLikeDeclaration): boolean {
   const name = fn.parameters[0]?.name;
   if (!name) return false;
   if (!ts.isIdentifier(name)) return true;
-  const visit = (node: tsType.Node): boolean => (ts.isIdentifier(node) && node.text === name.text) || (ts.forEachChild(node, visit) ?? false);
+  const member = (node: tsType.Node, key: string): node is tsType.PropertyAccessExpression => ts.isPropertyAccessExpression(node) && node.name.text === key;
+  const visit = (node: tsType.Node): boolean => {
+    const object = member(node, 'method') ? node.expression : member(node, 'pathname') && member(node.expression, 'nextUrl') ? node.expression.expression : null;
+    if (object && ts.isIdentifier(object) && object.text === name.text) return false;
+    return (ts.isIdentifier(node) && node.text === name.text) || (ts.forEachChild(node, visit) ?? false);
+  };
   return fn.body !== undefined && visit(fn.body);
 }
+
+/** What makes a GET static that says nothing of it: the Next.js version, or a static export of the whole app. */
+export type StaticByDefault = boolean | 'export';
+/** `declared`: static, as its file or the app says. `maybe`: static unless something it calls reads the request. */
+export type StaticRoute = 'declared' | 'maybe';
 
 /**
  * The route handlers Next.js may answer from a response made at build time or kept since. The guard's
  * wrapper reads the request, which fails such a build or makes the route run on every request, so these stay
- * as they are; the middleware screens their requests. `staticByDefault`: a GET is static unless it reads the
- * request (before Next.js 15, and with Cache Components).
+ * as they are; the middleware screens their requests. Next.js runs a route on every request where the
+ * handler reads the request, or the file has another method, whatever else the file says of it.
  */
-function staticHandlers(ts: Compiler, file: string, sf: tsType.SourceFile, staticByDefault: boolean) {
+function staticHandlers(ts: Compiler, file: string, sf: tsType.SourceFile, byDefault: StaticByDefault): { kind: StaticRoute; found: Set<tsType.Node> } | null {
   const all = handlers(ts, sf, METHODS);
   const dynamic = segmentConfig(ts, sf, 'dynamic');
-  if (dynamic === 'force-dynamic') return new Set<tsType.Node>();
+  if (dynamic === 'force-dynamic') return null;
   // Every method of such a file is given a request without its headers, which cannot be read as one.
-  if (dynamic !== undefined && dynamic !== 'auto') return new Set<tsType.Node>(all);
+  if (dynamic !== undefined && dynamic !== 'auto') return { kind: dynamic === null ? 'maybe' : 'declared', found: new Set<tsType.Node>(all) };
   const gets = handlers(ts, sf, new Set(['GET', 'HEAD']));
+  if (gets.length !== all.length || sf.statements.some(s => ts.isImportDeclaration(s) && ts.isStringLiteral(s.moduleSpecifier) && s.moduleSpecifier.text === 'next/headers')) return null;
+  const found = new Set<tsType.Node>(gets.filter(fn => !readsRequest(ts, fn)));
+  if (found.size === 0) return null;
+  if (byDefault === 'export' || segmentConfig(ts, sf, 'generateStaticParams') !== undefined) return { kind: 'declared', found };
   const revalidate = segmentConfig(ts, sf, 'revalidate');
-  const generated = segmentConfig(ts, sf, 'generateStaticParams') !== undefined;
-  if (generated || (revalidate !== undefined && revalidate !== '0')) return new Set<tsType.Node>(gets);
-  // Next.js runs a route on every request where the file has another method, or the path a parameter.
-  if (!staticByDefault || revalidate === '0' || gets.length !== all.length || /[\\/]\[/.test(file)) return new Set<tsType.Node>();
-  return new Set<tsType.Node>(gets.filter(fn => !readsRequest(ts, fn)));
+  if (revalidate !== undefined) return revalidate === '0' ? null : { kind: 'maybe', found };
+  return byDefault && !/[\\/]\[/.test(file) ? { kind: 'maybe', found } : null;
 }
 
 /** The handlers the guard wraps: all but the static ones nothing has wrapped. */
-function guardedHandlers(ts: Compiler, file: string, sf: tsType.SourceFile, route: boolean, staticByDefault: boolean) {
+function guardedHandlers(ts: Compiler, file: string, sf: tsType.SourceFile, route: boolean, staticByDefault: StaticByDefault) {
   if (!route) return handlers(ts, sf, new Set([/proxy\.[jt]s$/.test(file) ? 'proxy' : 'middleware']));
   const kept = staticHandlers(ts, file, sf, staticByDefault);
-  return handlers(ts, sf, METHODS).filter(fn => !kept.has(fn) || /\bpsProtection\b/.test(fn.getText(sf)));
+  return handlers(ts, sf, METHODS).filter(fn => !kept?.found.has(fn) || /\bpsProtection\b/.test(fn.getText(sf)));
 }
 
-/** Whether every handler of the route file is a static one that is rightly not wrapped. */
-export function nextRouteStatic(ts: Compiler, file: string, source: string, staticByDefault: boolean): boolean {
+/** How every handler of the route file is static, where it rightly has no wrapper; else null. */
+export function nextRouteStatic(ts: Compiler, file: string, source: string, staticByDefault: StaticByDefault): StaticRoute | null {
   const sf = parse(ts, file, source);
-  if (!sf || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return false;
+  if (!sf || sf.statements.some(s => ts.isExportDeclaration(s) || ts.isExportAssignment(s))) return null;
   const count = methodExportCount(ts, sf);
-  return count > 0 && handlers(ts, sf, METHODS).length === count && guardedHandlers(ts, file, sf, true, staticByDefault).length === 0;
+  const whole = count > 0 && handlers(ts, sf, METHODS).length === count && guardedHandlers(ts, file, sf, true, staticByDefault).length === 0;
+  return whole ? staticHandlers(ts, file, sf, staticByDefault)?.kind ?? null : null;
 }
 
-/** The source with the wrapper an earlier version put on a static handler taken off, or null: `source` has none, or one edited since. */
-export function unwrapStaticNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked: boolean, staticByDefault: boolean): string | null {
+/** Whether the route file, wired, may have been static without the wrapper: for its owner to say. */
+export function nextRouteKeptWired(ts: Compiler, file: string, source: string, staticByDefault: StaticByDefault): boolean {
   const plain = unwireNextSource(ts, file, source, true);
   const sf = plain === null ? null : parse(ts, file, plain);
-  if (plain === null || !sf || staticHandlers(ts, file, sf, staticByDefault).size === 0) return null;
+  return sf !== null && staticHandlers(ts, file, sf, staticByDefault)?.kind === 'maybe';
+}
+
+/**
+ * The source with the wrapper an earlier version put on a static handler taken off, or null: `source` has none,
+ * or one edited since. Only where the file or the app says it is static: a handler that calls something that
+ * reads the request looks the same as a static one, and would lose its guard.
+ */
+export function unwrapStaticNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked: boolean, staticByDefault: StaticByDefault): string | null {
+  const plain = unwireNextSource(ts, file, source, true);
+  const sf = plain === null ? null : parse(ts, file, plain);
+  if (plain === null || !sf || staticHandlers(ts, file, sf, staticByDefault)?.kind !== 'declared') return null;
   const next = composeNextRoute(ts, file, plain, guardImport, marked, { staticByDefault }) ?? plain;
   return next === source ? null : next;
 }
 
 /** A handler `protect` wired before its body ran as a probe request, now run as one; null when there is none. */
-export function scopeNextProbes(ts: Compiler, file: string, source: string, guardImport: string, route: boolean, staticByDefault = false): string | null {
+export function scopeNextProbes(ts: Compiler, file: string, source: string, guardImport: string, route: boolean, staticByDefault: StaticByDefault = false): string | null {
   if (!nextSourceWired(ts, file, source, guardImport, route, staticByDefault)) return null;
   const sf = parse(ts, file, source);
   if (!sf) return null;
@@ -376,11 +399,11 @@ export function scopeNextProbes(ts: Compiler, file: string, source: string, guar
 }
 
 /** Whether every handler in the file runs its body as a probe request. */
-export function nextProbesScoped(ts: Compiler, file: string, source: string, route: boolean, staticByDefault = false): boolean {
+export function nextProbesScoped(ts: Compiler, file: string, source: string, route: boolean, staticByDefault: StaticByDefault = false): boolean {
   const sf = parse(ts, file, source);
   if (!sf) return false;
   const found = guardedHandlers(ts, file, sf, route, staticByDefault);
-  return (found.length > 0 || nextRouteStatic(ts, file, source, staticByDefault)) && found.every(fn => probeScoped(ts, sf, fn));
+  return (found.length > 0 || nextRouteStatic(ts, file, source, staticByDefault) !== null) && found.every(fn => probeScoped(ts, sf, fn));
 }
 
 function forward(expr: string, request: string): string {
@@ -494,7 +517,7 @@ function ownResponse(ts: Compiler, sf: tsType.SourceFile): boolean {
  * Keep exported handlers and their input/sink expressions in place for source mapping. `imported`: other
  * source of the app imports this file, so a handler whose signature the wrapper would change is not wired.
  */
-export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true, { staticByDefault = false, imported = false } = {}): string | null {
+export function composeNextRoute(ts: Compiler, file: string, source: string, guardImport: string, marked = true, { staticByDefault = false, imported = false }: { staticByDefault?: StaticByDefault; imported?: boolean } = {}): string | null {
   const sf = parse(ts, file, source);
   if (!sf || /\b(?:psProtection|psBlocked|psRequest|psHandle|getPatchstackProtection|screenPatchstackRequest|screenPatchstackResponse)\b/.test(source)) return null;
   const all = handlers(ts, sf, METHODS);
@@ -544,7 +567,7 @@ export function composeNextRoute(ts: Compiler, file: string, source: string, gua
   return apply(source, edits);
 }
 
-export function nextSourceWired(ts: Compiler, file: string, source: string, guardImport: string, route = false, staticByDefault = false): boolean {
+export function nextSourceWired(ts: Compiler, file: string, source: string, guardImport: string, route = false, staticByDefault: StaticByDefault = false): boolean {
   const sf = parse(ts, file, source);
   if (!sf) return false;
   if (route && nextRouteStatic(ts, file, source, staticByDefault)) return true;

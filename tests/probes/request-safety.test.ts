@@ -237,9 +237,7 @@ describe('a blocking probe rule never stops the process', () => {
   it.each([{}, { LATE: '1' }])('keeps a block nobody awaited from a host listener that ends the process, and only a block %o', async (env) => {
     const { code, result, stderr } = await run('hostListener', undefined, env);
     expect(code, stderr).toBe(0);
-    // Before Node 24 this script, which calls the guard without a server, loses the request at the await: it reports.
-    const status = Number(process.versions.node.split('.')[0]) >= 24 ? 403 : 200;
-    expect(result.body).toEqual([status, status]);
+    expect(result.body).toEqual([403, 403]);
     expect((await run('hostListener', undefined, { ...env, OWN_ERROR: '1' })).code).toBe(77);
   });
 

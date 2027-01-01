@@ -96,6 +96,53 @@ export function ensureRegistry() {
 /** Calls the registry if it is there, for code that runs whether or not the stub could install. */
 const GUARD = `typeof ${REGISTRY}=="object"&&${REGISTRY}&&${REGISTRY}.v===${REGISTRY_VERSION}`;
 
+/** The starter a build plugin writes beside its probe map, and the one `probes instrument` writes. */
+export const STARTER_FILE = 'patchstack-probes-start.cjs';
+export const DISK_STARTER = 'node_modules/.patchstack-probes/start.cjs';
+/** The one Connect ships, with nothing recorded in it. */
+const INSTALLED_STARTER = 'node_modules/@patchstack/connect/dist/probes-start.cjs';
+
+/** Where Next.js output has the plugin's, for its own server files, which load before any chunk of the app. */
+const NEXT_STARTER = `.next/server/chunks/${STARTER_FILE}`;
+
+/**
+ * What follows the stub in code Node runs, so probe rules apply where no guard does (`self-start.js`): the
+ * first instrumented file to load listens on Node's own diagnostics channels for the first connection to a
+ * server that takes requests, or its first request (a file loaded after the connection was made), and loads
+ * the starter then. Until then it opens nothing and calls nothing, so a build, a script or a CLI runs as it
+ * did; not under NODE_ENV=test at all, where each test file can have a global scope of its own.
+ *
+ * `rel` is the starter's path from this file's folder. It is written as a literal beside `__dirname` or
+ * `import.meta.url`, the form a file tracer (nft) reads, so traced output has the file. `locate` null leaves it out: an
+ * ES module on disk may be read by a tool that makes it CommonJS (Jest's transforms), which refuses
+ * `import.meta`. The starter is also looked for once from the working directory and the main script up; one
+ * that knows nothing of this application gives way to the next. Where there is none yet, the next
+ * connection looks again if more code has loaded since.
+ * `map`, the probe map's path from there, is named for the tracer alone: without it no probe has a name.
+ */
+export function startSource(locate, rel, map = null) {
+  if (locate === null) return startWith('');
+  const at = (file) => (locate === 'esm' ? `import.meta.url+${JSON.stringify(`/../${file}`)}` : `__dirname+${JSON.stringify(`/${file}`)}`);
+  return startWith(map === null ? at(rel) : `${at(map)},${at(rel)}`);
+}
+
+/**
+ * `startSource`, given the expression for the starter's path or `file:` URL. Only the first file runs the
+ * function that listens; it stands without parentheses of its own, so the others do not compile it.
+ */
+export function startWith(at) {
+  return `${GUARD}&&(${REGISTRY}.z||function(p){try{p.z=[];var P=globalThis.process,B=P.getBuiltinModule,c=B("node:diagnostics_channel"),w=0,` +
+    'n=["net.server.socket","http.server.request.start"];if(P.env.NODE_ENV=="test"){p.z={push:n.at};return}' +
+    'n.forEach(function(h){c.subscribe(h,f)});' +
+    'function f(m){try{if(!p.z.length)return;var s=m.server||m.socket.server,q=p.z,h=B("node:path"),i,d;if(!s||!(s.listenerCount("request")||s.listenerCount("upgrade")))return;p.z=[];' +
+    `if(!w++)["${DISK_STARTER}","${NEXT_STARTER}","${INSTALLED_STARTER}"].forEach(function(k){for(i=0,d="./";i<8;i++,d+="../")q.push(h.resolve(P.cwd(),d,k),h.resolve(P.argv[1]||"/",d,k),h.resolve(P.env.pm_exec_path||"/",d,k))});` +
+    // The files of one node_modules all point at one starter: each path is tried once.
+    'i={};q.forEach(function(d){if(p.z.push==n.at)return;try{if(d.call)d=d();d=h.resolve(/^file:/.test(d)?B("node:url").fileURLToPath(d):d);if(i[d])return;i[d]=1;' +
+    'if(/start\.cjs$/.test(d)&&B("node:fs").existsSync(d)&&B("node:module").createRequire(d)(d).start()){' +
+    'p.z={push:n.at};n.forEach(function(h){c.unsubscribe(h,f)})}}catch(e){}})}catch(e){}}' +
+    `}catch(e){}}(${REGISTRY}),${REGISTRY}.z&&${REGISTRY}.z.push(function(){${at === '' ? '' : `return ${at}`}}));`;
+}
+
 /**
  * Chunk banner: the stub, then — for a chunk Node loads from disk — where the chunk is, so the runtime can
  * find the probe map written next to the build. `locate` is `'esm'` (`import.meta.url`), `'cjs'`

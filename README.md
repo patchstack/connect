@@ -334,9 +334,12 @@ Supported handlers are directly exported functions or block-bodied arrows, `asyn
 `async` or has a return type and is used elsewhere in its file, is not supported. Nor is one whose
 signature would change while another file of the app imports it. Route files Next.js serves as static stay
 as they are, since reading the request would end that or fail the build: `dynamic` set to `force-static` or
-`error`, a `GET` beside `revalidate` or `generateStaticParams`, and, before Next.js 15 or with
-`cacheComponents`, a `GET` that does not read the request. The middleware screens their requests, and
-running `protect` again takes the wrapper of an earlier version off them. Re-run `protect` after adding routes. Unsupported handlers remain unchanged;
+`error`, and a `GET` alone in its file that reads no more of the request than its method and
+`nextUrl.pathname`, beside `generateStaticParams` or `revalidate`, in a static export, before Next.js 15 or
+with `cacheComponents`. The middleware screens their requests. Where only something the handler calls could tell (a helper that reads cookies), `protect` says the
+route may be static: `export const dynamic = "force-dynamic"` has it wired. Running `protect` again takes the
+wrapper of an earlier version off a file that says it is static (`force-static`, `error`, `generateStaticParams`,
+a static export), and off no other. Re-run `protect` after adding routes. Unsupported handlers remain unchanged;
 `protect --check` lists the gaps (marked `!`) instead of reporting complete route coverage. They do not
 fail the check: the middleware screens every request, and route-level response filtering is the extra
 coverage they miss.
@@ -1374,6 +1377,12 @@ get sites that a patch rule can rewrite parameters and return values at. `edgeAl
 framework, for the smallest bundle. Browser builds are left alone unless a plugin is given `client: true`.
 Rules travel in the bundle field `probes`, separate from the rule contract, and start in
 monitor mode.
+
+On a Node HTTP server, probe rules also work where the guard was never connected or got lost: the instrumented code starts
+them with the server, and a guard takes over wherever one runs. In hosted functions (Vercel, Netlify and others) that
+holds for a Next.js 15.4+ app built with `withPatchstackProbes` only. Request rules still need the guard, so connect it:
+`probes verify` and `protect --check` say when it is missing. Live rules need `PATCHSTACK_API_KEY` where the app
+runs, or the read-only credential `setup` keeps in the guard's rules file.
 
 ```bash
 npx @patchstack/connect probes instrument        # instrument node_modules on disk

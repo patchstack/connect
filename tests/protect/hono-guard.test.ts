@@ -102,13 +102,17 @@ describe('the generic guard on a Hono NodeNext server', () => {
     expect(verified.wired).toBe(true);
   });
 
-  it('replaces a generic guard the previous release wrote unchanged, keeping its site identity', () => {
+  it.each([false, true])('replaces a generic guard a previous release wrote unchanged, keeping its site identity (an older one: %s)', (older) => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const current = readFileSync(new URL('../../src/protect/templates/generic-guard.ts', import.meta.url), 'utf8');
-    const previous = current
+    // As 0.6.5 wrote it: `patchstackKoa` passed the request on as it was.
+    const last = current
+      .replace('  req: { method?: string; url?: string };\n  res: object;\n', '  req: unknown;\n')
+      .replace(/ {2}\/\/ The rest of the request runs as a probe request:[^\n]*\n[^\n]*ctx\.res\);\n/, '  return next();\n');
+    const previous = !older ? last : last
       .replace(/^\/\/ `any` for the arguments after the request:[^\n]*\n\/\/[^\n]*\n/m, '')
       .replace('(request: Request, ...rest: any[]) => unknown>(handler: H): H {', '(request: Request, ...rest: unknown[]) => unknown>(handler: H): H {')
-      // The previous release also read the environment by property access.
+      // That release also read the environment by property access.
       .replace(/process\.env\["(\w+)"\]/g, 'process.env.$1');
     expect(previous).not.toBe(current);
     const dir = mkdtempSync(join(tmpdir(), 'ps-hono-upgrade-'));

@@ -296,6 +296,32 @@ describe('probe rules delivered with the rule bundle', () => {
     await protection.stop();
   });
 
+  it('hand the report of a block in a route to the host, which the 403 does not wait for', async () => {
+    const lib = loadLib();
+    const context = Symbol.for('@vercel/request-context');
+    const kept: Promise<unknown>[] = [];
+    (globalThis as any)[context] = { get: () => ({ waitUntil: (work: Promise<unknown>) => { kept.push(work); } }) };
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/token')) return Response.json({ access_token: 't', expires_in: 3600 });
+      if (!String(url).includes('/detections')) return Response.json({ firewall: [], probes: [probeRule] });
+      await released;
+      return Response.json({});
+    });
+    try {
+      const protection: any = await createProtection({ siteUuid: '11111111-1111-4111-8111-111111111111', pulseAuth: '1-synthetic', mode: 'block', probes: true, cache: false, reportManifest: false, fetchImpl, ruleFetchImpl: fetchImpl, onError: () => {} } as any);
+      const blocked = await protection.probeRequest(new Request('https://app.test/x'), async () => new Response(lib.parse('too long')));
+      expect(blocked.status).toBe(403);
+      expect(kept).toHaveLength(1);
+      release();
+      await Promise.all(kept);
+      await protection.stop();
+    } finally {
+      delete (globalThis as any)[context];
+    }
+  });
+
   it('install the Node server seam with probes on Node, unless told not to', async () => {
     const http = await import('node:http');
     const marked = () => Object.getOwnPropertySymbols(http.Server.prototype.emit).some((s) => s.description === '@patchstack/connect.probeServerSeam');

@@ -224,8 +224,9 @@ body parsing that run before any guard are part of the request too. A block must
   promise, such a block becomes an unhandled rejection, which the runtime takes (below), also where the
   application has `unhandledRejection` listeners of its own. Under `--unhandled-rejections=strict` it is
   thrown only while the runtime's `uncaughtException` listener is the only one, and reported otherwise. A plain Node handler with no guard, which Node does not await either, keeps
-  the seam's request and throws there. Without the seam (`serverSeam: false`), `node()` and Express 4's `express()`
-  report there. A throw there rejects that promise, never stops the process. A timer or
+  the seam's request and throws there. The same holds
+  where a guard's own middleware opens the request: the one that builds the guard, or without the seam
+  (`serverSeam: false`). A throw there rejects that promise, never stops the process. A timer or
   stream callback the request started, an event listener, code still running after the response went
   out, and a promise nobody awaits get a report instead, unless a framework's own dispatch runs in it
   (next point).
@@ -253,7 +254,8 @@ body parsing that run before any guard are part of the request too. A block must
   Node it goes no further: from the first call a rule would block, the runtime wraps `process.emit` and
   takes the `unhandledRejection` event of a block, and only of a block, before any listener sees it. So a
   listener that ends the process, a process manager or an error tracker (Sentry adds one by default) is
-  not told of blocks, however late the promise rejects (`finally { await release() }`). Every other
+  not told of blocks, however late the promise rejects (`finally { await release() }`), also where another
+  library replaces `process.emit` and puts its own copy back (signal-exit, which execa loads). Every other
   rejection reaches the application's listeners or, without any, Node's `--unhandled-rejections` mode, as
   before. `--unhandled-rejections=strict` raises before that event, so under it such a block can stop the
   process: do not combine it with blocking probe rules.
@@ -550,6 +552,71 @@ servers created before it also use, so it can be installed after the server has 
 HTTP/2 servers (`http2.createServer`), and data that arrives on a socket after its upgrade (socket.io
 packets), which belongs to no request: rules there need `scope: "caller"` (below).
 
+### Without a guard: probes that start themselves
+
+An application can lose its guard: the server file is written again without it, or it was never connected.
+Its probe rules then start themselves. Each file `probes instrument` writes, and each chunk of a Node
+server bundle a build plugin writes, carries a short snippet after the registry stub. The first one to
+load listens on two of Node's diagnostics channels (`net.server.socket`, `http.server.request.start`), and
+at the first connection to an HTTP server of the process it loads the *starter*: one self-contained file,
+`node_modules/.patchstack-probes/start.cjs`, or `patchstack-probes-start.cjs` beside the probe map of a
+bundle. Until then nothing is opened, fetched, timed or logged, so a script, a CLI or a build runs as before.
+
+The starter builds what a guard builds, for the probe rules alone: the same fetch and refresh, mode
+(`PATCHSTACK_MODE=dry-run`), `probes_off` and reports. The first requests wait for the first rules, as they do behind
+a guard (5 seconds at most), and one whose client left meanwhile is dropped; a block answers 403. **Request rules do not apply**: they need the guard. The app's log
+says `probe rules started without a guard of this version`, the coverage header carries `start=self`, and `probes verify`
+and `protect --check` say it too.
+
+- **What it knows.** `.patchstackrc.json` and the guard's rules file may not ship, so the site UUID, the
+  fallback probe rules and the read-only rules credential in that file (`_patchstack.rules_reader`) are
+  written into the starter when the code is instrumented. As in a guard, `PATCHSTACK_API_KEY` in the running app's
+  environment goes first and the read-only credential serves where there is none: it fetches this site's rules and reports
+  detections, nothing else. No other credential is ever written. Each `probes instrument` and each build
+  writes the starter again, so a credential or rules `setup` changed since are in the next one, also when no file needed
+  instrumenting. With no credential at all the recorded rules apply as they were, and nothing updates them or
+  switches them off from the service. With a site but no credential and no recorded rules no probe rule runs: the
+  app's log says so once, and `protect --check` says a key is needed. With neither a site nor probe rules it does nothing.
+- **Whose it is.** A shared `node_modules` never lends one application another's site. The running package is the
+  nearest `package.json` above the main script, also under pm2, or above the working directory for a tool such as
+  `next start`. The starter runs where the folder it was recorded for holds that package (a project's own `server/`,
+  a workspace set up at its root), or where that folder is gone and the package has its name (an image with one
+  application of a workspace). A bundle's starter runs for the package that holds the bundle. A site in the running
+  project's own `.patchstackrc.json` wins over a recorded one, whose rules and credential are then left alone.
+  Otherwise nothing starts, and the app's log says so once, naming both packages: `no probe rules started`.
+- **Where it is.** `node_modules/.patchstack-probes/` (also in `.output/server/node_modules` for Nitro and Nuxt),
+  `.next/server/chunks/` (in `.next/standalone` too), and beside the server bundle in the output folder of a
+  Vite, webpack, esbuild or tsup build. Treat it as server code, as the bundle itself: a build for a
+  browser, the edge or `.output/public` never has it. Where the server's output folder looks served to
+  browsers (it, or a folder above it in the project, is named `public`, `static`, `client` or `www`, or holds an
+  `index.html`), the starter gets no credential and the build says so. A client build written there *later* is
+  not seen: build the server into a folder of its own. webpack's cache (`.next/cache`) can hold a copy.
+- **A guard always wins.** Where one is built already, nothing starts. Where a guard's module has loaded, or
+  the app is a Next.js, Nuxt or Astro app that has one (it loads once the server already listens), the
+  starter waits two seconds for it, and starts only if none came: where that guard fails, no probe rule
+  blocks a call for those two seconds. The `configuration` and `patch` rules that guard's module held as it loaded can
+  already apply and change calls meanwhile. A guard built later takes the rules over and the starter stops; that
+  costs one more rule fetch.
+- **It stays off** with `PATCHSTACK_PROBES=0` or `"probes": { "enabled": false }` (`protect --no-probes`), after
+  `protect --remove-probes` or `probes restore`, under `NODE_ENV=test` and Node's, Vitest's and Jest's test
+  runners, in a `build` or `test` package script, and in `next build`.
+- **In a hosted function** (Vercel's and others whose launcher calls a compiled Next.js entry itself, so no request
+  reaches a Node HTTP server) the lines the build adds to each entry load the starter before the first request, which
+  waits for the rules two seconds at most. The starter is in every route's traced files. It needs
+  `withPatchstackProbes` and Next.js 15.4 or later, as the request seam there does. Where the app's `instrumentation`
+  file loads a guard, that guard runs inside the first request, and the starter leaves the rules to it. Where that guard
+  fails, probe rules start once a first request was served, or two seconds after it came, in each function's process. Where only a route
+  imports a guard, the starter does not wait, and the guard's own fetch comes on top.
+- **It does not cover** functions of anything but Next.js on Vercel, Netlify, AWS Lambda and other function hosts, whose
+  launchers may call the handler without a request on a Node HTTP server (connect the guard there), Next.js edge
+  functions, Cloudflare Workers and other edge runtimes, Bun and Deno, HTTP/2 servers, code that runs before the
+  first connection, and a bundle made from
+  dependencies instrumented on disk without a Connect build plugin, where it is deployed without
+  `node_modules`: add the plugin for your bundler. Instrumented ES modules on disk do not name the starter's path
+  (`import.meta` breaks tools that turn them into CommonJS), so a file tracer finds it through any instrumented
+  CommonJS dependency; where every traced dependency is an ES module, add
+  `node_modules/.patchstack-probes/start.cjs` to the traced files. Next.js and Nitro output have it anyway.
+
 ### Fetch-style frameworks, edge and serverless
 
 The guard templates for Astro, SvelteKit and React Router screen the request with `fetchGuard()` and then
@@ -614,7 +681,10 @@ preload, which many hosts do not let an app set:
   The second line creates the guard in the server's own process, where Next.js's instrumented files
   run, so probe rules apply to them. A server does not wait for its first rules fetch. A hosted function,
   which a request starts, does (2 seconds at most, then it runs on its fallback rules while the fetch is
-  made again in the background), so that first request has the live rules.
+  made again in the background), so that first request has the live rules. An `instrumentation.ts` without the
+  last line, as versions before 0.6.6 wrote it, needs no change there: the build (`withPatchstackProbes`, Next.js
+  15.4 or later) makes the compiled file wait in a function. There the guard this file loads and the one a
+  route loads are one, so the rules are fetched once.
   `protect` writes all three for a Next.js app (see the installer row below).
 
 The seam is the Node server seam above. Next.js catches what its handlers throw and would answer a block with its own 500
@@ -642,9 +712,10 @@ compiled entry of a route, `handler(req, res)`, itself, and each function is a p
 own. So `withPatchstackProbes` adds a few lines to every Node entry of a production build
 (`.next/server/app/**`, `.next/server/pages/**`), with webpack and Turbopack, in the step Next.js runs
 after compiling (`compiler.runAfterProductionCompile`, chained after the config's own). They keep the
-request and its response in an `AsyncLocalStorage` around the handler and do nothing else, whatever the
-rules; where a probe rule matches and no probe request is open, the runtime makes one from them. A request
-that came through Node's HTTP server already has one, so `next start` and `server.js` are as before.
+request and its response in an `AsyncLocalStorage` around the handler, whatever the rules, and start the probe
+rules where no guard does (see "Without a guard" above). Where a probe rule matches and no probe request is
+open, the runtime makes one from them. A request that came through Node's HTTP server already has one, so
+`next start` and `server.js` are as before.
 
 - Route handlers (wrapped by the guard or not), pages and server components, Server Actions, Pages Router
   pages and API routes answer a block with 403, also when the rule arrives while a function's first

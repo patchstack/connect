@@ -78,17 +78,30 @@ function wrapServer(proto, seam) {
     seam.seen.add(req);
     const ps = installProbeRuntime();
     if (!ps) return own.call(this, type, ...args);
+    // Rules on their way (`holdRequests`): the request waits as it would in a guard's middleware, its body
+    // unread. An upgrade does not: Node has taken its own error listener off that socket.
+    const hold = type === 'request' && typeof seam.hold === 'function' ? seam.hold(req) : null;
+    if (hold) {
+      // On a tick of its own, so what a listener throws stays an uncaught exception, not a rejection.
+      // A client that left meanwhile gets no handler: its `close` is past, and nothing would end the work.
+      const go = () => nodeProcess().nextTick(() => (target.destroyed ? undefined : serve(this, ps, req, target, type, args)));
+      hold.then(go, go);
+      return true;
+    }
+    return serve(this, ps, req, target, type, args);
+  };
+  const serve = (server, ps, req, target, type, args) => {
     const refuse = type === 'upgrade' ? refuseUpgrade : refuseResponse;
     try {
       return ps.runInRequest(nodeRequest(req, target, refuse), () => {
         const frame = typeof ps.requestFrame === 'function' ? ps.requestFrame() : null;
         if (frame === null) {
           stopFollowing();
-          return own.call(this, type, ...args);
+          return own.call(server, type, ...args);
         }
         seam.frames.set(req, frame);
         followRequest(ps, req);
-        const result = own.call(this, type, ...args);
+        const result = own.call(server, type, ...args);
         followRequest(ps, req);
         return result;
       });
@@ -101,6 +114,14 @@ function wrapServer(proto, seam) {
   Object.defineProperty(emit, MARK, { value: true });
   Object.defineProperty(proto, 'emit', { value: emit, writable: true, configurable: true });
   seam.wrapped.add(proto);
+}
+
+/**
+ * Ask `hold(request)` before each request, for probe rules with no guard in front of the app: a promise it
+ * gives holds the request until it settles; null lets it through. `null` ends it.
+ */
+export function holdRequests(hold) {
+  seamState().hold = hold;
 }
 
 /** Run one event of a stream that belongs to a request's body inside that request. */

@@ -54,6 +54,8 @@ import { monotonicNow } from './engine/rule-request.js';
 import { endStartupProbes, linkedProbeOwners, probeCapability, probeCoverage } from './probes/link-table.js';
 import { probeSelfTest, recordSelfTest, recordedSelfTest, uninstrumentedEntryBundle } from './probes/self-test.js';
 import { startStalenessCheck } from './probes/staleness.js';
+import { bundledRulesReader } from './rules/reader.js';
+import { functionGuard, inFunction as runsInFunction, noteGuardBuild, SELF_STARTED } from './probes/start-state.js';
 import { instrumentedCodePresent, instrumentedCodeRegistered, isProxyValue, PROBE_BLOCKED_CODE, probeCanaryRegistered, probesSwitchedOff } from './probes/core.js';
 import { noteHostEnvironment } from './probes/switch.js';
 import { loadProbeRuntime, probeRuntime } from './probes/load.js';
@@ -213,7 +215,26 @@ export function createVitePlugin(options = {}) {
   return vitePlugin(createProtection, options);
 }
 
-export async function createProtection(options = {}) {
+/** What a protection built for its probe rules alone is asked before each request (`probes/self-start.js`). */
+export const REQUEST_REFRESH = Symbol.for('@patchstack/connect.requestRefresh');
+
+export function createProtection(options = {}) {
+  return functionGuard(options, () => createGuard(options));
+}
+
+async function createGuard(options) {
+  // A guard runs the probe rules from here: any that started themselves without one give way to it.
+  const built = noteGuardBuild(options);
+  let protection = null;
+  try {
+    protection = await buildProtection(options);
+    return protection;
+  } finally {
+    built(protection !== null);
+  }
+}
+
+async function buildProtection(options) {
   // A copy of the runtime cache entry (`{ bundle, etag, … }`) passed as `rules` is read as the bundle it holds.
   if (options.rules && !Array.isArray(options.rules) && !Array.isArray(options.rules.firewall)
     && options.rules.bundle && Array.isArray(options.rules.bundle.firewall)) {
@@ -314,11 +335,12 @@ export async function createProtection(options = {}) {
       return undefined;
     };
     // The 403 goes out when the probe blocks, before Express or the app can answer the error with a page
-    // of its own. A block in a promise continuation throws only where the router awaits the handler
-    // (`awaited`: Express 5), so its rejection reaches the router rather than the process.
+    // of its own. Where the router does not await the handler (`awaited`), a block in a promise continuation
+    // throws only where its rejection can be kept from ending the process (`contained`), as in the server
+    // seam's own request. The request that builds the guard has no other: the seam goes in with the guard.
     let result;
     try {
-      result = runner.run({ ...described, response, awaited, onBlock: () => refuseResponse(response) }, fn, req);
+      result = runner.run({ ...described, response, awaited: true, contained: !awaited, onBlock: () => refuseResponse(response) }, fn, req);
     } catch (err) {
       return answered(err);
     }
@@ -406,7 +428,7 @@ export async function createProtection(options = {}) {
   // check is slow, and the guard can always boot from last-known-good / the bundled fallback. Refreshes
   // keep the full budget. Override with { bootTimeoutMs }. In a hosted function a visitor's request waits
   // for it, and one more in each function the request passes (a proxy, then the route): less there.
-  const inFunction = typeof process !== 'undefined' && Boolean(process.env?.VERCEL || process.env?.AWS_LAMBDA_FUNCTION_NAME);
+  const inFunction = runsInFunction();
   const bootTimeoutMs = Number(options.bootTimeoutMs) > 0 ? Number(options.bootTimeoutMs) : inFunction ? 2_000 : 5_000;
   // One deadline for everything boot waits on: the credential exchange, the rules request, and the second
   // attempt with the bundled reader when the key is refused. Each resolution gets what is left of it.
@@ -700,7 +722,7 @@ export async function createProtection(options = {}) {
   // Precedence: PATCHSTACK_MODE env (local override) > API enforcement > options.mode > dry-run.
   let mode = resolveMode(options, bundle);
   // Opt-in: without `probes`, delivered probe rules are ignored and instrumented code stays dormant.
-  probes = options.probes && probeRuntimeLoaded && !(autoProbes && linkedProbeOwners() > 0) ? probeLink.linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection) }) : null;
+  probes = options.probes && probeRuntimeLoaded && !(autoProbes && linkedProbeOwners() > 0) ? probeLink.linkProbes(options.probes, { onError, record: (detection) => detections?.record(detection), selfStarted: options[SELF_STARTED] === true }) : null;
   // Probe rules a guard applied as its module loaded are taken over by the protection that applies probe
   // rules (on its first bundle), and end here where this one applies none, unless a protection of this
   // process is linked already: they are that one's to take over, so they stay on without a break.
@@ -709,6 +731,13 @@ export async function createProtection(options = {}) {
   // the first byte the server parses: routing, header and body parsing, and upgrade listeners that run
   // before any guard. `probes: { serverSeam: false }` leaves the servers alone.
   let releaseEntries = null;
+  const beforeRequest = (request, context) => {
+    const linking = linkOnRequest();
+    const refresh = requestRefresher?.check(Boolean(request.headers?.[SYNC_HEADER]));
+    if (refresh?.wait) return refresh.promise;
+    if (refresh) hostWaitUntil(request, [context])?.(refresh.promise);
+    return linking;
+  };
   const installSeam = async () => {
     if (probes && nodeHttp?.Server && !(typeof options.probes === 'object' && options.probes.serverSeam === false)) {
       const runtime = await loadProbeRuntime().catch(() => null);
@@ -716,13 +745,8 @@ export async function createProtection(options = {}) {
       runtime.installNodeServerSeam();
       // A hosted function runs a route no guard is wired into in a process of its own, frozen between
       // requests: only a request can bring its rules up to date there.
-      releaseEntries ??= runtime.holdEntryRequests((request, context) => {
-        const linking = linkOnRequest();
-        const refresh = requestRefresher?.check(Boolean(request.headers?.[SYNC_HEADER]));
-        if (refresh?.wait) return refresh.promise;
-        if (refresh) hostWaitUntil(request, [context])?.(refresh.promise);
-        return linking;
-      });
+      // Probe rules that started themselves hold requests on their own, before this is built (`self-start.js`).
+      if (options[SELF_STARTED] !== true) releaseEntries ??= runtime.holdEntryRequests(beforeRequest);
     }
   };
   await installSeam();
@@ -757,7 +781,7 @@ export async function createProtection(options = {}) {
     options = { ...options, probes: true };
     await loadSiteMerge();
     if (probes || refreshStopped) return;
-    probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection) });
+    probes = probeLink.linkProbes(true, { onError, record: (detection) => detections?.record(detection), selfStarted: options[SELF_STARTED] === true });
     // The probe rules of the bundle held so far apply now, not at the next refresh.
     applyBundle(appliedBundle);
     await installSeam();
@@ -2225,10 +2249,13 @@ export async function createProtection(options = {}) {
       linking.then(() => withRequestSync(handler)(req, res, next));
       return;
     }
+    // A client that left while the guard started or fetched its rules gets no handler: the request's
+    // `close` is past, and nothing would end what a handler starts.
+    const run = () => (res?.destroyed === true ? undefined : handler(req, res, next));
     const screen = () => {
       const refresh = requestRefresher?.check(Boolean(req.headers?.[SYNC_HEADER]));
-      if (refresh?.wait) refresh.promise.then(() => handler(req, res, next)).catch(next);
-      else handler(req, res, next);
+      if (refresh?.wait) refresh.promise.then(run).catch(next);
+      else run();
     };
     // Screened in the same tick unless there is a live report to send first: at most one a minute, and
     // a bounded number per origin each day (see live-report.js).
@@ -2252,7 +2279,7 @@ export async function createProtection(options = {}) {
     if (!probeRunner()) return fn();
     let probeBlocked = false;
     const refused = async () => {
-      await deliverInRequest(true);
+      await deliverReports(true, request, []);
       return probeBlockedResponse();
     };
     let result;
@@ -2298,6 +2325,18 @@ export async function createProtection(options = {}) {
     } else {
       detectPendingSince = null;
     }
+  };
+
+  /**
+   * Hand this request's detections to the host where it offers `waitUntil`: a middleware that only screens
+   * (Next.js on Vercel) is frozen once the route answers, so a queued detect-only report would wait for a timer
+   * that never runs. Elsewhere they are delivered within the request.
+   */
+  const deliverReports = async (blocked, request, hostArgs) => {
+    const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
+    if (!keep) return deliverInRequest(blocked);
+    keep(detections.settle());
+    detectPendingSince = null;
   };
 
   // Detections a metadata-only `node({ inspectBody: false })` pass reported and let through, so a later
@@ -2363,16 +2402,7 @@ export async function createProtection(options = {}) {
     fetchGuard() {
       return async (request, ...hostArgs) => {
         const { blocked } = await screenFetchRequest(request, hostArgs);
-        // A middleware that only screens (Next.js on Vercel) is frozen once the route answers, so a queued
-        // detect-only report would wait for a timer that never runs. Where the host offers `waitUntil`, the
-        // report is handed to it, as `fetch` does; otherwise it is delivered within the request.
-        const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
-        if (keep) {
-          keep(detections.settle());
-          detectPendingSince = null;
-        } else {
-          await deliverInRequest(blocked);
-        }
+        await deliverReports(blocked, request, hostArgs);
 
         return blocked;
       };
@@ -2811,6 +2841,8 @@ export async function createProtection(options = {}) {
   });
   if (ruleSource.interrupted === true) requestRefresher.expire();
 
+  if (options[SELF_STARTED] === true) protection[REQUEST_REFRESH] = beforeRequest;
+
   // Explicit triggers queue one follow-up tick. Requests instead share any active work, without
   // queuing another fetch for every visitor. Both paths use the same underlying single flight.
   const refreshTick = serialise(runRefreshTick);
@@ -3154,10 +3186,6 @@ async function resolveApiKey(options) {
  * rules. That is why the caller warns about it at boot rather than treating it as a normal state.
  */
 /**
- * The read-only rules credential a hosted builder's workspace ships in the guard's rules file
- * (`_patchstack.rules_reader`), or undefined. Accepted only in the exact form Patchstack issues it.
- */
-/**
  * The rules refresh interval: `PATCHSTACK_RULES_REFRESH_SECONDS`, when set to a positive number, overrides
  * the one the guard was written with, so a deployment can change it without editing the guard.
  */
@@ -3168,12 +3196,7 @@ function rulesRefreshMs(configured) {
   return Math.max(5, seconds) * 1000;
 }
 
-function bundledRulesReader(rules) {
-  const reader = rules?._patchstack?.rules_reader;
-  return typeof reader === 'string' && /^rr_[0-9a-f]{48}-\d+$/.test(reader) ? reader : undefined;
-}
-
-async function resolvePulseAuth(options) {
+export async function resolvePulseAuth(options) {
   if (typeof options?.pulseAuth === 'string' && options.pulseAuth.length > 0) return options.pulseAuth;
   if (typeof process !== 'undefined') {
     const fromEnv = process.env?.PATCHSTACK_PULSE_AUTH;

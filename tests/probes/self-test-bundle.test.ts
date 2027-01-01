@@ -170,6 +170,13 @@ describe('a start entry that loads its bundle from a chunk beside it', () => {
     // Code no probe goes in: data, small getters, a framework's internals, the app's own after it, Connect.
     expect(two("// node_modules/codes/index.js\nvar codes = { ok: 200 };\nvar id = (x) => x.id;\nfunction same(x) {\n  return x;\n}\n\n// src/own.js\nfunction own(x) {\n  return codes[lookup(x)];\n}\n")).toBeNull();
     for (const name of ['react', '@patchstack/connect']) expect(two(query.replaceAll('node_modules/qs', `node_modules/${name}`))).toBeNull();
+    // Nuxt's own code, which a build with Nuxt's cache in place notes: not a dependency beside it, nor the
+    // packages Nuxt builds in where Nuxt is not.
+    const nuxt = query.replaceAll('node_modules/qs/lib/parse.js', 'node_modules/nuxt/dist/app/components/nuxt-link.js');
+    const head = query.replaceAll('node_modules/qs/lib/parse.js', 'node_modules/@unhead/vue/dist/shared/vue.mjs');
+    expect(two(nuxt)).toBeNull();
+    expect(two(head + nuxt)).toBeNull();
+    for (const text of [head, nuxt + query, query + nuxt]) expect(two(text)).toBe('query.js');
     // webpack names modules another chunk holds where it loads them.
     const webpack = (body: string) => `/***/ "./node_modules/qs/lib/parse.js":\n/*!***!*\\\n  !*** ./node_modules/qs/lib/parse.js ***!\n  \\***/\n/***/ ((module, __unused_webpack_exports, __webpack_require__) => {\n\n${body}\n\n/***/ })\n`;
     expect(two('/***/ "./own.js":\n/***/ ((module, exports, __webpack_require__) => {\nconst qs = __webpack_require__(/*! qs */ "./node_modules/qs/lib/index.js"); exports.f = function (s) { return qs.parse(s); };\n/***/ })\n')).toBeNull();

@@ -6,7 +6,7 @@
 import { join } from 'node:path';
 import { advisoryListFor, carriedProbeMap, ProbeBuildSession, probesDisabled } from './build.js';
 import { isInstrumented } from './transform.js';
-import { STUB_SOURCE } from '../protect/probes/stub.js';
+import { startSource, STUB_SOURCE } from '../protect/probes/stub.js';
 import { browserOriginal } from './disk.js';
 import { advisoryListDigest } from './advisory-list.js';
 import { writeWhole } from './write-whole.js';
@@ -16,6 +16,9 @@ const BUILD_INFO_KEY = 'patchstackProbes';
 const ADOPTED_KEY = 'patchstackProbesAdopted';
 /** Build info of a module whose registry stub the loader left to the chunk banner. */
 const STUB_KEY = 'patchstackProbesStub';
+
+/** The start snippet of a file `probes instrument` wrote (`startSource`), whatever its path. */
+export const ON_DISK_START = new RegExp(startSource(null, '').slice(0, -'}));'.length).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:return [^;]*?start\\.cjs")?\\}\\)\\);');
 
 interface LoaderContext {
   resourcePath: string;
@@ -41,7 +44,8 @@ const sessions = new Map<string, ProbeBuildSession>();
  */
 function withoutStub(context: LoaderContext, source: string, map: unknown, banner: boolean): string {
   if (!banner || map != null || !context._module?.buildInfo) return source;
-  const out = source.replace(`;${STUB_SOURCE}`, '');
+  // The way to the starter goes too: it was from the file's own folder, and the banner has the chunk's.
+  const out = source.replace(`;${STUB_SOURCE}`, '').replace(ON_DISK_START, '');
   if (out !== source) context._module.buildInfo[STUB_KEY] = true;
   return out;
 }

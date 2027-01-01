@@ -11,7 +11,9 @@ import { runInThisContext } from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { transformProbes } from '../../src/probes/transform.js';
 import { installNodeServerSeam } from '../../src/probes/next-server.js';
-import { activateProbeRules, configureProbes } from '../../src/protect/probes/runtime.js';
+import nitroRequests from '../../src/probes/nitro-runtime.js';
+import { activateProbeRules, configureProbes, installProbeRuntime, runInProbeRequest } from '../../src/protect/probes/runtime.js';
+import { startState } from '../../src/protect/probes/start-state.js';
 import { resetProbeGlobals } from './helpers.js';
 
 // Routes a framework runs from a callback: behind express.static, a session store or a database-backed
@@ -258,6 +260,46 @@ describe('Express 4, whose router ignores a handler\'s promise', () => {
   it.each([['exits', ['route failure']], ['none', []]])('keeps a block in an async handler from ending the process (listener: %s)', (listener, others) => {
     const run = spawnSync(process.execPath, [fileURLToPath(new URL('./express4-rejections.mjs', import.meta.url)), listener], { encoding: 'utf8', timeout: 20_000 });
     expect(run.status, run.stderr).toBe(0);
-    expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 403, sync: 403, async: 403, late: 403, release: 403, unawaited: 403, others });
+    expect(JSON.parse(run.stdout.trim().split('\n').pop()!)).toEqual({ first: 403, sync: 403, async: 403, late: 403, release: 403, unawaited: 403, child: [403], same: true, others });
+  });
+});
+
+describe('a request a guard may start in (`early`)', () => {
+  const frameIn = (request: object) => runInProbeRequest(request as never, async () => {
+    await null;
+    return installProbeRuntime()!.requestFrame();
+  });
+  it('has a request context without a rule that can block, and only that one', async () => {
+    expect(await frameIn({ path: '/', awaited: true })).toBeNull();
+    expect(await frameIn({ path: '/', awaited: true, early: true })).toMatchObject({ request: { path: '/' } });
+    expect(await frameIn({ path: '/', awaited: true, early: false })).toBeNull();
+  });
+  it('is a Nitro request until a guard was built', async () => {
+    const state = startState();
+    const app = { handler: async () => { await null; return installProbeRuntime()!.requestFrame(); } };
+    nitroRequests({ h3App: app } as never);
+    const { ready } = state;
+    try {
+      state.ready = false;
+      expect(await app.handler()).not.toBeNull();
+      state.ready = true;
+      expect(await app.handler()).toBeNull();
+    } finally {
+      state.ready = ready;
+    }
+  });
+});
+
+describe('the first request of a process, which builds the guard', () => {
+  const run = (...args: string[]) => {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL('./first-request.mjs', import.meta.url)), ...args], { encoding: 'utf8', timeout: 20_000 });
+    expect(child.status, child.stderr).toBe(0);
+    return JSON.parse(child.stdout.trim().split('\n').pop()!);
+  };
+  it.each(['node', 'express', 'express4', 'express4-own', 'scope', 'nitro'])('answers a block after an await with 403, as every later one (%s)', (kind) => {
+    expect(run(kind)).toEqual([403, 403, 200]);
+  });
+  it('keeps it from a rejection listener of the application, which would end the process', () => {
+    expect(run('express4', 'listener')).toEqual([403, 403, 200]);
   });
 });

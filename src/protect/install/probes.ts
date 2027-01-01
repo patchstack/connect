@@ -38,6 +38,7 @@ import { clientOnlyBundle } from '../../map/surface.js';
 import { nestedTurbopackRules } from '../../probes/webpack.js';
 import { denoProject } from './generic.js';
 import { angularServerBuild, angularServerGap, entryBundle, entryBundleName, startRuntime, UNSEEN } from '../../probes/verify.js';
+import { guardWired, startNeedsKey, startsHere } from '../../probes/starter.js';
 import { probeSettings } from '../../probes/settings.js';
 import { deployPaths, expandScripts, NODE_BUNDLE, reinstallAfterStep } from './deploy-paths.js';
 import { nodeBundlerStep, unclearBundler } from './node-bundle.js';
@@ -1492,6 +1493,28 @@ function yarnClassic(cwd: string): boolean {
   }
 }
 
+const NO_GUARD_NOTE = 'no source file imports the guard: the probes start themselves with a Node HTTP server, and in hosted functions only with Next.js 15.4 or later (probe rules active there, request rules not)';
+
+/** The line where no guard runs: whether the probes start themselves for the application in `cwd`, as far as its starter says. */
+function noGuardCheck(cwd: string, instrumented: boolean): ProbeCheck {
+  const starts = startsHere(cwd);
+  // Files an earlier version instrumented have no starter: an install that runs the step again writes it.
+  if (starts === null && instrumented) {
+    return { group: 'probes', label: 'no source file imports the guard, and the probes in node_modules do not start themselves yet', ok: false, optional: true,
+      hint: 'an earlier version of Connect added them: run `npx @patchstack/connect probes instrument`, or `npm install` once more' };
+  }
+  if (starts === null || starts.here) {
+    const bare = startNeedsKey(cwd);
+    return bare !== null
+      ? { group: 'probes', label: 'no source file imports the guard, and the probes that start themselves have no rules', ok: false, optional: true,
+        hint: `${bare.rulesFile === null ? 'no guard rules file is left to take a rules credential from' : `${bare.rulesFile} holds neither a rules credential nor probe rules`}: set PATCHSTACK_API_KEY where the server runs, or run \`npx @patchstack/connect ${bare.rulesFile === null ? 'protect' : 'setup'}\` again` }
+      : { group: 'probes', label: NO_GUARD_NOTE, ok: true, info: true };
+  }
+  const other = starts.apps.length === 0 ? 'no site or probe rules are recorded in node_modules' : `node_modules is set up for ${starts.apps.map((name) => `"${name}"`).join(', ')}`;
+  return { group: 'probes', label: 'no source file imports the guard, and the probes do not start themselves for this package', ok: false, optional: true,
+    hint: `${other}: run \`npx @patchstack/connect probes instrument\` here, where the site or the guard's rules file is` };
+}
+
 /**
  * The dormant probes lines of `protect --check`: whether the app's build adds them, whether its
  * `node_modules` carries them now, and whether this shell switches them off. None decides the verdict.
@@ -1677,6 +1700,9 @@ export function probeChecks(cwd: string, instrumented: boolean): ProbeCheck[] {
       ? [{ group: 'probes' as const, label: 'Yarn 1 runs postinstall only on an install that changes something', ok: false, optional: true,
         hint: 'after `yarn install` reports "Already up-to-date", node_modules keeps what it had; where it was replaced without an install (a restored cache), run `npx @patchstack/connect probes instrument`' }]
       : []),
+    ...(runtime === null && !off && !guardWired(cwd)
+      ? [noGuardCheck(cwd, instrumented)]
+      : []),
     ...(off ? [{ group: 'probes' as const, label: 'PATCHSTACK_PROBES switches probes off in this shell', ok: false, optional: true, hint: 'unset it where the app runs for probe rules to apply',
       said: 'PATCHSTACK_PROBES switches them off in this shell. Unset it where the app runs for probe rules to apply.' }] : []),
     { group: 'probes', label: 'a TypeScript compiler the probe transform can use', ok: compiler() !== null, hint: NO_COMPILER,
@@ -1759,7 +1785,7 @@ function mechanismCheck(cwd: string, scripts: Record<string, unknown>, stepIn: s
  */
 export function probeSetupLines(cwd: string, instrumented: boolean): string[] {
   const checks = probeChecks(cwd, instrumented);
-  if (checks.some((c) => c.info)) return [];
+  if (checks.some((c) => c.info && c.label !== NO_GUARD_NOTE)) return [];
   const failing = checks.filter((c) => !c.ok && c.said !== undefined);
   if (failing.length === 0) return ['dormant probes: ready. Your dependencies carry them now.'];
   return failing.map((c) => `dormant probes: ${c.said}`);

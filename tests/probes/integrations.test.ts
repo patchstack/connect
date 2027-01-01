@@ -631,7 +631,7 @@ describe('Turbopack production builds for Node', () => {
     expect(wrapped.turbopack.resolveAlias.a).toBe('./a.js');
     expect(alias).toMatch(/^\.\/node_modules\/\.cache\/patchstack-probes\/turbopack-stub-[0-9a-f]{12}\.mjs$/);
     expect(readFileSync(join(process.cwd(), alias), 'utf8').startsWith(STUB_SOURCE)).toBe(true);
-    expect(wrapped.outputFileTracingIncludes).toEqual({ '/api': ['./x'], '/**': ['./out/server/chunks/patchstack-probes.json'] });
+    expect(wrapped.outputFileTracingIncludes).toEqual({ '/api': ['./x'], '/**': ['./out/server/chunks/patchstack-probes.json', './out/server/chunks/patchstack-probes-start.cjs'] });
     expect(JSON.parse(JSON.stringify(wrapped.turbopack.rules))).toEqual(wrapped.turbopack.rules);
     // The config's own step still runs, before the probe map is written.
     const { dir, remove } = scratchDir('turbopack-after');
@@ -719,7 +719,7 @@ describe('Turbopack production builds for Node', () => {
         process.env.TURBOPACK = '1';
         console.warn = (m: string) => void warned.push(m);
         const wrapped = withPatchstackProbes({ experimental: { other: true } } as never) as any;
-        const traced = { '/**': ['./.next/server/chunks/patchstack-probes.json'] };
+        const traced = { '/**': ['./.next/server/chunks/patchstack-probes.json', './.next/server/chunks/patchstack-probes-start.cjs'] };
         if (nested) {
           expect(wrapped.outputFileTracingIncludes).toBeUndefined();
           expect(wrapped.experimental).toEqual({ other: true, outputFileTracingIncludes: traced });
@@ -842,9 +842,25 @@ describe('Turbopack production builds for Node', () => {
       expect(warned[0]).toContain('1 instrumented modules have no probe names');
       const map = JSON.parse(readFileSync(join(server, 'chunks', 'patchstack-probes.json'), 'utf8'));
       expect(Object.keys(map.modules)).toEqual(['aaaaaaaaaa']);
-      expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toEqual(['../../chunks/a.js', '../../chunks/patchstack-probes.json']);
+      expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toEqual(['../../chunks/a.js', '../../chunks/patchstack-probes.json', '../../chunks/patchstack-probes-start.cjs']);
       gatherProbeMap(server, records);
-      expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toHaveLength(2);
+      expect(JSON.parse(readFileSync(join(server, 'app', 'api', 'route.js.nft.json'), 'utf8')).files).toHaveLength(3);
+    } finally {
+      remove();
+    }
+  });
+
+  it('write the starter, and no map, for files `probes instrument` had changed, which carry their names', () => {
+    const { dir, remove } = scratchDir('turbopack-disk');
+    try {
+      const server = join(dir, '.next', 'server');
+      mkdirSync(join(server, 'chunks', 'ssr'), { recursive: true });
+      mkdirSync(join(server, 'app'), { recursive: true });
+      writeFileSync(join(server, 'chunks', 'ssr', 'a.js'), '__patchstack_probes.r("cccccccccc",1,"q@1:c.js:",0,["f"],"00000000")');
+      writeFileSync(join(server, 'app', 'page.js.nft.json'), JSON.stringify({ version: 1, files: [] }));
+      expect(gatherProbeMap(server, join(dir, 'records'), dir)).toEqual({ modules: 0, missing: [] });
+      expect(existsSync(join(server, 'chunks', 'patchstack-probes.json'))).toBe(false);
+      expect(JSON.parse(readFileSync(join(server, 'app', 'page.js.nft.json'), 'utf8')).files).toEqual(['../chunks/patchstack-probes-start.cjs']);
     } finally {
       remove();
     }

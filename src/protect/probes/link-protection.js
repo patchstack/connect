@@ -14,6 +14,7 @@ import {
 import { probeRuntime } from './load.js';
 import { runFollowed } from './request-steps.js';
 import { noteProbeRulePackages } from './rule-packages.js';
+import { endSelfStart } from './start-state.js';
 import { environmentValue, switchSetting } from './switch.js';
 
 /** One detection per rule and probe in this window; later violations in it are counted into the next one. */
@@ -29,9 +30,9 @@ function logFromEnvironment() {
 
 /**
  * @param {true | { onProbe?: (event: object) => void, manifest?: object }} config
- * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number }} hooks
+ * @param {{ onError?: (error: Error) => void, record?: (detection: object) => void, now?: () => number, selfStarted?: boolean }} hooks
  */
-export function linkProbes(config, { onError, record, now = wallClock } = {}) {
+export function linkProbes(config, { onError, record, now = wallClock, selfStarted = false } = {}) {
   // The caller loads the runtime first (`loadProbeRuntime`); where it is not loaded, nothing is linked.
   const ps = probeRuntime();
   // Owners are numbered on the shared registry: a protection of another copy never takes this one's id.
@@ -91,6 +92,7 @@ export function linkProbes(config, { onError, record, now = wallClock } = {}) {
   // rules applied after this one stops are not held from the start (`applyStartupRules`).
   if (ps) table.started = true;
   if (ps) table.set(owner, {
+    ...(selfStarted ? { selfStarted } : {}),
     report(event) {
       try {
         detect(event);
@@ -144,6 +146,7 @@ export function linkProbes(config, { onError, record, now = wallClock } = {}) {
       // found is reported here.
       if (!tookOver) {
         tookOver = true;
+        if (!selfStarted) endSelfStart();
         endStartupProbes((event) => {
           const said = event.unsafeConfiguration ? `${event.ruleId}\u0000${event.probe}` : null;
           if (said) configurationsSaid.add(said);

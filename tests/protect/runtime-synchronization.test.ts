@@ -267,3 +267,27 @@ it('waits 2 seconds for the first rules in a hosted function, asks again in the 
     await made!.stop();
   }
 });
+
+it('builds one guard for the copies of a guard module in a Next.js function, and hands its reports to the host', async () => {
+  const entries = Symbol.for('@patchstack/connect.nextRequests');
+  vi.stubGlobal(entries as never, {});
+  const fetch = vi.fn((url: string) => Promise.resolve(url.endsWith('/token')
+    ? Response.json({access_token:'synthetic-token',expires_in:3600})
+    : Response.json({firewall:[rule]},{headers:{'X-Patchstack-Build-Match':'match','X-Patchstack-Build-ID':build,'X-Patchstack-Map-Rules':'ready'}})));
+  vi.stubGlobal('fetch',fetch);
+  const guard = {siteUuid:options.siteUuid,pulseAuth:'1-synthetic',mode:'block',refreshMs:300_000,rules:{firewall:[]}} as const;
+  const copy = () => createProtection(structuredClone(guard) as never);
+  const [apart, other] = await Promise.all([copy(), copy()]);
+  expect(apart).not.toBe(other);
+  await Promise.all([apart.stop(), other.stop()]);
+  vi.stubEnv('VERCEL','1');
+  const [one, two] = await Promise.all([copy(), copy()]);
+  expect(two).toBe(one);
+  expect(await copy()).toBe(one);
+  const own = await createProtection({...structuredClone(guard),onError:()=>{}} as never);
+  expect(own).not.toBe(one);
+  await Promise.all([own.stop(), one.stop()]);
+  const next = await copy();
+  expect(next).not.toBe(one);
+  await next.stop();
+});
