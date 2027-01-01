@@ -3,6 +3,7 @@ import { ACTIONS } from './rules/contract.js';
 import { clientIpFields } from './client-ip.js';
 import { outsideRender } from './outside-render.js';
 import { wallClock } from './clock.js';
+import { monotonicNow } from './engine/rule-request.js';
 import { readRuleParameters, ruleParameters } from './rule-parameters.js';
 import { isSafeOrigin } from './safe-origin.js';
 
@@ -540,7 +541,7 @@ export function createDetectionReporter(opts) {
     // Nothing to report against. A no-op rather than a throw: reporting is never worth failing a boot.
     // It answers the whole interface, so a caller never has to know which kind it holds.
     return {
-      record() {}, flush() {}, settle: () => Promise.resolve(), pending: () => false, stop: () => Promise.resolve(), setRulesEtag() {}, announce() {}, dropped: () => 0,
+      record() {}, flush() {}, settle: () => Promise.resolve(), pending: () => false, sending: () => false, stop: () => Promise.resolve(), setRulesEtag() {}, setCredential() {}, announce() {}, dropped: () => 0,
       health: () => ({
         sent: 0, delivered: 0, failed: 0, dropped: 0, retried: 0, reauthorized: 0, lastDeliveredAt: null,
         capability: { announced: 0, acknowledged: 0, failed: 0, retried: 0, lastAcknowledgedAt: null },
@@ -608,6 +609,9 @@ export function createDetectionReporter(opts) {
 
   // One send at a time, and one batch's worth of state while it runs.
   let sending = false;
+  // When the batch in flight must have moved on: its attempt timed out, or its retry begun. The timers that do
+  // so end with the request they were set in on some hosts (a Worker), and only the clock tells then.
+  let overdueAt = Infinity;
 
   /**
    * Callers awaiting a quiet reporter — `settle()`, which an edge host uses to keep its runtime alive
@@ -739,6 +743,7 @@ export function createDetectionReporter(opts) {
     if (!inFlight) return;
     const mine = epoch;
     sending = true;
+    overdueAt = monotonicNow() + ATTEMPT_TIMEOUT_MS;
     inFlight.attempts += 1;
     if (inFlight.attempts > 1) {
       // Counted against whatever the request carries. A state-only request carries no events, so letting
@@ -820,6 +825,7 @@ export function createDetectionReporter(opts) {
     if (retryable && inFlight.attempts < MAX_ATTEMPTS && !stopped) {
       const delay = retryDelayMs(inFlight.attempts, retryAfter);
       sending = false;
+      overdueAt = monotonicNow() + delay;
       retryTimer = unattended(
         setTimeout(() => {
           retryTimer = null;
@@ -863,8 +869,23 @@ export function createDetectionReporter(opts) {
   // While draining there is no "eventually": everything left goes now, or is accounted for.
   const due = () => draining || pendingState !== null || queue.length >= MAX_BATCH || flushRequested;
 
+  /**
+   * Take the batch in flight up again where the host ended its attempt, or the wait for its retry, with the
+   * request it began in: sent again under the same key, or given up on once its attempts are used up.
+   */
+  const resume = () => {
+    if (!inFlight || stopped || monotonicNow() <= overdueAt) return;
+    epoch += 1; // what is left of the old attempt no longer counts
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = null;
+    sending = false;
+    if (inFlight.attempts < MAX_ATTEMPTS) void outsideRender(attempt);
+    else abandon();
+  };
+
   /** Start a send if one is due and nothing is already in flight; otherwise wait for the interval. */
   const kick = () => {
+    resume();
     if (sending || inFlight) return;
     if (typeof fetchImpl !== 'function') {
       // Nothing can be sent, so a drain makes no progress and the queue is accounted for here.
@@ -1115,12 +1136,18 @@ export function createDetectionReporter(opts) {
       kick();
     },
     flush,
+    /** Report with another credential from the next send on: the key was refused while the app runs. */
+    setCredential(pulseAuth) {
+      authConfig.pulseAuth = pulseAuth;
+    },
     /**
      * Whether any recorded detection is still queued for delivery (not yet handed to a send). The request
      * seam uses this to tell a buffer the background flush has not drained — which on a host that freezes
      * between requests is the norm, its timer never firing — from one it has.
      */
     pending: () => queue.length > 0,
+    /** Whether a send, or a declaration waiting for one, has not finished: see `deliverReports` in runtime.js. */
+    sending: () => inFlight !== null || pendingState !== null,
     /**
      * Resolve once everything recorded so far has been delivered (or given up on), WITHOUT stopping the
      * reporter — the primitive an edge host hands to `ctx.waitUntil` so a serverless runtime stays alive

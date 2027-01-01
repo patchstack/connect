@@ -202,13 +202,13 @@ function protectionOptions(config, proc, asked) {
     if (recorded === null) noteOther(config, running);
     return null;
   }
-  const path = proc.getBuiltinModule('node:path');
-  // The rules a guard here kept, read and kept up to date; without that folder none is made.
-  const cacheDir = path.join(proc.cwd(), '.patchstack');
   return {
     guardExpected: app?.guard === true,
     ...source,
-    ...(proc.getBuiltinModule('node:fs').existsSync(cacheDir) ? { cacheDir } : {}),
+    // As a guard keeps them, so a restart while the service is down has the last rules and switch. In the
+    // application's own folder: the applications of a workspace may share a working directory. A folder that
+    // cannot be written keeps none.
+    cacheDir: proc.getBuiltinModule('node:path').join(folders[0], '.patchstack'),
     mode: env.PATCHSTACK_MODE === 'dry-run' ? 'dry-run' : 'block',
     refreshMs: env.PATCHSTACK_ENVIRONMENT === 'sandbox' ? 15_000 : 300_000,
     egress: false,

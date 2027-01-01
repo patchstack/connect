@@ -857,8 +857,9 @@ describe('an app with the guard 0.6.5 wrote', () => {
   ])('%s: passes the check, is left alone by install and build, and is upgraded by protect', (_name, files, guard, { template, now, before, digest }) => {
     quiet();
     const current = readFileSync(path.resolve(import.meta.dirname, '../../src/protect/templates', template), 'utf8');
-    // It also passed a Koa request on as it was.
+    // It also passed a Koa request on as it was, and no host arguments to the screen of a Fetch request.
     const published = current.replace(now, before)
+      .replace('fetchGuard()(request, ...rest)', 'fetchGuard()(request)')
       .replace('  req: { method?: string; url?: string };\n  res: object;\n', '  req: unknown;\n')
       .replace(/ {2}\/\/ The rest of the request runs as a probe request:[^\n]*\n[^\n]*ctx\.res\);\n/, '  return next();\n');
     expect(createHash('sha256').update(published).digest('hex')).toBe(digest);
@@ -886,7 +887,7 @@ describe('an app with the guard 0.6.5 wrote', () => {
     ['generic-guard.cjs', 'c5fdc3e1e4626a8283251064b1d924a3af507c7dd017afeeab6f2cf176cd54a9'],
   ])('%s is verified as it is', (template, digest) => {
     const current = readFileSync(path.resolve(import.meta.dirname, '../../src/protect/templates', template), 'utf8');
-    const published = current.replace(/ {2}\/\/ The rest of the request runs as a probe request:[^\n]*\n[^\n]*ctx\.res\);\n/, '  return next();\n');
+    const published = current.replace('fetchGuard()(request, ...rest)', 'fetchGuard()(request)').replace(/ {2}\/\/ The rest of the request runs as a probe request:[^\n]*\n[^\n]*ctx\.res\);\n/, '  return next();\n');
     expect(createHash('sha256').update(published).digest('hex')).toBe(digest);
     const dir = project({ [template]: published });
     expect(matchesGuardTemplate(dir, template, template)).toBe(true);

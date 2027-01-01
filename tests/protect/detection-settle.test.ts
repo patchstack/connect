@@ -80,4 +80,41 @@ describe('detection reporter settle()', () => {
     expect(settled).toBe(true);
     vi.useRealTimers();
   });
+
+  it.each([
+    ['the attempt', 200],
+    ['the wait for its retry', 503],
+  ])('sends what is recorded after the host ended %s with the request it began in', async (_name, status) => {
+    vi.useFakeTimers();
+    const { fetchImpl, posts } = transport();
+    let first: string | null = null;
+    let cut = true;
+    const keys: string[] = [];
+    const r = reporter(async (url: string, init: RequestInit = {}) => {
+      if (String(url).endsWith('/token')) return fetchImpl(url, init);
+      const key = (init.headers as Record<string, string>)['Idempotency-Key']!;
+      if (!cut) { keys.push(key); return fetchImpl(url, init); }
+      first = key;
+      return status === 200 ? new Promise<Response>(() => {}) : new Response('', { status });
+    });
+    // No timer set in that request ever fires.
+    const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation((() => 0) as unknown as typeof setTimeout);
+    r.announce('managed');
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    timers.mockRestore();
+    cut = false;
+    expect(r.sending()).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(10_001);
+    r.record({ rule: RULE, phase: 'request', mode: 'block', path: '/a' });
+    await r.settle();
+
+    // The declaration again, under its own key, then the detection.
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBe(first);
+    expect(posts.at(-1)!.detections).toHaveLength(1);
+    expect(r.health().delivered).toBe(1);
+    expect(r.sending()).toBe(false);
+    vi.useRealTimers();
+  });
 });

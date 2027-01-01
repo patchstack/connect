@@ -21,6 +21,9 @@ export const SYNC_HEADER = 'x-patchstack-sync';
  * `check()` returns null when nothing is due, or `{promise, wait}`: `wait` says whether this request
  * should hold for `promise`.
  *
+ * A host that ends a request's work with its response (a Worker) ends the timer below with it, so a fetch
+ * older than its timeout is given up here too, at the next request, instead of being waited for forever.
+ *
  * Deadlines are kept on a monotonic clock, so a wall-clock step back neither postpones a refresh by the size
  * of the step nor, stepped forward, makes every request wait.
  */
@@ -47,20 +50,30 @@ export function requestRefresh(tick, {intervalMs, backgroundMs = 0, timeoutMs, f
   }
   function start(background = false) {
     const settle = background ? noteBackground : note;
+    const current = {background, startedAt: now(), promise: null};
     let timer;
     const work = Promise.resolve().then(tick).then(result => { if (result?.interrupted !== true) settle(result?.ok !== false); }, () => { settle(false); });
     // A broken transport or custom store must not hold an application request indefinitely.
-    const bounded = new Promise(resolve => { timer = setTimeout(() => { settle(false); resolve(); }, timeoutMs); });
-    inflight = Promise.race([work, bounded]).finally(() => { clearTimeout(timer); inflight = null; });
-    return inflight;
+    const bounded = new Promise(resolve => { timer = setTimeout(() => { if (inflight === current) settle(false); resolve(); }, timeoutMs); });
+    current.promise = Promise.race([work, bounded]).finally(() => { clearTimeout(timer); if (inflight === current) inflight = null; });
+    inflight = current;
+    return current.promise;
+  }
+  /** Give up on a fetch its host ended. One a request waited for leaves its deadline, so this request fetches. */
+  function dropLost() {
+    if (inflight === null || now() - inflight.startedAt <= timeoutMs) return;
+    const {background} = inflight;
+    inflight = null;
+    if (background) noteBackground(false);
   }
   // `force` (a sync request) skips the interval and any backoff, but not the gap between forced fetches,
   // so the header cannot be used to make the guard ask more often than that.
   function check(force = false) {
     if (stopped || !(intervalMs > 0)) return null;
+    dropLost();
     const forced = force && now() - lastForced >= forceGapMs;
     const stale = forced || now() >= due;
-    if (inflight) return {promise: inflight, wait: stale};
+    if (inflight) return {promise: inflight.promise, wait: stale};
     if (stale) {
       if (forced) lastForced = now();
       return {promise: start(), wait: true};

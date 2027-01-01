@@ -182,6 +182,79 @@ it('hands a background check to Vercel\'s request context when the request is th
   } finally { delete (globalThis as any)[key]; await p.stop(); }
 });
 
+/**
+ * A request whose host ends all it began with its response, as a Worker given no `waitUntil` does: the
+ * fetches `held` names never settle, and its timers never fire.
+ */
+async function cutOff(api: ReturnType<typeof service>, held: (url: string) => boolean, request: () => Promise<unknown>) {
+  vi.stubGlobal('fetch', (url: string) => (held(url) ? new Promise(() => {}) : api.fetch(url)));
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation((() => 0) as unknown as typeof setTimeout);
+  await request();
+  for (let i = 0; i < 50; i++) await Promise.resolve();
+  timers.mockRestore();
+  vi.stubGlobal('fetch', api.fetch);
+}
+
+it.each([
+  ['the rules request', (url: string) => !url.endsWith('/token')],
+  ['the credential exchange', (url: string) => url.endsWith('/token')],
+])('fetches again after the host ended %s of a background check, its timers included', async (_name, held) => {
+  vi.useFakeTimers(); const api=service();
+  const p = await createProtection({...options,refreshMs:300000});
+  try {
+    clearPulseToken();
+    await vi.advanceTimersByTimeAsync(31000);
+    await cutOff(api, held, async () => expect(await p.fetchGuard()(new Request('https://app.example.test/?q=attack'))).toBeNull());
+    api.publish();
+    // Its own timeout is past, so the next checks start afresh: one of them applies the published rule.
+    let status: number | undefined;
+    for (let i = 0; i < 12 && status !== 403; i++) {
+      await vi.advanceTimersByTimeAsync(10000);
+      status = (await p.fetchGuard()(new Request('https://app.example.test/?q=attack')))?.status;
+    }
+    expect(status).toBe(403);
+  } finally { await p.stop(); }
+});
+
+it('fetches in the request that finds the rules stale, soon after the host ended a background check', async () => {
+  vi.useFakeTimers(); const api=service();
+  const p = await createProtection({...options,refreshMs:40000});
+  try {
+    await vi.advanceTimersByTimeAsync(31000);
+    await cutOff(api, () => true, () => p.fetchGuard()(new Request('https://app.example.test/')));
+    api.publish();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect((await p.fetchGuard()(new Request('https://app.example.test/?q=attack')))?.status).toBe(403);
+  } finally { await p.stop(); }
+});
+
+it('does not leave an explicit refresh waiting for a check the host ended', async () => {
+  vi.useFakeTimers(); const api=service();
+  const p = await createProtection({...options,refreshMs:300000});
+  try {
+    await vi.advanceTimersByTimeAsync(31000);
+    await cutOff(api, () => true, () => p.fetchGuard()(new Request('https://app.example.test/')));
+    api.publish();
+    const refreshed = p.refresh();
+    await vi.advanceTimersByTimeAsync(61000);
+    expect(await refreshed).toMatchObject({ok:true});
+  } finally { await p.stop(); }
+});
+
+it('hands a background check to the Workers runtime when no execution context was passed', async () => {
+  vi.useFakeTimers(); service();
+  const kept: Promise<unknown>[] = [];
+  const builtin = process.getBuiltinModule;
+  vi.spyOn(process, 'getBuiltinModule').mockImplementation(((id: string) =>
+    id === 'cloudflare:workers' ? { waitUntil: (work: Promise<unknown>) => { kept.push(work); } } : builtin.call(process, id)) as typeof builtin);
+  const p = await createProtection({...options,refreshMs:300000});
+  try {
+    await vi.advanceTimersByTimeAsync(31000);
+    expect(await p.fetchGuard()(new Request('https://app.example.test/'))).toBeNull();
+    expect(kept).toHaveLength(1);
+  } finally { vi.restoreAllMocks(); await p.stop(); }
+});
+
 it('does not create request-driven traffic for a manual-only guard', async () => {
   vi.useFakeTimers();const api=service();const p=await createProtection({...options,refreshMs:0});
   try {const before=api.fetch.mock.calls.length;await vi.advanceTimersByTimeAsync(1000000);await p.fetchGuard()(new Request('https://app.example.test/'));expect(api.fetch.mock.calls.length).toBe(before);}

@@ -311,7 +311,8 @@ describe('a guard without the site credential, shipped with a rules reader', () 
 // A copy of the app registered a site of its own and kept that site's key beside this site's UUID: the key is
 // valid, and every request it makes for this site is refused.
 describe('a guard whose key this site refuses, shipped with a rules reader', () => {
-  async function guardWithKey(refusal: number) {
+  // `answers`: the status for a request made with the key, and with the reader. 200 serves it.
+  async function guardWithKey(refusal: number, answers = { key: refusal, reader: 200 }) {
     vi.stubEnv('PATCHSTACK_PULSE_AUTH', 'other-projects-secret-long-enough-0001-77');
     const cwd = mkdtempSync(join(tmpdir(), 'ps-reader-'));
     dirs.push(cwd);
@@ -323,7 +324,8 @@ describe('a guard whose key this site refuses, shipped with a rules reader', () 
         return new Response(JSON.stringify({ access_token: reader ? 'reader-token' : 'key-token', expires_in: 3600 }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
       const bearer = (init.headers as Record<string, string> | undefined)?.Authorization;
-      if (bearer === 'Bearer key-token') return new Response('{"error":"refused"}', { status: refusal });
+      const status = bearer === 'Bearer key-token' ? answers.key : answers.reader;
+      if (status !== 200) return new Response('{"error":"refused"}', { status });
       if (String(url).includes('/rules/')) {
         return new Response(JSON.stringify({ firewall: [{ id: 'live-rule', phase: 'request', action: 'block', rule_v2: [{ parameter: 'get.q', match: { type: 'contains', value: 'live-attack' } }] }], whitelists: [], whitelist_keys: {}, enforcement: 'block' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
@@ -350,6 +352,44 @@ describe('a guard whose key this site refuses, shipped with a rules reader', () 
 
     const live = calls.find((c) => c.url.includes('/live/'));
     expect((live?.init.headers as Record<string, string>).Authorization).toBe('Bearer reader-token');
+    await protection.stop();
+  });
+
+  it.each([403, 401])('goes on with the reader when the key is refused with %i while the app runs', async (refusal) => {
+    const answers = { key: 200, reader: 200 };
+    const { protection, calls, warn } = await guardWithKey(200, answers);
+    const sentWith = (path: string) => calls.filter((c) => c.url.includes(path)).map((c) => (c.init.headers as Record<string, string>).Authorization);
+    expect(protection.detectionReporting).toBe('on');
+    expect(sentWith('/rules/')).toEqual(['Bearer key-token']);
+
+    answers.key = refusal;
+    calls.length = 0;
+    expect(await protection.refresh()).toMatchObject({ ok: true, origin: 'api' });
+    expect(warn.mock.calls.flat().filter((line) => String(line).includes('refused for site'))).toHaveLength(1);
+    expect(sentWith('/rules/').at(-1)).toBe('Bearer reader-token');
+    expect(protection.detectionReporting).toBe('on-unverified');
+
+    calls.length = 0;
+    expect(await protection.fetchGuard()(new Request('https://my-live-app.example.com/?q=live-attack'))).toMatchObject({ status: 403 });
+    expect(new Set([...sentWith('/live/'), ...sentWith('/detections/')])).toEqual(new Set(['Bearer reader-token']));
+    expect(sentWith('/detections/').length).toBeGreaterThan(0);
+    await protection.refresh();
+    expect(sentWith('/rules/')).toEqual(['Bearer reader-token']);
+    await protection.stop();
+  });
+
+  it('keeps the key and its rules where the reader is refused as well, and goes on with the key once it is let in', async () => {
+    const answers = { key: 200, reader: 200 };
+    const { protection, calls } = await guardWithKey(200, answers);
+    Object.assign(answers, { key: 403, reader: 403 });
+    calls.length = 0;
+    const asked = () => calls.splice(0).filter((c) => c.url.includes('/rules/')).length;
+    expect(await protection.refresh()).toMatchObject({ ok: false, origin: 'cache' });
+    expect(asked()).toBe(2);
+    expect(await protection.fetchGuard()(new Request('https://app.test/?q=live-attack'))).toMatchObject({ status: 403 });
+    Object.assign(answers, { key: 200 });
+    expect(await protection.refresh()).toMatchObject({ ok: true });
+    expect(asked()).toBe(1);
     await protection.stop();
   });
 

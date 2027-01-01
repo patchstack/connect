@@ -2,7 +2,7 @@
 // (`src/protect/probes/self-start.js`). Each case runs a small server as a process of its own, on the built
 // starter.
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -76,17 +76,18 @@ function environment(more: Record<string, string> = {}): NodeJS.ProcessEnv {
 
 const instrument = () => instrumentOnDisk(join(app, 'node_modules'), { include: '*', appDir: app, trivialFunctions: true } as Parameters<typeof instrumentOnDisk>[1]);
 
-async function start(env: Record<string, string> = {}, dir = app) {
-  const child = spawn(process.execPath, ['server.js'], { cwd: dir, env: environment(env), stdio: ['ignore', 'pipe', 'pipe'] });
+async function start(env: Record<string, string> = {}, dir = app, script = 'server.js') {
+  const child = spawn(process.execPath, [script], { cwd: dir, env: environment(env), stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
-  const run = { log: '', get: (x: string, headers: Record<string, string> = {}) => request(port, x, headers), until: async (text: string) => {
-    for (let i = 0; i < 400 && !run.log.includes(text); i++) await new Promise((r) => setTimeout(r, 25));
-    expect(run.log).toContain(text);
+  const run = { log: '', get: (x: string, headers: Record<string, string> = {}) => request(port, x, headers), until: async (text: string | RegExp) => {
+    for (let i = 0; i < 400 && !(typeof text === 'string' ? run.log.includes(text) : text.test(run.log)); i++) await new Promise((r) => setTimeout(r, 25));
+    expect(run.log).toMatch(text);
   } };
   child.stdout!.on('data', (chunk) => (run.log += chunk));
   child.stderr!.on('data', (chunk) => (run.log += chunk));
-  await run.until('port ');
-  const port = Number(/port (\d+)/.exec(run.log)![1]);
+  // Not the "support " of a warning Node may log first.
+  await run.until(/\bport \d+\n/);
+  const port = Number(/\bport (\d+)/.exec(run.log)![1]);
   return run;
 }
 
@@ -220,6 +221,62 @@ describe.skipIf(!built)('probe rules with no guard', () => {
     const keyed = await start({ PATCHSTACK_API_KEY: KEY }, elsewhere);
     await keyed.get('42');
     expect([...credentials]).toEqual([KEY.slice(0, 40)]);
+  }, 60_000);
+
+  it('keep the rules last fetched, and the switch, for a restart while the service is down', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([patch('recorded')]), _patchstack: { rules_reader: READER } }));
+    instrument();
+    const outage = async () => {
+      await stopChildren();
+      served = null;
+      return (await start()).get('42');
+    };
+    served = bundle([block]);
+    expect(await (await start()).get('42')).toBe('403');
+    expect(await outage()).toBe('403');
+    await stopChildren();
+    served = bundle([block], { probes_off: true });
+    expect(await (await start()).get('42')).toBe('got 42');
+    expect(await outage()).toBe('got 42');
+  }, 60_000);
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('run from a folder that cannot be written, without a word about it', async () => {
+    write('.patchstackrc.json', JSON.stringify({ siteUuid: SITE }));
+    write('patchstack/rules.json', JSON.stringify({ ...bundle([block]), _patchstack: { rules_reader: READER } }));
+    instrument();
+    chmodSync(app, 0o555);
+    try {
+      served = bundle([patch('live')]);
+      const run = await start();
+      expect(await run.get('42')).toBe('got live');
+      expect(run.log).not.toMatch(/EACCES|\.patchstack\b|not current/);
+      await stopChildren();
+      served = null;
+      expect(await (await start()).get('42')).toBe('403');
+      expect(existsSync(join(app, '.patchstack'))).toBe(false);
+    } finally {
+      chmodSync(app, 0o755);
+    }
+  }, 60_000);
+
+  it('keep the rules of two applications started from one working directory apart', async () => {
+    const sites = { a: SITE, b: SITE.replace('0b0f0c8e', '1c1f1c1e') };
+    for (const [name, siteUuid] of Object.entries(sites)) {
+      write(`apps/${name}/package.json`, JSON.stringify({ name }));
+      write(`apps/${name}/server.js`, SERVER);
+      write(`apps/${name}/.patchstackrc.json`, JSON.stringify({ siteUuid }));
+      write(`apps/${name}/patchstack/rules.json`, JSON.stringify({ ...bundle([]), _patchstack: { rules_reader: READER } }));
+      instrumentOnDisk(join(app, 'node_modules'), { include: '*', appDir: join(app, 'apps', name), trivialFunctions: true } as Parameters<typeof instrumentOnDisk>[1]);
+    }
+    for (const [name, value] of [['a', 'for a'], ['b', 'for b']] as const) {
+      served = bundle([patch(value)]);
+      expect(await (await start({}, app, `apps/${name}/server.js`)).get('42')).toBe(`got ${value}`);
+      await stopChildren();
+    }
+    served = null;
+    expect(await (await start({}, app, 'apps/a/server.js')).get('42')).toBe('got for a');
+    expect(await (await start({}, app, 'apps/b/server.js')).get('42')).toBe('got for b');
   }, 60_000);
 
   it('never run another application of the workspace with the site of the one instrumented', async () => {

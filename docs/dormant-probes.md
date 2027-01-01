@@ -585,6 +585,9 @@ and `protect --check` say it too.
   application of a workspace). A bundle's starter runs for the package that holds the bundle. A site in the running
   project's own `.patchstackrc.json` wins over a recorded one, whose rules and credential are then left alone.
   Otherwise nothing starts, and the app's log says so once, naming both packages: `no probe rules started`.
+- **After a restart.** The rules last fetched and the `probes_off` switch are kept as a guard keeps them, in
+  `.patchstack/patchstack-rules.json` in the running package's own folder, so a restart while the service cannot be reached
+  has them. Where that folder cannot be written nothing is kept, and the recorded rules apply until a fetch succeeds.
 - **Where it is.** `node_modules/.patchstack-probes/` (also in `.output/server/node_modules` for Nitro and Nuxt),
   `.next/server/chunks/` (in `.next/standalone` too), and beside the server bundle in the output folder of a
   Vite, webpack, esbuild or tsup build. Treat it as server code, as the bundle itself: a build for a

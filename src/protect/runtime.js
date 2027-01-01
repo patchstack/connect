@@ -36,7 +36,7 @@ import { renderBlockPage } from './block-page.js';
 // Rule lifecycle (source / tiered store / refresh) lives in ./rules/ — this file stays focused on
 // composing the engine + guards and running the three screening phases.
 import { parameterProblem } from './rules/contract.js';
-import { makeStore } from './rules/store.js';
+import { makeStore, nodeBuiltin } from './rules/store.js';
 import { HOLD_PROBE_RULES, resolveRules } from './rules/source.js';
 import { startRefresh, startRecovery, makeRefreshHandler, serialise } from './rules/refresh.js';
 import { createDetectionReporter } from './detections.js';
@@ -436,7 +436,7 @@ async function buildProtection(options) {
   const bootBudget = () => Math.max(1, Math.ceil(bootDeadline - monotonicNow()));
   // Resolved once and threaded through ctx: reading it is a filesystem hit on
   // runtimes that have one, and refreshes should not repeat it.
-  // `let`: both are replaced at boot when the site refuses the key (see below).
+  // `let`: both are replaced when the site refuses the key (see `leaveRefusedKey`).
   let pulseAuth = await resolvePulseAuth(options);
   // Rules are fetched with the site credential when there is one, and otherwise with the read-only
   // rules-reader shipped in the guard's own rules file — the case of a published app built without the
@@ -525,19 +525,14 @@ async function buildProtection(options) {
   const mergedSite = () => siteMerge?.mergeSite({ bundle: deliveredSite, platform: platformSite, local: localSite }) ?? null;
   const siteSources = () => mergedSite()?.sources ?? [];
   const probeRuntimeLoaded = probeRuntimeLoad ? await probeRuntimeLoad : false;
-  let bundle = await resolveRules(options, store, {
-    probes: probeFetchState(),
-    timeoutMs: bootBudget(),
-    boot: true,
-    pulseAuth: rulesAuth,
-    egress: !egressOff,
-    detectionState: preFetchState,
-  });
   // A key that this site refuses can never fetch its rules or report for it: a revoked key, or one made for
   // another project, such as a copy of the app that registered a site of its own and kept that site's key
-  // beside this site's UUID. A guard holding it is silently frozen on its bundled rules. The reader in the
+  // beside this site's UUID. A guard holding it is silently frozen on the rules it has. The reader in the
   // rules file was issued for THIS site, so the guard goes on exactly as an app deployed without the key does.
-  if (pulseAuth && reader && reader !== pulseAuth && /^API returned 40[13]$/.test(bundle.source?.reason ?? '')) {
+  // True when it did so now, which is once at most: asked at boot, and after a refresh the service refused.
+  const refusesKey = (source) => Boolean(pulseAuth && reader) && reader !== pulseAuth && /^API returned 40[13]$/.test(source?.reason ?? '');
+  const leaveRefusedKey = (source) => {
+    if (!refusesKey(source)) return false;
     const message =
       'Patchstack: the API key this guard found was refused for site ' + options.siteUuid +
       ': it is invalid, revoked, or made for another project. The guard is fetching rules and reporting with the read-only ' +
@@ -548,6 +543,17 @@ async function buildProtection(options) {
     keyRefused = true;
     pulseAuth = undefined;
     rulesAuth = reader;
+    return true;
+  };
+  let bundle = await resolveRules(options, store, {
+    probes: probeFetchState(),
+    timeoutMs: bootBudget(),
+    boot: true,
+    pulseAuth: rulesAuth,
+    egress: !egressOff,
+    detectionState: preFetchState,
+  });
+  if (leaveRefusedKey(bundle.source)) {
     bundle = await resolveRules(options, store, {
       probes: probeFetchState(),
       timeoutMs: bootBudget(),
@@ -560,13 +566,14 @@ async function buildProtection(options) {
   // Reports the live deployment from the running server (host, and build when the guard carries one), so a
   // server-rendered app registers as deployed without waiting for a browser to load the widget. Uses the
   // same credential the rules fetch does; a no-op without one, or without a site.
-  const liveReporter = createLiveReporter({
+  const newLiveReporter = () => createLiveReporter({
     siteUuid: options.siteUuid,
     pulseAuth: rulesAuth,
     baseUrl: options.pulseRulesUrl,
     fetchImpl: options.fetchImpl,
     buildId: localBuildId,
   });
+  let liveReporter = newLiveReporter();
   let synchronization = bundle.synchronization ?? null;
   let lastCheckedAt = bundle.source?.ok ? Date.now() : null;
   // When the rules service last delivered or confirmed the rules in force, as resolved: the cache entry's
@@ -658,7 +665,7 @@ async function buildProtection(options) {
    * a later refresh, and an opt-out can appear in the environment under a running process. A state fixed
    * at startup leaves the first case silent for the life of the process.
    *
-   * The credential is resolved once at boot, so losing it mid-process does not change the state.
+   * The credential is resolved once at boot. Refused later, it gives way to the read-only one (`leaveRefusedKey`).
    *
    * Starts and stops the reporter accordingly. Stopping flushes what it holds — the events already
    * collected were collected while reporting was on, and dropping them would lose evidence rather than
@@ -1269,6 +1276,8 @@ async function buildProtection(options) {
   // The address resolved for each screened Fetch request, so a later response screen for the same request
   // names the same client rather than resolving again without the host's arguments.
   const clientByRequest = new WeakMap();
+  // The host's arguments each Fetch request was screened with, for a probe rule that blocks later in it.
+  const hostArgsByRequest = new WeakMap();
   // The client for a response screened on its own: the request phase's answer when there was one,
   // otherwise resolved here the same way the request phase would have.
   const clientForResponse = (request, hostArgs) => {
@@ -1293,6 +1302,7 @@ async function buildProtection(options) {
   const screenFetchRequest = async (request, hostArgs = []) => {
     let result;
     let shaped;
+    if (hostArgs.length > 0) hostArgsByRequest.set(request, hostArgs);
     // What runs before the screen (the activation answer, a due rule refresh) failing is reported, and the
     // request is screened all the same.
     try {
@@ -2279,7 +2289,7 @@ async function buildProtection(options) {
     if (!probeRunner()) return fn();
     let probeBlocked = false;
     const refused = async () => {
-      await deliverReports(true, request, []);
+      await deliverReports(true, request, hostArgsByRequest.get(request) ?? []);
       return probeBlockedResponse();
     };
     let result;
@@ -2330,10 +2340,11 @@ async function buildProtection(options) {
   /**
    * Hand this request's detections to the host where it offers `waitUntil`: a middleware that only screens
    * (Next.js on Vercel) is frozen once the route answers, so a queued detect-only report would wait for a timer
-   * that never runs. Elsewhere they are delivered within the request.
+   * that never runs. So is a send already on its way, such as the state announced at startup: cut off with the
+   * request, it would hold up every report after it. Elsewhere they are delivered within the request.
    */
   const deliverReports = async (blocked, request, hostArgs) => {
-    const keep = detections && (blocked || detections.pending()) ? hostWaitUntil(request, hostArgs) : null;
+    const keep = detections && (blocked || detections.pending() || detections.sending()) ? hostWaitUntil(request, hostArgs) : null;
     if (!keep) return deliverInRequest(blocked);
     keep(detections.settle());
     detectPendingSince = null;
@@ -2739,7 +2750,6 @@ async function buildProtection(options) {
   // rule. Loaded once, up front, only when a refresh path is enabled — a refresh-off production
   // guard never pulls in the scan pipeline; a load/report failure never blocks the rule refresh.
   let reporter = null;
-  // Not with a refused key: the manifest post reads the same key from the project and is refused every tick.
   if (refreshable && options.siteUuid && options.reportManifest !== false && cwd && !keyRefused) {
     try {
       ({ reportManifest: reporter } = await import('./refresh-manifest.js'));
@@ -2767,7 +2777,8 @@ async function buildProtection(options) {
   const performRefresh = async (fromRequest = false, generation = refreshGeneration) => {
     const superseded = () => generation !== refreshGeneration;
     if (refreshStopped) return {ok:false};
-    if (reporter && !fromRequest) {
+    // Not with a refused key: the manifest post reads the same key from the project and is refused every tick.
+    if (reporter && !fromRequest && !keyRefused) {
       try {
         await reporter(cwd);
       } catch (err) {
@@ -2779,15 +2790,27 @@ async function buildProtection(options) {
     // in a binding because the acknowledgement below compares against exactly what this request carried.
     const declaredState = stateFor(currentOrigin).state;
     await linkAwaitedProbes();
-    const next = await resolveRules(options, store, {
-    probes: probeFetchState(),
+    const resolve = (credential) => resolveRules(options, store, {
+      probes: probeFetchState(),
       timeoutMs: fromRequest ? requestBudget : options.refreshTimeoutMs,
-      pulseAuth: rulesAuth,
+      pulseAuth: credential,
       egress: !egressOff,
       detectionState: declaredState,
       superseded,
     });
+    let next = await resolve(rulesAuth);
     if (refreshStopped || superseded()) return {ok:false};
+    // A key revoked while the app runs: everything built with it goes on with the reader, as after a restart.
+    // Only once the reader is let in: a service that refuses both for a moment says nothing about the key.
+    if (refusesKey(next.source)) {
+      const read = await resolve(reader);
+      if (refreshStopped || superseded()) return {ok:false};
+      if (read.source?.ok && leaveRefusedKey(next.source)) {
+        detections?.setCredential(rulesAuth);
+        liveReporter = newLiveReporter();
+        next = read;
+      }
+    }
     synchronization = next.synchronization ?? null;
     if (next.source?.ok) lastCheckedAt = Date.now();
     rulesFetchedAt = typeof next.fetchedAt === 'number' ? next.fetchedAt : null;
@@ -2801,7 +2824,7 @@ async function buildProtection(options) {
     // Recomputed from the origin this refresh resolved. Within one process the reachable changes are a
     // rules source that STARTS being the platform's, and an opt-out appearing in the environment. It
     // cannot stop being the platform's: once a bundle has been accepted the memory tier holds it, so a
-    // later failed fetch still resolves to `cache`. The credential is resolved once at boot.
+    // later failed fetch still resolves to `cache`. A refused key gives way to the reader above.
     await applyAndAcknowledge(next.source?.origin, declaredState);
     // After the swap, and only after it: later detections belong to the bundle now running. A refresh
     // that fell back to the cached or bundled ruleset kept the previous rules, and `store.read()` then
@@ -2820,18 +2843,33 @@ async function buildProtection(options) {
   // framework holds open ignores them, and a refresh that never settled would stop every later one: no new
   // rules and no switch-off for the life of the process.
   const refreshSettleMs = Math.max(60_000, 2 * (Number(options.refreshTimeoutMs) > 0 ? Number(options.refreshTimeoutMs) : 30_000));
+  // The bound is kept on the clock as well: a host that ends a request's work with its response ends the
+  // refresh and the timer below together. Shorter there for a refresh a request started, whose fetches have
+  // the request's budget: the next one due must not wait for it.
+  let activeUntil = 0;
+  const refreshBound = (ms) => {
+    let timer;
+    const expired = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false }), Math.ceil(ms));
+      timer?.unref?.();
+    });
+    return { expired, clear: () => clearTimeout(timer) };
+  };
   const runRefreshTick = (fromRequest = false) => {
-    if (activeRefresh) return fromRequest ? activeRefresh : activeRefresh.catch(() => {}).then(() => runRefreshTick());
+    const left = activeUntil - monotonicNow();
+    if (activeRefresh && left > 0) {
+      if (fromRequest) return activeRefresh;
+      const bound = refreshBound(left);
+      return Promise.race([activeRefresh, bound.expired]).catch(() => {}).then(() => { bound.clear(); return runRefreshTick(); });
+    }
     // From outside any render this one started in: Next.js holds a fetch made inside a prerender open.
     const generation = ++refreshGeneration;
     const work = outsideRender(() => performRefresh(fromRequest, generation));
-    let timer;
-    const expired = new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ ok: false }), refreshSettleMs);
-      timer?.unref?.();
-    });
-    activeRefresh = Promise.race([work, expired]).finally(() => { clearTimeout(timer); activeRefresh = null; });
-    return activeRefresh;
+    const bound = refreshBound(refreshSettleMs);
+    activeUntil = monotonicNow() + (fromRequest ? 2 * requestBudget : refreshSettleMs);
+    const current = Promise.race([work, bound.expired]).finally(() => { bound.clear(); if (activeRefresh === current) activeRefresh = null; });
+    activeRefresh = current;
+    return current;
   };
 
   requestRefresher = requestRefresh(() => runRefreshTick(true), {
@@ -3250,18 +3288,28 @@ function edgeRuntimeContext() {
 }
 
 /**
+ * The Workers runtime's own `waitUntil`, which acts on the request being served, or null. A framework on a
+ * Worker (Astro, SvelteKit, React Router, Nuxt) calls its middleware without the execution context.
+ */
+function workerContext() {
+  const workers = nodeBuiltin('cloudflare:workers');
+  return typeof workers?.waitUntil === 'function' ? workers : null;
+}
+
+/**
  * The host's way to keep work alive after the response (`waitUntil` on Cloudflare Workers), or null.
  *
  * Hosts offer it in different places, so it is found by shape: an execution-context argument beside the
  * request (a Worker's own `fetch(request, env, ctx)`), on the request itself, where Nitro and srvx put
  * it (`request.waitUntil`, `request.runtime.cloudflare.context`) because they call the app with the
- * request alone, in Vercel's request context, or on Supabase's `EdgeRuntime` global. A host that refuses the
- * work is treated as offering none.
+ * request alone, in the Workers runtime itself, in Vercel's request context, or on Supabase's `EdgeRuntime`
+ * global. A host that refuses the work is treated as offering none.
  */
 function hostWaitUntil(request, hostArgs) {
   const ctx = hostArgs.find((arg) => arg && typeof arg === 'object' && typeof arg.waitUntil === 'function')
     ?? (request && typeof request.waitUntil === 'function' ? request : null)
     ?? (typeof request?.runtime?.cloudflare?.context?.waitUntil === 'function' ? request.runtime.cloudflare.context : null)
+    ?? workerContext()
     ?? vercelRequestContext()
     ?? edgeRuntimeContext();
   if (!ctx) return null;
